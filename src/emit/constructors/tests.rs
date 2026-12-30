@@ -445,3 +445,155 @@ fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
     m.md.types[4].name = "Other".into();
     assert!(render(&m, true, null).contains("Native.Method"));
 }
+
+#[test]
+fn metadata_guard_before_base_requires_clean_paths_and_original_receiver() {
+    let data = image(THUNK);
+    let mut m = model(&data);
+    let init = crate::helpers::Helper::new("il2cpp_codegen_initialize_runtime_metadata", 1, false);
+    m.helpers.insert(0x4518, init);
+    let run = |prefix, restore, ctx| {
+        let words = [
+            0x90000014u32,
+            0x394aa288,
+            prefix,
+            0x370000c8,
+            0x90000000,
+            0xf941e400,
+            0x94000100,
+            0x52800028,
+            0x390aa288,
+            restore,
+            ctx,
+            0x14000025,
+        ]; // join: mov x0,x19 ; mov x1,xzr ; b Parent
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.slots
+            .insert(g.steps[6].read(0).unwrap(), "verified".into());
+        let a = crate::infer::Analysis::new(&g, &m, 0, &f);
+        crate::emit::render(&m, &g, 0, f, a).unwrap().0
+    };
+    let ok = run(0xaa0003f3, 0xaa1303e0, THUNK[0]);
+    assert!(
+        ok.contains(" : base()")
+            && ok.contains("metadata initialization")
+            && !ok.contains("Native.Constructor"),
+        "{ok}"
+    );
+    for (copy, restore, ctx) in [
+        (0xaa0003f3, 0xaa1403e0, THUNK[0]),   // different receiver
+        (0xaa0003f3, 0xaa1303e0, 0xaa1403e1), // unknown method context
+        (0xb900101f, 0xaa1303e0, THUNK[0]),   // effect before guard
+        (0xaa0003f3, 0xb900127f, THUNK[0]),   // effect on the joined path
+    ] {
+        let text = run(copy, restore, ctx);
+        assert!(
+            !text.contains(" : base(") && text.contains("Native.Constructor"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn object_allocation_must_match_the_exact_public_root_constructor() {
+    let data = image(THUNK);
+    let mut m = model(&data);
+    let run = |m: &Model<'_>| {
+        let words = [
+            0xf9400000u32,
+            0x94000020,
+            THUNK[0],
+            0xaa0003f3,
+            0x9400002c,
+            0xd65f03c0,
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.classes.insert(g.steps[0].written(0).unwrap(), 18);
+        let a = crate::infer::Analysis::new(&g, m, 0, &f);
+        crate::emit::render(m, &g, 0, f, a).unwrap().0
+    };
+    let text = run(&m);
+    assert!(
+        text.contains("new object()") && !text.contains("Native.Constructor"),
+        "{text}"
+    );
+    m.md.types[1].parent_type = 16;
+    assert!(run(&m).contains("Native.Constructor"));
+    m.md.types[1].parent_type = -1;
+    m.md.methods[1].flags = 0x1881;
+    assert!(run(&m).contains("Native.Constructor"));
+    m.md.methods[1].flags = 0x1886;
+    m.md.types[1].byval_type = 16;
+    assert!(run(&m).contains("Native.Constructor"));
+}
+
+#[test]
+fn generic_base_needs_exact_method_and_identical_closed_type_arguments() {
+    let run = |arg: u64, target: u64, fixed: bool, visibility: u16| {
+        let mut data = image(THUNK);
+        // Native parent is TypeDef 0. Its closed TypeInfo (index 19)
+        // and its MethodSpec own separate one-element type lists.
+        for (at, value) in [
+            (0x640, target),
+            (0x648, 0xffff_ffff),
+            (0x670, arg),
+            (0x7d8, 0x850),
+            (0x850, 0x860),
+            (0x858, 0x150000),
+            (0x860, 0x800),
+            (0x868, 0x870),
+            (0x870, 1),
+            (0x878, 0x880),
+            (0x880, 0x810),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut m = model(&data);
+        m.md.types[1].parent_type = 19;
+        m.md.types[1].method_start = 0;
+        m.md.types[0].generic_container = 0;
+        m.md.types[0].method_start = 1;
+        m.md.types[0].byval_type = 16;
+        m.md.generic_containers = vec![crate::metadata::GenericContainer {
+            owner: 0,
+            is_method: false,
+            parameter_count: 1,
+            parameter_start: 0,
+        }];
+        m.md.methods[0].declaring_type = 1;
+        m.md.methods[1].declaring_type = 0;
+        m.md.methods[1].flags = visibility;
+        let words = [0xf9400041u32, THUNK[1]]; // ldr x1,[x2]; b parent
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let id = g.steps[0].written(1).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.specs.insert(id, 0);
+        f.derefs.insert(id, "Native.GenericMethod(0)".into());
+        if fixed {
+            f.fixed_specs.insert(id);
+        }
+        let a = crate::infer::Analysis::new(&g, &m, 0, &f);
+        crate::emit::render(&m, &g, 0, f, a).unwrap().0
+    };
+    let ok = run(0x810, 1, true, 0x1884);
+    assert!(
+        ok.contains(" : base()") && !ok.contains("Native.Constructor"),
+        "{ok}"
+    );
+    for bad in [
+        run(0x800, 1, true, 0x1884),
+        run(0x810, 0, true, 0x1884),
+        run(0x810, 1, false, 0x1884),
+        run(0x810, 1, true, 0x1881),
+    ] {
+        assert!(
+            !bad.contains(" : base()") && bad.contains("Native.Constructor"),
+            "{bad}"
+        );
+    }
+}

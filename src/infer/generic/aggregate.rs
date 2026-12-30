@@ -28,18 +28,27 @@ impl Analysis {
         let pos = prior.iter().rposition(|p| p.written(0) == Some(result))?;
         let get = &prior[pos];
         let mem = get.written(MEM)?;
-        let offset = offsets[reg as usize]?;
-        let end = offset.checked_add(i64::from(bytes))?;
-        if offset < sp
-            || end > 0
-            || !private_target(call, hidden)
+        if !private_target(call, hidden)
             || (0..hidden).any(|r| call.read(r).is_none_or(|v| self.root(v) == result))
             || call.read(hidden).map(|v| self.root(v)) != Some(result)
             || !self.local_resolution(prior, call, result, true, Some(mem))
         {
             return None;
         }
-        let ops = &prior[pos + 1..];
+        Self::indirect_copy(&prior[pos + 1..], call, mem, (sp, offsets), (reg, bytes))
+    }
+    pub(in crate::infer) fn indirect_copy(
+        ops: &[Step],
+        call: &Step,
+        mem: Id,
+        (sp, offsets): (i64, [Option<i64>; 9]),
+        (reg, bytes): (u8, u8),
+    ) -> Option<Indirect> {
+        let offset = offsets[reg as usize]?;
+        let end = offset.checked_add(i64::from(bytes))?;
+        if offset < sp || end > 0 {
+            return None;
+        }
         // X8 is implicit: require an actual, full-width definition after
         // the resolver, never a surviving incoming or clobbered address.
         let def = ops.iter().rev().find(|s| s.written(reg).is_some())?;

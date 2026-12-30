@@ -10,6 +10,7 @@ pub(crate) mod memory;
 mod metadata;
 mod sites;
 
+pub(crate) use classes::guarded_initializers;
 pub(crate) use interface::interface_count_offset;
 
 use crate::native::Native;

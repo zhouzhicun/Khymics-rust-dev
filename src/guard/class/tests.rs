@@ -119,3 +119,77 @@ fn jointly_accounts_for_field_read_and_later_storage_phi() {
     assert_eq!(partial.heads.len(), 1);
     assert!(!partial.consumed.contains(&before));
 }
+
+fn guard_wrapper(mut words: Vec<u32>, change: impl FnOnce(&mut Vec<u32>)) -> Initializers {
+    // BL destination 0xC8. Entries map an exact target and unsigned load to
+    // a separate guarded thunk. The input is deliberately not a typed class.
+    let key = (0xc8, words[0] & 0xfffffc00);
+    change(&mut words);
+    let g = graph(&words);
+    let mut p = Initializers::default();
+    p.wrappers(&g, &HashMap::from([(key, 0x200)]));
+    p
+}
+
+#[test]
+fn guarded_adapters_preserve_both_class_and_context_results() {
+    for (load, test, join) in [
+        (0x3944d408, 0x37000048, 0xf9400009), // class bit and joined X0
+        (0xf9401808, 0xb5000048, 0xf9400009), // RGCTX pointer
+        (0xb940e008, 0x35000048, 0xd503201f), // cctor, void
+        (0x3944d409, 0x37000049, 0xd503201f), // scratch register may vary
+    ] {
+        let words = vec![load, test, 0x94000030, join, 0xaa1303fe, 0xd65f03c0];
+        let p = guard_wrapper(words.clone(), |_| {});
+        assert_eq!(p.guarded.get(&2), Some(&0x200), "{load:x}");
+        assert!(p.heads.contains(&0) && p.loads.contains(&0));
+        assert!(p.retired_phis.is_empty());
+        for (i, xor) in [
+            (0, 32),         // wrong pointer
+            (0, 0x400),      // wrong field
+            (0, 1),          // another output
+            (1, 1),          // another test source
+            (1, 0x01000000), // wrong polarity
+            (2, 1),          // another slow call
+        ] {
+            assert!(
+                guard_wrapper(words.clone(), |w| w[i] ^= xor)
+                    .guarded
+                    .is_empty(),
+                "{load:x} {i} {xor:x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn guarded_adapter_rejects_extra_effects_and_live_clobbers() {
+    let run = |change: fn(&mut Vec<u32>)| {
+        guard_wrapper(
+            vec![
+                0x3944d408, 0x37000048, 0x94000030, 0xf9400009, 0xaa1303fe, 0xd65f03c0,
+            ],
+            change,
+        )
+    };
+    for change in [
+        (|w: &mut Vec<u32>| w[1] ^= 0x80000) as fn(&mut Vec<u32>), // wrong bit
+        |w| w[3] = 0xaa0803f4,                                     // clobber escapes via joined X8
+        |w| w[3] = 0xaa0103f4, // another live caller-saved register
+        |w| {
+            w[1] += 32;
+            w[2] -= 1;
+            w.insert(2, 0xf90002a8);
+        }, // slow arm store
+        |w| {
+            w[2] -= 1;
+            w.insert(1, 0xf90002a8);
+        }, // intervening store
+    ] {
+        assert!(run(change).guarded.is_empty());
+    }
+    let void = vec![
+        0xb940e008, 0x35000048, 0x94000030, 0xf9400009, 0xaa1303fe, 0xd65f03c0,
+    ];
+    assert!(guard_wrapper(void, |_| {}).guarded.is_empty());
+}

@@ -32,13 +32,34 @@ impl Views {
         for step in &g.steps {
             let ins = &step.ins;
             let op = ins.mnemonic.as_str();
+            if matches!(
+                op,
+                "mov"
+                    | "movz"
+                    | "movn"
+                    | "add"
+                    | "sub"
+                    | "mul"
+                    | "lsl"
+                    | "lsr"
+                    | "asr"
+                    | "neg"
+                    | "sdiv"
+                    | "udiv"
+            ) && (op != "mov" || ins.operands.get(1).is_some_and(|x| x.starts_with('#')))
+                && let Some(dst) = ins.operands.first().filter(|x| x.starts_with('w'))
+                && let Some(id) = reg(dst).and_then(|r| step.written(r))
+            {
+                views[id as usize].produced = b'w';
+            }
             // Only operations whose complete output view is explicit.
             // Calls, incoming values, partial lane writes and PHIs do not
             // supply a source width, even if their next use is scalar.
             let defs = match op {
                 "ldr" | "ldur" | "ldp" | "ldnp" => layout(ins).map_or(0, |(_, n)| n),
                 "fadd" | "fsub" | "fmul" | "fdiv" | "fcsel" | "fmov" | "fcvt" | "ucvtf"
-                | "scvtf" => 1,
+                | "scvtf" | "fabs" | "fneg" | "fsqrt" | "fmax" | "fmin" | "fmadd" | "fmsub"
+                | "movi" => 1,
                 _ => 0,
             };
             for dst in ins.operands.iter().take(defs) {
@@ -78,6 +99,10 @@ impl Views {
 
     pub(super) fn matches(&self, g: &Graph, slot: &Slot) -> bool {
         slot.sites.iter().all(|&site| {
+            if slot.view == b'w' && (site.load(g) || g.steps[site.i].ins.operands[site.n] == "wzr")
+            {
+                return true;
+            }
             let Some(r) = site.reg(g) else { return false };
             // Graph models V8..V15 as callee-saved. AAPCS64 preserves only
             // their low D lane, so an unbroken Q SSA ID is insufficient.

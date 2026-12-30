@@ -374,11 +374,11 @@ impl<'a> Writer<'a> {
     }
     fn render(mut self) -> Result<(String, usize, usize)> {
         let mut codes = Vec::with_capacity(self.g.blocks.len());
-        let initializer = self.base_initializer();
+        let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
+        let initializer = self.base_initializer(guard.as_ref());
         let base = initializer.as_ref().map(|(i, _)| *i);
         let mut initialized = false;
         let mut bytes = 0;
-        let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
         let mut addresses = self.analysis.address_use_counts(
             self.g,
             self.model,
@@ -459,7 +459,13 @@ impl<'a> Writer<'a> {
                 }
                 self.at = i;
                 let op = &self.g.steps[i];
-                if base == Some(i) && !scan && !class_head && guard.is_none() && c.body.is_empty() {
+                if base == Some(i)
+                    && !scan
+                    && !class_head
+                    && c.body.is_empty()
+                    && (guard.is_none()
+                        || index == 2 && codes[0].metadata_guard && codes[0].body.len() == 1)
+                {
                     initialized = true;
                     continue;
                 }
@@ -500,7 +506,9 @@ impl<'a> Writer<'a> {
                 {
                     continue;
                 }
-                if !matches!(op.ins.flow, Flow::Call(_))
+                if let Some(&entry) = class_init.guarded.get(&i) {
+                    self.call(op, Some(entry), &mut c);
+                } else if !matches!(op.ins.flow, Flow::Call(_))
                     || !(reloaded.contains(&i) || self.paired_barrier(b, i))
                 {
                     self.step(op, &mut c);
@@ -591,10 +599,8 @@ impl<'a> Writer<'a> {
             // A scalar FP consumer observes just the requested bits. In
             // particular MOVI Dn,#0 is a common source of an FCSEL input.
             if a.starts_with(['s', 'd'])
-                && (matches!(
-                    s.ins.mnemonic.as_str(),
-                    "fcsel" | "fmin" | "fmax" | "fminnm" | "fmaxnm"
-                ) || s.ins.mnemonic.starts_with("frint")
+                && (scalar::float_inputs(&s.ins.mnemonic)
+                    || s.ins.mnemonic.starts_with("frint")
                     || s.ins.mnemonic.starts_with("fcvt"))
                 && let Some(id) = s.read(r)
                 && let Some(v) = self
@@ -975,13 +981,14 @@ impl<'a> Writer<'a> {
         else {
             return false;
         };
-        let forward = if info.definition == Some(method.declaring_type) {
-            constructors::Forward::Empty
-        } else if let Some(f) = self.forwarding_constructor(s, allocated, ty, id) {
-            f
-        } else {
-            return false;
-        };
+        let forward =
+            if info.definition == Some(method.declaring_type) || self.object_ctor(info, s, id) {
+                constructors::Forward::Empty
+            } else if let Some(f) = self.forwarding_constructor(s, allocated, ty, id) {
+                f
+            } else {
+                return false;
+            };
         let (receiver, mut args) = self.arguments(s, id);
         let dst = &self.values[allocated as usize];
         if receiver != *dst
@@ -1506,6 +1513,13 @@ impl<'a> Writer<'a> {
                 use crate::stack::Action;
                 match self.stack.action(ins.pc, n) {
                     Action::Drop => continue,
+                    Action::SaveWord(k) => {
+                        c.body.push(format!(
+                            "__stack{k} = unchecked((uint)({}));",
+                            self.arg(s, n)
+                        ));
+                        continue;
+                    }
                     Action::Save(k) => {
                         let value = if ins.operands[n] == "xzr" && self.stack.typed.contains_key(&k)
                         {
@@ -1926,7 +1940,7 @@ impl<'a> Writer<'a> {
             let folded = self.constants.fold(s, r);
             if op == "movi"
                 && let Some(id) = s.written(r)
-                && self.g.uses[id as usize] == 1
+                && self.g.uses[id as usize] > 0
                 && let Some(&width) = self
                     .scalar_views
                     .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))

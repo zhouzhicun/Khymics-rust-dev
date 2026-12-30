@@ -115,6 +115,57 @@ pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize
     None
 }
 
+// A local spill between the receiver's class load and a dispatch read
+// changes MEM, not the managed object or its metadata. Follow only the
+// exact version chain back to a full pointer load. Prove that every store
+// uses the call's SP and lies entirely inside its allocated frame.
+fn private_read(prior: &[Step], call: &Step, id: Id, sp: impl Fn() -> Option<i64>) -> bool {
+    let Some(mut mem) = call.read(MEM) else {
+        return false;
+    };
+    let mut stable = true;
+    for p in prior.iter().rev() {
+        if p.outputs.iter().any(|&(_, out)| out == id) {
+            return p.ins.op == Op::Load
+                && p.read(MEM) == Some(mem)
+                && p.ins
+                    .memory
+                    .as_ref()
+                    .is_some_and(|q| !q.writeback && !q.post_index && q.index.is_none());
+        }
+        stable &= p.written(SP).is_none();
+        if let Some(next) = p.written(MEM) {
+            let Some(q) = p.ins.memory.as_ref() else {
+                return false;
+            };
+            let Some((bytes, count)) = stack::layout(&p.ins) else {
+                return false;
+            };
+            let Some(before) = p.read(MEM) else {
+                return false;
+            };
+            if !stable
+                || next != mem
+                || !matches!(p.ins.mnemonic.as_str(), "str" | "stur" | "stp")
+                || q.base != "sp"
+                || q.index.is_some()
+                || q.writeback
+                || q.post_index
+                || q.offset < 0
+                || p.read(SP).is_none()
+                || sp()
+                    .and_then(|sp| sp.checked_add(q.offset))
+                    .and_then(|base| base.checked_add(bytes * count as i64))
+                    .is_none_or(|end| end > 0)
+            {
+                return false;
+            }
+            mem = before;
+        }
+    }
+    false
+}
+
 impl Analysis {
     pub(super) fn rebind_virtuals(
         &mut self,
@@ -169,6 +220,7 @@ impl Analysis {
         }
         // Restrict the extra work to previously unresolved paired virtual
         // reads. New return types can unlock the next call in a chain.
+        let frames = std::cell::OnceCell::new();
         for _ in 0..8 {
             let before = self.calls.len();
             candidates.retain(|&(s, load, slot, rx, prior)| {
@@ -188,19 +240,15 @@ impl Analysis {
                 let Some(info) = s.read(hidden) else {
                     return false;
                 };
-                let Some(mem) = s.read(MEM) else { return false };
                 let Some(target) = op_id(s, 0) else {
                     return false;
                 };
                 let read = |id| {
-                    prior.iter().rev().any(|p| {
-                        p.ins.op == Op::Load
-                            && p.read(MEM) == Some(mem)
-                            && p.ins
-                                .memory
-                                .as_ref()
-                                .is_some_and(|q| !q.writeback && !q.post_index && q.index.is_none())
-                            && p.outputs.iter().any(|&(_, out)| out == id)
+                    private_read(prior, s, id, || {
+                        frames
+                            .get_or_init(|| stack::indirect_frames(g))
+                            .get(&s.ins.pc)
+                            .map(|x| x.0)
                     })
                 };
                 if hidden < 8
@@ -354,6 +402,43 @@ mod tests {
         assert_eq!(bind(0xf9400049, 0xa9538528, 0xd503201f), None);
         assert_eq!(bind(0xf9400009, 0xa9538928, 0xd503201f), None);
         assert_eq!(bind(0xf9400009, 0xa9538528, 0xf900013f), None);
+    }
+
+    #[test]
+    fn virtual_pair_can_cross_only_in_frame_stores() {
+        let input = input();
+        let m = hierarchy(&input);
+        let bind = |store: u32, next: u32| {
+            // class = [x0]; {target, info} = [class+312]; blr target
+            let bytes = [
+                0xd10083ff, 0xf9400009, store, 0xa9538528, next, 0xd63f0100, 0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.tags[0] = Tag::Value(1);
+            a.track(&g);
+            a.rebind_virtuals(&g, &m, 0, &Facts::default());
+            a.calls.get(&0x1014).copied()
+        };
+        let local = 0xf9000fff; // str xzr,[sp,#24], ends at entry SP
+        assert_eq!(bind(0xa9007fff, local), Some(0)); // stp xzr,xzr,[sp]
+        for word in [
+            0xf90013ff, // caller's stack
+            0xa901ffff, // second lane outside frame
+            0xf900013f, // class write
+            0xf900001f, // receiver write
+            0xf81f83ff, // negative displacement
+            0x94000080, // intervening call
+            0xd10043ff, // changed SP
+        ] {
+            assert_eq!(bind(local, word), None, "{word:x}");
+        }
     }
 
     #[test]

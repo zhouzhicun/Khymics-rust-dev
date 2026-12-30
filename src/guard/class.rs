@@ -16,6 +16,7 @@ pub(crate) struct Initializers {
     pub(crate) heads: HashSet<usize>,
     pub(crate) consumed: HashSet<Id>,
     pub(crate) retired_phis: Vec<Id>,
+    pub(crate) guarded: HashMap<usize, u64>,
 }
 pub(crate) fn initializers(
     g: &Graph,
@@ -30,7 +31,7 @@ pub(crate) fn initializers(
             .get(&pc)
             .is_some_and(|h| h.name == "il2cpp_runtime_class_init" && h.args == 1 && !h.returns)
     };
-    recognize(
+    let mut plan = recognize(
         g,
         facts,
         Addresses::collect(
@@ -43,7 +44,99 @@ pub(crate) fn initializers(
         m.class_init_offset,
         known,
         |id| analysis.class(id),
-    )
+    );
+    plan.wrappers(g, &m.guarded_initializers);
+    plan
+}
+
+impl Initializers {
+    /// Reconstruct a validated guarded helper from its inlined fast path.
+    /// No managed type is guessed and the slow call is not unconditional:
+    /// the replacement invokes the exact wrapper with the same class or
+    /// MethodInfo, preserving initialization and any exception it may raise.
+    fn wrappers(&mut self, g: &Graph, entries: &HashMap<(u64, u32), u64>) {
+        if entries.is_empty() {
+            return;
+        }
+        for (i, window) in g.blocks.windows(3).enumerate() {
+            let [head, arm, join] = window else {
+                unreachable!()
+            };
+            if arm.ops.len() != 1
+                || head.ops.len() < 2
+                || self.heads.contains(&i)
+                || head.edges != [join.start, arm.start]
+                || arm.edges != [join.start]
+                || arm.preds != [i]
+                || !arm.phis.is_empty()
+                || join.preds.len() != 2
+            {
+                continue;
+            }
+            let call = &g.steps[arm.ops.start];
+            let Flow::Call(slow) = call.ins.flow else {
+                continue;
+            };
+            let test = &g.steps[head.ops.end - 1];
+            let index = head.ops.end - 2;
+            let load = &g.steps[index];
+            let w = load.ins.word;
+            let Some(&entry) = entries.get(&(slow, w & 0xfffffc00)) else {
+                continue;
+            };
+            let reg = (w & 31) as u8;
+            let Some(arg) = call.read(0) else { continue };
+            let returns = match w & 0xffc00000 {
+                0x39400000 if test.ins.word & 0xfff80000 == 0x37000000 => true,
+                0xf9400000 if test.ins.word >> 24 == 0xb5 => true,
+                0xb9400000 if test.ins.word >> 24 == 0x35 => false,
+                _ => continue,
+            };
+            if test.ins.flow != Flow::Conditional(join.start)
+                || reg == 31
+                || test.ins.word & 31 != u32::from(reg)
+                || load.read(((w >> 5) & 31) as u8) != Some(arg)
+                || !load
+                    .written(reg)
+                    .is_some_and(|v| test.read(reg) == Some(v) && g.uses[v as usize] == 1)
+                || call.read(MEM).is_none()
+                || call.read(MEM) != load.read(MEM)
+            {
+                continue;
+            }
+            // The fast result is the input pointer. Both wrappers return
+            // that same pointer. Keep the original slow-edge phi copy.
+            let mut live = join.phis.iter().filter(|p| p.reg != MEM);
+            let mut output = None;
+            if let Some(p) = live.next() {
+                if !returns
+                    || p.reg != 0
+                    || p.args.len() != 2
+                    || live.next().is_some()
+                    || !p.args.contains(&(Some(i), arg))
+                {
+                    continue;
+                }
+                let Some(value) = call.written(0) else {
+                    continue;
+                };
+                if !p.args.contains(&(Some(i + 1), value)) {
+                    continue;
+                }
+                output = Some(value);
+            }
+            if call
+                .outputs
+                .iter()
+                .any(|&(r, v)| r != MEM && g.uses[v as usize] != u32::from(Some(v) == output))
+            {
+                continue;
+            }
+            self.heads.insert(i);
+            self.loads.insert(index);
+            self.guarded.insert(arm.ops.start, entry);
+        }
+    }
 }
 
 // Equality of a displayed type name is insufficient. In particular the

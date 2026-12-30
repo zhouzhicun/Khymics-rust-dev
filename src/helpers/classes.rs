@@ -248,9 +248,103 @@ pub(super) fn collect(n: &Native<'_>, s: &Sites, known: &mut Known, mut inits: H
     }
 }
 
+/// Exact pairs of (slow target, unsigned load encoding) and their guarded
+/// entry point. A helper name alone does not prove the tested field, bit,
+/// or fast-path result. Use only helpers retained by final symbol filtering.
+pub(crate) fn guarded_initializers(
+    n: &Native<'_>,
+    known: &Known,
+) -> std::collections::HashMap<(u64, u32), u64> {
+    let mut entries = std::collections::HashMap::new();
+    for (&pc, &h) in known {
+        if !matches!(
+            h.name,
+            "il2cpp_codegen_init_class"
+                | "il2cpp_codegen_initialize_method_context"
+                | "il2cpp_codegen_runtime_class_init_guarded"
+        ) {
+            continue;
+        }
+        let Some(b) = Body::read(n, pc, 4) else {
+            continue;
+        };
+        let Some((index, callee)) = guarded_target(h, &b.ops) else {
+            continue;
+        };
+        if b.pc != pc {
+            continue;
+        }
+        if let Some(slow) = b.jump(n, index)
+            && slow != pc
+            && known.get(&slow) == Some(&callee)
+        {
+            let key = (slow, b.ops[0] & 0xfffffc00);
+            let p = entries.entry(key).or_insert(pc);
+            *p = (*p).min(pc);
+        }
+    }
+    entries
+}
+
+fn guarded_target(h: Helper, body: &[u32]) -> Option<(usize, Helper)> {
+    let (index, callee) = match body {
+        [load, 0x37000048, _, RET] if h == CLASS && load & 0xffc003ff == 0x39400008 => (2, CLASS),
+        [load, 0xb4000048, RET, _] if h == CONTEXT && load & 0xffc003ff == 0xf9400008 => {
+            (3, CONTEXT)
+        }
+        [load, 0x34000048, RET, _]
+            if h == Helper::new("il2cpp_codegen_runtime_class_init_guarded", 1, false)
+                && load & 0xffc003ff == 0xb9400008 =>
+        {
+            (3, Helper::new("il2cpp_runtime_class_init", 1, false))
+        }
+        _ => return None,
+    };
+    (body[index] >> 26 == 5).then_some((index, callee))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_entry_requires_the_complete_wrapper_and_signature() {
+        let runtime = Helper::new("il2cpp_codegen_runtime_class_init_guarded", 1, false);
+        let slow = Helper::new("il2cpp_runtime_class_init", 1, false);
+        for (h, ops, branch, target) in [
+            (CLASS, [0x3944d408, 0x37000048, 0x14000080, RET], 2, CLASS),
+            (
+                CONTEXT,
+                [0xf9401808, 0xb4000048, RET, 0x14000080],
+                3,
+                CONTEXT,
+            ),
+            (runtime, [0xb940e008, 0x34000048, RET, 0x14000080], 3, slow),
+        ] {
+            assert_eq!(guarded_target(h, &ops), Some((branch, target)));
+            assert_eq!(guarded_target(h, &ops[..3]), None);
+            assert_eq!(
+                guarded_target(h, &[ops[0], ops[1], ops[2], ops[3], RET]),
+                None
+            );
+            assert_eq!(
+                guarded_target(Helper::new(h.name, 1, !h.returns), &ops),
+                None
+            );
+            for (i, delta) in [
+                (0, 32),
+                (0, 1),
+                (1, 0x01000000),
+                (1, 32),
+                (branch, 0x80000000),
+                (5 - branch, 1),
+            ] {
+                let mut bad = ops;
+                bad[i] ^= delta;
+                assert_eq!(guarded_target(h, &bad), None);
+            }
+        }
+    }
 
     #[test]
     fn generic_method_requires_matching_context_offsets_and_both_arguments() {

@@ -90,6 +90,7 @@ pub struct Model<'a> {
     pub disable_jump_tables: bool,
     pub(crate) interface_count_offset: Option<i64>,
     pub(crate) class_init_offset: Option<i64>,
+    pub(crate) guarded_initializers: HashMap<(u64, u32), u64>,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
 }
 #[test]
@@ -376,6 +377,7 @@ impl<'a> Model<'a> {
         });
         let interface_count_offset = crate::helpers::interface_count_offset(&native, &helpers);
         let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
+        let guarded_initializers = crate::helpers::guarded_initializers(&native, &helpers);
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
             pair_sizes: (0..native.type_count().min(500_000))
@@ -403,6 +405,7 @@ impl<'a> Model<'a> {
             disable_jump_tables: false,
             interface_count_offset,
             class_init_offset,
+            guarded_initializers,
         })
     }
     /// Look up the exact T& record for a closed T. Never substitute a
@@ -823,7 +826,7 @@ impl<'a> Model<'a> {
 
     // Both the emitter and liveness analysis must see the same register
     // allocation. Mask-only queries avoid constructing parameter names.
-    fn layout(&self, method: &MethodDef, mut visit: impl FnMut(usize, Reg)) -> u128 {
+    pub(crate) fn layout(&self, method: &MethodDef, mut visit: impl FnMut(usize, Reg)) -> u128 {
         let mut slots = ArgRegs::default();
         if method.flags & 16 == 0 {
             slots.assign(0, false);

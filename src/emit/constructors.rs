@@ -41,6 +41,11 @@ fn direct_base(m: &Model<'_>, child: u32, target: &MethodDef) -> Option<()> {
     {
         return None;
     }
+    visible_base(m, child, target)
+}
+
+fn visible_base(m: &Model<'_>, child: u32, target: &MethodDef) -> Option<()> {
+    let owner = target.declaring_type as usize;
     match target.flags & 7 {
         4..=6 => Some(()),
         2 | 3 if m.image_of_type.get(owner)? == m.image_of_type.get(child as usize)? => Some(()),
@@ -156,14 +161,115 @@ impl Writer<'_> {
         Some(self.values[id].as_str())
     }
 
-    pub(super) fn base_initializer(&self) -> Option<(usize, String)> {
+    // ELEMENT_TYPE_OBJECT omits a definition. Compare both registered
+    // identities rather than matching a type name or an arbitrary .ctor.
+    pub(super) fn object_ctor(&self, ty: crate::native::TypeInfo, s: &Step, id: usize) -> bool {
+        let m = self.model;
+        let f = &m.md.methods[id];
+        let d = m.typedef(f.declaring_type);
+        ty.kind == 0x1c
+            && !ty.by_ref
+            && ty.data == u64::from(f.declaring_type)
+            && d.generic_container == -1
+            && d.parent_type == -1
+            && d.bitfield & 1 == 0
+            && m.info(d.byval_type as u32)
+                .is_some_and(|t| t.kind == ty.kind && !t.by_ref && t.data == ty.data)
+            && instance(m, f)
+            && f.parameters.is_empty()
+            && f.flags & 7 == 6
+            && matches!(s.ins.flow,Flow::Call(addr) if m.unique(addr)==Some(id) && m.addresses[id]==Some(addr))
+    }
+
+    // Generic sharing makes the code address insufficient. The hidden
+    // MethodInfo must name precisely this constructor and all registered
+    // type arguments of the immediate parent, in declaration order.
+    fn closed_parent(&self, child: u32, addr: u64, spec: u32) -> Option<()> {
+        let m = self.model;
+        let target = m.unique(addr)?;
+        if m.native.method_spec(spec)? as usize != target {
+            return None;
+        }
+        let ctor = &m.md.methods[target];
+        let derived = m.typedef(child);
+        let owner = m.typedef(ctor.declaring_type);
+        let parent = m.info(derived.parent_type as u32)?;
+        let container =
+            m.md.generic_containers
+                .get(owner.generic_container as usize)?;
+        if !instance(m, ctor)
+            || !ctor.parameters.is_empty()
+            || child == ctor.declaring_type
+            || derived.bitfield & 1 != 0
+            || derived.flags & 0x20 != 0
+            || owner.flags & 0x120 != 0
+            || owner.bitfield & 1 != 0
+            || parent.by_ref
+            || parent.kind != 0x15
+            || parent.definition != Some(ctor.declaring_type)
+            || container.is_method
+            || container.owner != ctor.declaring_type
+            || !crate::layout::closed_element(m, parent)
+            || m.native.owner_arguments(spec, container.parameter_count)?
+                != m.native
+                    .class_arguments(parent, container.parameter_count)?
+        {
+            return None;
+        }
+        visible_base(m, child, ctor)
+    }
+
+    fn private_frame_transfer(&self, s: &Step) -> bool {
+        matches!(s.ins.mnemonic.as_str(), "stp" | "str" | "ldp" | "ldr")
+            && s.ins
+                .memory
+                .as_ref()
+                .is_some_and(|m| m.base == "sp" && m.index.is_none())
+            && crate::stack::layout(&s.ins).is_some_and(|(_, n)| {
+                (0..n).all(|j| self.stack.action(s.ins.pc, j) == Action::Drop)
+            })
+    }
+
+    pub(super) fn base_initializer(
+        &self,
+        guard: Option<&crate::guard::Guard>,
+    ) -> Option<(usize, String)> {
         let m = self.model;
         let caller = m.md.methods.get(self.id)?;
         let entry = self.g.blocks.first()?;
         if !instance(m, caller) || !entry.preds.is_empty() {
             return None;
         }
+        // A verified metadata fast path may precede the initializer. No
+        // business effect is allowed in the head and no third predecessor
+        // may execute the constructor again. Check the emitted head too.
+        let entry = if let Some(guard) = guard {
+            let join = self.g.blocks.get(2)?;
+            if join.preds.len() != 2 || !join.preds.contains(&0) || !join.preds.contains(&1) {
+                return None;
+            }
+            for i in entry.ops.clone().take(entry.ops.len().checked_sub(1)?) {
+                let s = &self.g.steps[i];
+                if i == guard.load
+                    || copy(s.ins.word)
+                    || s.ins.word & 0xff80_03ff == 0xd100_03ff
+                    || matches!(s.ins.mnemonic.as_str(), "adr" | "adrp")
+                    || self.private_frame_transfer(s)
+                    || (s.ins.op == Op::Load
+                        && s.outputs
+                            .iter()
+                            .any(|&(_, id)| self.facts.fixed_slot_addresses.contains(&id)))
+                {
+                    continue;
+                }
+                return None;
+            }
+            join
+        } else {
+            entry
+        };
         let mut context = [false; 2];
+        let mut spec = None;
         for i in entry.ops.clone().take(24) {
             let s = &self.g.steps[i];
             match s.ins.flow {
@@ -184,6 +290,17 @@ impl Writer<'_> {
                             })?;
                             ""
                         }
+                        [] if spec.is_some() => {
+                            self.closed_parent(caller.declaring_type, addr, spec?)?;
+                            ""
+                        }
+                        [] if i == 0 && matches!(s.ins.flow, Flow::Jump(_)) => {
+                            direct_base(m, caller.declaring_type, target)?;
+                            if !Graph::ignores_context(m, addr) {
+                                return None;
+                            }
+                            ""
+                        }
                         [param] if context[1] => {
                             direct_base(m, caller.declaring_type, target)?;
                             self.forwarded_parameter(s, param.type_index)?
@@ -200,17 +317,20 @@ impl Writer<'_> {
                     *zero = null_context((s.ins.word & !31) | 1);
                 }
             }
+            if let Some(id) = s.written(1) {
+                spec = None;
+                if self.facts.fixed_specs.contains(&id) && self.g.uses[id as usize] == 0 {
+                    spec = Some(*self.facts.specs.get(&id)?);
+                    continue;
+                }
+            }
             // Copies, NOP, or sub sp,sp,#imm.
             if copy(s.ins.word) || s.ins.word & 0xff80_03ff == 0xd100_03ff {
                 continue;
             }
             // Only compiler saves proven private and dead by the stack
             // planner may precede the initializer. Field stores must stay put.
-            if !matches!(s.ins.mnemonic.as_str(), "stp" | "str")
-                || s.ins.memory.as_ref()?.base != "sp"
-                || (0..crate::stack::layout(&s.ins)?.1)
-                    .any(|n| self.stack.action(s.ins.pc, n) != Action::Drop)
-            {
+            if !self.private_frame_transfer(s) {
                 return None;
             }
         }

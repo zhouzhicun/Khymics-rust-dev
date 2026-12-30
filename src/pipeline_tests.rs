@@ -1451,7 +1451,7 @@ fn typed_boolean_consumers_preserve_the_low_bit() {
 }
 
 #[test]
-fn single_scalar_consumer_narrows_movi_through_phi_only_at_known_width() {
+fn scalar_consumers_narrow_movi_through_phi_only_at_known_width() {
     let recover_fp = |code: &[u32], kind: u64| {
         let mut data = example(code);
         data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
@@ -1483,6 +1483,36 @@ fn single_scalar_consumer_narrows_movi_through_phi_only_at_known_width() {
     // A full-vector arithmetic operation is not a scalar consumer.
     let src = recover_fp(&[0x2f00e400, 0x4e20d400, 0xd65f03c0], 12);
     assert!(src.contains("Neon_movi"), "{src}");
+    // Two scalar observations may agree even through a join. Changing
+    // FCMP to D0 requires the original register bits again.
+    let mut shared = code.clone();
+    shared[1] = 0xbd401000;
+    shared.insert(4, 0x1e202008); // fcmp s0,#0
+    let same = recover_fp(&shared, 12);
+    assert!(
+        same.contains("0.0F") && !same.contains("Neon_movi"),
+        "{same}"
+    );
+    shared[4] = 0x1e602008; // fcmp d0,#0
+    let mixed = recover_fp(&shared, 12);
+    assert!(mixed.contains("Neon_movi"), "{mixed}");
+    for (cmp, ok) in [(0x1e202008, true), (0x1e602008, false)] {
+        let text = recover_fp(&[0x2f00e400, cmp, 0xd65f03c0], 12);
+        assert_eq!(!text.contains("Neon_movi"), ok, "{text}");
+    }
+    // fmul s0,s2,v3.s[1] consumes a different lane of V3, even
+    // though the operation and the destination are scalar.
+    let lane = recover_fp(&[0x2f00e603, 0x5fa39040, 0xd65f03c0], 12);
+    assert!(
+        lane.contains("Neon_movi") && lane.contains(", 1)"),
+        "{lane}"
+    );
+    // Both operands alias V6. Only the scalar read sees its zero low word.
+    let alias = recover_fp(&[0x2f00e606, 0x5fa690c0, 0xd65f03c0], 12);
+    assert!(
+        alias.contains("0.0F * Native.Lane_s(") && alias.contains(", 1)"),
+        "{alias}"
+    );
     // MOVI D0, #0xffffffffffffffff is NaN at both scalar widths.
     for kind in [12, 13] {
         let src = recover_fp(&[0x2f07e7e0, 0xd65f03c0], kind);

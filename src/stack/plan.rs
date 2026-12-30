@@ -1,5 +1,6 @@
 mod borrow;
 mod dynamic;
+mod locals;
 #[cfg(test)]
 mod tests_unwind;
 mod unwind;
@@ -17,6 +18,7 @@ pub(crate) enum Action {
     Drop,
     Borrow(usize),
     Save(usize),
+    SaveWord(usize),
     Load(usize),
 }
 
@@ -475,7 +477,7 @@ impl Scan {
             // require a private frame and a proof for each SSA producer/use.
             if save.is_none() {
                 let lossless = slot.view == b'x'
-                    || (matches!(slot.view, b's' | b'd' | b'q')
+                    || (matches!(slot.view, b's' | b'd' | b'q' | b'w')
                         && self.highest_escape.is_none()
                         && self.unbounded.is_empty()
                         && views
@@ -493,12 +495,14 @@ impl Scan {
             // A local can share a 16-byte allocation with LR. When there
             // is no contiguous save area, use a separate byte-range proof.
             // Keep all application slots, even below this boundary.
-            let Some(floor) = managed.and_then(|(m, _)| self.read_floor(g, m)) else {
-                if let Some((m, _)) = managed {
-                    self.unwind_saves(g, m, plan);
-                }
-                return;
-            };
+            let floor = managed
+                .and_then(|(m, _)| self.read_floor(g, m))
+                .unwrap_or_else(|| {
+                    if let Some((m, _)) = managed {
+                        self.unwind_saves(g, m, plan);
+                    }
+                    i64::MIN
+                });
             candidates.clear();
             for (&start, slot) in self.slots.range(..floor).rev() {
                 if slot.sites.len() > 1
@@ -509,6 +513,38 @@ impl Scan {
                     candidates.push((start, slot, true));
                 }
             }
+        }
+        // Prove a separate private prefix even when the *upper* frame
+        // contains a managed payload or an indirect result buffer.
+        if private_only
+            && let Some((m, a)) = managed
+            && let Some(end) = self.private_prefix(g, m, a)
+        {
+            for (&start, slot) in self.slots.range(..end).rev() {
+                if !slot.blocked
+                    && slot.end <= end
+                    && slot.sites.len() > 1
+                    && slot.sites.iter().any(|s| s.load(g))
+                    && self.preserved(g, slot).is_none()
+                    // A conditional prologue may fail the whole-function
+                    // save proof. Its incoming ABI values are not locals.
+                    && !slot.sites.iter().any(|&s| {
+                        let step = &g.steps[s.i];
+                        step.ins.memory.as_ref().is_some_and(|mem| mem.writeback)
+                            || !s.load(g) && s.reg(g).is_some_and(|r| {
+                                matches!(r, 19..=30 | 40..=47) && step.read(r) == Some(Id::from(r))
+                            })
+                    })
+                    && matches!(slot.view, b'w' | b's' | b'd' | b'q' | b'x')
+                    && (slot.view == b'x'
+                        || views
+                            .get_or_insert_with(|| views::Views::collect(g))
+                            .matches(g, slot))
+                {
+                    candidates.push((start, slot, false));
+                }
+            }
+            candidates.sort_unstable_by_key(|(p, _, _)| std::cmp::Reverse(*p));
         }
         for chunk in candidates.chunks(128) {
             let bad = uninitialized(g, chunk, &self.pops);
@@ -536,6 +572,8 @@ impl Scan {
                             plan.reference_loads.insert(id);
                         }
                         Action::Load(plan.locals)
+                    } else if slot.view == b'w' {
+                        Action::SaveWord(plan.locals)
                     } else {
                         Action::Save(plan.locals)
                     };

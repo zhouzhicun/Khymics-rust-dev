@@ -602,3 +602,70 @@ fn private_fp_slot_requires_non_escape_and_assignment_on_every_path() {
         assert_eq!(p.locals(), 0, "{}", g.dump());
     }
 }
+
+#[test]
+fn word_spills_truncate_known_integer_sources_and_reject_unknown_views() {
+    const WORD: u32 = 0xb90003e1; // str w1,[sp]
+    const READ: u32 = 0xb94003e2; // ldr w2,[sp]
+    let add = 0x11000401; // add w1,w0,#1
+    for store in [WORD, 0xb90003ff] {
+        let (g, p) = plan(&[ALLOC, add, store, CALL, READ, FREE, RET], Some(0));
+        assert_eq!(p.action(PC + 8, 0), SaveWord(0), "{}", g.dump());
+        assert_eq!(p.action(PC + 16, 0), Load(0));
+    }
+    for mid in [
+        vec![0x2a0003e1, WORD],       // mov w1,w0 could be bool
+        vec![0x91000401, WORD],       // X producer
+        vec![add, WORD, 0x39000fe2],  // partial overwrite
+        vec![add, 0xb4000040, WORD],  // skipped initialization
+        vec![add, WORD, FREE, ALLOC], // previous lifetime
+    ] {
+        let words = [&[ALLOC][..], &mid, &[READ, FREE, RET]].concat();
+        let (g, p) = plan(&words, Some(0));
+        assert_eq!(p.locals(), 0, "{}", g.dump());
+    }
+    let (_, p) = plan(&[ALLOC, add, WORD, CALL, READ, FREE, RET], None);
+    assert_eq!(p.locals(), 0);
+}
+
+#[test]
+fn bounded_payload_retains_its_own_storage_and_disjoint_simd_locals() {
+    let input = managed_input();
+    let mut m = crate::model::Model::load(&input).unwrap();
+    for (start, expected) in [(0x910013e1, true), (0x91000fe1, false), (0x910003e1, false)] {
+        let (g, _) = plan(
+            &[ALLOC, DEF_S, PUT_S, start, CALL, GET_S, USE_S, FREE, RET],
+            Some(0),
+        );
+        m.helpers.insert(
+            PC + 48,
+            crate::helpers::Helper::new("il2cpp_value_box", 2, true),
+        );
+        let p = Plan::build(&g, |_| Some(0), Some((&m, &Default::default())));
+        assert_eq!(p.locals(), usize::from(expected), "{}", g.dump());
+        assert_eq!(p.action(PC + 8, 0), if expected { Save(0) } else { Keep });
+        assert_eq!(p.action(PC + 20, 0), if expected { Load(0) } else { Keep });
+        let unknown = Plan::build(&g, |_| None, Some((&m, &Default::default())));
+        assert_eq!(unknown.locals(), 0);
+    }
+}
+
+#[test]
+fn conditional_saves_below_a_managed_payload_are_not_private_locals() {
+    let input = managed_input();
+    let mut m = crate::model::Model::load(&input).unwrap();
+    m.helpers.insert(
+        PC + 48,
+        crate::helpers::Helper::new("il2cpp_value_box", 2, true),
+    );
+    let words = [
+        0xb40000e0, ALLOC,      // bypass this frame entirely
+        0xa9007bfd, // stp fp,lr,[sp]
+        0x910043e1, // add x1,sp,#16
+        CALL, 0xa9407bfd, FREE, RET,
+    ];
+    let (g, _) = plan(&words, Some(0));
+    let p = Plan::build(&g, |_| Some(0), Some((&m, &Default::default())));
+    assert_eq!(p.locals(), 0, "{}", g.dump());
+    assert_eq!(p.action(PC + 8, 1), Keep);
+}

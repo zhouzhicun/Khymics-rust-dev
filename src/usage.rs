@@ -94,6 +94,7 @@ pub(crate) struct Facts {
     // Exact MethodDef usages, reached directly or via an immutable GOT entry.
     pub fixed_methods: HashSet<Id>,
     pub specs: HashMap<Id, u32>,
+    pub fixed_specs: HashSet<Id>,
     pub init: HashSet<u64>,
 }
 fn input(s: &Step, n: usize) -> Option<Id> {
@@ -371,6 +372,9 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                         if let Some(method) = model.native.method_spec(idx) {
                             f.methods.insert(dst, method as usize);
                             f.specs.insert(dst, idx);
+                            if addr.fixed || addr.via_relro {
+                                f.fixed_specs.insert(dst);
+                            }
                         }
                     }
                     _ => {}

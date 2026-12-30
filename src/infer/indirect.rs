@@ -1,6 +1,7 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
 mod tails;
+mod values;
 
 #[cfg(test)]
 #[path = "indirect_tests.rs"]
@@ -592,30 +593,32 @@ impl Analysis {
                     }
                 }
                 let op = s.ins.mnemonic.as_str();
+                let dest = |n: usize| {
+                    s.ins
+                        .operands
+                        .get(n)
+                        .filter(|name| name.starts_with('x'))
+                        .and_then(|r| reg(r))
+                        .and_then(|r| s.written(r))
+                };
                 if op == "mov"
                     && pair.is_some()
                     && let Some(src) = op_id(s, 1)
                     && pair.is_some_and(|(a, b)| src == a || src == b)
-                    && let Some(dst) = s
-                        .ins
-                        .operands
-                        .first()
-                        .filter(|r| r.starts_with('x'))
-                        .and_then(|r| reg(r))
-                        .and_then(|r| s.written(r))
+                    && let Some(dst) = dest(0)
                     && self.copies.get(&dst) == Some(&src)
                 {
                     moved = Some((src, dst));
                 }
                 if argument_step(s, facts)
-                    || (integer_argument(s)
-                        && pair.is_some_and(|(a, _)| {
-                            self.loads.get(&a).is_some_and(|load| {
-                                load.index.is_none()
-                                    && matches!(load.offset, 0 | 8)
-                                    && block.phis.iter().any(|p| p.id == load.root)
-                            })
-                        }))
+                    // A private dispatch chain can also span pure integer
+                    // argument setup and immutable GOT loads. The loads of
+                    // the *contents* of mutable slots must still end it.
+                    // All intervening instructions remain in the output.
+                    || ((single.is_some() || pair.is_some())
+                        && (integer_argument(s)
+                            || (s.ins.op == crate::arm64::Op::Load
+                                && dest(0).is_some_and(|id| facts.fixed_slot_addresses.contains(&id)))))
                     || self.tail_restores.contains(&s.ins.pc)
                     || matches!(
                         s.ins.mnemonic.as_str(),
@@ -630,14 +633,6 @@ impl Analysis {
                 pair = None;
                 preceding = None;
                 moved = None;
-                let dest = |n: usize| {
-                    s.ins
-                        .operands
-                        .get(n)
-                        .filter(|name| name.starts_with('x'))
-                        .and_then(|r| reg(r))
-                        .and_then(|r| s.written(r))
-                };
                 if s.ins
                     .memory
                     .as_ref()
@@ -681,6 +676,9 @@ impl Analysis {
             {
                 self.calls.insert(s.ins.pc, id);
             }
+        }
+        if !interfaces.is_empty() {
+            self.interface_values(g, m, &interfaces);
         }
         let tails = self.generic_calls(g, m, facts);
         self.bind_tails(g, m, facts, &interfaces, method, tails);

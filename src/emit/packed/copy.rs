@@ -14,8 +14,28 @@ fn ordinary(s: &Step) -> bool {
         .is_some_and(|mem| !mem.writeback && !mem.post_index && mem.index.is_none())
 }
 
+// Equal widths do not make an enum interchangeable with an integer
+// or an unrelated enum. Match both the registered identity and storage.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Piece {
+    Primitive(u8),
+    Enumeration(u32, u8),
+}
+
+pub(super) fn copy_kind(m: &Model<'_>, f: &Field) -> Option<Piece> {
+    let t = m.info(f.ty as u32)?;
+    if t.by_ref {
+        return None;
+    }
+    match t.kind {
+        3..=13 => Some(Piece::Primitive(t.kind)),
+        0x11 => Some(Piece::Enumeration(t.definition?, storage(m, f, t.kind)?)),
+        _ => None,
+    }
+}
+
 impl Writer<'_> {
-    fn copy_members(&self, span: &Span, store: bool) -> Option<(Vec<String>, Vec<u8>)> {
+    fn copy_members(&self, span: &Span, store: bool) -> Option<(Vec<String>, Vec<Piece>)> {
         if span.delta != 0 || !(2..=4).contains(&span.fields.len()) {
             return None;
         }
@@ -34,15 +54,14 @@ impl Writer<'_> {
         }
         let members = self.pieces(span)?;
         let mut kinds = Vec::new();
-        for ((_, kind), field) in members.iter().zip(&span.fields) {
+        for field in &span.fields {
             let info = self.model.info(field.ty as u32)?;
-            if !matches!(kind, 3..=13)
-                || store && info.attributes & 0x20 != 0
+            if store && info.attributes & 0x20 != 0
                 || info.attributes & 7 != 6 && self.model.md.methods[self.id].declaring_type != def
             {
                 return None;
             }
-            kinds.push(*kind);
+            kinds.push(copy_kind(self.model, field)?);
         }
         Some((members.into_iter().map(|v| v.0).collect(), kinds))
     }

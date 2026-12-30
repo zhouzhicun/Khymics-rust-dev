@@ -14,10 +14,10 @@ issues = []
 seen = set()
 strings = re.compile(r'"(?:[^"\\]|\\.)*"')
 temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
-# Exact-width snapshots of contiguous primitive fields. Accept only
-# the two to four scalar components emitted by packed/copy.rs.
-scalar = r'(?:char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double)'
-tuple_local = re.compile(r'^[ \t]*\(' + scalar + r'(?:, ' + scalar +
+# A snapshot has two to four primitive or named enum components.
+# Check the declaration syntax here. Type identity requires metadata.
+component = r'@?(?!\d)\w+(?:\.@?(?!\d)\w+)*'
+tuple_local = re.compile(r'^[ \t]*\(' + component + r'(?:, ' + component +
                          r'){1,3}\) (__[xv]\d+_\d+);$', re.M)
 # Managed ref/out stack locals and byref-like results have explicit types.
 typed_local = re.compile(

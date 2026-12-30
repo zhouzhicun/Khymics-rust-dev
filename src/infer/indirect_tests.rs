@@ -71,6 +71,9 @@ const CALL: u32 = 0xd63f0100; // blr x8
 const RET: u32 = 0xd65f03c0;
 
 fn consumed(words: &[u32], prove: bool, refine: bool) -> usize {
+    with_fixed_slot(words, prove, refine, None)
+}
+fn with_fixed_slot(words: &[u32], prove: bool, refine: bool, at: Option<usize>) -> usize {
     let bytes = words
         .iter()
         .copied()
@@ -91,7 +94,13 @@ fn consumed(words: &[u32], prove: bool, refine: bool) -> usize {
     if refine {
         g.refine_arguments(1, |_| Some((1, 0)));
     }
-    a.consumed_dispatch(&g, &Facts::default()).len()
+    let mut facts = Facts::default();
+    if let Some(i) = at {
+        facts
+            .fixed_slot_addresses
+            .insert(g.steps[i].written(10).unwrap());
+    }
+    a.consumed_dispatch(&g, &facts).len()
 }
 
 #[test]
@@ -301,6 +310,32 @@ fn split_vtable_reads_must_exhaust_both_uses_of_the_class_pointer() {
         assert_eq!(
             consumed(&[CLASS, 0xaa0203e3, a, b + 32, CALL, RET], true, true),
             2
+        );
+    }
+}
+
+#[test]
+fn private_virtual_loads_may_span_pure_computation_and_fixed_got_addresses() {
+    const CLASS: u32 = 0xf9400002;
+    const ENTRY: u32 = 0xf940bc48;
+    const COMPANION: u32 = 0xf940c041;
+    const GOT: u32 = 0xf940012a; // ldr x10,[x9]
+    for i in 1..=3 {
+        let mut ops = vec![CLASS, ENTRY, COMPANION, CALL, RET];
+        ops.insert(i, GOT);
+        assert_eq!(with_fixed_slot(&ops, true, true, Some(i)), 3);
+        assert_eq!(consumed(&ops, true, true), if i == 1 { 2 } else { 0 });
+        assert_eq!(with_fixed_slot(&ops, false, true, Some(i)), 0);
+        ops[i] = 0x4a0b014a; // eor w10,w10,w11
+        assert_eq!(consumed(&ops, true, true), 3);
+        ops[i] = 0xf900012a; // str x10,[x9]
+        assert_eq!(consumed(&ops, true, true), if i == 1 { 2 } else { 0 });
+    }
+    // A pure operation reading the class or target is an additional use.
+    for (word, count) in [(0xca0b004a, 2), (0xca0b010a, 0)] {
+        assert_eq!(
+            consumed(&[CLASS, ENTRY, COMPANION, word, CALL, RET], true, true),
+            count
         );
     }
 }

@@ -2,43 +2,81 @@
 //! C# type. In particular, dynamic operators are not ordinary integer casts.
 use super::*;
 
-/// A MOVI constant describes bits. Trace a scalar observation backwards
-/// through single-use SIMD phis. A second reader may need the whole vector
-/// or a different width, in which case the definition must stay intact.
+// For these operations an explicit S or D source reads a floating-point
+// scalar. An indexed V source in the same instruction remains a vector.
+pub(super) fn float_inputs(op: &str) -> bool {
+    matches!(
+        op,
+        "fadd"
+            | "fsub"
+            | "fmul"
+            | "fdiv"
+            | "fneg"
+            | "fabs"
+            | "fsqrt"
+            | "fcsel"
+            | "fmin"
+            | "fmax"
+            | "fminnm"
+            | "fmaxnm"
+            | "fcmp"
+            | "fcmpe"
+            | "fccmp"
+            | "fccmpe"
+    )
+}
+
+/// A MOVI describes bits, not an FP type. Only propagate a scalar demand
+/// when every reader agrees about its width. A mixed-width read, an
+/// unaccounted vector consumer or an unresolved phi cycle keeps the vector.
 pub(super) fn scalar_views(
     g: &Graph,
     m: &Model<'_>,
     method: usize,
 ) -> std::collections::HashMap<Id, u8> {
     use std::collections::HashMap;
-    let ret = m
-        .info(m.md.methods[method].return_type as u32)
-        .filter(|t| !t.by_ref)
-        .and_then(|t| match t.kind {
-            12 => Some(32),
-            13 => Some(64),
-            _ => None,
-        });
+    let shape = |ty: i32| {
+        let t = m.info(ty as u32)?;
+        if t.by_ref {
+            return None;
+        }
+        match t.kind {
+            12 => Some((32, 1)),
+            13 => Some((64, 1)),
+            _ => m.hfa(ty),
+        }
+    };
+    let ret = shape(m.md.methods[method].return_type);
     let mut pending = Vec::new();
     for step in &g.steps {
-        let (r, width) = if step.ins.flow == Flow::Return {
-            let Some(bits) = ret else { continue };
-            (Some(V0), bits)
-        } else if matches!(
-            step.ins.mnemonic.as_str(),
-            "fadd"
-                | "fsub"
-                | "fmul"
-                | "fdiv"
-                | "fneg"
-                | "fabs"
-                | "fsqrt"
-                | "fcsel"
-                | "fmin"
-                | "fmax"
-                | "fminnm"
-                | "fmaxnm"
-        ) {
+        let observe = |start: Reg, (bits, n): (u8, u8), todo: &mut Vec<(Id, u8)>| {
+            for r in start..start + n {
+                if let Some(id) = step.read(r) {
+                    todo.push((id, bits));
+                }
+            }
+        };
+        if step.ins.flow == Flow::Return {
+            if let Some(fp) = ret {
+                observe(V0, fp, &mut pending);
+            }
+        } else if let Flow::Call(addr) | Flow::Jump(addr) = step.ins.flow {
+            if step.inputs.iter().any(|&(r, _)| (V0..V0 + 8).contains(&r))
+                && !g.index.contains_key(&addr)
+                && !m.helpers.contains_key(&addr)
+                && let Some(id) = m.unique(addr)
+                && m.outgoing_stack(addr) == Some(0)
+            {
+                let sig = &m.md.methods[id];
+                m.layout(sig, |i, r| {
+                    if (V0..V0 + 8).contains(&r)
+                        && let Some(fp) = shape(sig.parameters[i].type_index)
+                    {
+                        observe(r, fp, &mut pending);
+                    }
+                });
+            }
+        } else if float_inputs(&step.ins.mnemonic) {
             let Some(dst) = step.ins.operands.first() else {
                 continue;
             };
@@ -47,14 +85,16 @@ pub(super) fn scalar_views(
                 Some(b'd') => 64,
                 _ => continue,
             };
-            (None, bits)
-        } else {
-            continue;
-        };
-        for &(src, v) in &step.inputs {
-            if (V0..V0 + 32).contains(&src) && r.is_none_or(|r| src == r) && g.uses[v as usize] == 1
-            {
-                pending.push((v, width));
+            for &(src, v) in &step.inputs {
+                // A scalar FMUL may still address an arbitrary lane of
+                // another vector. Check each actual source occurrence.
+                if (V0..V0 + 32).contains(&src)
+                    && step.ins.operands.iter().all(|op| {
+                        reg(op) != Some(src) || op.starts_with(if bits == 32 { 's' } else { 'd' })
+                    })
+                {
+                    pending.push((v, bits));
+                }
             }
         }
     }
@@ -69,16 +109,24 @@ pub(super) fn scalar_views(
         .filter(|p| (V0..V0 + 32).contains(&p.reg))
         .map(|p| (p.id, p))
         .collect();
+    let mut votes = HashMap::new();
     while let Some((id, width)) = pending.pop() {
+        let uses = g.uses[id as usize];
+        if uses > 1 {
+            let (first, count) = votes.entry(id).or_insert((width, 0u32));
+            if *first != width {
+                continue;
+            }
+            *count += 1;
+            if *count != uses {
+                continue;
+            }
+        }
         if widths.insert(id, width).is_some() {
             continue;
         }
         if let Some(phi) = joins.get(&id) {
-            for &(_, input) in &phi.args {
-                if g.uses[input as usize] == 1 {
-                    pending.push((input, width));
-                }
-            }
+            pending.extend(phi.args.iter().map(|&(_, src)| (src, width)));
         }
     }
     widths

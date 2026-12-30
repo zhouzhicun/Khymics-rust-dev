@@ -291,7 +291,16 @@ mod tests {
                 member_literal(&m, &f, 0x11, 0xffff_ffff).as_deref(),
                 expected
             );
+            let shape = copy::copy_kind(&m, &f);
+            if expected.is_some() {
+                assert_eq!(shape, Some(copy::Piece::Enumeration(0, kind as u8)));
+                assert_ne!(shape, Some(copy::Piece::Enumeration(1, kind as u8)));
+                assert_ne!(shape, Some(copy::Piece::Primitive(kind as u8)));
+            } else {
+                assert!(shape.is_none());
+            }
             f.width = 8;
+            assert!(copy::copy_kind(&m, &f).is_none());
             assert_eq!(storage(&m, &f, 0x11), None);
             f.width = 4;
             m.md.fields[0].name = "Other".into();

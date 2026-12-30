@@ -202,6 +202,11 @@ fn trim(s: &mut Step, mask: u128) -> bool {
 }
 
 impl Graph {
+    // Some tail-forwarding constructors don't materialize a hidden argument.
+    // Absence from the managed signature does not establish its irrelevance.
+    pub(crate) fn ignores_context(m: &Model<'_>, addr: u64) -> bool {
+        inputs(m, addr).is_some_and(|s| s.reads & bit(1) == 0)
+    }
     pub(crate) fn limit_unknown_inputs(&mut self, m: &Model<'_>, bound: impl Fn(u64, u64) -> bool) {
         let mut cache = HashMap::new();
         let mut changed = false;
