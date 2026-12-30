@@ -1,0 +1,843 @@
+//! Join runtime registration with metadata. Never guess a method by address
+//! when more than one managed method shares that implementation.
+use crate::{
+    graph::{Reg, V0, bit},
+    input::Inputs,
+    metadata::{Metadata, MethodDef, TypeDef},
+    native::{Native, TypeInfo},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{collections::HashMap, sync::OnceLock};
+
+type Hfa = (u8, u8);
+
+#[derive(Default)]
+struct ArgRegs {
+    general: u8,
+    vector: u8,
+    mask: u128,
+}
+
+impl ArgRegs {
+    // AAPCS64 C.1-C.3: an HFA must fit in full or pass on the stack,
+    // consuming the remaining vector slots. Integer slots are independent.
+    fn assign(&mut self, vector_lanes: u8) -> Reg {
+        let (next, base, n) = if vector_lanes == 0 {
+            (&mut self.general, 0, 1)
+        } else {
+            (&mut self.vector, V0, vector_lanes)
+        };
+        if n > 8 - *next {
+            *next = 8;
+            return u8::MAX;
+        }
+        let first = base + *next;
+        *next += n;
+        self.mask |= (bit(n) - 1) << first;
+        first
+    }
+}
+
+pub struct Model<'a> {
+    pub md: Metadata,
+    pub native: Native<'a>,
+    pub addresses: Vec<Option<u64>>,
+    pub address_map: HashMap<u64, Vec<usize>>,
+    pub image_of_type: Vec<usize>,
+    boundaries: Vec<u64>,
+    hfas: Vec<OnceLock<Option<Hfa>>>,
+    specializations: HashMap<u64, usize>,
+    pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
+}
+pub fn ident(text: &str) -> String {
+    let mut s = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i == 0 && c.is_numeric() {
+            s.push('_')
+        }
+        s.push(if c.is_alphanumeric() || c == '_' {
+            c
+        } else {
+            '_'
+        });
+    }
+    if s.is_empty() {
+        return "_".to_owned();
+    }
+    if matches!(
+        s.as_str(),
+        "as" | "abstract"
+            | "base"
+            | "bool"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "checked"
+            | "class"
+            | "const"
+            | "continue"
+            | "decimal"
+            | "default"
+            | "delegate"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "event"
+            | "explicit"
+            | "extern"
+            | "false"
+            | "finally"
+            | "fixed"
+            | "float"
+            | "for"
+            | "foreach"
+            | "goto"
+            | "if"
+            | "implicit"
+            | "in"
+            | "int"
+            | "interface"
+            | "internal"
+            | "is"
+            | "lock"
+            | "long"
+            | "namespace"
+            | "new"
+            | "null"
+            | "object"
+            | "operator"
+            | "out"
+            | "override"
+            | "params"
+            | "private"
+            | "protected"
+            | "public"
+            | "readonly"
+            | "ref"
+            | "return"
+            | "sbyte"
+            | "sealed"
+            | "short"
+            | "sizeof"
+            | "stackalloc"
+            | "static"
+            | "string"
+            | "struct"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "uint"
+            | "ulong"
+            | "unchecked"
+            | "unsafe"
+            | "ushort"
+            | "using"
+            | "virtual"
+            | "void"
+            | "volatile"
+            | "while"
+    ) {
+        s.insert(0, '@')
+    }
+    s
+}
+pub fn namespace(text: &str) -> String {
+    text.split('.').map(ident).collect::<Vec<_>>().join(".")
+}
+pub fn bare(name: &str) -> String {
+    ident(name.split('`').next().unwrap_or(name))
+}
+pub fn access(flags: u16) -> &'static str {
+    match flags & 7 {
+        1 => "private",
+        2 => "private protected",
+        3 => "internal",
+        4 => "protected",
+        5 => "protected internal",
+        6 => "public",
+        _ => "private",
+    }
+}
+pub fn user_image(name: &str) -> bool {
+    let starts = |prefix: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+    };
+    starts("Assembly-CSharp")
+        || (!name.trim().is_empty()
+            && name != "__Generated"
+            && ![
+                "mscorlib",
+                "netstandard",
+                "System",
+                "Mono.",
+                "Microsoft.",
+                "I18N",
+                "Accessibility",
+                "UnityEngine",
+                "UnityEditor",
+                "Unity.",
+                "Burst.",
+                "Addressables",
+                "Newtonsoft.",
+                "Firebase.",
+                "Google.",
+                "DOTween",
+                "DG.Tweening",
+                "PrimeTween",
+                "LitMotion",
+                "TMPro",
+                "TextMeshPro",
+                "Cinemachine",
+                "UniTask",
+                "Cysharp.",
+                "ZString",
+                "R3",
+                "UniRx",
+                "Sirenix.",
+                "Odin",
+                "Spine",
+                "FMOD",
+                "Mirror",
+                "Photon",
+                "PlayFab",
+                "Facebook.",
+                "Sentry",
+                "Protobuf",
+                "MessagePack",
+                "MemoryPack",
+                "FlatBuffers",
+                "LitJson",
+                "Zenject",
+                "VContainer",
+                "XLua",
+                "HybridCLR",
+                "Puerts",
+                "BestHTTP",
+                "AppsFlyer",
+                "Adjust",
+                "IronSource",
+                "MaxSdk",
+                "AppLovin",
+                "ByteDance.",
+                "OneSignal",
+                "Purchasing.",
+                "InAppPurchasing",
+                "Analytics.",
+                "NaughtyAttributes",
+                "MoreMountains.",
+                "Feel.",
+                "EasySave",
+                "ES3",
+                "AstarPathfinding",
+                "Pathfinding.",
+                "Rewired",
+                "InControl",
+                "LeanTouch",
+                "I2.",
+                "Localization",
+            ]
+            .iter()
+            .any(|s| starts(s)))
+}
+impl<'a> Model<'a> {
+    pub fn load(pair: &'a Inputs) -> Result<Self> {
+        let md = Metadata::parse(&pair.metadata)?;
+        let images = md.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let native = Native::parse(&pair.elf, &images)?;
+        let mut image_of_type = vec![usize::MAX; md.types.len()];
+        for (i, image) in md.images.iter().enumerate() {
+            if image.type_count == 0 {
+                continue;
+            }
+            let start = image.type_start as usize;
+            let range = image_of_type
+                .get_mut(start..start + image.type_count as usize)
+                .context("invalid image type range")?;
+            for v in range {
+                ensure!(*v == usize::MAX, "overlapping image type ranges");
+                *v = i
+            }
+        }
+        let mut addresses = Vec::with_capacity(md.methods.len());
+        let mut address_map: HashMap<u64, Vec<usize>> = HashMap::new();
+        for m in &md.methods {
+            let image = *image_of_type
+                .get(m.declaring_type as usize)
+                .context("invalid method owner")?;
+            let name = &images.get(image).context("type outside images")?;
+            let address = native
+                .method_address(name, m.token)
+                .filter(|&a| a != 0 && a & 3 == 0 && native.is_executable(a));
+            addresses.push(address);
+        }
+        let mut specializations = HashMap::new();
+        native.link_generics(&mut addresses, &md.types, |addr, id| {
+            let existing = specializations.entry(addr).or_insert(id);
+            if *existing != id {
+                *existing = usize::MAX
+            }
+        });
+        for (id, &address) in addresses.iter().enumerate() {
+            if let Some(addr) = address {
+                address_map.entry(addr).or_default().push(id)
+            }
+        }
+        let mut boundaries: Vec<_> = address_map.keys().copied().collect();
+        boundaries.extend(specializations.keys().copied());
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut helpers = crate::helpers::discover(&pair.elf, &native);
+        helpers.retain(|addr, _| {
+            !address_map.contains_key(addr) && !specializations.contains_key(addr)
+        });
+        Ok(Self {
+            hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
+            md,
+            native,
+            addresses,
+            address_map,
+            image_of_type,
+            boundaries,
+            specializations,
+            helpers,
+        })
+    }
+    pub fn image(&self, id: usize) -> &str {
+        let m = &self.md.methods[id];
+        &self.md.images[self.image_of_type[m.declaring_type as usize]].name
+    }
+    pub fn unique(&self, addr: u64) -> Option<usize> {
+        match (
+            self.address_map.get(&addr).map(Vec::as_slice),
+            self.specializations.get(&addr).copied(),
+        ) {
+            (None, Some(id)) if id != usize::MAX => Some(id),
+            (Some([id]), other) if other.is_none_or(|x| x == *id) => Some(*id),
+            _ => None,
+        }
+    }
+    pub fn resolve(&self, selector: &str, image: Option<&str>) -> Result<usize> {
+        let number = |s: &str| -> Result<u64> {
+            Ok(
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16)?
+                } else {
+                    s.parse()?
+                },
+            )
+        };
+        let candidates = if let Some(tok) = selector.strip_prefix("token:") {
+            let token = u32::try_from(number(tok)?)?;
+            self.md
+                .methods
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| (m.token == token).then_some(i))
+                .collect()
+        } else if let Some(raw) = selector.strip_prefix("index:") {
+            let id = usize::try_from(number(raw)?)?;
+            ensure!(id < self.md.methods.len(), "method index out of range");
+            vec![id]
+        } else {
+            self.address_map
+                .get(&number(selector)?)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let filtered = candidates
+            .into_iter()
+            .filter(|&i| image.is_none_or(|img| self.image(i) == img))
+            .collect::<Vec<_>>();
+        match filtered.as_slice() {
+            [id] => Ok(*id),
+            [] => bail!("no matching method for {selector}"),
+            _ => bail!("ambiguous method {selector}, use an image and token or index:N"),
+        }
+    }
+    pub fn body(&self, id: usize, limit: usize) -> Result<(u64, &[u8])> {
+        let addr = self.addresses[id].context("method has no registered native address")?;
+        let next = self
+            .boundaries
+            .get(self.boundaries.partition_point(|a| *a <= addr))
+            .copied();
+        let end = self
+            .native
+            .function_end(addr)
+            .filter(|e| *e > addr)
+            .into_iter()
+            .chain(next)
+            .min()
+            .context("no defensible method boundary")?;
+        let size = usize::try_from(end - addr)? & !3;
+        ensure!(
+            size > 0 && size / 4 <= limit,
+            "method size {} instructions outside configured limit {limit}",
+            size / 4
+        );
+        Ok((
+            addr,
+            self.native
+                .bytes_at(addr, size)
+                .context("unmapped native code range")?,
+        ))
+    }
+    pub fn generic(&self, container: i32) -> String {
+        let Some(c) = self.md.generic_containers.get(container as usize) else {
+            return String::new();
+        };
+        let names: Vec<_> = self
+            .md
+            .generic_parameters
+            .iter()
+            .skip(c.parameter_start as usize)
+            .take(c.parameter_count as usize)
+            .map(|p| ident(&p.name))
+            .collect();
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", names.join(", "))
+        }
+    }
+    pub fn typedef(&self, i: u32) -> &TypeDef {
+        &self.md.types[i as usize]
+    }
+    pub fn ty(&self, index: i32) -> String {
+        self.native
+            .type_info(index as u32)
+            .map(|t| self.render_type(t, 0))
+            .unwrap_or_else(|| format!("T_{index}").replace('-', "_"))
+    }
+    fn render_type(&self, t: TypeInfo, depth: usize) -> String {
+        if depth > 12 {
+            return "nint".into();
+        }
+        let primitives = [
+            "nint", "void", "bool", "char", "sbyte", "byte", "short", "ushort", "int", "uint",
+            "long", "ulong", "float", "double", "string",
+        ];
+        let inner = |ptr| {
+            self.native
+                .type_at(ptr)
+                .map(|t| self.render_type(t, depth + 1))
+                .unwrap_or_else(|| "nint".into())
+        };
+        let mut name = match t.kind {
+            1..=14 => primitives[t.kind as usize].to_owned(),
+            0xf => "nint".into(),
+            0x10 => format!("ref {}", inner(t.data)),
+            0x11 | 0x12 | 0x15 => {
+                let mut s = t
+                    .definition
+                    .and_then(|id| self.md.types.get(id as usize))
+                    .map(|d| bare(&d.name))
+                    .unwrap_or_else(|| "nint".into());
+                if t.kind == 0x15
+                    && let Some(inst) = self.native.pointer(t.data.saturating_add(8))
+                    && let Some(count) = self
+                        .native
+                        .bytes_at(inst, 4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    && (1..=32).contains(&count)
+                    && let Some(argv) = self.native.pointer(inst.saturating_add(8))
+                {
+                    // Guard generic recursion by limiting expansion at the display boundary.
+                    if depth < 5 {
+                        let generics: Vec<_> = (0..count)
+                            .map(|i| {
+                                self.native
+                                    .pointer(argv.saturating_add(8 * i as u64))
+                                    .map(inner)
+                                    .unwrap_or_else(|| "nint".into())
+                            })
+                            .collect();
+                        s.push_str(&format!("<{}>", generics.join(", ")));
+                    }
+                }
+                s
+            }
+            0x13 | 0x1e => self
+                .md
+                .generic_parameters
+                .get(t.data as u32 as usize)
+                .map(|p| ident(&p.name))
+                .unwrap_or_else(|| "T".into()),
+            0x14 => {
+                let rank = self
+                    .native
+                    .bytes_at(t.data.saturating_add(8), 1)
+                    .map_or(1, |b| b[0].clamp(1, 32));
+                format!(
+                    "{}[{}]",
+                    self.native
+                        .pointer(t.data)
+                        .map(inner)
+                        .unwrap_or_else(|| "nint".into()),
+                    ",".repeat(rank as usize - 1)
+                )
+            }
+            0x18 => "nint".into(),
+            0x19 => "nuint".into(),
+            0x1c => "object".into(),
+            0x1d => format!("{}[]", inner(t.data)),
+            _ => "nint".into(),
+        };
+        if t.by_ref && !name.starts_with("ref ") {
+            name.insert_str(0, "ref ")
+        }
+        name
+    }
+    /// A homogeneous floating-point aggregate's lane width in bits and
+    /// number of consecutive SIMD argument/result registers. Scalars have
+    /// their own classification. Field names play no part in this decision.
+    pub fn hfa(&self, index: i32) -> Option<(u8, u8)> {
+        self.hfa_info(self.native.type_info(index as u32)?)
+    }
+
+    fn hfa_info(&self, info: TypeInfo) -> Option<Hfa> {
+        if info.by_ref || !matches!(info.kind, 0x11 | 0x15) {
+            return None;
+        }
+        let definition = info.definition?;
+        // Cache only completed top-level queries. Nested definitions never
+        // take a second lock and cyclic metadata cannot deadlock workers.
+        *self
+            .hfas
+            .get(definition as usize)?
+            .get_or_init(|| self.aggregate(definition, &mut [0; 8], 0))
+    }
+
+    fn aggregate(&self, definition: u32, path: &mut [u32; 8], depth: usize) -> Option<Hfa> {
+        if depth >= path.len() || path[..depth].contains(&definition) {
+            return None;
+        }
+        path[depth] = definition;
+        let ty = self.md.types.get(definition as usize)?;
+        if ty.bitfield & 3 != 1 || ty.flags & 0x10 != 0 {
+            return None;
+        }
+        let mut count = 0u8;
+        let mut width = 0;
+        let fields = self
+            .md
+            .fields
+            .get(ty.field_start as usize..(ty.field_start + ty.field_count) as usize)?;
+        for (ordinal, field) in fields.iter().enumerate() {
+            let info = self.native.type_info(field.type_index as u32)?;
+            if info.attributes & (0x10 | 0x40) != 0 {
+                continue;
+            } // static or literal
+            if info.by_ref {
+                return None;
+            }
+            let (bits, lanes) = match info.kind {
+                0x0c => (32, 1),
+                0x0d => (64, 1),
+                0x11 | 0x15 => self.aggregate(info.definition?, path, depth + 1)?,
+                _ => return None,
+            };
+            if count != 0 && bits != width || count + lanes > 4 {
+                return None;
+            }
+            // Field offsets and instance_size include the 16-byte boxed
+            // object header. Reject holes, overlaps and tail padding.
+            if let Some(offset) = self.native.field_offset(definition, ordinal as u32)
+                && offset != 16 + i32::from(count * (bits / 8))
+            {
+                return None;
+            }
+            width = bits;
+            count += lanes;
+        }
+        if count == 0 {
+            return None;
+        }
+        // Native::metadata_at validates that the type size table following
+        // fieldOffsets contains one pointer per type definition.
+        if let Some(size) = self.boxed_size(definition)
+            && size != 16 + u32::from(count * (width / 8))
+        {
+            return None;
+        }
+        Some((width, count))
+    }
+
+    fn boxed_size(&self, definition: u32) -> Option<u32> {
+        if definition >= self.native.definition_count() {
+            return None;
+        }
+        let metadata = self.native.registration().1?;
+        let sizes = self.native.pointer(metadata.checked_add(0x68)?)?;
+        if sizes == 0 {
+            return None;
+        }
+        let size = self
+            .native
+            .pointer(sizes.checked_add(8 * u64::from(definition))?)?;
+        if size == 0 {
+            return None;
+        }
+        let bytes = self.native.bytes_at(size, 4)?;
+        let value = u32::from_le_bytes(bytes.try_into().ok()?);
+        (value > 0).then_some(value)
+    }
+
+    fn vector_lanes(&self, info: TypeInfo) -> u8 {
+        if info.by_ref {
+            0
+        } else if matches!(info.kind, 0xc | 0xd) {
+            1
+        } else {
+            self.hfa_info(info).map_or(0, |(_, n)| n)
+        }
+    }
+
+    // Both the emitter and liveness analysis must see the same register
+    // allocation. Mask-only queries avoid constructing parameter names.
+    fn layout(&self, method: &MethodDef, mut visit: impl FnMut(usize, Reg)) -> u128 {
+        let mut slots = ArgRegs::default();
+        if method.flags & 16 == 0 {
+            slots.assign(0);
+        } // this is always a pointer
+        for (n, p) in method.parameters.iter().enumerate() {
+            let lanes = self
+                .native
+                .type_info(p.type_index as u32)
+                .map_or(0, |info| self.vector_lanes(info));
+            visit(n, slots.assign(lanes));
+        }
+        slots.mask
+    }
+    pub fn params(&self, method: &MethodDef) -> Vec<(Reg, String, i32)> {
+        let mut list = Vec::with_capacity(method.parameters.len() + 1);
+        if method.flags & 16 == 0 {
+            list.push((
+                0,
+                "this".to_string(),
+                self.typedef(method.declaring_type).byval_type,
+            ));
+        }
+        self.layout(method, |n, r| {
+            let p = &method.parameters[n];
+            let mut label = ident(&p.name);
+            if label == "_" || list.iter().any(|(_, s, _)| *s == label) {
+                label = format!("arg{n}");
+            }
+            list.push((r, label, p.type_index));
+        });
+        list
+    }
+    pub fn param_mask(&self, method: &MethodDef) -> u128 {
+        self.layout(method, |_, _| {})
+    }
+    pub fn is_float(&self, ty: i32) -> bool {
+        self.native
+            .type_info(ty as u32)
+            .is_some_and(|t| !t.by_ref && matches!(t.kind, 0xc | 0xd))
+    }
+    pub fn return_mask(&self, id: usize) -> u128 {
+        let m = &self.md.methods[id];
+        let info = self.native.type_info(m.return_type as u32);
+        if matches!(m.name.as_str(), ".ctor" | ".cctor")
+            || info.is_some_and(|t| t.kind == 1 && !t.by_ref)
+        {
+            return 0;
+        }
+        let lanes = info.map_or(0, |t| self.vector_lanes(t));
+        if lanes == 0 {
+            bit(0)
+        } else {
+            (bit(lanes) - 1) << V0
+        }
+    }
+    pub fn return_reg(&self, id: usize) -> Option<Reg> {
+        let mask = self.return_mask(id);
+        (mask != 0).then(|| mask.trailing_zeros() as Reg)
+    }
+    pub fn call_mask(&self, addr: u64) -> u128 {
+        if let Some(helper) = self.helpers.get(&addr) {
+            return (1 << helper.args) - 1;
+        }
+        self.unique(addr)
+            .map(|i| self.param_mask(&self.md.methods[i]))
+            .unwrap_or(0xff | (0xff << V0))
+    }
+    pub fn label(&self, id: usize) -> String {
+        let m = &self.md.methods[id];
+        let t = self.typedef(m.declaring_type);
+        format!(
+            "{}:{}{}{}::{}",
+            self.image(id),
+            t.namespace,
+            if t.namespace.is_empty() { "" } else { "." },
+            t.name,
+            m.name
+        )
+    }
+    pub fn signature(&self, id: usize) -> String {
+        let m = &self.md.methods[id];
+        let d = self.typedef(m.declaring_type);
+        let prefix = if m.name == ".cctor" {
+            "static ".into()
+        } else {
+            format!(
+                "{} {}",
+                access(m.flags),
+                if m.flags & 16 != 0 { "static " } else { "" }
+            )
+        };
+        let fun = if matches!(m.name.as_str(), ".ctor" | ".cctor") {
+            bare(&d.name)
+        } else {
+            format!(
+                "{} {}{}",
+                self.ty(m.return_type),
+                ident(&m.name),
+                self.generic(m.generic_container)
+            )
+        };
+        let parameters = self
+            .params(m)
+            .into_iter()
+            .filter(|(_, s, _)| s != "this")
+            .map(|(_, s, t)| format!("{} {s}", self.ty(t)))
+            .collect::<Vec<_>>();
+        format!("{prefix}{fun}({})", parameters.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+    use crate::metadata::{FieldDef, Parameter};
+
+    fn input(stride: u32, boxed: u32) -> Inputs {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put = |offset: usize, value: u64| {
+            elf[offset..offset + 8].copy_from_slice(&value.to_le_bytes())
+        };
+        put(0x530, 20);
+        put(0x538, 0x740);
+        put(0x550, 2);
+        put(0x558, 0x700);
+        put(0x560, 2);
+        put(0x568, 0x710);
+        put(0x700, 0x8a0);
+        put(0x708, 0x8c0);
+        put(0x710, 0x8e0);
+        put(0x718, 0x8f0);
+        // Value type, float, double, static int, ref float, inner struct,
+        // class, ref struct. The runtime types and metadata IDs are distinct.
+        let kinds = [
+            0x8011_0000,
+            0x000c_0000,
+            0x000d_0000,
+            0x0008_0010,
+            0x200c_0000,
+            0x8011_0000,
+            0x0012_0000,
+            0xa011_0000,
+        ];
+        for id in 0..20 {
+            put(
+                0x740 + id * 8,
+                if id < kinds.len() {
+                    0x800 + id as u64 * 16
+                } else {
+                    0x810
+                },
+            );
+        }
+        for (id, kind) in kinds.into_iter().enumerate() {
+            put(0x800 + id * 16, u64::from(id == 5));
+            put(0x808 + id * 16, kind);
+        }
+        put(0x8c0, 16 | (20 << 32));
+        put(0x8e0, u64::from(boxed));
+        put(0x8f0, 24);
+        for i in 0..5 {
+            let off = 0x8a0 + i * 4;
+            elf[off..off + 4].copy_from_slice(&(16 + stride * i as u32).to_le_bytes());
+        }
+        Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    }
+
+    fn aggregate<'a>(input: &'a Inputs, types: &[i32]) -> Model<'a> {
+        let mut m = Model::load(input).unwrap();
+        let n = types.len() as u32;
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].field_count = n;
+        m.md.types[0].byval_type = 0;
+        let mut inner = m.md.types[0].clone();
+        inner.field_start = n;
+        inner.field_count = 2;
+        m.md.types.push(inner);
+        m.md.fields = types
+            .iter()
+            .copied()
+            .chain([1, 1])
+            .map(|type_index| FieldDef {
+                name: String::new(),
+                type_index,
+                token: 0,
+            })
+            .collect();
+        m
+    }
+
+    #[test]
+    fn layouts_require_homogeneous_contiguous_instance_fields() {
+        let four = input(4, 32);
+        let pair = input(8, 32);
+        let scalar = input(4, 20);
+        assert_eq!(aggregate(&four, &[1, 1, 1, 1]).hfa(0), Some((32, 4)));
+        assert_eq!(aggregate(&pair, &[2, 2]).hfa(0), Some((64, 2)));
+        assert_eq!(aggregate(&scalar, &[1, 3]).hfa(0), Some((32, 1)));
+        for fields in [&[1, 2][..], &[1, 4], &[1, 6], &[3], &[0], &[1; 5], &[]] {
+            assert_eq!(aggregate(&input(4, 0), fields).hfa(0), None);
+        }
+        assert_eq!(aggregate(&four, &[1, 1]).hfa(0), None); // trailing padding
+        assert_eq!(aggregate(&input(8, 0), &[1, 1]).hfa(0), None); // gap
+        let mut explicit = aggregate(&pair, &[2, 2]);
+        explicit.md.types[0].flags |= 0x10;
+        assert_eq!(explicit.hfa(0), None);
+    }
+
+    #[test]
+    fn nested_hfa_masks_and_overflow_are_consistent() {
+        let data = input(8, 32);
+        let mut model = aggregate(&data, &[5, 5]);
+        assert_eq!(model.hfa(0), Some((32, 4)));
+        assert_eq!(model.hfa(1), None);
+        assert_eq!(model.hfa(7), None);
+        let m = &mut model.md.methods[0];
+        m.return_type = 0;
+        m.parameters = [0, 1, 0, 2, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(n, type_index)| Parameter {
+                name: format!("p{n}"),
+                type_index,
+                token: 0,
+            })
+            .collect();
+        let m = &model.md.methods[0];
+        let regs: Vec<_> = model.params(m).iter().map(|p| p.0).collect();
+        assert_eq!(regs, [0, V0, V0 + 4, u8::MAX, u8::MAX, 1]);
+        assert_eq!(model.return_reg(0), Some(V0));
+        assert_eq!(model.return_mask(0), 0xf << V0);
+        assert_eq!(model.param_mask(m), 3 | (0x1f << V0));
+        assert_eq!(model.call_mask(0x4100), model.param_mask(m));
+    }
+}

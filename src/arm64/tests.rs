@@ -1,0 +1,250 @@
+use super::*;
+
+#[test]
+fn pc_relative_and_indirect_flow() {
+    for (word, asm, flow) in [
+        (0x14000002, "b #0x100c", Flow::Jump(0x100c)),
+        (0x97ffffff, "bl #0x1000", Flow::Call(0x1000)),
+        (0x54ffffe1, "b.ne #0x1000", Flow::Conditional(0x1000)),
+        (0x54000033, "bc.lo #0x1008", Flow::Conditional(0x1008)),
+        (0x35ffffc1, "cbnz w1, #0xffc", Flow::Conditional(0xffc)),
+        (
+            0xb7f80021,
+            "tbnz x1, #0x3f, #0x1008",
+            Flow::Conditional(0x1008),
+        ),
+        (0xd61f0040, "br x2", Flow::JumpIndirect),
+        (0xd71f0822, "braa x1, x2", Flow::JumpIndirect),
+        (0xd63f0060, "blr x3", Flow::CallIndirect),
+        (0xd73f0c22, "blrab x1, x2", Flow::CallIndirect),
+        (0xd65f03c0, "ret", Flow::Return),
+        (0xd65f0bff, "retaa", Flow::Return),
+        (0xd4200000, "brk #0x0", Flow::Trap),
+        (0, "udf #0x0", Flow::Trap),
+        (0xb0000020, "adrp x0, #0x6000", Flow::Next),
+        (0x10000020, "adr x0, #0x1008", Flow::Next),
+        (0x58000020, "ldr x0, #0x1008", Flow::Next),
+        (0xffffffff, ".word #0xffffffff", Flow::Next),
+    ] {
+        let inst = decode(word, 0x1004);
+        assert_eq!(inst.asm(), asm, "{word:08x}");
+        assert_eq!(inst.flow, flow, "{word:08x}");
+    }
+    assert_eq!(decode(0x17ffffff, 0).flow, Flow::Jump(u64::MAX - 3));
+    assert_eq!(decode(0x14000001, u64::MAX - 3).flow, Flow::Jump(0));
+}
+
+#[test]
+fn register_effects_are_versioned_before_writeback() {
+    for (word, asm, reads, writes) in [
+        (0x910003fd, "mov x29, sp", "sp", "x29"),
+        (0xf2a00020, "movk x0, #0x1, lsl #0x10", "x0", "x0"),
+        (0x2a0103e0, "mov w0, w1", "w1", "w0"),
+        (0x8b22c820, "add x0, x1, w2, sxtw #0x2", "x1,w2", "x0"),
+        (0xeb02003f, "cmp x1, x2", "x1,x2", "nzcv"),
+        (0x9a9f17e0, "cset x0, eq", "nzcv", "x0"),
+        (0xd53b4200, "mrs x0, nzcv", "nzcv", "x0"),
+        (0xd51b4200, "msr nzcv, x0", "x0", "nzcv"),
+        (0xd65f03c0, "ret", "x30", ""),
+        (0xd63f0040, "blr x2", "x2", "x30"),
+        (
+            0xa9bf7bfd,
+            "stp x29, x30, [sp, #-0x10]!",
+            "x29,x30,sp",
+            "sp",
+        ),
+        (0xa8c17bfd, "ldp x29, x30, [sp], #0x10", "sp", "x29,x30,sp"),
+        (0xc8027c20, "stxr w2, x0, [x1]", "x0,x1", "w2"),
+        (0xc8a07c21, "cas x0, x1, [x1]", "x0,x1", "x0"),
+        (0x4e041c20, "ins v0.s[0], w1", "v0.s[0],w1", "v0.s[0]"),
+        (
+            0x6eb44634,
+            "ushl v20.4s, v17.4s, v20.4s",
+            "v17.4s,v20.4s",
+            "v20.4s",
+        ),
+    ] {
+        let inst = decode(word, 0);
+        assert_eq!(inst.asm(), asm);
+        assert_eq!(inst.reads().join(","), reads, "{asm}");
+        assert_eq!(inst.writes().join(","), writes, "{asm}");
+    }
+    let simd = decode(0x6eb44634, 0);
+    assert_eq!(simd.register_masks(), ((1 << 49) | (1 << 52), 1 << 52));
+    assert_eq!(register_bits("v17.4s"), Some(128));
+    assert_eq!(register_bits("v17.2s"), Some(64));
+    assert_eq!(register_bits("x31"), None);
+    assert_eq!(register_bits("wzr"), Some(32));
+    assert_eq!(register_bits("sxtw"), None);
+}
+
+#[test]
+fn effective_addresses_preserve_access_order_and_sign() {
+    let pre = decode(0xa9bf7bfd, 0).memory.unwrap();
+    assert_eq!(pre.address(64, 0), (48, Some(48)));
+    let post = decode(0xa8c17bfd, 0).memory.unwrap();
+    assert_eq!(post.address(48, 0), (48, Some(64)));
+    let indexed = decode(0xf862d820, 0).memory.unwrap();
+    assert_eq!(indexed.address(64, 0xffff_ffff), (56, None));
+    assert_eq!(indexed.extend.as_deref(), Some("sxtw"));
+}
+
+#[test]
+fn condition_truth_table_including_nv_and_inverted_aliases() {
+    for flags in 0..16 {
+        let (n, z, c, v) = (
+            flags & 8 != 0,
+            flags & 4 != 0,
+            flags & 2 != 0,
+            flags & 1 != 0,
+        );
+        let expected = [
+            z,
+            !z,
+            c,
+            !c,
+            n,
+            !n,
+            v,
+            !v,
+            c && !z,
+            !c || z,
+            n == v,
+            n != v,
+            !z && n == v,
+            z || n != v,
+            true,
+            true,
+        ];
+        for (code, expected) in expected.into_iter().enumerate() {
+            let inst = decode(0x54000000 | code as u32, 0);
+            assert_eq!(inst.condition.unwrap().test(flags), expected);
+        }
+    }
+    assert_eq!(decode(0x9a9f17e0, 0).condition, Some(Condition::Eq));
+}
+
+#[test]
+fn bitfield_aliases_and_exhaustive_masks() {
+    for (word, asm) in [
+        (0x53001c20, "uxtb w0, w1"),
+        (0x93407c21, "sxtw x1, w1"),
+        (0xd37cec20, "lsl x0, x1, #0x4"),
+        (0xd342fc20, "lsr x0, x1, #0x2"),
+        (0xb37c0c20, "bfi x0, x1, #0x4, #0x4"),
+        (0x93402820, "sbfx x0, x1, #0x0, #0xb"),
+    ] {
+        assert_eq!(decode(word, 0).asm(), asm);
+    }
+    let mask = |len: u32| u64::MAX >> (64 - len);
+    for bits in [32u32, 64] {
+        for kind in 0..3 {
+            for r in 0..bits {
+                for s in 0..bits {
+                    let word = (if bits == 64 { 0x93400000 } else { 0x13000000 })
+                        | kind << 29
+                        | r << 16
+                        | s << 10;
+                    let inst = decode(word, 0);
+                    let bf = inst.bitfield.unwrap();
+                    let rotate = |value: u64| {
+                        if bits == 32 {
+                            u64::from((value as u32).rotate_right(r))
+                        } else {
+                            value.rotate_right(r)
+                        }
+                    };
+                    let field_mask = rotate(mask(s + 1));
+                    let output_mask = mask((s + bits - r) % bits + 1);
+                    for value in [0, u64::MAX, 0x8000_55aa_33cc_1089] {
+                        let prior = 0xdead_beef_fff0_1248;
+                        let base = if kind == 1 { prior } else { 0 };
+                        let low = (rotate(value) & field_mask) | (base & !field_mask);
+                        let high = if kind == 0 && (value >> s) & 1 != 0 {
+                            u64::MAX
+                        } else {
+                            base
+                        };
+                        assert_eq!(
+                            bf.eval(value, prior),
+                            ((high & !output_mask) | (low & output_mask)) & mask(bits),
+                            "{word:08x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn simd_register_shift_all_sizes_signs_and_counts() {
+    for (opcode, width, lanes) in [
+        (0x0e204400, 8, 8),
+        (0x4e204400, 8, 16),
+        (0x0e604400, 16, 4),
+        (0x4e604400, 16, 8),
+        (0x0ea04400, 32, 2),
+        (0x4ea04400, 32, 4),
+        (0x4ee04400, 64, 2),
+        (0x5ee04400, 64, 1),
+    ] {
+        for signed in [false, true] {
+            let word = opcode | (u32::from(!signed) << 29) | 20 << 16 | 17 << 5 | 20;
+            let inst = decode(word, 0);
+            let shift = inst.simd_shift.unwrap();
+            assert_eq!(
+                shift,
+                SimdShift {
+                    bits: width,
+                    lanes,
+                    signed
+                }
+            );
+            let mask = (1u128 << width) - 1;
+            for control in -128i32..128 {
+                let mut expected = 0;
+                let mut counts = 0;
+                let data = 0x80000001_ff001234_ffffffff_02031011u128;
+                for i in 0..lanes {
+                    let start = i * width;
+                    let value = (data >> start) & mask;
+                    let amount = (control as u8).wrapping_add(i * 13) as i8;
+                    counts |= ((0x22222222_aaaaaa00 | (amount as u8 as u128)) & mask) << start;
+                    let value = if signed && value > mask / 2 {
+                        value as i128 - (1i128 << width)
+                    } else {
+                        value as i128
+                    };
+                    let out = if amount >= 0 {
+                        value << amount
+                    } else {
+                        value >> amount.unsigned_abs().min(127)
+                    };
+                    expected |= ((out as u128) & mask) << start;
+                }
+                assert_eq!(
+                    shift.eval(data, counts),
+                    expected,
+                    "word {word:08x} shift {control}"
+                );
+            }
+        }
+    }
+    for reserved in [0x0ee14400, 0x2ee14400, 0x7ea14400] {
+        assert_eq!(decode(reserved, 0).status(), "invalid");
+    }
+}
+
+#[test]
+fn system_register_source_keeps_high_bit_and_sysl_defines_destination() {
+    let write = decode(0xd51b421e, 0);
+    assert_eq!(write.asm(), "msr nzcv, x30");
+    assert_eq!(write.register_masks(), (1 << 30, 1 << 64));
+    let sys = decode(0xd50b7420, 0);
+    assert_eq!(sys.asm(), "sys #0x3, c7, c4, #0x1, x0");
+    assert_eq!(sys.register_masks(), (1, 0));
+    let sysl = decode(0xd528001f - 1, 0);
+    assert_eq!(sysl.asm(), "sysl x30, #0x0, c0, c0, #0x0");
+    assert_eq!(sysl.register_masks(), (0, 1 << 30));
+}

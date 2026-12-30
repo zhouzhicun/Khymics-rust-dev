@@ -1,0 +1,23 @@
+[package]
+name = "khymics"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Headless Unity IL2CPP metadata and AArch64 code recovery"
+default-run = "khymics"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+object = { version = "0.37", default-features = false, features = ["read", "elf", "std"] }
+gimli = { version = "0.32", default-features = false, features = ["read","std"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yaxpeax-arch = "0.3"
+yaxpeax-arm = "0.4"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[profile.release]
+debug = "line-tables-only"

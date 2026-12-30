@@ -1,0 +1,309 @@
+//! Prove frame-relative addresses without making any assumptions about the
+//! lifetime of memory contents. All offsets are relative to SP on entry.
+use crate::arm64::{Instruction, Memory, register_bits};
+use crate::graph::{Graph, Reg, SP, Step, reg};
+use std::collections::{HashMap, VecDeque};
+
+/// (element width in bytes, element count) for ordinary loads and stores.
+/// Exclusive, ordered and atomic accesses must retain their native semantics.
+pub(crate) fn layout(ins: &Instruction) -> Option<(i64, usize)> {
+    let width = || Some(i64::from(register_bits(ins.operands.first()?)?) / 8);
+    Some(match ins.mnemonic.as_str() {
+        "ldr" | "str" | "ldur" | "stur" => (width()?, 1),
+        "ldp" | "stp" | "ldnp" | "stnp" => (width()?, 2),
+        "ldrb" | "ldrsb" | "strb" | "ldurb" | "ldursb" | "sturb" => (1, 1),
+        "ldrh" | "ldrsh" | "strh" | "ldurh" | "ldursh" | "sturh" => (2, 1),
+        "ldrsw" | "ldursw" => (4, 1),
+        "ldpsw" => (4, 2),
+        _ => return None,
+    })
+}
+
+fn gpr64(name: &str) -> Option<Reg> {
+    reg(name).filter(|&r| r <= SP && register_bits(name) == Some(64))
+}
+
+#[derive(Clone, Copy, Default)]
+struct State {
+    offsets: [Option<i64>; 32],
+}
+
+#[derive(Default)]
+struct Effect {
+    local: Option<i64>,
+    assignment: Option<(Reg, i64)>,
+}
+
+impl State {
+    /// The first edge seeds a block, subsequent edges can only discard facts.
+    fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (old, new) in self.offsets.iter_mut().zip(&other.offsets) {
+            if old.is_some() && old != new {
+                *old = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn get(&self, name: &str) -> Option<i64> {
+        self.offsets[gpr64(name)? as usize]
+    }
+
+    fn assignment(&self, ins: &Instruction) -> Option<(Reg, i64)> {
+        let args = &ins.operands;
+        let dest = gpr64(args.first()?)?;
+        let value = match ins.mnemonic.as_str() {
+            "mov" if args.len() == 2 => self.get(&args[1])?,
+            // ADD/SUB (immediate), including the optional 12-bit shift.
+            // Register forms and W-register truncation lose base provenance.
+            "add" | "adds" | "sub" | "subs" if ins.word & 0x9f80_0000 == 0x9100_0000 => {
+                let base = self.get(args.get(1)?)?;
+                let shift = if ins.word & (1 << 22) != 0 { 12 } else { 0 };
+                let delta = i64::from((ins.word >> 10) & 0xfff) << shift;
+                if ins.word & (1 << 30) == 0 {
+                    base.checked_add(delta)?
+                } else {
+                    base.checked_sub(delta)?
+                }
+            }
+            "csel" => {
+                let a = self.get(args.get(1)?)?;
+                (a == self.get(args.get(2)?)?).then_some(a)?
+            }
+            _ => return None,
+        };
+        Some((dest, value))
+    }
+
+    fn memory(&self, ins: &Instruction, mem: &Memory) -> Option<Effect> {
+        let (width, count) = layout(ins)?;
+        let base = gpr64(&mem.base)?;
+        if mem
+            .index
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "xzr" | "wzr"))
+        {
+            return None;
+        }
+        // Overlap between a writeback register and a transfer register is
+        // architecturally constrained-unpredictable on AArch64.
+        if mem.writeback
+            && ins
+                .operands
+                .iter()
+                .take(count)
+                .any(|s| reg(s) == Some(base))
+        {
+            return None;
+        }
+        let previous = self.offsets[base as usize]?;
+        let adjusted = previous.checked_add(mem.offset)?;
+        let address = if mem.post_index { previous } else { adjusted };
+        let writeback = mem.writeback.then_some((base, adjusted));
+        // Pre-indexing can allocate space before the transfer. A
+        // post-indexed pop reads the frame before the SP update.
+        let sp = match writeback {
+            Some((SP, after)) if !mem.post_index => Some(after),
+            _ => self.offsets[SP as usize],
+        };
+        let in_frame =
+            sp.is_some_and(|start| start <= address) && address <= -(width * count as i64);
+        Some(Effect {
+            local: in_frame.then_some(address),
+            assignment: writeback,
+        })
+    }
+
+    fn step(&mut self, s: &Step) -> Option<i64> {
+        let effect = match &s.ins.memory {
+            Some(mem) => self.memory(&s.ins, mem).unwrap_or_default(),
+            None => Effect {
+                local: None,
+                assignment: self.assignment(&s.ins),
+            },
+        };
+        // These definitions include ABI call clobbers and the kill-all
+        // effect of undecodable words. A load never recovers an old alias.
+        for &(r, _) in &s.outputs {
+            if r <= SP {
+                self.offsets[r as usize] = None;
+            }
+        }
+        if let Some((r, value)) = effect.assignment {
+            self.offsets[r as usize] = Some(value);
+        }
+        effect.local
+    }
+}
+
+/// First byte of each transfer wholly contained in the allocated local frame.
+/// Caller arguments, dynamically indexed addresses and conflicting paths
+/// remain explicit. No stack value is forwarded across a load or call.
+pub(crate) fn analyze(g: &Graph) -> HashMap<u64, i64> {
+    let mut result = HashMap::new();
+    if g.blocks.is_empty() {
+        return result;
+    }
+    // An unseen block differs from a reached block with no known offsets.
+    let mut incoming = vec![None; g.blocks.len()];
+    let mut entry = State::default();
+    entry.offsets[SP as usize] = Some(0);
+    incoming[0] = Some(entry);
+    let mut pending = VecDeque::from([0]);
+    let mut queued = vec![false; g.blocks.len()];
+    while let Some(b) = pending.pop_front() {
+        queued[b] = false;
+        let block = &g.blocks[b];
+        let mut state = incoming[b].unwrap();
+        for s in &g.steps[block.ops.clone()] {
+            if let Some(offset) = state.step(s) {
+                result.insert(s.ins.pc, offset);
+            } else if s.ins.memory.is_some() {
+                // A later backedge or predecessor can invalidate earlier facts.
+                result.remove(&s.ins.pc);
+            }
+        }
+        for pc in &block.edges {
+            let Some(&next) = g.index.get(pc) else {
+                continue;
+            };
+            let changed = match &mut incoming[next] {
+                Some(previous) => previous.merge(&state),
+                unseen @ None => {
+                    *unseen = Some(state);
+                    true
+                }
+            };
+            if changed && !queued[next] {
+                pending.push_back(next);
+                queued[next] = true;
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALLOC: u32 = 0xd10083ff; // sub sp,sp,#32
+    const BASE: u32 = 0x910003f3; // mov x19,sp
+    const STORE: u32 = 0xf9000261; // str x1,[x19]
+    const LOAD_SP: u32 = 0xf94003e1; // ldr x1,[sp]
+
+    fn check(words: &[u32], expected: &[(u64, i64)]) {
+        let bytes = words
+            .iter()
+            .copied()
+            .chain([0xd65f03c0])
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+        let expected = expected
+            .iter()
+            .map(|&(i, off)| (0x1000 + 4 * i, off))
+            .collect();
+        assert_eq!(analyze(&g), expected, "{}", g.dump());
+    }
+
+    #[test]
+    fn frame_pointer_alias_and_pre_post_indexing() {
+        check(
+            &[
+                0xa9be7bfd, // stp fp,lr,[sp,#-32]!
+                0x910003fd, // mov fp,sp
+                0x910023b3, // add x19,fp,#8
+                0xaa1303e9, // mov x9,x19
+                0xf8408521, // ldr x1,[x9],#8
+                0xf9000121, // str x1,[x9]
+                0xf8008e62, // str x2,[x19,#8]!
+                STORE, 0xa8c27bfd, // ldp fp,lr,[sp],#32
+                LOAD_SP,
+            ],
+            &[(0, -32), (4, -24), (5, -16), (6, -16), (7, -16), (8, -32)],
+        );
+    }
+
+    #[test]
+    fn calls_and_register_overwrites_kill_volatile_aliases() {
+        for call in [0x94000008, 0xd63f0000] {
+            // bl and blr
+            check(
+                &[
+                    ALLOC, BASE, 0xaa1303e9, // mov x9,x19
+                    call, 0xf9000121, // str x1,[x9]
+                    STORE, 0xf9400273, // ldr x19,[x19]
+                    STORE, LOAD_SP,
+                ],
+                &[(5, -32), (6, -32), (8, -32)],
+            );
+        }
+    }
+
+    #[test]
+    fn only_entire_transfers_inside_the_current_frame_are_local() {
+        check(
+            &[
+                ALLOC, 0x3dc007e0, // ldr q0,[sp,#16]
+                0xad4087e0, // ldp q0,q1,[sp,#16] crosses entry SP
+                0x39407fe0, // ldrb w0,[sp,#31]
+                0x7d403fe0, // ldr h0,[sp,#30]
+                0x694307e0, // ldpsw x0,x1,[sp,#24]
+                0xf94013e1, // ldr x1,[sp,#32]
+                0xf85f83e1, // ldur x1,[sp,#-8]
+                0xf8696be1, // ldr x1,[sp,x9]
+            ],
+            &[(1, -16), (3, -1), (4, -2), (5, -8)],
+        );
+    }
+
+    #[test]
+    fn disagreement_at_a_diamond_discards_only_the_conflicting_alias() {
+        for other in [BASE, 0x910023f3] {
+            // x19 = sp or sp + 8
+            let code = [ALLOC, 0xb4000060, BASE, 0x14000002, other, STORE, LOAD_SP];
+            if other == BASE {
+                check(&code, &[(5, -32), (6, -32)])
+            } else {
+                check(&code, &[(6, -32)])
+            }
+        }
+    }
+
+    #[test]
+    fn a_backedge_can_invalidate_an_initially_proven_slot() {
+        // x19 advances by 8 each trip, SP is invariant.
+        check(
+            &[ALLOC, BASE, STORE, 0x91002273, 0xb5ffffc1, LOAD_SP],
+            &[(5, -32)],
+        );
+        // A fresh alias of SP on every trip converges to the same offset.
+        check(
+            &[ALLOC, BASE, STORE, BASE, 0xb5ffffc1, LOAD_SP],
+            &[(2, -32), (5, -32)],
+        );
+    }
+
+    #[test]
+    fn truncated_or_dynamic_base_is_lost_until_reestablished() {
+        check(
+            &[
+                0xd14007ff, // sub sp,sp,#1,lsl #12
+                0x910003fd, // mov fp,sp
+                BASE,
+                0x2a1303e9, // mov w9,w19
+                0xf9000121, // str x1,[x9]
+                0xcb2063ff, // sub sp,sp,x0
+                LOAD_SP,
+                0x910003bf, // mov sp,fp
+                LOAD_SP,
+                0xffff_ffff, // undecodable
+                LOAD_SP,
+            ],
+            &[(8, -4096)],
+        );
+    }
+}

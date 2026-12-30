@@ -1,0 +1,996 @@
+//! SSA to C#-style source. Unresolved native operations stay explicit.
+use crate::{
+    arm64::{Flow, Op},
+    graph::{FLAGS, Graph, Id, MEM, Reg, SP, Step, V0, bit, name, reg},
+    model::{Model, bare, ident},
+    structure::{Code, structure},
+};
+use anyhow::{Result, ensure};
+use std::fmt::Write;
+
+pub struct Recovered {
+    pub source: String,
+    pub ssa: String,
+    pub instructions: usize,
+    pub blocks: usize,
+    pub opaque: usize,
+    pub unresolved_calls: usize,
+    pub gotos: usize,
+    pub edges: usize,
+    pub phis: usize,
+    pub invalid: usize,
+    pub skipped_words: usize,
+}
+pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result<Recovered> {
+    ensure!(id < model.addresses.len(), "unknown method index {id}");
+    let (start, bytes) = model.body(id, limit)?;
+    let mut graph = Graph::build_with_islands(
+        start,
+        bytes,
+        |a| model.call_mask(a),
+        model.return_mask(id),
+        |pc| {
+            if model.address_map.contains_key(&pc)
+                || model.unique(pc).is_some()
+                || model.helpers.contains_key(&pc)
+                || !model.native.is_executable(pc)
+            {
+                return None;
+            }
+            Some(u32::from_le_bytes(
+                model.native.bytes_at(pc, 4)?.try_into().ok()?,
+            ))
+        },
+    )?;
+    ensure!(
+        graph.steps.len() <= limit,
+        "outlined blocks exceed method limit"
+    );
+    let facts = crate::usage::analyze(&graph, model);
+    let incoming = model.param_mask(&model.md.methods[id]);
+    graph.refine_arguments(incoming, |t| {
+        if facts.init.contains(&t) {
+            Some(bit(0))
+        } else if model.unique(t).is_some() || model.helpers.contains_key(&t) {
+            Some(model.call_mask(t))
+        } else {
+            None
+        }
+    });
+    let (source, opaque, unresolved_calls) = Writer::new(model, &graph, id, facts).render()?;
+    let gotos = source.matches("goto L_").count();
+    Ok(Recovered {
+        ssa: if dump { graph.dump() } else { String::new() },
+        instructions: graph.steps.len(),
+        blocks: graph.blocks.len(),
+        edges: graph.blocks.iter().map(|b| b.edges.len()).sum(),
+        phis: graph.blocks.iter().map(|b| b.phis.len()).sum(),
+        invalid: graph
+            .steps
+            .iter()
+            .filter(|s| s.ins.mnemonic == ".word")
+            .count(),
+        skipped_words: graph.words - graph.steps.len(),
+        source,
+        opaque,
+        unresolved_calls,
+        gotos,
+    })
+}
+
+fn imm(text: &str) -> Option<i64> {
+    let text = text.trim().trim_start_matches('#');
+    if let Some(hex) = text.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).ok().map(|x| x as i64)
+    } else if let Some(hex) = text.strip_prefix("-0x") {
+        i64::from_str_radix(hex, 16).ok()?.checked_neg()
+    } else {
+        text.parse().ok()
+    }
+}
+fn literal(text: &str) -> String {
+    let s = text.trim().trim_start_matches('#');
+    if let Some(n) = imm(text)
+        && (-100..=100).contains(&n)
+    {
+        return n.to_string();
+    }
+    s.to_owned()
+}
+fn guarded(s: &str) -> String {
+    if s.contains(' ') && !(s.starts_with('(') && s.ends_with(')')) {
+        format!("({s})")
+    } else {
+        s.to_owned()
+    }
+}
+fn ident_of(r: Reg, id: Id) -> String {
+    format!("__{}_{id}", name(r))
+}
+struct Writer<'a> {
+    model: &'a Model<'a>,
+    g: &'a Graph,
+    id: usize,
+    values: Vec<String>,
+    types: Vec<i32>,
+    decls: String,
+    opaque: usize,
+    calls: usize,
+    comparisons: std::collections::HashMap<Id, (String, String)>,
+    fp_comparisons: std::collections::HashMap<Id, (String, String)>,
+    vector_defs: std::collections::HashSet<Id>,
+    live_in: Vec<bool>,
+    stack: std::collections::HashMap<u64, i64>,
+    facts: crate::usage::Facts,
+    constants: crate::fold::Constants,
+}
+impl<'a> Writer<'a> {
+    fn new(model: &'a Model<'a>, g: &'a Graph, id: usize, facts: crate::usage::Facts) -> Self {
+        let mut values = vec![String::new(); g.uses.len()];
+        let mut types = vec![-1; g.uses.len()];
+        let mut live_in = vec![false; 66];
+        for r in 0..66u8 {
+            values[r as usize] = format!("Native.Input(\"{}\")", name(r));
+        }
+        for (r, label, t) in model.params(&model.md.methods[id]) {
+            if (V0..V0 + 8).contains(&r)
+                && let Some((_, count)) = model.hfa(t)
+            {
+                for n in 0..count {
+                    let slot = usize::from(r + n);
+                    values[slot] = format!("Native.HfaPart({label}, {n})");
+                    live_in[slot] = true;
+                }
+            } else if r < 64 {
+                values[r as usize] = label;
+                types[r as usize] = t;
+                live_in[r as usize] = true
+            }
+        }
+        let mut decls = String::new();
+        for b in &g.blocks {
+            for p in &b.phis {
+                if p.reg == MEM {
+                    continue;
+                }
+                let label = ident_of(p.reg, p.id);
+                let _ = write!(decls, "    dynamic {label}");
+                if p.args.iter().any(|(pred, _)| pred.is_none()) {
+                    let _ = write!(decls, " = {}", values[p.reg as usize]);
+                }
+                decls.push_str(";\n");
+                values[p.id as usize] = label;
+            }
+        }
+        Self {
+            model,
+            g,
+            id,
+            values,
+            types,
+            decls,
+            opaque: 0,
+            calls: 0,
+            comparisons: Default::default(),
+            fp_comparisons: Default::default(),
+            vector_defs: Default::default(),
+            live_in,
+            stack: crate::stack::analyze(g),
+            facts,
+            constants: Default::default(),
+        }
+    }
+    fn render(mut self) -> Result<(String, usize, usize)> {
+        let mut codes = Vec::with_capacity(self.g.blocks.len());
+        let mut bytes = 0;
+        for b in &self.g.blocks {
+            let mut c = Code::default();
+            for i in b.ops.clone() {
+                let op = &self.g.steps[i];
+                self.step(op, &mut c);
+                for &(r, id) in &op.outputs {
+                    if self.values[id as usize].is_empty()
+                        && r != MEM
+                        && self.g.uses[id as usize] > 0
+                    {
+                        self.values[id as usize] =
+                            format!("Native.After(0x{:X}UL, \"{}\")", op.ins.pc, name(r));
+                    }
+                }
+            }
+            for &edge in &b.edges {
+                if !self.g.index.contains_key(&edge) {
+                    c.external
+                        .push((edge, self.tail(&self.g.steps[b.ops.end - 1], edge)))
+                }
+            }
+            bytes += c.body.iter().map(String::len).sum::<usize>();
+            ensure!(
+                bytes < 128 * 1024 * 1024,
+                "output expression budget exceeded"
+            );
+            codes.push(c);
+        }
+        let body = structure(self.g, &codes, &self.values);
+        let source = format!(
+            "{}\n{{\n{}{}\n}}\n",
+            self.model.signature(self.id),
+            self.decls,
+            body.trim_end()
+        );
+        // Explicit native inputs and effects are not evidence of exact C# recovery.
+        let unresolved =
+            source.matches("Native.Input(").count() + source.matches("Native.After(").count();
+        Ok((source, self.opaque + unresolved, self.calls))
+    }
+    fn get(&self, s: &Step, r: Reg) -> String {
+        s.read(r)
+            .map(|id| self.values[id as usize].clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| format!("Native.Input(\"{}\")", name(r)))
+    }
+    fn arg(&self, s: &Step, n: usize) -> String {
+        let Some(a) = s.ins.operands.get(n) else {
+            return "Native.Missing()".into();
+        };
+        if a == "xzr" || a == "wzr" {
+            return "0".into();
+        }
+        if let Some(r) = reg(a) {
+            let v = self.get(s, r);
+            if a.starts_with(['s', 'd', 'h', 'b'])
+                && s.read(r).is_some_and(|id| self.vector_defs.contains(&id))
+            {
+                return format!("Native.Lane_{}({v}, 0)", &a[..1]);
+            }
+            if let Some((layout, lane)) = a.split_once('[')
+                && let Some((_, element)) = layout.split_once('.')
+            {
+                return format!("Native.Lane_{element}({v}, {})", lane.trim_end_matches(']'));
+            }
+            v
+        } else {
+            literal(a)
+        }
+    }
+    fn assign(&mut self, s: &Step, r: Reg, expr: String, ty: i32, effect: bool, c: &mut Code) {
+        let Some(id) = s.written(r) else {
+            if effect {
+                c.body.push(format!("_ = {expr};"))
+            }
+            return;
+        };
+        let i = id as usize;
+        self.types[i] = ty;
+        if self.g.uses[i] == 0 {
+            if effect {
+                c.body.push(format!("_ = {expr};"))
+            }
+            return;
+        }
+        // Materialize calls and memory reads at their original position. Never
+        // duplicate long expression trees or move a potentially throwing read.
+        if effect || expr.len() > 128 || (self.g.uses[i] > 1 && expr.len() > 26) {
+            let symbol = ident_of(r, id);
+            let _ = writeln!(self.decls, "    dynamic {symbol};");
+            c.body.push(format!("{symbol} = {expr};"));
+            self.values[i] = symbol;
+        } else {
+            self.values[i] = expr;
+        }
+    }
+    fn branch(&self, s: &Step, cc: &str) -> String {
+        let flag = s.read(FLAGS);
+        if let Some((a, b)) = flag.and_then(|id| self.fp_comparisons.get(&id)) {
+            // These relations have the same unordered behavior as C#.
+            let cmp = match cc {
+                "mi" | "lo" | "cc" => "<",
+                "ls" => "<=",
+                "gt" => ">",
+                "ge" => ">=",
+                "eq" => "==",
+                "ne" => "!=",
+                _ => "",
+            };
+            if !cmp.is_empty() {
+                return format!("{} {cmp} {}", guarded(a), guarded(b));
+            }
+        }
+        if let Some((a, b)) = flag.and_then(|id| self.comparisons.get(&id)) {
+            let cmp = match cc {
+                "eq" => "==",
+                "ne" => "!=",
+                "ge" => ">=",
+                "gt" => ">",
+                "le" => "<",
+                "lt" => "<",
+                "hs" | "cs" => ">=",
+                "lo" | "cc" => "<",
+                "hi" => ">",
+                "ls" => "<=",
+                _ => "",
+            };
+            if !cmp.is_empty() {
+                if matches!(cc, "hs" | "cs" | "lo" | "cc" | "hi" | "ls") {
+                    return format!("(ulong){} {cmp} (ulong){}", guarded(a), guarded(b));
+                }
+                return format!("{} {cmp} {}", guarded(a), guarded(b));
+            }
+        }
+        format!("Native.Test({}, \"{cc}\")", self.get(s, FLAGS))
+    }
+    fn pack(&self, s: &Step, first: Reg, ty: i32) -> String {
+        if first >= V0
+            && let Some((_, count)) = self.model.hfa(ty)
+        {
+            let parts = (0..count)
+                .map(|n| self.get(s, first + n))
+                .collect::<Vec<_>>();
+            return format!("Native.Hfa<{}>({})", self.model.ty(ty), parts.join(", "));
+        }
+        self.get(s, first)
+    }
+    fn invocation(&mut self, s: &Step, id: usize) -> String {
+        let m = &self.model.md.methods[id];
+        let mut args = vec![];
+        let mut receiver = bare(&self.model.typedef(m.declaring_type).name);
+        for (r, label, ty) in self.model.params(m) {
+            let val = if r < 64 {
+                self.pack(s, r, ty)
+            } else {
+                self.opaque += 1;
+                "Native.StackArg()".into()
+            };
+            if label == "this" {
+                receiver = guarded(&val)
+            } else {
+                args.push(val)
+            }
+        }
+
+        if m.name == ".ctor" {
+            format!(
+                "Native.Constructor({receiver}{})",
+                args.iter().map(|a| format!(", {a}")).collect::<String>()
+            )
+        } else {
+            format!("{receiver}.{}({})", ident(&m.name), args.join(", "))
+        }
+    }
+    fn helper(&self, s: &Step, addr: u64) -> Option<(String, bool, i32)> {
+        let helper = self.model.helpers.get(&addr)?;
+        let args = (0..helper.args).map(|r| self.get(s, r)).collect::<Vec<_>>();
+        let klass = s.read(0).and_then(|v| self.facts.classes.get(&v)).copied();
+        if let Some(t) = klass {
+            let ty = self.model.ty(t);
+            if matches!(
+                helper.name,
+                "il2cpp_array_new_specific" | "il2cpp_codegen_array_new_specific_u32"
+            ) && let Some(element) = ty.strip_suffix("[]")
+            {
+                let length = if helper.name.ends_with("_u32") {
+                    format!("(uint)({})", args[1])
+                } else {
+                    args[1].clone()
+                };
+                return Some((format!("new {element}[{length}]"), true, t));
+            }
+            if helper.name == "il2cpp_object_new" {
+                // Allocation does not run a constructor.
+                return Some((format!("Native.Allocate<{ty}>()"), true, t));
+            }
+        }
+        Some((
+            format!("Native.{}({})", helper.name, args.join(", ")),
+            helper.returns,
+            -1,
+        ))
+    }
+    fn tail(&mut self, s: &Step, edge: u64) -> String {
+        let ret = self.model.return_reg(self.id);
+        if let Flow::Jump(t) | Flow::Conditional(t) = s.ins.flow
+            && t == edge
+            && let Some(id) = self.model.unique(t)
+            && (ret.is_none() || self.model.return_reg(id) == ret)
+        {
+            let inv = self.invocation(s, id);
+            return if ret.is_some() {
+                format!("return {inv};")
+            } else {
+                format!("{inv}; return;")
+            };
+        }
+        if matches!(s.ins.flow,Flow::Jump(t)|Flow::Conditional(t) if t==edge)
+            && let Some((inv, result, _)) = self.helper(s, edge)
+            && (ret.is_none() || result)
+        {
+            return if ret.is_some() {
+                format!("return {inv};")
+            } else {
+                format!("{inv}; return;")
+            };
+        }
+        self.opaque += 1;
+        if ret.is_some() {
+            format!("return Native.Tail(0x{edge:X}UL);")
+        } else {
+            format!("Native.Tail(0x{edge:X}UL); return;")
+        }
+    }
+    fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
+            if ret {
+                self.assign(s, 0, inv, ty, true, c)
+            } else {
+                c.body.push(format!("{inv};"))
+            }
+            return;
+        }
+        if let Some(a) = addr
+            && self.facts.init.contains(&a)
+            && let Some(label) = s.read(0).and_then(|id| self.facts.slots.get(&id))
+        {
+            self.assign(
+                s,
+                0,
+                format!("Native.InitializeMetadata(0x{a:X}UL, {label})"),
+                -1,
+                true,
+                c,
+            );
+            return;
+        }
+        if let Some(id) = addr.and_then(|a| self.model.unique(a)) {
+            let m = &self.model.md.methods[id];
+            let text = self.invocation(s, id);
+            if let Some((_, count)) = self.model.hfa(m.return_type) {
+                let result = format!("__result_{:X}", s.ins.pc);
+                if (0..count).any(|n| {
+                    s.written(V0 + n)
+                        .is_some_and(|v| self.g.uses[v as usize] != 0)
+                }) {
+                    let _ = writeln!(self.decls, "    dynamic {result};");
+                    c.body.push(format!("{result} = {text};"));
+                    for n in 0..count {
+                        self.assign(
+                            s,
+                            V0 + n,
+                            format!("Native.HfaPart({result}, {n})"),
+                            -1,
+                            false,
+                            c,
+                        );
+                    }
+                } else {
+                    c.body.push(format!("{text};"));
+                }
+            } else if let Some(r) = self.model.return_reg(id) {
+                self.assign(s, r, text, m.return_type, true, c)
+            } else {
+                c.body.push(format!("{text};"))
+            }
+        } else {
+            self.calls += 1;
+            let dest = addr
+                .map(|a| format!("0x{a:X}UL"))
+                .unwrap_or_else(|| self.arg(s, 0));
+            let mut args = vec![dest];
+            for r in (0..8).chain(V0..V0 + 8) {
+                if let Some(id) = s.read(r)
+                    && (id > MEM as u32 || self.live_in[r as usize])
+                {
+                    let v = &self.values[id as usize];
+                    if !v.is_empty() && !v.starts_with("Native.After(") {
+                        args.push(v.clone())
+                    }
+                }
+            }
+            let form = if addr.is_some() {
+                "Call"
+            } else {
+                "CallIndirect"
+            };
+            self.assign(
+                s,
+                0,
+                format!("Native.{form}({})", args.join(", ")),
+                -1,
+                true,
+                c,
+            )
+        }
+    }
+    fn field(&self, s: &Step, base: Reg, offset: i64) -> Option<(String, i32)> {
+        let mut class = self
+            .model
+            .native
+            .type_info(self.types[s.read(base)? as usize] as u32)?
+            .definition?;
+        for _ in 0..16 {
+            let d = self.model.md.types.get(class as usize)?;
+            for n in 0..d.field_count {
+                if self.model.native.field_offset(class, n).map(i64::from) == Some(offset) {
+                    let field = self.model.md.fields.get((d.field_start + n) as usize)?;
+                    let info = self.model.native.type_info(field.type_index as u32)?;
+                    if info.attributes & 0x10 == 0 {
+                        return Some((
+                            format!("{}.{}", guarded(&self.get(s, base)), ident(&field.name)),
+                            field.type_index,
+                        ));
+                    }
+                }
+            }
+            class = self
+                .model
+                .native
+                .type_info(d.parent_type as u32)?
+                .definition?;
+        }
+        None
+    }
+    fn memory(&mut self, s: &Step, c: &mut Code) -> bool {
+        let ins = &s.ins;
+        let Some(mem) = &ins.memory else { return false };
+        let Some(base) = reg(&mem.base) else {
+            return false;
+        };
+        let load = ins.op == Op::Load;
+        let Some((bytes, count)) = crate::stack::layout(ins) else {
+            return false;
+        };
+        let baseval = self.get(s, base);
+        for n in 0..count {
+            let off = if mem.post_index { 0 } else { mem.offset } + bytes * n as i64;
+            let target = ins.operands.get(n).and_then(|o| reg(o));
+            if load
+                && let Some(r) = target
+                && let Some(id) = s.written(r)
+            {
+                if let Some(value) = self.facts.derefs.get(&id) {
+                    self.assign(s, r, value.clone(), -1, false, c);
+                    continue;
+                }
+                if let Some(value) = self.facts.slots.get(&id) {
+                    self.assign(s, r, format!("Native.MetadataSlot({value})"), -1, false, c);
+                    continue;
+                }
+            }
+            if let Some(slot) = self.stack.get(&ins.pc) {
+                let offset = slot + bytes * n as i64;
+                if load {
+                    let expr = format!("Native.StackRead_{}{}({offset})", ins.mnemonic, bytes);
+                    if let Some(r) = target {
+                        self.assign(s, r, expr, -1, true, c)
+                    } else {
+                        c.body.push(format!("_ = {expr};"))
+                    }
+                } else {
+                    c.body.push(format!(
+                        "Native.StackWrite{bytes}({offset}, {});",
+                        self.arg(s, n)
+                    ));
+                }
+                continue;
+            }
+            let field = if mem.index.is_none() && !mem.writeback && base != SP {
+                self.field(s, base, off)
+            } else {
+                None
+            };
+            if let Some((text, ty)) = field {
+                if load {
+                    if let Some(r) = ins.operands.get(n).and_then(|o| reg(o)) {
+                        self.assign(s, r, text, ty, true, c)
+                    }
+                } else {
+                    c.body.push(format!("{text} = {};", self.arg(s, n)))
+                }
+            } else {
+                let mut address = baseval.clone();
+                if let Some(index) = mem.index.as_ref().and_then(|v| reg(v)) {
+                    let index = self.get(s, index);
+                    let index = match mem.extend.as_deref() {
+                        Some("sxtw") => format!("(int)({index})"),
+                        Some("uxtw") => format!("(uint)({index})"),
+                        _ => index,
+                    };
+                    let _ = write!(address, " + (({index}) << {})", mem.shift);
+                }
+                if off != 0 {
+                    let _ = write!(address, " {off:+}");
+                }
+                self.opaque += 1;
+                let mode = ident(&ins.mnemonic);
+                if load {
+                    let text = format!("Native.{mode}{bytes}({address})");
+                    if let Some(r) = ins.operands.get(n).and_then(|o| reg(o)) {
+                        self.assign(s, r, text, -1, true, c)
+                    } else {
+                        c.body.push(format!("_ = {text};"))
+                    }
+                } else {
+                    c.body.push(format!(
+                        "Native.{mode}{bytes}({address}, {});",
+                        self.arg(s, n)
+                    ))
+                }
+            }
+        }
+        if mem.writeback {
+            self.assign(
+                s,
+                base,
+                format!("({baseval} {:+})", mem.offset),
+                -1,
+                false,
+                c,
+            )
+        }
+        true
+    }
+    fn vector(&self, s: &Step, r: Reg) -> Option<String> {
+        let ins = &s.ins;
+        let op = ins.mnemonic.as_str();
+        let dst = ins.operands.first()?;
+        if op == "dup"
+            && !dst.starts_with('v')
+            && ins.operands.get(1).is_some_and(|v| v.contains('['))
+        {
+            return Some(self.arg(s, 1));
+        }
+        let shape = ins
+            .operands
+            .iter()
+            .find_map(|v| v.strip_prefix('v')?.split_once('.').map(|(_, x)| x))
+            .unwrap_or_else(|| if dst.starts_with('d') { "1d" } else { "1s" });
+        if !shape.chars().all(|x| x.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let source = self.arg(s, 1);
+        if let Some(sh) = ins.simd_shift {
+            return Some(format!(
+                "Native.VectorShift({source}, {}, {}, {}, {})",
+                self.arg(s, 2),
+                sh.bits,
+                sh.lanes,
+                sh.signed
+            ));
+        }
+        if op == "mov" && ins.operands.len() == 2 && shape == "16b" {
+            return Some(source);
+        }
+        let mut args = vec![];
+        match op {
+            "movi" | "mvni" if ins.operands.len() == 2 => args.push(source),
+            "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu" | "dup" | "neg" | "not" | "mvn" | "abs"
+            | "addv" | "saddlv" | "uaddlv" | "cnt" | "fneg" | "fabs" | "rev64"
+                if ins.operands.len() == 2 =>
+            {
+                args.push(source)
+            }
+            "and" | "orr" | "eor" | "bic" | "orn" | "cmhi" | "cmhs" | "cmgt" | "cmge" | "cmeq"
+            | "cmtst" | "add" | "sub" | "mul" | "addp" | "shl" | "sshr" | "ushr" | "fadd"
+            | "fsub" | "fmul" | "fdiv" | "fmax" | "fmin" | "smax" | "umax" | "smin" | "umin"
+            | "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2"
+                if ins.operands.len() == 3 =>
+            {
+                args.push(source);
+                args.push(self.arg(s, 2));
+            }
+            "bsl" | "bit" | "bif" | "mla" | "mls" | "fmla" | "fmls" if ins.operands.len() == 3 => {
+                args.push(self.get(s, r));
+                args.push(source);
+                args.push(self.arg(s, 2));
+            }
+            _ => return None,
+        }
+        Some(format!("Native.Neon_{op}_{shape}({})", args.join(", ")))
+    }
+    fn shifted(&self, s: &Step, i: usize) -> String {
+        let v = self.arg(s, i);
+        let Some(modifier) = s.ins.operands.get(i + 1) else {
+            return v;
+        };
+        let (kind, shift) = modifier.split_once(' ').unwrap_or((modifier, "0"));
+        let n = literal(shift);
+        let code = match kind {
+            "lsl" => return format!("({v} << {n})"),
+            "lsr" => return format!("({v} >>> {n})"),
+            "asr" => return format!("({v} >> {n})"),
+            "ror" => return format!("Native.Ror({v}, {n})"),
+            "sxtw" => "int",
+            "uxtw" => "uint",
+            "sxtb" => "sbyte",
+            "uxtb" => "byte",
+            "sxth" => "short",
+            "uxth" => "ushort",
+            "sxtx" => "long",
+            "uxtx" => "ulong",
+            _ => return v,
+        };
+        if n == "0" {
+            format!("({code})({v})")
+        } else {
+            format!("(({code})({v}) << {n})")
+        }
+    }
+    fn step(&mut self, s: &Step, c: &mut Code) {
+        let ins = &s.ins;
+        let op = ins.mnemonic.as_str();
+        let cc = ins.condition.map_or("unknown", |c| c.name());
+        let ret = self.model.return_reg(self.id);
+        match ins.flow {
+            Flow::Return => {
+                c.exit = Some(if let Some(r) = ret {
+                    let mut val = self.pack(s, r, self.model.md.methods[self.id].return_type);
+                    if self
+                        .model
+                        .native
+                        .type_info(self.model.md.methods[self.id].return_type as u32)
+                        .is_some_and(|t| t.kind == 2)
+                    {
+                        val = match val.as_str() {
+                            "1" => "true".into(),
+                            "0" => "false".into(),
+                            _ => val,
+                        };
+                    }
+                    format!("return {val};")
+                } else {
+                    "return;".to_owned()
+                });
+                return;
+            }
+            Flow::Trap => {
+                c.exit = Some(format!("throw Native.Trap(0x{:X}UL);", ins.pc));
+                return;
+            }
+            Flow::Jump(_) => return,
+            Flow::Call(addr) => return self.call(s, Some(addr), c),
+            Flow::CallIndirect => return self.call(s, None, c),
+            Flow::JumpIndirect => {
+                self.calls += 1;
+                let tail = format!("Native.Jump({});", self.arg(s, 0));
+                c.exit = Some(if ret.is_some() {
+                    format!("return {tail}")
+                } else {
+                    format!("{tail} return;")
+                });
+                return;
+            }
+            Flow::Conditional(_) => {
+                let test = if matches!(op, "tbz" | "cbz") {
+                    "=="
+                } else {
+                    "!="
+                };
+                c.condition = Some(match op {
+                    "cbz" | "cbnz" => format!("{} {test} 0", self.arg(s, 0)),
+                    "tbz" | "tbnz" => format!(
+                        "({} & (1UL << {})) {test} 0",
+                        self.arg(s, 0),
+                        self.arg(s, 1)
+                    ),
+                    _ => self.branch(s, cc),
+                });
+                return;
+            }
+            Flow::Next => {}
+        }
+        if ins.op == Op::Nop || (matches!(ins.op, Op::Load | Op::Store) && self.memory(s, c)) {
+            return;
+        }
+        if matches!(
+            op,
+            "cmp" | "cmn" | "tst" | "fcmp" | "fcmpe" | "adds" | "subs" | "ands"
+        ) {
+            let n = usize::from(matches!(op, "adds" | "subs" | "ands"));
+            let left = self.arg(s, n);
+            let right = self.shifted(s, n + 1);
+            if let Some(id) = s.written(FLAGS)
+                && matches!(op, "fcmp" | "fcmpe")
+            {
+                self.fp_comparisons
+                    .insert(id, (left.clone(), right.clone()));
+            }
+            if let Some(id) = s.written(FLAGS)
+                && matches!(op, "cmp" | "subs")
+            {
+                self.comparisons.insert(id, (left.clone(), right.clone()));
+            }
+            self.assign(
+                s,
+                FLAGS,
+                format!("Native.Flags(\"{op}\", {left}, {right})"),
+                -1,
+                false,
+                c,
+            );
+            if n == 0 {
+                return;
+            }
+        }
+        let dest = ins.operands.first().map_or("", String::as_str);
+        if let Some(r) = reg(dest)
+            && s.written(r).is_some()
+        {
+            if dest.starts_with('v')
+                && let Some(id) = s.written(r)
+            {
+                self.vector_defs.insert(id);
+            }
+            if let Some(value) = self.constants.fold(s, r) {
+                self.assign(s, r, value, -1, false, c);
+                return;
+            }
+            let a = self.arg(s, 1);
+            let b = self.arg(s, 2);
+            let third = || self.arg(s, 3);
+            let mut ty = -1;
+            let val = if matches!(ins.op, Op::Vector | Op::VectorShift)
+                || matches!(op, "addv" | "saddlv" | "uaddlv" | "movi" | "mvni")
+            {
+                self.vector(s, r)
+            } else {
+                let sign = match op {
+                    "add" | "adds" | "fadd" => "+",
+                    "sub" | "subs" | "fsub" => "-",
+                    "mul" | "fmul" => "*",
+                    "fdiv" => "/",
+                    "and" | "ands" => "&",
+                    "orr" => "|",
+                    "eor" => "^",
+                    "lsl" => "<<",
+                    "lsr" => ">>>",
+                    "asr" => ">>",
+                    _ => "",
+                };
+                if !sign.is_empty() {
+                    Some(format!("({a} {sign} {})", self.shifted(s, 2)))
+                } else {
+                    match op {
+                        "scvtf" | "ucvtf" | "fcvt" if ins.operands.len() == 2 => {
+                            let kind = if dest.starts_with('d') {
+                                "double"
+                            } else {
+                                "float"
+                            };
+                            let sign = if op == "ucvtf" {
+                                if ins.operands[1].starts_with('w') {
+                                    "(uint)"
+                                } else {
+                                    "(ulong)"
+                                }
+                            } else {
+                                ""
+                            };
+                            Some(format!("({kind}){sign}({a})"))
+                        }
+                        "fcvtzs" | "fcvtzu" if ins.operands.len() == 2 => Some(format!(
+                            "Native.{op}{}({a})",
+                            if dest.starts_with('x') { 64 } else { 32 }
+                        )),
+                        "fmov"
+                            if ins.operands.get(1).is_some_and(|src| {
+                                src.starts_with(['x', 'w']) != dest.starts_with(['x', 'w'])
+                                    && !src.starts_with('#')
+                            }) =>
+                        {
+                            Some(format!("Native.Bitcast_{}({a})", &dest[..1]))
+                        }
+                        "dup" if ins.operands.get(1).is_some_and(|name| name.contains('[')) => {
+                            Some(a)
+                        }
+                        "mov" | "fmov" => {
+                            if let Some(i) = ins
+                                .operands
+                                .get(1)
+                                .and_then(|v| reg(v))
+                                .and_then(|v| s.read(v))
+                            {
+                                ty = self.types[i as usize]
+                            }
+                            Some(a)
+                        }
+                        "movz" => Some(self.shifted(s, 1)),
+                        "movn" | "mvn" => Some(format!("(~{})", self.shifted(s, 1))),
+                        "movk" => {
+                            let prev = self.get(s, r);
+                            let n = ins
+                                .operands
+                                .get(2)
+                                .and_then(|v| v.split_once(' '))
+                                .and_then(|(_, v)| imm(v))
+                                .unwrap_or(0);
+                            Some(format!(
+                                "(({prev} & ~(0xffffUL << {n})) | (0x{0:x}UL << {n}))",
+                                imm(&a).unwrap_or(0)
+                            ))
+                        }
+                        "adr" | "adrp" => Some(format!("{a}UL")),
+                        "bic" | "orn" | "eon" => Some(format!(
+                            "({a} {} ~{})",
+                            match op {
+                                "bic" => "&",
+                                "orn" => "|",
+                                _ => "^",
+                            },
+                            self.shifted(s, 2)
+                        )),
+                        "udiv" | "sdiv" | "ror" => Some(format!(
+                            "Native.{op}({}, {a}, {b})",
+                            if dest.starts_with('w') { 32 } else { 64 }
+                        )),
+                        "madd" | "msub" => Some(format!(
+                            "({} {} {a} * {b})",
+                            third(),
+                            if op == "madd" { "+" } else { "-" }
+                        )),
+                        "neg" | "fneg" => Some(format!("(-{})", self.shifted(s, 1))),
+                        "fabs" => Some(format!("Math.Abs({a})")),
+                        "fsqrt" => Some(format!("Math.Sqrt({a})")),
+                        "sxtb" | "uxtb" | "sxth" | "uxth" | "sxtw" | "uxtw" => Some(format!(
+                            "({})({a})",
+                            match op {
+                                "sxtb" => "sbyte",
+                                "uxtb" => "byte",
+                                "sxth" => "short",
+                                "uxth" => "ushort",
+                                "sxtw" => "int",
+                                _ => "uint",
+                            }
+                        )),
+                        "cset" | "csetm" => Some(format!(
+                            "({} ? {} : 0)",
+                            self.branch(s, cc),
+                            if op == "cset" { "1" } else { "-1" }
+                        )),
+                        "csel" | "fcsel" => Some(format!("({} ? {a} : {b})", self.branch(s, cc))),
+                        "csinc" | "csneg" | "csinv" | "cinc" | "cneg" | "cinv" => {
+                            let unary = op.starts_with("cs");
+                            let other = if unary { &b } else { &a };
+                            let expr = if op.ends_with("inc") {
+                                format!("{other} + 1")
+                            } else if op.ends_with("neg") {
+                                format!("-{other}")
+                            } else {
+                                format!("~{other}")
+                            };
+                            let cond = self.branch(s, cc);
+                            Some(if unary {
+                                format!("({cond} ? {a} : {expr})")
+                            } else {
+                                format!("({cond} ? {expr} : {a})")
+                            })
+                        }
+                        "sbfx" | "ubfx" | "sbfiz" | "ubfiz" => {
+                            Some(format!("Native.{op}({a}, {b}, {})", third()))
+                        }
+                        "bfi" | "bfxil" => Some(format!(
+                            "Native.{op}({}, {a}, {b}, {})",
+                            self.get(s, r),
+                            third()
+                        )),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(expr) = val {
+                self.assign(s, r, expr, ty, false, c);
+                return;
+            }
+        }
+        self.opaque += 1;
+        let mut args = String::new();
+        for &(r, id) in &s.inputs {
+            if r != MEM {
+                let _ = write!(args, ", {}", self.values[id as usize]);
+            }
+        }
+        c.body.push(format!(
+            "Native.Execute(0x{:X}UL, \"{}\"{args});",
+            ins.pc,
+            ins.asm()
+        ));
+    }
+}

@@ -1,0 +1,62 @@
+# Khymics Rust
+
+面向 Android ARM64 的 Unity IL2CPP 命令行还原工具。输入为未加密的 ELF64 和匹配的 global-metadata.dat，也可以直接读取 APK、XAPK、APKS、AAB 或拆包目录。Rust 程序独立运行，不依赖桌面界面、.NET、Capstone 或外部反编译器。
+
+**迁移状态**　本版本能够定位入口、构建 SSA 并导出 C# 风格的伪代码。输出中的 Native 调用、dynamic 临时量和标签用于保留机器级行为。尚未完成原版的完整类型推断、异常与间接跳转恢复、复杂循环和迭代器重建、项目生成及编译验证。不能把产物直接作为可编译的 Unity 项目。
+
+## 构建与运行
+
+需要支持 Rust 2024 的工具链，开发环境使用 rustc 1.101。使用 rustup 时可先执行下列命令加载工具链。
+
+~~~sh
+source "$HOME/.cargo/env"
+cargo build --release --locked
+cargo test --release --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --check
+bin=./target/release/khymics
+"$bin" --help
+~~~
+
+以下示例假定 input 目录里有一对匹配的文件。单方法的地址、token 与索引取自具体构建。token 在不同程序集中会重复。
+
+~~~sh
+"$bin" inspect input --images
+"$bin" inspect game.xapk
+"$bin" native-decompile input index:12366 out/method.cs --ssa out/method.ssa
+"$bin" native-decompile input/libil2cpp.so input/global-metadata.dat none \
+    token:0x060004C8 out/by-token.cs Unscrewed.MiniGames.dll
+"$bin" export input out/user all auto --strict -j 6
+"$bin" export game.apk out/selected Assembly-CSharp.dll auto PlayerController,GameManager
+"$bin" export input/libil2cpp.so input/global-metadata.dat out/assemblies \
+    Assembly-CSharp.dll,Game.dll none skip:UnusedType
+~~~
+
+- 单方法也可用 ELF 虚拟地址，如 0x77c7c1c。不同定义共享入口时请指定索引或程序集和 token。指定文件必须尚未存在，批量输出目录须为空。
+- 默认自动选择用户程序集。all 选取全部符合原项目用户程序集名称规则的程序集，包括小程序集。可单独指定框架程序集。类型过滤支持名称列表、skip 前缀与根类型数量上限，嵌套类型单独输出。
+- 支持 auto 和 none 两个兼容参数。自定义 profile、项目和桩 DLL 生成尚未迁移。默认每个方法最多 262144 条指令，可通过 --max-instructions 设置。-j 控制并行度，大方法串行进入还原阶段。
+- manifest.csv 给出逐方法地址、诊断、耗时和源码路径。coverage.csv 与 coverage.md 汇总整个导出。partial 表示有 Native 引用、未解析操作、未绑定调用或无效机器字。emitted 只表示输出成功。--strict 在方法失败或超过上限时返回非零，仍允许 partial 和没有入口的方法。
+- 真实样本已验证元数据版本 31 和 39。24 到 39 的合成表有布局测试，不保证覆盖所有 Unity 构建变体。目标平台限小端 AArch64，缺少可信方法边界或注册表会报告错误。
+
+## 实现
+
+1. [输入](src/input.rs)、[元数据](src/metadata.rs) 和 [ELF](src/native.rs) 读取各自的索引空间。按程序集和 token 查直接方法表，按 MethodSpec 与 GenericMethodFunctions 找共享泛型实现。优先使用异常展开表边界，并限制在下一已知入口之前。
+2. [ARM64 前端](src/arm64.rs) 使用 yaxpeax-arm 读取原始编码。Rust 层处理别名、条件码、位域、访存、寄存器副作用、控制流和 SIMD 移位。借鉴 xdec 分离输入与写回的语义和 zword 对向量宽度、通道及符号的显式建模。两者源码只供可选对照工具使用。普通指令的语义覆盖仍不完整。
+3. [控制流与 SSA](src/graph.rs) 用工作队列求可达块和活跃寄存器，消除冗余合并，保留调用破坏的寄存器和内存版本。直接调用只查索引。只合并能跳回方法内部的短直线指令块。对跳转表、异常边和不明确的尾调用保留诊断或显式操作。
+4. [栈分析](src/stack.rs)、[元数据引用](src/usage.rs)、[运行时函数](src/helpers.rs) 与 [常量求值](src/fold.rs) 在指令输入的 SSA 版本上分析。跨调用保留显式栈读取，动态移位只读取输入。遇到未知指令保留原始机器字和位置。
+5. [生成器](src/emit.rs) 和 [控制流结构化](src/structure.rs) 还原能证明的字段、调用、分支和简单循环，在控制流边上执行并行赋值。复杂路径保留 goto。使用 --ssa 可直接复核每一步输入和输出。
+
+## 可复现检查
+
+回归输入可以是一个目录，也可以是若干包子目录。每个包内放置 libil2cpp.so、global-metadata.dat 和无表头的 targets.tsv。五列以制表符分隔，依次为方法索引、入口虚拟地址、token、程序集文件名、方法名。每条记录先核对这五项，任何不匹配都记入报告并使最终退出码非零。
+
+~~~sh
+"$bin" regress cases out/regression -j 6
+python3 tools/check-output.py out/regression
+tools/xdec-check/run.sh /path/to/xdec-master out/xdec
+tools/zword-check/run.sh /path/to/zword
+~~~
+
+检查脚本核对标签、临时量声明和统计信息，不执行导出的代码。参见 [xdec 对照说明](tools/xdec-check/README.md) 与 [zword 检查程序](tools/zword-check/check.rs)。机器字分类、数值对照、方法写出和语义正确率是不同指标。
+
+本项目从 Khymics-dev 的 f3f24c4 开始迁移，沿用 [GPLv3](LICENSE)。第三方 Rust 依赖版本见 Cargo.lock。可选测试使用另行提供的 xdec 和 zword 源码，仓库不含游戏输入或导出物。

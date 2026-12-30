@@ -1,0 +1,153 @@
+use super::Native;
+use anyhow::{Context, Result, ensure};
+use gimli::{EndianSlice, LittleEndian, Reader};
+use object::elf;
+use std::collections::HashMap;
+
+const DT_ANDROID_RELA: u32 = 0x60000011;
+const DT_ANDROID_RELASZ: u32 = 0x60000012;
+
+impl Native<'_> {
+    pub(super) fn read_relocations(
+        &self,
+        dynamic: &HashMap<u32, u64>,
+        file_len: usize,
+    ) -> Result<Vec<(u64, u64)>> {
+        let mut fixups = Vec::new();
+        let mut record = |slot: u64, info: u64, addend: i64| {
+            let value = match info as u32 {
+                elf::R_AARCH64_RELATIVE => addend as u64,
+                elf::R_AARCH64_ABS64 | elf::R_AARCH64_GLOB_DAT | elf::R_AARCH64_JUMP_SLOT => {
+                    let Some(sym) = dynamic
+                        .get(&elf::DT_SYMTAB)
+                        .and_then(|base| base.checked_add((info >> 32) * 24))
+                        .and_then(|s| self.bytes_at(s, 24))
+                    else {
+                        return;
+                    };
+                    // Undefined imports have no address in this image.
+                    if sym[6..8] == [0, 0] {
+                        return;
+                    }
+                    u64::from_le_bytes(sym[8..16].try_into().unwrap()).wrapping_add_signed(addend)
+                }
+                _ => return,
+            };
+            if self.bytes_at(slot, 8).is_some() {
+                fixups.push((slot, value));
+            }
+        };
+        for (tag, size_tag) in [
+            (elf::DT_RELA, elf::DT_RELASZ),
+            (DT_ANDROID_RELA, DT_ANDROID_RELASZ),
+        ] {
+            let Some(&base) = dynamic.get(&tag) else {
+                continue;
+            };
+            let size =
+                usize::try_from(*dynamic.get(&size_tag).context("missing relocation size")?)?;
+            if size == 0 {
+                continue;
+            }
+            let bytes = self
+                .bytes_at(base, size)
+                .context("invalid relocation range")?;
+            if tag == DT_ANDROID_RELA {
+                android_rela(bytes, file_len / 8, &mut record)?;
+            } else {
+                ensure!(
+                    size.is_multiple_of(24)
+                        && dynamic.get(&elf::DT_RELAENT).is_none_or(|&n| n == 24),
+                    "invalid ELF64 RELA entry size"
+                );
+                for r in bytes.as_chunks::<24>().0 {
+                    record(
+                        u64::from_le_bytes(r[..8].try_into().unwrap()),
+                        u64::from_le_bytes(r[8..16].try_into().unwrap()),
+                        i64::from_le_bytes(r[16..].try_into().unwrap()),
+                    );
+                }
+            }
+        }
+        if !fixups.is_sorted_by_key(|r| r.0) {
+            fixups.sort_unstable_by_key(|r| r.0);
+        }
+        Ok(fixups)
+    }
+}
+
+/// Android packs runs of relocations with shared offset, info and addend
+/// deltas. Deltas carry over group boundaries, including negative steps.
+fn android_rela(bytes: &[u8], limit: usize, mut record: impl FnMut(u64, u64, i64)) -> Result<()> {
+    const INFO: i64 = 1;
+    const OFFSET: i64 = 2;
+    const ADDEND: i64 = 4;
+    const HAS_ADDEND: i64 = 8;
+    let mut r = EndianSlice::new(
+        bytes.strip_prefix(b"APS2").context("invalid APS2 header")?,
+        LittleEndian,
+    );
+    let mut remaining = usize::try_from(r.read_sleb128()?)?;
+    ensure!(remaining <= limit, "impossible APS2 relocation count");
+    let mut address = r.read_sleb128()?;
+    let mut addend = 0i64;
+    while remaining > 0 {
+        let count = usize::try_from(r.read_sleb128()?)?;
+        ensure!(count != 0 && count <= remaining, "invalid APS2 group size");
+        remaining -= count;
+        let flags = r.read_sleb128()?;
+        ensure!((0..=15).contains(&flags), "invalid APS2 group flags");
+        let offset = (flags & OFFSET != 0)
+            .then(|| r.read_sleb128())
+            .transpose()?;
+        let info = (flags & INFO != 0).then(|| r.read_sleb128()).transpose()?;
+        if flags & HAS_ADDEND == 0 {
+            addend = 0;
+        } else if flags & ADDEND != 0 {
+            addend = addend
+                .checked_add(r.read_sleb128()?)
+                .context("APS2 addend overflow")?;
+        }
+        for _ in 0..count {
+            let delta = match offset {
+                Some(n) => n,
+                None => r.read_sleb128()?,
+            };
+            address = address.checked_add(delta).context("APS2 offset overflow")?;
+            let kind = match info {
+                Some(n) => n,
+                None => r.read_sleb128()?,
+            };
+            if flags & (HAS_ADDEND | ADDEND) == HAS_ADDEND {
+                addend = addend
+                    .checked_add(r.read_sleb128()?)
+                    .context("APS2 addend overflow")?;
+            }
+            record(u64::try_from(address)?, kind as u64, addend);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::android_rela;
+
+    #[test]
+    fn android_groups_share_deltas_and_reset_addends() {
+        let mut bytes = b"APS2".to_vec();
+        bytes.extend([5, 0]);
+        bytes.extend([2, 11, 8, 1, 24, 0x7c]); // shared stride and info, addends +24, -4
+        bytes.extend([2, 15, 8, 2, 4]); // shared addend
+        bytes.extend([1, 0, 0x68, 3]); // backwards by 24, no addend
+        let mut records = Vec::new();
+        android_rela(&bytes, 5, |a, k, v| records.push((a, k, v))).unwrap();
+        assert_eq!(
+            records,
+            [(8, 1, 24), (16, 1, 20), (24, 2, 24), (32, 2, 24), (8, 3, 0)]
+        );
+        assert!(android_rela(&bytes, 4, |_, _, _| {}).is_err());
+        assert!(android_rela(&bytes[..bytes.len() - 1], 5, |_, _, _| {}).is_err());
+        assert!(android_rela(b"APS2\x02\0\0\0", 2, |_, _, _| {}).is_err());
+    }
+}

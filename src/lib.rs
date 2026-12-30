@@ -1,0 +1,20 @@
+//! Headless IL2CPP metadata, native analysis and C#-style recovery.
+#![forbid(unsafe_code)]
+
+pub mod arm64;
+pub mod emit;
+pub mod export;
+mod fold;
+pub mod graph;
+mod helpers;
+pub mod input;
+pub mod metadata;
+pub mod model;
+pub mod native;
+pub mod regress;
+mod stack;
+mod structure;
+mod usage;
+
+#[cfg(test)]
+mod pipeline_tests;

@@ -1,0 +1,47 @@
+"""Check the generated subset after 'khymics regress'. No game data is needed in git."""
+import collections
+import csv
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+with (root / 'results.csv').open(encoding='utf-8') as src:
+    rows = list(csv.DictReader(src))
+counts = collections.Counter()
+issues = []
+seen = set()
+strings = re.compile(r'"(?:[^"\\]|\\.)*"')
+temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+)\b'
+for r in rows:
+    key = r['package'], r['method_index']
+    if key in seen:
+        issues.append([key, "duplicate target"])
+    seen.add(key)
+    counts[r['status']] += 1
+    if not r['source']:
+        issues.append([key, r['diagnostic'] or r['status']])
+        continue
+    text = (root / r['source']).read_text(encoding='utf-8')
+    if not text.strip() or text.count('Native.') != int(r['native_references']):
+        issues.append([key, "empty body or Native count mismatch"])
+    code = strings.sub('""', text)
+    labels = re.findall(r'^L_([0-9A-F]+):', code, re.M)
+    targets = re.findall(r'goto L_([0-9A-F]+);', code)
+    if set(targets) != set(labels) or len(labels) != len(set(labels)) or len(targets) != int(r['gotos']):
+        issues.append([key, "labels"])
+    decls = re.findall(r'dynamic (' + temp + ')', code)
+    if set(re.findall(temp, code)) - set(decls) or len(decls) != len(set(decls)):
+        issues.append([key, "temp declarations"])
+    if any(code.count(a) != code.count(b) for a, b in [('(', ')'), ('{', '}'), ('[', ']')]):
+        issues.append([key, "unbalanced delimiter counts"])
+    if re.search(r'Native\.Missing\(\)|=\s*;|,\s*[,)]', code):
+        issues.append([key, "empty argument or expression"])
+    counts['bytes'] += len(text.encode('utf-8'))
+    for k in ['instructions', 'blocks', 'edges', 'phis', 'invalid', 'skipped_words',
+              'opaque', 'unresolved_calls', 'gotos', 'native_references']:
+        counts[k] += int(r[k])
+print(json.dumps(dict(targets=len(rows), packages=len({r['package'] for r in rows}),
+                      counts=counts, issues=issues), indent=2))
+sys.exit(int(bool(issues) or not rows))

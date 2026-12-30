@@ -1,0 +1,181 @@
+//! Read-only IL2CPP address space. All addresses are ELF virtual addresses,
+//! before the loader adds its image base. Raw bytes never include fixups.
+use anyhow::{Context, Result, ensure};
+use gimli::{BaseAddresses, EhFrame, EhFrameHdr, EndianSlice, ParsedEhFrameHdr, UnwindSection};
+use object::read::elf::{Dyn, FileHeader, ProgramHeader};
+use object::{LittleEndian as Le, elf};
+use std::collections::HashMap;
+
+mod registration;
+mod reloc;
+use registration::{Metadata, Table};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TypeInfo {
+    pub kind: u8,
+    pub attributes: u16,
+    pub by_ref: bool,
+    /// Definition index for class, value type or generic instance.
+    pub definition: Option<u32>,
+    /// Relocated Il2CppType.data union. Interpretation depends on kind.
+    pub data: u64,
+}
+
+struct Segment<'a> {
+    start: u64,
+    memory_end: u64,
+    bytes: &'a [u8],
+    flags: u32,
+}
+
+type DwarfReader<'a> = EndianSlice<'a, gimli::LittleEndian>;
+
+struct Unwind<'a> {
+    header: ParsedEhFrameHdr<DwarfReader<'a>>,
+    frames: EhFrame<DwarfReader<'a>>,
+    bases: BaseAddresses,
+}
+
+pub struct Native<'a> {
+    segments: Vec<Segment<'a>>,
+    relocations: Vec<(u64, u64)>,
+    modules: HashMap<&'a str, Table>,
+    code: Option<u64>,
+    metadata: Option<Metadata>,
+    unwind: Option<Unwind<'a>>,
+}
+
+impl<'a> Native<'a> {
+    pub fn parse(data: &'a [u8], images: &[String]) -> Result<Self> {
+        let elf = elf::FileHeader64::<Le>::parse(data).context("invalid ELF64 header")?;
+        ensure!(
+            elf.is_little_endian() && elf.e_machine(Le) == elf::EM_AARCH64,
+            "expected a little-endian AArch64 ELF"
+        );
+        let mut segments = Vec::new();
+        let mut dynamic = HashMap::new();
+        let mut unwind_header = None;
+        for ph in elf.program_headers(Le, data)? {
+            let start = ph.p_vaddr(Le);
+            match ph.p_type(Le) {
+                elf::PT_LOAD => {
+                    let bytes = ph.data(Le, data).ok().context("truncated PT_LOAD")?;
+                    ensure!(
+                        ph.p_filesz(Le) <= ph.p_memsz(Le)
+                            && start.checked_add(ph.p_memsz(Le)).is_some(),
+                        "invalid PT_LOAD at {start:#x}"
+                    );
+                    segments.push(Segment {
+                        start,
+                        memory_end: start + ph.p_memsz(Le),
+                        bytes,
+                        flags: ph.p_flags(Le),
+                    });
+                }
+                elf::PT_DYNAMIC => {
+                    for entry in ph.dynamic(Le, data)?.unwrap_or_default() {
+                        if entry.d_tag(Le) == 0 {
+                            break;
+                        }
+                        if let Some(tag) = entry.tag32(Le) {
+                            dynamic.insert(tag, entry.d_val(Le));
+                        }
+                    }
+                }
+                elf::PT_GNU_EH_FRAME => unwind_header = ph.data(Le, data).ok().map(|s| (start, s)),
+                _ => {}
+            }
+        }
+        let text = segments
+            .iter()
+            .find(|s| s.flags & elf::PF_X != 0)
+            .context("no executable PT_LOAD")?
+            .start;
+        let mut image = Self {
+            segments,
+            relocations: vec![],
+            modules: HashMap::new(),
+            code: None,
+            metadata: None,
+            unwind: None,
+        };
+        image.relocations = image.read_relocations(&dynamic, data.len())?;
+        image.unwind = unwind_header.and_then(|(va, hdr)| {
+            let bases = BaseAddresses::default().set_text(text).set_eh_frame_hdr(va);
+            let header = EhFrameHdr::new(hdr, gimli::LittleEndian)
+                .parse(&bases, 8)
+                .ok()?;
+            let frames_va = header.eh_frame_ptr().direct().ok()?;
+            let frames = EhFrame::new(image.tail(frames_va)?, gimli::LittleEndian);
+            Some(Unwind {
+                header,
+                frames,
+                bases: bases.set_eh_frame(frames_va),
+            })
+        });
+        image.discover(images)?;
+        Ok(image)
+    }
+
+    fn segment(&self, va: u64) -> Option<&Segment<'a>> {
+        self.segments
+            .iter()
+            .find(|s| va.wrapping_sub(s.start) < s.bytes.len() as u64)
+    }
+
+    fn tail(&self, va: u64) -> Option<&'a [u8]> {
+        let s = self.segment(va)?;
+        s.bytes.get((va - s.start) as usize..)
+    }
+
+    /// Only return ranges fully backed by one file segment. BSS is not code.
+    pub fn bytes_at(&self, va: u64, len: usize) -> Option<&'a [u8]> {
+        self.tail(va)?.get(..len)
+    }
+
+    pub fn is_executable(&self, va: u64) -> bool {
+        self.segment(va).is_some_and(|s| s.flags & elf::PF_X != 0)
+    }
+
+    fn word(&self, va: u64) -> Option<u32> {
+        Some(u32::from_le_bytes(self.bytes_at(va, 4)?.try_into().ok()?))
+    }
+
+    fn raw(&self, va: u64) -> Option<u64> {
+        Some(u64::from_le_bytes(self.bytes_at(va, 8)?.try_into().ok()?))
+    }
+
+    /// Dynamic RELA addends are often the only place the pointer is stored.
+    /// RELR and unrelocated values already contain the link-time value in situ.
+    pub fn pointer(&self, address: u64) -> Option<u64> {
+        match self.relocations.binary_search_by_key(&address, |r| r.0) {
+            Ok(i) => Some(self.relocations[i].1),
+            Err(_) => self.raw(address),
+        }
+    }
+
+    /// Exact exclusive end from DWARF. Do not infer a function extent from
+    /// the next managed pointer, which could cross thunks and padding.
+    pub fn function_end(&self, va: u64) -> Option<u64> {
+        let unwind = self.unwind.as_ref()?;
+        let fde = unwind
+            .header
+            .table()?
+            .fde_for_address(&unwind.frames, &unwind.bases, va, EhFrame::cie_from_offset)
+            .ok()?;
+        let end = fde.initial_address().checked_add(fde.len())?;
+        (end > va && self.is_executable(va) && self.is_executable(end - 1)).then_some(end)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+impl Native<'_> {
+    pub(crate) fn writable_slot(&self, address: u64) -> bool {
+        address.is_multiple_of(8)
+            && self
+                .segment(address)
+                .is_some_and(|s| s.flags & (elf::PF_W | elf::PF_X) == elf::PF_W)
+    }
+}

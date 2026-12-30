@@ -1,0 +1,145 @@
+use super::Native;
+use object::elf;
+
+fn write(image: &mut [u8], address: usize, values: &[u64]) {
+    for (word, value) in image[address..]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(values)
+    {
+        *word = value.to_le_bytes();
+    }
+}
+
+// Minimal stripped ELF with no section headers. Data VAs equal file offsets,
+// text lives at 0x4000, and the second module's all-null table lives in BSS.
+pub(crate) fn example() -> Vec<u8> {
+    let mut b = vec![0u8; 0x900];
+    b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    b[16..18].copy_from_slice(&elf::ET_DYN.to_le_bytes());
+    b[18..20].copy_from_slice(&elf::EM_AARCH64.to_le_bytes());
+    b[20] = 1;
+    b[32] = 64;
+    b[52] = 64;
+    b[54] = 56;
+    b[56] = 3;
+    write(&mut b, 64, &[0x500000001, 0, 0x4000, 0, 0x200, 0x200, 1]);
+    write(
+        &mut b,
+        120,
+        &[0x600000001, 0x200, 0x200, 0, 0x700, 0x800, 1],
+    );
+    write(&mut b, 176, &[0x600000002, 0x200, 0x200, 0, 64, 64, 1]);
+
+    write(
+        &mut b,
+        0x200,
+        &[elf::DT_RELA as u64, 0x240, elf::DT_RELASZ as u64, 24],
+    );
+    write(
+        &mut b,
+        0x240,
+        &[0x4a0, elf::R_AARCH64_RELATIVE as u64, 0x4100],
+    );
+
+    // Code registration, generic pointer, invoker, modules.
+    write(&mut b, 0x310, &[1, 0x400, 0, 1, 0x408]);
+    write(&mut b, 0x378, &[2, 0x418]);
+    write(&mut b, 0x400, &[0x4108, 0x410c, 0, 0x440, 0x460]);
+    write(&mut b, 0x440, &[0x480, 2, 0x4a0]);
+    write(&mut b, 0x460, &[0x490, 1, 0x900]);
+    b[0x480..0x485].copy_from_slice(b"A.dll");
+    b[0x490..0x495].copy_from_slice(b"B.dll");
+
+    // Metadata registration, one method spec and one object argument.
+    write(
+        &mut b,
+        0x510,
+        &[1, 0x600, 1, 0x610, 4, 0x620, 1, 0x640, 1, 0x650, 1, 0x658],
+    );
+    write(&mut b, 0x600, &[0x660]);
+    write(&mut b, 0x620, &[0x680, 0x690, 0x6a0, 0x6b0]);
+    write(&mut b, 0x640, &[0xffff_ffff_0000_0001, 0]);
+    write(&mut b, 0x650, &[0x6f0, 0x6e0]);
+    write(&mut b, 0x660, &[1, 0x670, 0x680]);
+    write(
+        &mut b,
+        0x680,
+        &[
+            0,
+            0x1c0000,
+            0,
+            0x2012_00ab,
+            0x6d0,
+            0x150000,
+            0x6a0,
+            0x1d0000,
+        ],
+    );
+    write(&mut b, 0x6d0, &[0x690]);
+    write(&mut b, 0x6f0, &[0xffff_ffff_0000_0010]);
+    b
+}
+
+#[test]
+fn module_slots_are_one_based_and_relocated() {
+    let b = example();
+    let n = Native::parse(&b, &["A.dll".into()]).unwrap();
+    assert_eq!(n.registration(), (Some(0x300), Some(0x500)));
+    assert_eq!(n.module_count(), 2);
+    assert_eq!(n.method_address("A.dll", 0x06000001), Some(0x4100));
+    assert_eq!(n.bytes_at(0x4a0, 8), Some([0; 8].as_slice()));
+    assert_eq!(n.method_address("B.dll", 0x06000001), None);
+    for token in [0x06000000, 0x06000002, 0x06000003, 0x02000001] {
+        assert_eq!(n.method_address("A.dll", token), None);
+    }
+    assert_eq!(n.function_end(0x4100), None);
+    assert!(n.bytes_at(0x8fc, 8).is_none());
+    assert!(n.pointer(u64::MAX).is_none());
+}
+
+#[test]
+fn type_references_and_field_offsets_use_separate_index_spaces() {
+    let b = example();
+    let n = Native::parse(&b, &[]).unwrap();
+    let t = n.type_info(1).unwrap();
+    assert!(t.by_ref);
+    assert_eq!(t.attributes, 0xab);
+    let array = n.type_info(3).unwrap();
+    let element = n.type_at(array.data).unwrap();
+    assert_eq!(element.kind, 0x15);
+    assert_eq!(element.definition, Some(0));
+    assert_eq!(n.field_offset(0, 0), Some(16));
+    assert_eq!(n.field_offset(0, 1), Some(-1));
+    assert_eq!(n.field_offset(1, 0), None);
+    assert!(n.type_info(4).is_none());
+}
+
+#[test]
+fn generic_entries_fill_only_missing_slots_with_shared_code() {
+    let mut b = example();
+    let n = Native::parse(&b, &[]).unwrap();
+    let mut addresses = [None, None];
+    n.bind_generic_methods(&mut addresses, &[]);
+    assert_eq!(addresses, [None, Some(0x4108)]);
+    addresses[1] = Some(0x4100);
+    n.bind_generic_methods(&mut addresses, &[]);
+    assert_eq!(addresses[1], Some(0x4100));
+
+    // A concrete int specialization alone cannot stand in for an open body.
+    write(&mut b, 0x688, &[0x080000]);
+    let mut addresses = [None, None];
+    Native::parse(&b, &[])
+        .unwrap()
+        .bind_generic_methods(&mut addresses, &[]);
+    assert_eq!(addresses, [None, None]);
+}
+
+#[test]
+fn reject_wrong_assembly_and_truncated_segment() {
+    let b = example();
+    assert!(Native::parse(&b, &["C.dll".into()]).is_err());
+    assert!(Native::parse(&b[..0x800], &[]).is_err());
+    assert!(Native::parse(b"", &[]).is_err());
+}

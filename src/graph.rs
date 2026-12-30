@@ -1,0 +1,661 @@
+//! Reachable ARM64 instructions, explicit external exits and register SSA.
+//! No recursive function discovery. Direct calls ask the metadata index for ABI facts.
+use crate::arm64::{Flow, Instruction, decode};
+use anyhow::{Result, ensure};
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write;
+
+pub type Reg = u8;
+pub type Id = u32;
+pub const SP: Reg = 31;
+pub const V0: Reg = 32;
+pub const FLAGS: Reg = 64;
+pub const MEM: Reg = 65;
+const N: usize = 66;
+const NONE: Id = u32::MAX;
+pub fn reg(text: &str) -> Option<Reg> {
+    let t = text.trim();
+    match t {
+        "sp" | "wsp" => return Some(SP),
+        "nzcv" => return Some(FLAGS),
+        "lr" => return Some(30),
+        "fp" => return Some(29),
+        _ => {}
+    }
+    let (&h, rest) = t.as_bytes().split_first()?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 2 || (digits < rest.len() && !matches!(rest[digits], b'.' | b'[')) {
+        return None;
+    }
+    let k = rest[..digits].iter().fold(0u8, |i, b| i * 10 + b - b'0');
+    match h {
+        b'x' | b'w' if k < 31 => Some(k),
+        b'v' | b'q' | b'd' | b's' | b'h' | b'b' if k < 32 => Some(V0 + k),
+        _ => None,
+    }
+}
+pub fn name(r: Reg) -> String {
+    match r {
+        SP => "sp".into(),
+        FLAGS => "nzcv".into(),
+        MEM => "mem".into(),
+        0..31 => format!("x{r}"),
+        _ => format!("v{}", r - V0),
+    }
+}
+pub fn bit(r: Reg) -> u128 {
+    1u128 << r
+}
+fn regs(mut set: u128) -> impl Iterator<Item = Reg> {
+    std::iter::from_fn(move || {
+        if set == 0 {
+            None
+        } else {
+            let r = set.trailing_zeros() as u8;
+            set &= set - 1;
+            Some(r)
+        }
+    })
+}
+pub struct Step {
+    pub ins: Instruction,
+    pub inputs: Vec<(Reg, Id)>,
+    pub outputs: Vec<(Reg, Id)>,
+}
+impl Step {
+    pub fn read(&self, r: Reg) -> Option<Id> {
+        self.inputs.iter().find(|x| x.0 == r).map(|x| x.1)
+    }
+    pub fn written(&self, r: Reg) -> Option<Id> {
+        self.outputs.iter().find(|x| x.0 == r).map(|x| x.1)
+    }
+}
+pub struct Block {
+    pub start: u64,
+    pub ops: std::ops::Range<usize>,
+    pub edges: Vec<u64>,
+    pub preds: Vec<usize>,
+    pub phis: Vec<Phi>,
+}
+pub struct Phi {
+    pub reg: Reg,
+    pub id: Id,
+    pub args: Vec<(Option<usize>, Id)>,
+}
+pub struct Graph {
+    pub blocks: Vec<Block>,
+    pub steps: Vec<Step>,
+    pub index: HashMap<u64, usize>,
+    pub uses: Vec<u32>,
+    pub words: usize,
+}
+fn effects(ins: &Instruction, args: &impl Fn(u64) -> u128, returns: u128) -> (u128, u128) {
+    let (mut read, mut write) = ins.register_masks();
+    let m = &ins.mnemonic;
+    if m == ".word" {
+        return (0, (1 << N) - 1);
+    }
+    if m.starts_with("ld") || m.starts_with("st") || ins.memory.is_some() {
+        read |= bit(MEM);
+    }
+    if m.starts_with("st") || m.starts_with("cas") || m.starts_with("swp") || m.starts_with("ldadd")
+    {
+        write |= bit(MEM);
+    }
+    match ins.flow {
+        Flow::Call(_) | Flow::CallIndirect => {
+            read |= bit(MEM)
+                | if let Flow::Call(address) = ins.flow {
+                    args(address)
+                } else {
+                    0xff | (0xff << V0)
+                };
+            // AAPCS64 caller-saved registers. Keep callee-saved x19..x29 and v8..v15.
+            write |= ((1u128 << 19) - 1)
+                | bit(30)
+                | bit(FLAGS)
+                | bit(MEM)
+                | (0xff << V0)
+                | (0xffff << 48);
+        }
+        Flow::Return => read |= returns,
+        _ => {}
+    }
+    if m.starts_with("b.")
+        || matches!(
+            m.as_str(),
+            "csel"
+                | "cset"
+                | "csetm"
+                | "csinc"
+                | "csinv"
+                | "csneg"
+                | "cinc"
+                | "cneg"
+                | "ccmp"
+                | "ccmn"
+        )
+    {
+        read |= bit(FLAGS)
+    }
+    if matches!(
+        m.as_str(),
+        "cmp" | "cmn" | "tst" | "subs" | "adds" | "ands" | "ccmp" | "ccmn" | "fcmp" | "fcmpe"
+    ) {
+        write |= bit(FLAGS)
+    }
+    (read, write)
+}
+impl Graph {
+    pub fn build(
+        entry: u64,
+        bytes: &[u8],
+        args: impl Fn(u64) -> u128,
+        returns: u128,
+    ) -> Result<Self> {
+        Self::build_with_islands(entry, bytes, args, returns, |_| None)
+    }
+
+    /// An out-of-range jump can be a linker island that rejoins this
+    /// method. Never follow calls or import another method as a block.
+    pub(crate) fn build_with_islands(
+        entry: u64,
+        bytes: &[u8],
+        args: impl Fn(u64) -> u128,
+        returns: u128,
+        code: impl Fn(u64) -> Option<u32>,
+    ) -> Result<Self> {
+        ensure!(
+            entry & 3 == 0 && !bytes.is_empty() && bytes.len().is_multiple_of(4),
+            "invalid AArch64 method range"
+        );
+        let limit = entry
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("address overflow"))?;
+        let local = |p: u64| p >= entry && p < limit && p.is_multiple_of(4);
+        let count = bytes.len() / 4;
+        let mut todo = vec![entry];
+        let mut decoded: Vec<Option<Instruction>> =
+            std::iter::repeat_with(|| None).take(count).collect();
+        let mut leaders = vec![false; count];
+        let mut islands = std::collections::HashSet::new();
+        let mut occupied = std::collections::HashSet::new();
+        while let Some(mut pc) = todo.pop() {
+            if !local(pc) {
+                if pc.is_multiple_of(4) && !islands.contains(&pc) && islands.len() < 1024 {
+                    let mut body = vec![];
+                    for n in 0..8 {
+                        let Some(address) = pc.checked_add(n * 4) else {
+                            break;
+                        };
+                        if local(address) || occupied.contains(&address) {
+                            break;
+                        }
+                        let Some(word) = code(address) else { break };
+                        let ins = decode(word, address);
+                        let flow = ins.flow;
+                        if ins.mnemonic == ".word" {
+                            break;
+                        }
+                        body.push(ins);
+                        match flow {
+                            Flow::Next => continue,
+                            Flow::Jump(back) if local(back) => {
+                                islands.insert(pc);
+                                for ins in body {
+                                    occupied.insert(ins.pc);
+                                    leaders.push(ins.pc == pc);
+                                    decoded.push(Some(ins));
+                                }
+                                todo.push(back);
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            leaders[((pc - entry) / 4) as usize] = true;
+            while local(pc) {
+                let i = ((pc - entry) / 4) as usize;
+                if decoded[i].is_some() {
+                    break;
+                }
+                let inst = decode(u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into()?), pc);
+                let flow = inst.flow;
+                decoded[i] = Some(inst);
+                pc += 4;
+                match flow {
+                    Flow::Next | Flow::Call(_) | Flow::CallIndirect => continue,
+                    Flow::Jump(t) => todo.push(t),
+                    Flow::Conditional(t) => {
+                        todo.push(pc);
+                        todo.push(t);
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut index = HashMap::new();
+        let mut steps = Vec::new();
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        for (i, item) in decoded.into_iter().enumerate() {
+            let Some(ins) = item else { continue };
+            if leaders[i] {
+                index.insert(ins.pc, blocks.len());
+                blocks.push(Block {
+                    start: ins.pc,
+                    ops: steps.len()..steps.len(),
+                    edges: vec![],
+                    preds: vec![],
+                    phis: vec![],
+                });
+                reads.push(0u128);
+                writes.push(0u128);
+            }
+            let b = blocks.len() - 1;
+            let (mut r, w) = effects(&ins, &args, returns);
+            if let Flow::Jump(t) | Flow::Conditional(t) = ins.flow
+                && !local(t)
+                && !islands.contains(&t)
+            {
+                r |= args(t);
+            }
+            reads[b] |= r & !writes[b];
+            writes[b] |= w;
+            steps.push(Step {
+                ins,
+                inputs: regs(r).map(|r| (r, NONE)).collect(),
+                outputs: regs(w).map(|r| (r, NONE)).collect(),
+            });
+            blocks[b].ops.end = steps.len();
+        }
+        for b in 0..blocks.len() {
+            let last = &steps[blocks[b].ops.end - 1].ins;
+            let edges = match last.flow {
+                Flow::Return | Flow::JumpIndirect | Flow::Trap => vec![],
+                Flow::Jump(t) => vec![t],
+                Flow::Conditional(t) => vec![t, last.pc + 4],
+                _ => vec![last.pc + 4],
+            };
+            for t in &edges {
+                if let Some(&succ) = index.get(t)
+                    && blocks[succ].preds.last() != Some(&b)
+                {
+                    blocks[succ].preds.push(b)
+                }
+            }
+            blocks[b].edges = edges;
+        }
+        // Pruned SSA. Solve liveness by a backwards work queue, then rename in
+        // forward order. A late predecessor gets a placeholder only for live-ins.
+        let n = blocks.len();
+        let mut queued = vec![true; n];
+        let mut q: VecDeque<_> = (0..n).rev().collect();
+        while let Some(b) = q.pop_front() {
+            queued[b] = false;
+            for &pred in &blocks[b].preds {
+                let new = reads[b] & !writes[pred] & !reads[pred];
+                if new != 0 {
+                    reads[pred] |= new;
+                    if !queued[pred] {
+                        q.push_back(pred);
+                        queued[pred] = true
+                    }
+                }
+            }
+        }
+        let mut next = N as Id;
+        let mut new_id = || {
+            let id = next;
+            next += 1;
+            id
+        };
+        let mut ends = Vec::<[Id; N]>::with_capacity(n);
+        for (b, block) in blocks.iter_mut().enumerate() {
+            let mut state = [NONE; N];
+            for r in regs(reads[b]) {
+                let mut value = if b == 0 { Some(r as Id) } else { None };
+                let mut join = false;
+                for &p in &block.preds {
+                    if p >= b {
+                        join = true;
+                        break;
+                    }
+                    let incoming = ends[p][r as usize];
+                    if value.is_some_and(|v| v != incoming) {
+                        join = true;
+                        break;
+                    }
+                    value = Some(incoming);
+                }
+                state[r as usize] = if join {
+                    let id = new_id();
+                    block.phis.push(Phi {
+                        reg: r,
+                        id,
+                        args: vec![],
+                    });
+                    id
+                } else {
+                    value.unwrap_or(r as Id)
+                };
+            }
+            for op in &mut steps[block.ops.clone()] {
+                for (r, id) in &mut op.inputs {
+                    *id = state[*r as usize];
+                    debug_assert_ne!(*id, NONE)
+                }
+                for (r, id) in &mut op.outputs {
+                    *id = new_id();
+                    state[*r as usize] = *id
+                }
+            }
+            ends.push(state);
+        }
+
+        for (b, block) in blocks.iter_mut().enumerate() {
+            for phi in &mut block.phis {
+                if b == 0 {
+                    phi.args.push((None, phi.reg as Id));
+                }
+                for &p in &block.preds {
+                    phi.args.push((Some(p), ends[p][phi.reg as usize]));
+                }
+            }
+        }
+        let uses = simplify(&mut blocks, &mut steps, next);
+        Ok(Self {
+            blocks,
+            steps,
+            index,
+            uses,
+            words: count + occupied.len(),
+        })
+    }
+    // An unknown signature starts with the complete argument bank. Retain a
+    // speculative input only if some path actually supplied that register.
+    // Explicit reads (including a BLR target) and known signatures are exact.
+    pub(crate) fn refine_arguments(
+        &mut self,
+        incoming: u128,
+        signature: impl Fn(u64) -> Option<u128>,
+    ) {
+        let mut defined = vec![false; self.uses.len()];
+        for r in regs(incoming) {
+            defined[r as usize] = true
+        }
+        for step in &self.steps {
+            let call = matches!(step.ins.flow, Flow::Call(_) | Flow::CallIndirect);
+            for &(r, id) in &step.outputs {
+                if !call || matches!(r, 0 | V0) {
+                    defined[id as usize] = true;
+                }
+            }
+        }
+        let mut users = HashMap::<Id, Vec<Id>>::new();
+        let mut pending = Vec::new();
+        for phi in self.blocks.iter().flat_map(|b| &b.phis) {
+            if phi.reg >= 8 && !(V0..V0 + 8).contains(&phi.reg) {
+                continue;
+            }
+            if phi.args.iter().any(|&(_, id)| defined[id as usize]) {
+                defined[phi.id as usize] = true;
+                pending.push(phi.id);
+            } else {
+                for &(_, id) in &phi.args {
+                    users.entry(id).or_default().push(phi.id)
+                }
+            }
+        }
+        while let Some(id) = pending.pop() {
+            if let Some(next) = users.remove(&id) {
+                for v in next {
+                    if !defined[v as usize] {
+                        defined[v as usize] = true;
+                        pending.push(v)
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for s in &mut self.steps {
+            let mask = match s.ins.flow {
+                Flow::Call(t) => signature(t),
+                Flow::CallIndirect => None,
+                _ => continue,
+            };
+            let required = s.ins.register_masks().0 | bit(MEM);
+            let original = s.inputs.len();
+            s.inputs.retain(|&(r, id)| {
+                required & bit(r) != 0 || mask.map_or(defined[id as usize], |m| m & bit(r) != 0)
+            });
+            changed |= original != s.inputs.len();
+        }
+        if changed {
+            self.uses = retain_live(&mut self.blocks, &self.steps, self.uses.len());
+        }
+    }
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            let _ = writeln!(out, "B{b} 0x{:X} -> {:X?}", block.start, block.edges);
+            for p in &block.phis {
+                let _ = writeln!(out, "  {}.{} = phi {:?}", name(p.reg), p.id, p.args);
+            }
+            for op in &self.steps[block.ops.clone()] {
+                let fmt = |items: &[(Reg, Id)]| {
+                    items
+                        .iter()
+                        .map(|(r, id)| format!("{}.{id}", name(*r)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {:08X} {:08X} {:35} [{}] <- [{}]",
+                    op.ins.pc,
+                    op.ins.word,
+                    op.ins.asm(),
+                    fmt(&op.outputs),
+                    fmt(&op.inputs)
+                );
+            }
+        }
+        out
+    }
+}
+// Resolve a loop invariant even when its backedge contains other phis.
+// The three states are bottom (not reached yet), a single definition,
+// and top (conflicting definitions, keep this phi). No recursive walks.
+fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
+    let mut rep: Vec<Id> = (0..next).collect();
+    let mut watchers: HashMap<Id, Vec<(usize, usize)>> = HashMap::new();
+    let mut q = VecDeque::new();
+    for (b, block) in blocks.iter().enumerate() {
+        for (i, p) in block.phis.iter().enumerate() {
+            rep[p.id as usize] = NONE;
+            q.push_back((b, i));
+        }
+    }
+    for &(b, i) in &q {
+        for &(_, id) in &blocks[b].phis[i].args {
+            if rep[id as usize] == NONE {
+                watchers.entry(id).or_default().push((b, i))
+            }
+        }
+    }
+    while let Some((b, i)) = q.pop_front() {
+        let phi = &blocks[b].phis[i];
+        let old = rep[phi.id as usize];
+        if old == phi.id {
+            continue;
+        }
+        let mut value = NONE;
+        for &(_, id) in &phi.args {
+            if id == phi.id {
+                continue;
+            }
+            let arg = rep[id as usize];
+            if arg == NONE {
+                continue;
+            }
+            if value == NONE {
+                value = arg
+            } else if value != arg {
+                value = phi.id;
+                break;
+            }
+        }
+        if value != old {
+            rep[phi.id as usize] = value;
+            if let Some(users) = watchers.get(&phi.id) {
+                q.extend(users)
+            }
+        }
+    }
+    // Later definitions need an explicit name at the start of earlier blocks.
+    let resolve = |id: Id| rep[id as usize].min(id);
+    for step in steps.iter_mut() {
+        for (_, id) in &mut step.inputs {
+            *id = resolve(*id)
+        }
+    }
+    for block in blocks.iter_mut() {
+        for phi in &mut block.phis {
+            for (_, arg) in &mut phi.args {
+                *arg = resolve(*arg)
+            }
+        }
+    }
+    retain_live(blocks, steps, next as usize)
+}
+
+fn retain_live(blocks: &mut [Block], steps: &[Step], len: usize) -> Vec<u32> {
+    let mut uses = vec![0u32; len];
+    let mut work = Vec::new();
+    for step in steps {
+        for (_, id) in &step.inputs {
+            uses[*id as usize] += 1;
+            if uses[*id as usize] == 1 {
+                work.push(*id)
+            }
+        }
+    }
+    let mut loc = HashMap::new();
+    for (b, block) in blocks.iter_mut().enumerate() {
+        for (i, phi) in block.phis.iter_mut().enumerate() {
+            loc.insert(phi.id, (b, i));
+        }
+    }
+    while let Some(id) = work.pop() {
+        if let Some(&(b, i)) = loc.get(&id) {
+            for &(_, arg) in &blocks[b].phis[i].args {
+                uses[arg as usize] += 1;
+                if uses[arg as usize] == 1 {
+                    work.push(arg)
+                }
+            }
+        }
+    }
+    for block in blocks {
+        block.phis.retain(|p| uses[p.id as usize] > 0)
+    }
+    uses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn graph(words: &[u32]) -> Graph {
+        Graph::build(
+            0x1000,
+            &words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+            |_| 0,
+            bit(0),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn diamond() {
+        let g = graph(&[0x34000061, 0x52800020, 0x14000002, 0x52800040, 0xd65f03c0]);
+        assert_eq!(g.blocks.len(), 4);
+        let p = g.blocks[3].phis.iter().find(|p| p.reg == 0).unwrap();
+        assert_eq!(p.args.len(), 2);
+        assert_eq!(Some(p.id), g.steps[4].read(0));
+    }
+    #[test]
+    fn loop_and_unreachable() {
+        let g = graph(&[0x91000400, 0xb5ffffe0, 0xd65f03c0, 0]);
+        assert_eq!(g.steps.len(), 3);
+        let p = g.blocks[0].phis.iter().find(|p| p.reg == 0).unwrap();
+        assert_eq!(p.args.len(), 2);
+    }
+    #[test]
+    fn no_stale_caller_value() {
+        let g = graph(&[0xd2800020, 0x94000002, 0xd65f03c0]);
+        assert_ne!(g.steps[0].written(0), g.steps[2].read(0));
+        assert_eq!(g.steps[1].written(0), g.steps[2].read(0));
+    }
+
+    #[test]
+    fn loop_invariant_and_carried_state() {
+        // add x0, x0, x1 ; cbnz x0, entry ; ret
+        let g = graph(&[0x8b010000, 0xb5ffffe0, 0xd65f03c0]);
+        assert_eq!(g.steps[0].read(1), Some(1));
+        assert_eq!(g.blocks[0].phis.len(), 1);
+        assert_eq!(g.blocks[0].phis[0].reg, 0);
+    }
+    #[test]
+    fn invalid_word_does_not_propagate_old_result() {
+        let g = graph(&[0xd2800020, 0xffffffff, 0xd65f03c0]);
+        assert_eq!(g.steps[1].ins.mnemonic, ".word");
+        assert_eq!(g.steps[2].read(0), g.steps[1].written(0));
+    }
+
+    #[test]
+    fn signature_refinement_preserves_the_indirect_target() {
+        let words = [0xd63f0020u32, 0xd63f0040, 0xd65f03c0];
+        let mut g = graph(&words);
+        g.refine_arguments(bit(0), |_| None);
+        assert_eq!(g.steps[0].read(1), Some(1));
+        assert_eq!(g.steps[1].read(2), g.steps[0].written(2));
+        assert_eq!(g.steps[1].read(1), None);
+    }
+
+    #[test]
+    fn island_must_branch_back_and_never_call() {
+        // b 0x1100 ; ret. The island moves an immediate and branches to ret.
+        let words = [0x14000040u32, 0xd65f03c0];
+        let build = |op| {
+            Graph::build_with_islands(
+                0x1000,
+                &words
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+                |_| 0,
+                bit(0),
+                |addr| match addr {
+                    0x1100 => Some(op),
+                    0x1104 => Some(0x17ffffc0),
+                    _ => None,
+                },
+            )
+            .unwrap()
+        };
+        let g = build(0x52800020);
+        assert_eq!(g.blocks.len(), 3);
+        assert_eq!(g.steps.len(), 4);
+        assert!(g.index.contains_key(&0x1100));
+        assert_eq!(build(0x94000001).steps.len(), 1);
+        assert_eq!(build(0xd65f03c0).steps.len(), 1);
+    }
+}
