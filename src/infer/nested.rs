@@ -3,10 +3,13 @@
 use super::*;
 
 pub(super) fn container(fields: &[Field], start: i64, bytes: i64) -> Option<Field> {
+    enclosing(fields, start, bytes, false)
+}
+fn enclosing(fields: &[Field], start: i64, bytes: i64, statics: bool) -> Option<Field> {
     let end = start.checked_add(bytes)?;
     let mut owner = None;
     for &f in fields {
-        if f.is_static || f.offset >= end {
+        if f.is_static != statics || f.offset >= end {
             continue;
         }
         if f.width <= 0 {
@@ -98,4 +101,115 @@ fn one_container_rejects_overlaps_gaps_and_unknown_storage() {
     assert!(container(&[a, field(28, 4)], 24, 8).is_none());
     assert!(container(&[a], 28, 4).is_none());
     assert!(container(&[a], i64::MAX, 4).is_none());
+}
+
+impl Analysis {
+    // A class initialization guard may reload the same type on one edge.
+    // Every incoming value must have an exact metadata origin. The normal
+    // class tag also accepts runtime objects of a derived type.
+    pub(super) fn track_static_joins(&mut self, g: &Graph, facts: &Facts) {
+        if facts.classes.is_empty() {
+            return;
+        }
+        for b in &g.blocks {
+            for p in &b.phis {
+                let Some(ty) = self.class(p.id) else {
+                    continue;
+                };
+                if !p.args.is_empty()
+                    && p.args.iter().all(|&(pred, v)| {
+                        let id = self.root(v);
+                        pred.is_some()
+                            && facts
+                                .classes
+                                .get(&id)
+                                .or_else(|| self.static_joins.get(&id))
+                                == Some(&ty)
+                    })
+                {
+                    self.static_joins.insert(p.id, ty);
+                }
+            }
+        }
+    }
+
+    /// Recover one scalar of a static value field. A class pointer loaded
+    /// from an arbitrary object is not necessarily its declared class.
+    pub(crate) fn static_leaf(
+        &self,
+        m: &Model<'_>,
+        s: &Step,
+        n: usize,
+        bytes: i64,
+        caller: u32,
+        facts: &Facts,
+    ) -> Option<(u32, usize, Field)> {
+        if s.ins.op != Op::Load
+            || !matches!(bytes, 4 | 8)
+            || !s.ins.operands.get(n)?.starts_with(['s', 'd'])
+        {
+            return None;
+        }
+        let a = self.memory(s, n, bytes)?;
+        let Tag::Statics(ty) = self.tags[a.root as usize] else {
+            return None;
+        };
+        let slot = self.loads.get(&a.root)?;
+        if a.index.is_some()
+            || a.offset < 0
+            || slot.index.is_some()
+            || slot.offset != statics_offset(m.md.version)?
+            || facts
+                .classes
+                .get(&slot.root)
+                .or_else(|| self.static_joins.get(&slot.root))
+                != Some(&ty)
+        {
+            return None;
+        }
+        let info = m.info(ty as u32)?;
+        let owner = info.definition?;
+        let d = m.md.types.get(owner as usize)?;
+        if !matches!(info.kind, 0x11 | 0x12)
+            || info.by_ref
+            || d.declaring_type >= 0
+            || d.generic_container >= 0
+            || d.flags & 0x100030 != 0x100000
+            || (owner != caller && d.flags & 7 != 1)
+        {
+            return None;
+        }
+        let parent = enclosing(fields(m, ty)?, a.offset, bytes, true)?;
+        let field = m.md.fields.get(parent.number)?;
+        let attr = m.info(field.type_index as u32)?.attributes;
+        let t = m.info(parent.ty as u32)?;
+        if attr & 0x50 != 0x10
+            || (attr & 7 != 6 && owner != caller)
+            || parent.width <= bytes
+            || t.kind != 0x11
+            || t.by_ref
+        {
+            return None;
+        }
+        let record = m.md.types.get(t.definition? as usize)?;
+        if record.flags & 0x3f != 9
+            || record.bitfield & 3 != 1
+            || record.generic_container >= 0
+            || record.declaring_type >= 0
+        {
+            return None;
+        }
+        let local = a.offset.checked_sub(parent.offset)?.checked_add(16)?;
+        let leaf = container(fields(m, parent.ty)?, local, bytes)?;
+        let scalar = m.info(leaf.ty as u32)?;
+        if leaf.offset != local
+            || leaf.width != bytes
+            || scalar.attributes & 7 != 6
+            || scalar.by_ref
+            || !matches!((scalar.kind, bytes), (12, 4) | (13, 8))
+        {
+            return None;
+        }
+        Some((owner, parent.number, leaf))
+    }
 }

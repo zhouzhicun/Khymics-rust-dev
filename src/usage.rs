@@ -86,6 +86,8 @@ pub(crate) struct Facts {
     // TypeInfo read through a proven loop-carried metadata slot.
     pub joined_classes: HashMap<Id, i32>,
     pub methods: HashMap<Id, usize>,
+    // Exact MethodDef usages, reached directly or via an immutable GOT entry.
+    pub fixed_methods: HashSet<Id>,
     pub specs: HashMap<Id, u32>,
     pub init: HashSet<u64>,
 }
@@ -354,6 +356,9 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                 match kind {
                     3 => {
                         f.methods.insert(dst, idx as usize);
+                        if addr.fixed || addr.via_relro {
+                            f.fixed_methods.insert(dst);
+                        }
                     }
                     6 => {
                         if let Some(method) = model.native.method_spec(idx) {

@@ -70,17 +70,20 @@ impl Analysis {
         s: &Step,
         n: usize,
         bytes: i64,
+        product: Option<(Id, Id, bool, i64)>,
     ) -> Option<ScalarPath> {
         if !matches!(bytes, 4 | 8) {
             return None;
         }
         let a = self.memory(s, n, bytes)?;
-        let t = m.info(self.ty(a.root)? as u32)?;
+        let base = product.map_or(a.root, |p| p.0);
+        let t = m.info(self.ty(base)? as u32)?;
         let op = s.ins.operands.get(n)?;
         if t.by_ref {
             return None;
         }
-        if t.kind == 14
+        if product.is_none()
+            && t.kind == 14
             && bytes == 4
             && a.offset == 16
             && a.index.is_none()
@@ -128,6 +131,14 @@ impl Analysis {
             return None;
         }
         let stride = width(m, elem)?;
+        let index = if let Some((_, idx, signed, scale)) = product {
+            if a.index.is_some() || scale != stride {
+                return None;
+            }
+            Some((idx, Some(signed)))
+        } else {
+            a.index.map(|(id, _, ext)| (id, ext))
+        };
         if stride < bytes
             || a.index
                 .is_some_and(|(_, scale, _)| 1i64.checked_shl(scale.into()) != Some(stride))
@@ -168,10 +179,10 @@ impl Analysis {
             return None;
         }
         Some(ScalarPath::Array {
-            base: a.root,
+            base,
             ty,
             field,
-            index: a.index.map(|(id, _, ext)| (id, ext)),
+            index,
             delta: payload / stride,
         })
     }

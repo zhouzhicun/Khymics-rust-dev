@@ -271,3 +271,36 @@ fn branch_target_cannot_occupy_a_managed_argument_register() {
     let origin = a.loads[&op_id(call, 0).unwrap()];
     assert!(!a.confirm_pair(call, origin, 2));
 }
+
+#[test]
+fn split_vtable_reads_must_exhaust_both_uses_of_the_class_pointer() {
+    const CLASS: u32 = 0xf9400002; // ldr x2,[x0]
+    const ENTRY: u32 = 0xf940bc48; // ldr x8,[x2,#0x178]
+    const COMPANION: u32 = 0xf940c041; // ldr x1,[x2,#0x180]
+    for (a, b) in [(ENTRY, COMPANION), (COMPANION, ENTRY)] {
+        for refine in [false, true] {
+            // Until argument refinement x2 is also a possible argument.
+            assert_eq!(
+                consumed(&[CLASS, a, b, CALL, RET], true, refine),
+                if refine { 3 } else { 2 }
+            );
+            assert_eq!(consumed(&[CLASS, a, b, CALL, RET], false, refine), 0);
+        }
+        assert_eq!(
+            consumed(&[CLASS, 0xaa0203e4, a, b, CALL, RET], true, true),
+            2
+        );
+        assert_eq!(
+            consumed(&[CLASS, 0xd5033bbf, a, b, CALL, RET], true, true),
+            2
+        );
+        assert_eq!(
+            consumed(&[CLASS, a, 0xd5033bbf, b, CALL, RET], true, true),
+            0
+        );
+        assert_eq!(
+            consumed(&[CLASS, 0xaa0203e3, a, b + 32, CALL, RET], true, true),
+            2
+        );
+    }
+}

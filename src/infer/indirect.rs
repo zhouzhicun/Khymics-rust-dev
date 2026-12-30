@@ -508,6 +508,9 @@ impl Analysis {
         for block in &g.blocks {
             let mut single = None;
             let mut pair = None;
+            // A single LDP consumes the class pointer once. A compiler
+            // can load the same pair as two LDRs, in either order.
+            let mut first_base = None;
             let mut preceding = None;
             let mut moved = None;
             for s in &g.steps[block.ops.clone()] {
@@ -536,8 +539,8 @@ impl Analysis {
                     consumed.extend([target, other]);
                     // Only a private paired vtable read can absorb the
                     // preceding class pointer. The call still uses the object.
-                    if let Some(class) = preceding
-                        && g.uses[class as usize] == 1
+                    if let Some((class, reads)) = preceding
+                        && g.uses[class as usize] == reads
                         && let Some(slot) = self.loads.get(&target)
                         && slot.root == class
                         && slot.offset > 0
@@ -597,18 +600,29 @@ impl Analysis {
                     match op {
                         "ldr" | "ldur" => {
                             let current = dest(0);
+                            let base = s
+                                .ins
+                                .memory
+                                .as_ref()
+                                .and_then(|mem| reg(&mem.base))
+                                .and_then(|r| s.read(r));
                             pair = single.zip(current);
+                            // Count only direct users. A MOV alias could
+                            // escape, even if it has the same tracked root.
+                            preceding = first_base.filter(|&v| Some(v) == base).map(|v| (v, 2));
+                            first_base = single.filter(|&v| Some(v) == base);
                             single = current;
                             continue;
                         }
                         "ldp" => {
-                            preceding = single;
+                            preceding = single.map(|v| (v, 1));
                             pair = dest(0).zip(dest(1));
                         }
                         _ => {}
                     }
                 }
                 single = None;
+                first_base = None;
             }
         }
         consumed

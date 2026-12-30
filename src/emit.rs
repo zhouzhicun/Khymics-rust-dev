@@ -91,6 +91,11 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
         }
         None
     });
+    graph.limit_unknown_inputs(model, |pc, target| {
+        analysis.specialized.contains_key(&pc)
+            || analysis.calls.contains_key(&pc)
+            || facts.init.contains(&target)
+    });
     let (source, opaque, unresolved_calls) = render(model, &graph, id, facts, analysis)?;
     let gotos = source.matches("goto L_").count();
     Ok(Recovered {
@@ -208,6 +213,7 @@ struct Writer<'a> {
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
     allocation: Option<(Id, i32, usize)>,
+    constructed: std::collections::HashSet<Id>,
     constructor_store: Option<usize>,
     decls: String,
     opaque: usize,
@@ -219,8 +225,9 @@ struct Writer<'a> {
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
     field_copies: std::collections::HashMap<(u64, usize), String>,
+    scaled_fields: std::collections::HashMap<(u64, usize), String>,
     wide_results: std::collections::HashSet<Id>,
-    bool_masks: std::collections::HashMap<Id, Id>,
+    bool_masks: std::collections::HashMap<Id, String>,
     live_in: Vec<bool>,
     argument_types: [Option<i32>; 8],
     stack: crate::stack::Plan,
@@ -333,6 +340,7 @@ impl<'a> Writer<'a> {
             lookup,
             cursors,
             allocation: None,
+            constructed: Default::default(),
             constructor_store: None,
             decls,
             opaque: 0,
@@ -344,6 +352,7 @@ impl<'a> Writer<'a> {
             managed_bools: Default::default(),
             raw_integers: Default::default(),
             field_copies: Default::default(),
+            scaled_fields: Default::default(),
             wide_results: Default::default(),
             bool_masks: Default::default(),
             live_in,
@@ -361,9 +370,13 @@ impl<'a> Writer<'a> {
         let mut initialized = false;
         let mut bytes = 0;
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
-        let addresses =
-            self.analysis
-                .address_use_counts(self.g, self.model, &self.facts, guard.as_ref());
+        let addresses = self.analysis.address_use_counts(
+            self.g,
+            self.model,
+            &self.facts,
+            guard.as_ref(),
+            self.model.md.methods[self.id].declaring_type,
+        );
         let class_init = crate::guard::class::initializers(
             self.g,
             self.model,
@@ -449,6 +462,13 @@ impl<'a> Writer<'a> {
                 {
                     c.condition = Some(condition);
                     break;
+                }
+                if matches!(op.ins.mnemonic.as_str(), "smaddl" | "umaddl")
+                    && self
+                        .scaled_array(op, &self.g.steps[i + 1..b.ops.end])
+                        .is_some()
+                {
+                    continue;
                 }
                 if op.ins.flow == Flow::Return
                     && let Some(ret) = self.joined_result(b, op)
@@ -725,7 +745,7 @@ impl<'a> Writer<'a> {
             && let Some(id) = s.read(first)
             && let Some(src) = self.bool_masks.get(&id)
         {
-            return self.values[*src as usize].clone();
+            return src.clone();
         }
         let value = self.get(s, first);
         // A register containing a raw byte slice may be wider than the
@@ -948,7 +968,12 @@ impl<'a> Writer<'a> {
         if let constructors::Forward::ZeroAt(store) = forward {
             self.constructor_store = Some(store);
             args.push("0".to_string());
+        } else if args.len() == 2
+            && let Some(group) = self.delegate_group(s, ty, method, &args)
+        {
+            args = vec![group];
         }
+        self.constructed.insert(allocated);
         c.body[lines - 1] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
         true
     }
@@ -1113,6 +1138,9 @@ impl<'a> Writer<'a> {
             && let Some(id) = self.model.unique(t)
             && (ret.is_none() || self.tail_result(s, id))
         {
+            if self.model.md.methods[id].name == ".ctor" && self.empty_base(s, t, id) {
+                return "return;".into();
+            }
             let inv = self.invocation(s, id);
             return if ret.is_some() {
                 format!("return {inv};")
@@ -1205,6 +1233,9 @@ impl<'a> Writer<'a> {
             .or_else(|| self.analysis.calls.get(&s.ins.pc).copied())
         {
             let m = &self.model.md.methods[id];
+            if m.name == ".ctor" && addr.is_some_and(|a| self.empty_base(s, a, id)) {
+                return;
+            }
             if self.construct(s, id, c) {
                 return;
             }
@@ -1283,7 +1314,33 @@ impl<'a> Writer<'a> {
         }
     }
     fn managed_access(&self, s: &Step, n: usize, bytes: i64) -> Option<(String, i32)> {
-        self.render_access(self.analysis.access(self.model, s, n, bytes)?, bytes)
+        if let Some(access) = self.analysis.access(self.model, s, n, bytes) {
+            return self.render_access(access, bytes);
+        }
+        let m = self.model;
+        let (owner, outer, leaf) = self.analysis.static_leaf(
+            m,
+            s,
+            n,
+            bytes,
+            m.md.methods[self.id].declaring_type,
+            &self.facts,
+        )?;
+        let d = m.md.types.get(owner as usize)?;
+        let mut name = String::from("global::");
+        if !d.namespace.is_empty() {
+            name.push_str(&crate::model::namespace(&d.namespace));
+            name.push('.');
+        }
+        write!(
+            name,
+            "{}.{}.{}",
+            ident(&d.name),
+            ident(&m.md.fields.get(outer)?.name),
+            ident(&m.md.fields.get(leaf.number)?.name)
+        )
+        .ok()?;
+        Some((name, leaf.ty))
     }
     fn render_access(&self, access: crate::infer::Access, bytes: i64) -> Option<(String, i32)> {
         use crate::infer::Access;
@@ -1457,6 +1514,18 @@ impl<'a> Writer<'a> {
                         c.body.push(format!("_ = {text};"))
                     }
                 } else {
+                    if bytes == 1
+                        && info.is_some_and(|i| i.kind == 2)
+                        && let Some(id) = ins
+                            .operands
+                            .get(n)
+                            .and_then(|op| reg(op))
+                            .and_then(|r| s.read(r))
+                        && let Some(expr) = self.bool_masks.get(&id)
+                    {
+                        c.body.push(format!("{text} = {expr};"));
+                        continue;
+                    }
                     let val = self.arg(s, n);
                     if info.is_some_and(|i| matches!(i.kind, 12 | 13))
                         && ins.operands[n].starts_with(['x', 'w'])
@@ -1794,25 +1863,13 @@ impl<'a> Writer<'a> {
                 self.assign(s, r, field, false, c);
                 return;
             }
-            if op == "and"
-                && ins.operands.len() == 3
-                && imm(&ins.operands[2]) == Some(1)
-                && let Some(src) = reg(&ins.operands[1]).and_then(|r| s.read(r))
-                && self
-                    .analysis
-                    .ty(src)
-                    .and_then(|ty| self.model.info(ty as u32))
-                    .is_some_and(|t| !t.by_ref && t.kind == 2)
+            if matches!(op, "and" | "bic")
+                && r < crate::graph::SP
                 && let Some(dst) = s.written(r)
+                && let Some(expr) = self.boolean_mask(s)
             {
-                self.bool_masks.insert(dst, src);
-                self.assign(
-                    s,
-                    r,
-                    format!("({} ? 1 : 0)", self.values[src as usize]),
-                    false,
-                    c,
-                );
+                self.assign(s, r, format!("({expr} ? 1 : 0)"), false, c);
+                self.bool_masks.insert(dst, expr);
                 return;
             }
             // A full register move changes no bits. A scalar field, HFA

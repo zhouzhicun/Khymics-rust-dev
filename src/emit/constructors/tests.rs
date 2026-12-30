@@ -317,3 +317,131 @@ fn a_public_constructor_cannot_make_an_internal_type_public() {
         assert_eq!(text.contains("Native.Allocate"), !allowed, "{text}");
     }
 }
+
+#[test]
+fn implicit_empty_parent_keeps_field_initializers_in_place() {
+    let run = |entry: u32, prefix: u32, call: u32| {
+        let mut input = image(THUNK);
+        input.elf[0x1c0..0x1c4].copy_from_slice(&entry.to_le_bytes());
+        input.elf[0x1c4..0x1c8].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+        let m = model(&input);
+        if call >> 26 == 0x25 {
+            source(
+                &m,
+                &[
+                    0xf81f0ffe,
+                    0xb9001001,
+                    prefix,
+                    call - 1,
+                    0xf84107fe,
+                    0xd65f03c0,
+                ],
+                false,
+            )
+        } else {
+            source(&m, &[0xb9001001, prefix, call], false)
+        }
+    };
+    for first in [0xd65f03c0, 0xd503245f] {
+        for invoke in [0x1400002e, 0x9400002e] {
+            let text = run(first, THUNK[0], invoke);
+            assert!(
+                !text.contains("Native.Constructor") && text.contains("Native.str4("),
+                "{text}"
+            );
+        }
+    }
+    for first in [0xd65f0000, 0xb9001001, 0xd503233f] {
+        assert!(run(first, THUNK[0], 0x1400002e).contains("Native.Constructor"));
+    }
+    assert!(run(0xd65f03c0, 0xaa0203e0, 0x1400002e).contains("Native.Constructor"));
+}
+
+#[test]
+fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
+    use crate::metadata::Parameter;
+    let mut data = image(THUNK);
+    let mut put = |at: usize, v: u64| data.elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put(0x550, 5);
+    put(0x560, 5);
+    put(0x558, 0x8a0);
+    put(0x568, 0x8d0);
+    for (slot, def) in [(12, 2), (13, 3), (14, 4), (15, 0)] {
+        let addr = 0x840 + (slot - 12) * 16;
+        put(0x740 + slot * 8, addr as u64);
+        put(addr, def);
+        put(addr + 8, if slot == 15 { 0x180000 } else { 0x120000 });
+    }
+    let mut m = model(&data);
+    m.md.types[0].method_start = 0;
+    m.md.types[0].method_count = 1;
+    m.md.types[0].bitfield = 0;
+    m.md.types[0].flags = 1;
+    for (i, name) in ["Action", "MulticastDelegate", "Delegate"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut d = m.md.types[0].clone();
+        d.name = name.into();
+        d.namespace = "System".into();
+        d.byval_type = 12 + i as i32;
+        d.parent_type = d.byval_type + 1;
+        d.method_start = 1;
+        d.method_count = if i == 0 { 2 } else { 0 };
+        m.md.types.push(d);
+        m.image_of_type.push(0);
+    }
+    m.md.methods[0].name = "Callback".into();
+    m.md.methods[0].flags = 1;
+    let mut invoke = m.md.methods[0].clone();
+    invoke.declaring_type = 2;
+    invoke.name = "Invoke".into();
+    invoke.flags = 0x46;
+    m.md.methods.push(invoke);
+    let ctor = &mut m.md.methods[1];
+    ctor.declaring_type = 2;
+    ctor.parameters = [18, 15]
+        .into_iter()
+        .map(|type_index| Parameter {
+            name: "p".into(),
+            type_index,
+            token: 0,
+        })
+        .collect();
+    // Preserve this in X19, allocate, bind callback in X2, invoke .ctor.
+    let render = |m: &Model<'_>, stable: bool, rx: u32| {
+        let words = [
+            0xaa0003f3, 0xf9400000, 0x9400001f, rx, 0xf9400262, 0x9400002b, 0xd65f03c0,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0x4100, &code, |t| m.call_mask(t), 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.classes.insert(g.steps[1].written(0).unwrap(), 12);
+        let method = g.steps[4].written(2).unwrap();
+        f.methods.insert(method, 0);
+        f.derefs
+            .insert(method, "Native.Method(0, \"label\")".into());
+        if stable {
+            f.fixed_methods.insert(method);
+        }
+        let a = crate::infer::Analysis::new(&g, m, 0, &f);
+        crate::emit::render(m, &g, 0, f, a).unwrap().0
+    };
+    let this = 0xaa1303e1;
+    let null = 0xaa1f03e1;
+    let code = render(&m, true, this);
+    assert!(code.contains("new Action(this.Callback)"), "{code}");
+    assert!(render(&m, false, this).contains("Native.Method"));
+    assert!(render(&m, true, null).contains("Native.Method"));
+    m.md.methods[0].flags |= 0x40;
+    assert!(render(&m, true, this).contains("Native.Method"));
+    m.md.methods[0].flags = 0x11;
+    assert!(render(&m, true, this).contains("Native.Method"));
+    let code = render(&m, true, null);
+    assert!(code.contains("new Action(Example.Callback)"), "{code}");
+    m.md.methods[2].return_type = 19;
+    assert!(render(&m, true, null).contains("Native.Method"));
+    m.md.methods[2].return_type = 17;
+    m.md.types[4].name = "Other".into();
+    assert!(render(&m, true, null).contains("Native.Method"));
+}

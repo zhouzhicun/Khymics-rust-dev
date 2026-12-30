@@ -1,5 +1,6 @@
 //! Reachable ARM64 instructions, explicit external exits and register SSA.
 //! No recursive function discovery. Direct calls ask the metadata index for ABI facts.
+mod arity;
 mod switch;
 use crate::arm64::{Flow, Instruction, decode};
 use anyhow::{Result, ensure};

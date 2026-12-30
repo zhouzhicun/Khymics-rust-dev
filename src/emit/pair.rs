@@ -3,6 +3,7 @@
 //! treats a complete managed object as the contents of its first word.
 mod constructor;
 mod flags;
+mod flags_word;
 mod interval;
 mod loads;
 mod merge;

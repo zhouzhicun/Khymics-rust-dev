@@ -8,6 +8,26 @@ impl Writer<'_> {
         bytes: i64,
         c: &mut Code,
     ) -> Option<()> {
+        let text = if let Some(text) = self.scaled_fields.remove(&(s.ins.pc, n)) {
+            text
+        } else {
+            self.scalar_text(s, n, bytes, None)?
+        };
+        if s.ins.op == Op::Load {
+            self.assign(s, reg(s.ins.operands.get(n)?)?, text, true, c);
+        } else {
+            c.body.push(text);
+        }
+        Some(())
+    }
+
+    fn scalar_text(
+        &self,
+        s: &Step,
+        n: usize,
+        bytes: i64,
+        product: Option<(Id, Id, bool, i64)>,
+    ) -> Option<String> {
         let value = |id: Id| {
             self.values
                 .get(id as usize)
@@ -15,7 +35,10 @@ impl Writer<'_> {
                 .map(|v| guarded(v))
         };
         let r = reg(s.ins.operands.get(n)?)?;
-        let text = match self.analysis.scalar_path(self.model, s, n, bytes)? {
+        let text = match self
+            .analysis
+            .scalar_path(self.model, s, n, bytes, product)?
+        {
             ScalarPath::StringLength(id) => format!("((string)(object){}).Length", value(id)?),
             ScalarPath::Array {
                 base,
@@ -57,14 +80,13 @@ impl Writer<'_> {
             }
         };
         if s.ins.op == Op::Load {
-            self.assign(s, r, text, true, c);
+            Some(text)
         } else {
             let width = if bytes == 4 { 32 } else { 64 };
             let v = self.stored_scalar(s, r, width)?;
             let ty = if bytes == 4 { "float" } else { "double" };
-            c.body.push(format!("{text} = ({ty})({v});"));
+            Some(format!("{text} = ({ty})({v});"))
         }
-        Some(())
     }
 
     // STP Sx,Sy observes only the low 32 bits. A double, integer or
@@ -132,6 +154,76 @@ impl Writer<'_> {
             )
         {
             return Some(value);
+        }
+        None
+    }
+
+    /// Fold a signed/unsigned 32-bit index times an exact element stride
+    /// only if every use of the address can be rendered at its original PC.
+    pub(super) fn scaled_array(&mut self, op: &Step, rest: &[Step]) -> Option<()> {
+        let signed = match op.ins.word & 0xffe08000 {
+            0x9b200000 => true,
+            0x9ba00000 => false,
+            _ => return None,
+        };
+        let r = reg(op.ins.operands.first()?)?;
+        let dst = op.written(r)?;
+        let remaining = self.g.uses[dst as usize];
+        if !(1..=8).contains(&remaining) {
+            return None;
+        }
+        let source = |n: usize| op.read(reg(op.ins.operands.get(n)?)?);
+        let base = self.analysis.root(source(3)?);
+        let info = self.model.info(self.analysis.ty(base)? as u32)?;
+        if info.kind != 0x1d || info.by_ref {
+            return None;
+        }
+        let stride = crate::layout::width(self.model, self.model.native.type_at(info.data)?)?;
+        let constant = |id| {
+            self.g.steps[..self.at]
+                .iter()
+                .rev()
+                .take(128)
+                .find(|step| step.outputs.iter().any(|&(_, out)| out == id))
+                .is_some_and(|s| {
+                    s.ins.word & 0x7fe00000 == 0x52800000
+                        && i64::from((s.ins.word >> 5) & 65535) == stride
+                })
+        };
+        let (x, y) = (source(1)?, source(2)?);
+        let idx = if constant(y) {
+            x
+        } else if constant(x) {
+            y
+        } else {
+            return None;
+        };
+        let product = Some((base, idx, signed, stride));
+        let mut plan = Vec::new();
+        let mut seen = 0;
+        for s in rest.iter().take(48) {
+            if s.read(r) != Some(dst) {
+                continue;
+            }
+            let mem = s.ins.memory.as_ref()?;
+            if !matches!(s.ins.op, Op::Load | Op::Store)
+                || mem.writeback
+                || mem.index.is_some()
+                || reg(&mem.base) != Some(r)
+                || self.stack.get(&s.ins.pc).is_some()
+            {
+                return None;
+            }
+            let (bytes, count) = crate::stack::layout(&s.ins)?;
+            for n in 0..count {
+                let text = self.scalar_text(s, n, bytes, product)?;
+                plan.push(((s.ins.pc, n), text));
+            }
+            seen += 1;
+            if seen == remaining {
+                self.scaled_fields.extend(plan);
+                return Some(());
+            }
         }
         None
     }

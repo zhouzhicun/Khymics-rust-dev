@@ -4,7 +4,7 @@ use super::*;
 use crate::{graph::MEM, metadata::MethodDef, specialize};
 use std::collections::HashSet;
 
-fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::ops::Range<usize>)> {
+pub(crate) fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::ops::Range<usize>)> {
     let t = m.info(ty as u32)?;
     if !reference(m, t) {
         return None;
@@ -99,6 +99,25 @@ fn companions<'a>(rx: Id, ids: [Id; 3], read: impl Fn(Id) -> Option<(Id, &'a str
 }
 
 impl Analysis {
+    // A scheduler can keep method_code in a scratch register until the
+    // previous X0 has been moved to an argument. Require one exact 64-bit
+    // move inside the same proof window. Never erase a shared source.
+    fn delegate_origin(&self, prior: &[Step], id: Id) -> Option<Id> {
+        let root = self.root(id);
+        if root == id {
+            return Some(id);
+        }
+        prior
+            .iter()
+            .rev()
+            .find(|s| {
+                s.ins.word & 0xffe0ffe0 == 0xaa0003e0
+                    && s.written((s.ins.word & 31) as u8) == Some(id)
+                    && s.read(((s.ins.word >> 16) & 31) as u8) == Some(root)
+            })
+            .map(|_| root)
+    }
+
     fn delegate_read(&self, m: &Model<'_>, prior: &[Step], id: Id, mem: Id) -> Option<(Id, usize)> {
         if !self.loads.contains_key(&id) {
             return None;
@@ -132,7 +151,7 @@ impl Analysis {
         s: &Step,
     ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
         let mem = s.read(MEM)?;
-        let read = |id| self.delegate_read(m, prior, id, mem);
+        let read = |id| self.delegate_read(m, prior, self.delegate_origin(prior, id)?, mem);
         let (rx, target) = read(op_id(s, 0)?)?;
         if m.md.fields.get(target)?.name != "invoke_impl" {
             return None;
@@ -177,6 +196,8 @@ impl Analysis {
             .iter()
             .filter(|(pc, _)| self.calls.contains_key(pc))
             .flat_map(|(_, ids)| *ids)
+            .filter(|&id| g.uses[id as usize] <= 1)
+            .flat_map(|id| [id, self.root(id)])
             .filter(|&id| g.uses[id as usize] <= 1)
             .collect()
     }
@@ -258,6 +279,39 @@ mod tests {
                 accepted,
                 "{word:#x}"
             );
+        }
+    }
+
+    #[test]
+    fn delegate_pointer_copy_is_full_width_and_private() {
+        for (moves, ok) in [
+            (vec![0xaa0903e0], true),              // mov x0,x9
+            (vec![0x2a0903e0], false),             // high half lost
+            (vec![0xaa0903ea, 0xaa0a03e0], false), // second copy
+        ] {
+            let mut words = vec![0xf9402269u32]; // ldr x9,[x19,#64]
+            words.extend(moves);
+            words.extend([0xd63f0100, 0xd65f03c0]);
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+            let n = g.steps.len() - 2;
+            let s = &g.steps[n];
+            let src = g.steps[0].written(9).unwrap();
+            let id = s.read(0).unwrap();
+            let mut a = Analysis::default();
+            a.track(&g);
+            assert_eq!(a.delegate_origin(&g.steps[..n], id) == Some(src), ok);
+            if ok {
+                assert!(a.delegate_origin(&[], id).is_none());
+                a.delegate_inputs.insert(s.ins.pc, arguments(s, 1).unwrap());
+                a.calls.insert(s.ins.pc, 1);
+                assert!(a.consumed_delegate(&g).contains(&src));
+                g.uses[src as usize] += 1;
+                assert!(!a.consumed_delegate(&g).contains(&src));
+            }
         }
     }
 

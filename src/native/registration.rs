@@ -68,13 +68,22 @@ impl<'a> Native<'a> {
 
     /// Each codegen module owns an independent 1-based MethodDef row space.
     pub fn method_address(&self, image: &str, token: u32) -> Option<u64> {
-        if token >> 24 != 0x06 {
-            return None;
+        self.method_lookup(image)(token)
+    }
+
+    // Resolve the immutable per-image table once when binding a full
+    // metadata image, retaining all per-token validity checks.
+    pub(crate) fn method_lookup(&self, image: &str) -> impl Fn(u32) -> Option<u64> + '_ {
+        let table = self.modules.get(image).map(|m| m.methods);
+        move |token| {
+            if token >> 24 != 0x06 {
+                return None;
+            }
+            let row = (token & 0x00ff_ffff).checked_sub(1)?;
+            let slot = table?.slot(row)?;
+            let address = self.pointer(slot)?;
+            (address != 0 && address % 4 == 0 && self.is_executable(address)).then_some(address)
         }
-        let row = (token & 0x00ff_ffff).checked_sub(1)?;
-        let slot = self.modules.get(image)?.methods.slot(row)?;
-        let address = self.pointer(slot)?;
-        (address != 0 && address % 4 == 0 && self.is_executable(address)).then_some(address)
     }
 
     pub fn type_count(&self) -> u32 {

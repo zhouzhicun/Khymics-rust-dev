@@ -3,6 +3,7 @@
 mod abstract_slots;
 mod context;
 mod delegate;
+pub(crate) use delegate::invoke as delegate_invoke;
 mod direct_results;
 mod elements;
 pub(crate) use elements::ScalarPath;
@@ -173,6 +174,7 @@ impl Origin {
 #[derive(Default)]
 pub(crate) struct Analysis {
     tags: Vec<Tag>,
+    static_joins: HashMap<Id, i32>,
     copies: HashMap<Id, Id>,
     addresses: HashMap<Id, Origin>,
     loads: HashMap<Id, Origin>,
@@ -492,6 +494,7 @@ impl Analysis {
         m: &Model<'_>,
         facts: &Facts,
         guard: Option<&crate::guard::Guard>,
+        caller: u32,
     ) -> HashMap<Id, u32> {
         let mut accounted = HashMap::new();
         for (i, s) in g.steps.iter().enumerate() {
@@ -531,8 +534,10 @@ impl Analysis {
                         .iter()
                         .take(count)
                         .any(|r| reg(r) == Some(base)))
-                && (0..count)
-                    .all(|j| matches!(self.access(m, s, j, bytes), Some(Access::Static(..))))
+                && (0..count).all(|j| {
+                    matches!(self.access(m, s, j, bytes), Some(Access::Static(..)))
+                        || self.static_leaf(m, s, j, bytes, caller, facts).is_some()
+                })
             {
                 *accounted.entry(id).or_insert(0) += 1;
             }
@@ -821,6 +826,7 @@ impl Analysis {
         }
         a.rebind_virtuals(g, m, method, facts);
         a.bind_context_methods(g, m, facts);
+        a.track_static_joins(g, facts);
         a
     }
 }

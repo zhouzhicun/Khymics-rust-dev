@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Instant,
@@ -184,8 +184,8 @@ fn replay(
 
 // Bound concurrent models independently of the method worker count.
 // Never duplicate the large-method permit when processing two inputs.
+const MAX_PAIR: u64 = 384 * 1024 * 1024;
 fn group_size(workers: usize, first: Option<u64>, second: Option<u64>) -> usize {
-    const MAX_PAIR: u64 = 384 * 1024 * 1024;
     if workers >= 2
         && first
             .zip(second)
@@ -202,19 +202,74 @@ fn input_size(dir: &Path) -> Option<u64> {
         .len()
         .checked_add(fs::metadata(dir.join("global-metadata.dat")).ok()?.len())
 }
+
+// Keep adjacent packages and the one shared large-method permit. Plan
+// exact byte ranges so Rayon can give each model exclusive storage.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    count: usize,
+    first: usize,
+    total: usize,
+}
+
+fn batches(workers: usize, mut sizes: &[Option<u64>]) -> impl Iterator<Item = Plan> + '_ {
+    std::iter::from_fn(move || {
+        let first = *sizes.first()?;
+        let second = sizes.get(1).copied().flatten();
+        let count = group_size(workers, first, second);
+        sizes = &sizes[count..];
+        // Oversized or unknown inputs always run alone with Inputs::open.
+        let first = first.filter(|&n| n <= MAX_PAIR).unwrap_or(0) as usize;
+        let total = if count == 2 {
+            first + second.unwrap_or(0) as usize
+        } else {
+            first
+        };
+        Some(Plan {
+            count,
+            first,
+            total,
+        })
+    })
+}
+
+fn read_pair<'a>(dir: &Path, buf: &'a mut [u8]) -> Result<Model<'a>> {
+    // The corpus may contain symlinks. Check the opened files, and only
+    // parse after both exact reads, so a short input never sees old bytes.
+    let path = dir.join("libil2cpp.so");
+    let mut elf = File::open(&path).with_context(|| path.display().to_string())?;
+    let offset = usize::try_from(elf.metadata()?.len())?;
+    let (left, right) = buf
+        .split_at_mut_checked(offset)
+        .context("input size changed")?;
+    elf.read_exact(left)
+        .with_context(|| path.display().to_string())?;
+    let path = dir.join("global-metadata.dat");
+    let mut md = File::open(&path).with_context(|| path.display().to_string())?;
+    ensure!(
+        usize::try_from(md.metadata()?.len())? == right.len(),
+        "input size changed"
+    );
+    md.read_exact(right)
+        .with_context(|| path.display().to_string())?;
+    ensure!(!left.is_empty(), "no arm64-v8a/libil2cpp.so found");
+    ensure!(!right.is_empty(), "no global-metadata.dat found");
+    Model::from_slices(left, right)
+}
+
 struct Report<'a> {
     targets: Vec<Result<Target<'a>>>,
     results: Vec<Result<Row>>,
     seconds: f64,
 }
 fn evaluate<'a>(
+    scratch: &mut [u8],
     dir: &Path,
     raw: &'a str,
     folder: &Path,
     gate: &Mutex<()>,
     limit: usize,
-    keep_fallthrough: bool,
-    disable_jump_tables: bool,
+    flags: (bool, bool),
 ) -> Report<'a> {
     let start = Instant::now();
     let mut seen = HashSet::new();
@@ -237,13 +292,17 @@ fn evaluate<'a>(
     // an external corpus, and unrelated files must not affect this run.
     let results = (|| -> Result<_> {
         fs::create_dir(folder)?;
-        let pair = Inputs::open(
-            &dir.join("libil2cpp.so"),
-            Some(&dir.join("global-metadata.dat")),
-        )?;
-        let mut model = Model::load(&pair)?;
-        model.keep_fallthrough = keep_fallthrough;
-        model.disable_jump_tables = disable_jump_tables;
+        let pair;
+        let mut model = if scratch.is_empty() {
+            pair = Inputs::open(
+                &dir.join("libil2cpp.so"),
+                Some(&dir.join("global-metadata.dat")),
+            )?;
+            Model::load(&pair)?
+        } else {
+            read_pair(dir, scratch)?
+        };
+        (model.keep_fallthrough, model.disable_jump_tables) = flags;
         Ok(replay(&model, &targets, folder, gate, limit))
     })()
     .unwrap_or_else(|err| {
@@ -300,13 +359,34 @@ pub fn regress_with_options(
     let mut native_references = 0;
     let mut failures = 0;
     let gate = Mutex::new(());
+    let sizes: Vec<_> = dirs.iter().map(|p| input_size(p)).collect();
+    let workers = pool.current_num_threads();
+    // Reserve once for the largest planned batch, not the sum of per-lane
+    // maxima. Reports never borrow these bytes after the pool joins.
+    let capacity = batches(workers, &sizes)
+        .map(|b| b.total)
+        .max()
+        .unwrap_or_default();
+    let mut buf = Vec::new();
     let mut rest = dirs.as_slice();
-    while let Some(first) = rest.first() {
-        let n = group_size(
-            pool.current_num_threads(),
-            input_size(first),
-            rest.get(1).and_then(|p| input_size(p)),
-        );
+    for Plan {
+        count: n,
+        first,
+        total,
+    } in batches(workers, &sizes)
+    {
+        if total == 0 {
+            // Do not pin a full reusable buffer beside an oversized input.
+            buf = Vec::new();
+        } else if buf.is_empty() && buf.try_reserve_exact(capacity).is_ok() {
+            buf.resize(capacity, 0);
+        }
+        let (left, right) = if buf.is_empty() {
+            (&mut [][..], &mut [][..])
+        } else {
+            buf[..total].split_at_mut(first)
+        };
+        let slots = [left, right];
         let (chunk, tail) = rest.split_at(n);
         rest = tail;
         let mut jobs = Vec::with_capacity(n);
@@ -320,16 +400,17 @@ pub fn regress_with_options(
         }
         let reports: Vec<_> = pool.install(|| {
             jobs.par_iter()
-                .map(|(dir, name, raw)| match raw {
+                .zip(slots.into_par_iter())
+                .map(|((dir, name, raw), scratch)| match raw {
                     Ok(src) if !src.trim().trim_start_matches('\u{feff}').trim().is_empty() => {
                         Ok(evaluate(
+                            scratch,
                             dir,
                             src,
                             &out.join(name),
                             &gate,
                             limit,
-                            keep_fallthrough,
-                            disable_jump_tables,
+                            (keep_fallthrough, disable_jump_tables),
                         ))
                     }
                     Ok(_) => Err("empty targets.tsv".to_owned()),
@@ -414,6 +495,71 @@ mod tests {
         assert_eq!(group_size(6, Some(1), None), 1);
         assert_eq!(group_size(6, Some(u64::MAX), Some(1)), 1);
         assert_eq!(group_size(6, Some(200 << 20), Some(200 << 20)), 1);
+    }
+
+    #[test]
+    fn buffer_ranges_follow_the_original_worker_and_input_limits() {
+        let sizes = [
+            Some(9),
+            Some(5),
+            None,
+            Some(u64::MAX),
+            Some(MAX_PAIR - 1),
+            Some(1),
+            Some(2),
+        ];
+        let plan = |workers| {
+            batches(workers, &sizes)
+                .map(|p| (p.count, p.first, p.total))
+                .collect::<Vec<_>>()
+        };
+        let max = MAX_PAIR as usize;
+        assert_eq!(
+            plan(6),
+            [
+                (2, 9, 14),
+                (1, 0, 0),
+                (1, 0, 0),
+                (2, max - 1, max),
+                (1, 2, 2)
+            ]
+        );
+        assert!(plan(1).iter().all(|&(n, a, b)| n == 1 && a == b));
+        assert!(batches(6, &[]).next().is_none());
+    }
+
+    #[test]
+    fn reusing_input_bytes_rejects_changed_sizes_and_never_reads_a_stale_tail() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "khymics-replay-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let md = crate::metadata::tests::fixture(31, 4);
+        fs::write(root.join("libil2cpp.so"), &elf)?;
+        let path = root.join("global-metadata.dat");
+        fs::write(&path, &md)?;
+        let mut buf = vec![0xaa; elf.len() + md.len() + 1];
+        // The second package can begin at an unaligned byte offset.
+        let model = read_pair(&root, &mut buf[1..])?;
+        assert_eq!(model.addresses[0], Some(0x4100));
+        drop(model);
+        assert_eq!(buf[0], 0xaa);
+        let slot = &mut buf[1..];
+        fs::write(&path, &md[..md.len() - 1])?;
+        assert!(read_pair(&root, slot).is_err());
+        fs::write(&path, vec![0; md.len()])?;
+        assert!(read_pair(&root, slot).is_err());
+        fs::write(&path, &md)?;
+        assert!(read_pair(&root, &mut slot[..elf.len() - 1]).is_err());
+        assert_eq!(read_pair(&root, slot)?.addresses[0], Some(0x4100));
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]

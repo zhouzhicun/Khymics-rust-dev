@@ -1072,3 +1072,125 @@ fn string_length_requires_matching_core_getter_and_native_load() {
     input.elf[0xf1] = 0x14;
     assert!(!access_source(&mut core(&input), 0, &read).contains(".Length"));
 }
+
+#[test]
+fn static_record_load_requires_metadata_on_every_path_and_accessible_fields() {
+    let mut input = ref_layout_fixture();
+    let mut put = |off: usize, n: u64| input.elf[off..off + 8].copy_from_slice(&n.to_le_bytes());
+    put(0x788, 0x80110000); // pair value
+    put(0x7b8, 0x0c0006); // public float
+    put(0x7d0, 0);
+    put(0x7d8, 0x80110031); // private static readonly pair
+    put(0x8e0, 0x680);
+    put(0x680, 24);
+    put(0x6f0, 16 | (20 << 32));
+    put(0x6e0, 0);
+    fn build(input: &Inputs) -> Model<'_> {
+        let mut m = holder(input);
+        let d = &mut m.md.types[0];
+        d.generic_container = -1;
+        d.flags = 9;
+        d.declaring_type = -1;
+        d.name = "Point".into();
+        m.md.fields[0].type_index = 3;
+        m.md.fields[0].name = "left".into();
+        m.md.fields[1].type_index = 3;
+        m.md.fields[1].name = "right".into();
+        let h = &mut m.md.types[1];
+        h.namespace = "Demo".into();
+        h.flags = 0x100001;
+        h.declaring_type = -1;
+        m.md.methods[0].declaring_type = 1;
+        m.md.methods[0].flags &= !16;
+        m.md.methods[0].parameters.clear();
+        m
+    }
+    fn render(m: &Model<'_>, both: bool, load: u32) -> String {
+        let words = [
+            0xb4000062, 0xf9400028, 0x14000002, 0xf9400008, 0xf9405d09, load, 0xd65f03c0,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = crate::graph::Graph::build(0x5000, &code, |_| 0, 1).unwrap();
+        let mut facts = crate::usage::Facts::default();
+        // Both inbounds have the declared class. Without metadata, loading
+        // X8 from this on one path could instead be a derived runtime class.
+        for s in &g.steps {
+            if let Some(id) = s.written(8)
+                && (both || s.ins.word == 0xf9400028)
+            {
+                facts.classes.insert(id, 9);
+            }
+        }
+        let a = crate::infer::Analysis::new(&g, m, 0, &facts);
+        crate::emit::render(m, &g, 0, facts, a).unwrap().0
+    }
+    let mut m = build(&input);
+    let load = 0xbd400520;
+    let path = "global::Demo.Holder.record.right";
+    let text = render(&m, true, load);
+    assert!(text.contains(path), "{text}");
+    assert!(!render(&m, false, load).contains(path));
+    for wrong in [0xb9400520, 0xbd000520, 0xfd400120, 0xbd400920] {
+        assert!(!render(&m, true, wrong).contains(path));
+    }
+    m.md.methods[0].declaring_type = 0;
+    assert!(!render(&m, true, load).contains(path)); // private outer
+    input.elf[0x7d8] = 0x36;
+    let mut m = build(&input);
+    m.md.methods[0].declaring_type = 0;
+    assert!(render(&m, true, load).contains(path));
+    m.md.types[1].flags = 1;
+    assert!(!render(&m, true, load).contains(path)); // strict initialization
+    input.elf[0x7b8] = 1;
+    assert!(!render(&build(&input), true, load).contains(path));
+}
+
+#[test]
+fn multiplied_array_stride_needs_an_exact_constant_and_all_address_uses() {
+    let mut input = collection_input();
+    input.elf[0x788..0x790].copy_from_slice(&0x80110000u64.to_le_bytes());
+    input.elf[0x8e0..0x8e8].copy_from_slice(&0x7d0u64.to_le_bytes());
+    input.elf[0x7ba] = 12;
+    input.elf[0x798] = 6;
+    let mut m = model(&input, &[2, 1, 1]);
+    m.md.types[0].flags = 9;
+    m.md.types[0].name = "Position`1".into();
+    m.md.fields[1].name = "left".into();
+    m.md.fields[2].name = "right".into();
+    let mut arg = m.md.methods[0].parameters[0].clone();
+    arg.type_index = 3;
+    arg.name = "index".into();
+    m.md.methods[0].parameters.push(arg);
+    let scale = 0x52800189; // mov w9,#12
+    let mul = 0x9b290028; // smaddl x8,w1,w9,x0
+    let read = 0xbd402500; // ldr s0,[x8,#36]
+    let next = 0xbd402901;
+    let ret = 0xd65f03c0;
+    for (add, cast) in [
+        (mul, "(int)"),
+        (0x9ba90028, "(uint)"),
+        (0x9b210128, "(int)"),
+    ] {
+        let text = access_source(&mut m, 10, &[scale, add, read, next, ret]);
+        assert!(
+            text.contains("].left")
+                && text.contains("].right")
+                && text.contains(cast)
+                && !text.contains("Native.ldr"),
+            "{text}"
+        );
+    }
+    let store = access_source(&mut m, 10, &[0x1e2e1000, scale, mul, 0xbd002500, ret]);
+    assert!(store.contains("].left = (float)"), "{store}");
+    for words in [
+        [0x52800109, mul, read, next, ret],       // wrong stride
+        [0x52800189, mul, read, 0xaa0803e0, ret], // pointer escapes
+        [scale, mul, read, 0xb9402901, ret],      // one unknown lane
+        [scale, 0x9b298028, read, next, ret],     // smsubl
+        [scale, 0x9b290428, read, next, ret],     // wrong addend
+        [scale, 0x52800109, mul, read, ret],      // redefinition
+    ] {
+        let text = access_source(&mut m, 10, &words);
+        assert!(!text.contains("].left"), "{text}");
+    }
+}

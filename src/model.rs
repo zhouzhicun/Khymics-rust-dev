@@ -312,9 +312,13 @@ pub fn user_image(name: &str) -> bool {
 }
 impl<'a> Model<'a> {
     pub fn load(pair: &'a Inputs) -> Result<Self> {
-        let md = Metadata::parse(&pair.metadata)?;
+        Self::from_slices(&pair.elf, &pair.metadata)
+    }
+
+    pub(crate) fn from_slices(elf: &'a [u8], metadata: &[u8]) -> Result<Self> {
+        let md = Metadata::parse(metadata)?;
         let images = md.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
-        let native = Native::parse(&pair.elf, &images)?;
+        let native = Native::parse(elf, &images)?;
         let mut image_of_type = vec![usize::MAX; md.types.len()];
         for (i, image) in md.images.iter().enumerate() {
             if image.type_count == 0 {
@@ -331,13 +335,18 @@ impl<'a> Model<'a> {
         }
         let mut addresses = Vec::with_capacity(md.methods.len());
 
-        for m in &md.methods {
-            let image = *image_of_type
-                .get(m.declaring_type as usize)
-                .context("invalid method owner")?;
-            let name = &images.get(image).context("type outside images")?;
-            let address = native.method_address(name, m.token);
-            addresses.push(address);
+        {
+            let lookups: Vec<_> = images
+                .iter()
+                .map(|name| native.method_lookup(name))
+                .collect();
+            for m in &md.methods {
+                let image = *image_of_type
+                    .get(m.declaring_type as usize)
+                    .context("invalid method owner")?;
+                let lookup = lookups.get(image).context("type outside images")?;
+                addresses.push(lookup(m.token));
+            }
         }
         let mut specializations = HashMap::new();
         native.link_generics(&mut addresses, &md.types, |addr, id| {
@@ -361,7 +370,7 @@ impl<'a> Model<'a> {
         boundaries.extend(specializations.keys().copied());
         boundaries.sort_unstable();
         boundaries.dedup();
-        let mut helpers = crate::helpers::discover(&pair.elf, &native);
+        let mut helpers = crate::helpers::discover(elf, &native);
         helpers.retain(|addr, _| {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });

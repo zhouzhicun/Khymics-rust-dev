@@ -1,6 +1,7 @@
 //! A managed initializer requires an exact owner and an unconditional
 //! call on the original receiver. A derived allocation is stronger evidence
 //! only if its own constructor is a verified forwarding thunk.
+mod capture;
 mod inline;
 use super::*;
 use crate::metadata::MethodDef;
@@ -93,6 +94,38 @@ fn inlined_parent(m: &Model<'_>, child: u32, target: &MethodDef, addr: u64) -> O
 }
 
 impl Writer<'_> {
+    // A constructor may contain field initializers *before* its base
+    // call. Do not hoist them or move an effectful call into the header.
+    // With a verified immediate RET as the entire executable path, C#'s
+    // implicit base() is sufficient. No hidden argument is consumed.
+    pub(super) fn empty_base(&self, s: &Step, addr: u64, target: usize) -> bool {
+        let m = self.model;
+        let caller = &m.md.methods[self.id];
+        let callee = &m.md.methods[target];
+        if !callee.parameters.is_empty()
+            || !instance(m, caller)
+            || !instance(m, callee)
+            || s.read(0).map(|id| self.analysis.root(id)) != Some(0)
+            || m.unique(addr) != Some(target)
+            || m.addresses.get(target) != Some(&Some(addr))
+            || direct_base(m, caller.declaring_type, callee).is_none()
+            || s.outputs
+                .iter()
+                .any(|&(r, v)| r != MEM && self.g.uses[v as usize] != 0)
+        {
+            return false;
+        }
+        let read = |pc| {
+            m.native
+                .bytes_at(pc, 4)
+                .and_then(|b| Some(u32::from_le_bytes(b.try_into().ok()?)))
+        };
+        const RET: u32 = 0xd65f03c0;
+        matches!(read(addr), Some(RET))
+            || (matches!(read(addr), Some(0xd503245f | 0xd50324df))
+                && addr.checked_add(4).and_then(read) == Some(RET))
+    }
+
     // Only pass through a single incoming parameter with identical managed
     // type and register class. No casts, expressions, defaults or byrefs.
     fn forwarded_parameter(&self, s: &Step, target_ty: i32) -> Option<&str> {

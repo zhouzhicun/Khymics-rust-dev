@@ -1411,3 +1411,41 @@ fn atomic_exchange_requires_a_writable_reference_field_at_the_exact_address() {
         );
     }
 }
+
+#[test]
+fn typed_boolean_consumers_preserve_the_low_bit() {
+    let source = |kind, words: &[u32]| {
+        let mut input = example(words);
+        input.elf[0x81a] = kind;
+        let model = Model::load(&input).unwrap();
+        recover(&model, 0, 128, false).unwrap().source
+    };
+    // mov w8,#1; bic w0,w8,w1; ret
+    let neg = [0x52800028, 0x0a210100, 0xd65f03c0];
+    let text = source(2, &neg);
+    assert!(text.contains("return !(arg);"), "{text}");
+    assert!(!source(8, &neg).contains("!(arg)"));
+    assert!(!source(2, &[neg[0], 0x0a210500, neg[2]]).contains("!(arg)"));
+    // Alternate between an evaluated Boolean call and a numerical input.
+    // Values other than 0 and 1 cannot use ordinary nonzero conversion.
+    for (literal, expected) in [
+        (0u32, "Convert.ToBoolean"),
+        (1, "Convert.ToBoolean"),
+        (2, "is bool"),
+    ] {
+        let code = [
+            0xb4000061,
+            0x9400002f,
+            0x14000002,
+            0x52800000 | (literal << 5),
+            0x12000000,
+            0xd65f03c0,
+        ];
+        let text = source(2, &code);
+        assert!(text.contains(expected), "{text}");
+        if literal == 2 {
+            assert!(text.contains(" & 1) != 0"), "{text}");
+        }
+        assert_eq!(text.matches("this.Do(").count(), 1);
+    }
+}

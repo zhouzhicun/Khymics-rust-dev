@@ -348,6 +348,10 @@ impl<'a> Native<'a> {
     /// Exact exclusive end from DWARF. Do not infer a function extent from
     /// the next managed pointer, which could cross thunks and padding.
     pub fn function_end(&self, va: u64) -> Option<u64> {
+        self.function_range(va).map(|r| r.end)
+    }
+
+    pub(crate) fn function_range(&self, va: u64) -> Option<std::ops::Range<u64>> {
         let unwind = self.unwind.as_ref()?;
         let fde = unwind
             .header
@@ -355,7 +359,8 @@ impl<'a> Native<'a> {
             .fde_for_address(&unwind.frames, &unwind.bases, va, EhFrame::cie_from_offset)
             .ok()?;
         let end = fde.initial_address().checked_add(fde.len())?;
-        (end > va && self.is_executable(va) && self.is_executable(end - 1)).then_some(end)
+        (end > va && self.is_executable(va) && self.is_executable(end - 1))
+            .then_some(fde.initial_address()..end)
     }
 }
 

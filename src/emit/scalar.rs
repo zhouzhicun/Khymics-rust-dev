@@ -111,6 +111,89 @@ pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Optio
 }
 
 impl Writer<'_> {
+    fn managed_bool(&self, id: Id) -> bool {
+        let root = self.analysis.root(id);
+        self.managed_bools.contains(&root)
+            || self
+                .analysis
+                .ty(id)
+                .or_else(|| self.argument_types.get(root as usize).copied().flatten())
+                .and_then(|ty| self.model.info(ty as u32))
+                .is_some_and(|t| !t.by_ref && t.kind == 2)
+    }
+
+    // AND #1 and unshifted BIC on canonical bits also have an exact
+    // Boolean interpretation. Retain an integer value for all other uses.
+    pub(super) fn boolean_mask(&self, s: &Step) -> Option<String> {
+        let [_, x, y] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        let a = s.read(reg(x)?)?;
+        let value = self.values.get(a as usize)?.as_str();
+        if value.is_empty() {
+            return None;
+        }
+        if s.ins.mnemonic == "bic" {
+            let b = s.read(reg(y)?)?;
+            if !self.managed_bool(b) {
+                return None;
+            }
+            let rhs = self.values.get(b as usize)?;
+            if rhs.is_empty() {
+                return None;
+            }
+            return if imm(value) == Some(1) {
+                Some(format!("!({rhs})"))
+            } else if self.managed_bool(a) {
+                Some(format!("({value} & !({rhs}))"))
+            } else {
+                None
+            };
+        }
+        if imm(y) != Some(1) {
+            return None;
+        }
+        if self.managed_bool(a) {
+            return Some(value.into());
+        }
+        if let Some(expr) = self.bool_masks.get(&a).filter(|x| x.len() <= 96) {
+            return Some(expr.clone());
+        }
+
+        if let Some(flag) = self.returned_flag(a) {
+            return Some(flag);
+        }
+        // Dynamic phis may contain both a Boolean and a literal 0/1. No
+        // other integers can be converted this way (bit 0 vs nonzero).
+        let n = self.g.blocks.partition_point(|b| b.ops.end <= self.at);
+        let p = self.g.blocks.get(n)?.phis.iter().find(|p| p.id == a)?;
+        let mut mixed = false;
+        let mut boolean = false;
+        let mut untyped = false;
+        for &(_, id) in &p.args {
+            if self.managed_bool(id) {
+                boolean = true;
+            } else if matches!(imm(&self.values[id as usize]), Some(0 | 1)) {
+                mixed = true;
+            } else if !self.values[id as usize].is_empty() {
+                untyped = true;
+            } else {
+                return None;
+            }
+        }
+        boolean.then(|| {
+            if untyped {
+                // A dynamic SSA local has already been evaluated. Keep
+                // bit extraction on the integer path (including 2 and -1).
+                format!("((object){value} is bool ? (bool)(object){value} : ({value} & 1) != 0)")
+            } else if mixed {
+                format!("global::System.Convert.ToBoolean((object){value})")
+            } else {
+                value.into()
+            }
+        })
+    }
+
     /// Only bit zero of the merge is observed. CSET and CSETM share
     /// that bit, and a managed boolean result has already been evaluated.
     /// Keep shifted operands, other bits and shared definitions explicit.
