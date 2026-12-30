@@ -1,5 +1,12 @@
 //! Runtime identities anchored at ELF dynamic function symbols. Look through
 //! exact AArch64 thunks only; do not decode or walk managed call graphs.
+mod classes;
+mod exceptions;
+mod imports;
+mod interface;
+mod metadata;
+mod sites;
+
 use crate::native::Native;
 use gimli::{BaseAddresses, EhFrameHdr, LittleEndian};
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
@@ -10,6 +17,43 @@ pub(crate) struct Helper {
     pub name: &'static str,
     pub args: u8,
     pub returns: bool,
+}
+
+impl Helper {
+    const fn new(name: &'static str, args: u8, returns: bool) -> Self {
+        Self {
+            name,
+            args,
+            returns,
+        }
+    }
+    pub(crate) fn noreturn(self) -> bool {
+        self.exception().is_some()
+            || matches!(
+                self.name,
+                "__stack_chk_fail"
+                    | "__cxa_throw"
+                    | "__cxa_rethrow"
+                    | "_Unwind_Resume"
+                    | "std_terminate"
+                    | "abort"
+                    | "il2cpp_raise_exception"
+                    | "il2cpp_codegen_raise_exception"
+                    | "il2cpp_codegen_rethrow"
+                    | "il2cpp_codegen_raise_exception_reset_trace"
+                    | "il2cpp_codegen_throw_null_reference_exception_message"
+                    | "cxa_terminate_caught"
+            )
+    }
+
+    pub(crate) fn exception(self) -> Option<&'static str> {
+        Some(match self.name {
+            "il2cpp_codegen_throw_null_reference_exception" => "NullReferenceException",
+            "il2cpp_codegen_throw_index_out_of_range_exception" => "IndexOutOfRangeException",
+            "il2cpp_codegen_throw_array_type_mismatch_exception" => "ArrayTypeMismatchException",
+            _ => return None,
+        })
+    }
 }
 
 const BARRIER: Helper = Helper {
@@ -32,6 +76,8 @@ const ARRAY32: Helper = Helper {
 fn api(name: &str) -> Option<Helper> {
     const APIS: &[(&str, u8, bool)] = &[
         ("il2cpp_object_new", 1, true),
+        ("il2cpp_get_corlib", 0, true),
+        ("il2cpp_class_is_inited", 1, true),
         ("il2cpp_array_new", 2, true),
         ("il2cpp_array_new_specific", 2, true),
         ("il2cpp_array_new_full", 3, true),
@@ -67,23 +113,33 @@ fn api(name: &str) -> Option<Helper> {
     })
 }
 
+fn page(pc: u64, word: u32) -> Option<u64> {
+    let imm = ((word >> 5 & 0x7ffff) << 2) | (word >> 29 & 3);
+    let delta = ((i64::from(imm) << 43) >> 43) << 12;
+    (pc & !0xfff).checked_add_signed(delta)
+}
+
 fn word(native: &Native<'_>, pc: u64) -> Option<u32> {
     Some(u32::from_le_bytes(native.bytes_at(pc, 4)?.try_into().ok()?))
 }
 
-fn branch(native: &Native<'_>, pc: u64, link: bool) -> Option<u64> {
-    let w = word(native, pc)?;
+fn destination(pc: u64, w: u32, link: bool) -> Option<u64> {
     if w >> 26 != if link { 0b100101 } else { 0b000101 } {
         return None;
     }
     let delta = ((w << 6) as i32) >> 4;
-    let va = pc.checked_add_signed(i64::from(delta))?;
+    pc.checked_add_signed(i64::from(delta))
+}
+
+fn branch(native: &Native<'_>, pc: u64, link: bool) -> Option<u64> {
+    let va = destination(pc, word(native, pc)?, link)?;
     native.is_executable(va).then_some(va)
 }
 
 #[derive(PartialEq, Eq)]
 enum Adapter {
     Identity,
+    BalancedCall,
     DropOwner,
     StoreField,
     Length32,
@@ -100,6 +156,7 @@ impl Wrapper {
     fn callee(&self, api: Helper) -> Option<Helper> {
         match self.adapter {
             Adapter::Identity => Some(api),
+            Adapter::BalancedCall if !api.noreturn() => Some(api),
             Adapter::DropOwner if api.name == "il2cpp_gc_wbarrier_set_field" => Some(BARRIER),
             Adapter::StoreField if api == BARRIER => Some(DIRTY),
             _ => None,
@@ -110,6 +167,7 @@ impl Wrapper {
     fn caller(&self, vm: Helper) -> Option<Helper> {
         match self.adapter {
             Adapter::Identity => Some(vm),
+            Adapter::BalancedCall if !vm.noreturn() => Some(vm),
             Adapter::Length32 if vm.name == "il2cpp_array_new_specific" => Some(ARRAY32),
             Adapter::StoreField if vm == DIRTY => Some(BARRIER),
             _ => None,
@@ -165,7 +223,7 @@ fn wrapper(native: &Native<'_>, start: u64) -> Option<Wrapper> {
             return Some(Wrapper {
                 target,
                 end: pc.checked_add(4)?,
-                adapter: Adapter::Identity,
+                adapter: Adapter::BalancedCall,
             });
         }
         _ if first >> 26 == 0b000101 => Adapter::Identity,
@@ -191,11 +249,48 @@ fn bind(map: &mut HashMap<u64, Option<Helper>>, address: u64, h: Option<Helper>)
         .or_insert(h);
 }
 
+/// Local definitions can shadow an imported contract with a return stub.
+/// This is a veto on named anchors, never a way to infer noreturn by itself.
+fn consistent_exit(words: &[[u8; 4]]) -> bool {
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    if words
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .any(|w| w & 0xffff_fc1f == 0xd65f_0000 || matches!(w, 0xd65f0bff | 0xd65f0fff))
+    {
+        return false;
+    }
+    let last = u32::from_le_bytes(last);
+    matches!(last >> 26, 5 | 0x25) || last & 0xffe0001f == 0xd4200000
+}
+
+fn exit_body_matches(n: &Native<'_>, start: u64, len: u64) -> bool {
+    if len == 0 || !len.is_multiple_of(4) || len > 4096 {
+        return false;
+    }
+    n.bytes_at(start, len as usize)
+        .is_some_and(|data| consistent_exit(data.as_chunks::<4>().0))
+}
+
+fn local_contract(n: &Native<'_>, start: u64, size: u64, helper: Helper) -> Option<Helper> {
+    (!helper.noreturn() || exit_body_matches(n, start, size)).then_some(helper)
+}
+
+fn plausible_vm_exit(n: &Native<'_>, a: u64) -> bool {
+    n.function_end(a)
+        .and_then(|end| end.checked_sub(a))
+        .is_some_and(|len| exit_body_matches(n, a, len))
+}
+
 pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> {
     let Ok(file) = object::File::parse(elf) else {
         return HashMap::new();
     };
     let mut anchors = HashMap::new();
+    imports::collect(&file, native, &mut anchors);
     for symbol in file.dynamic_symbols() {
         let start = symbol.address();
         if symbol.kind() != SymbolKind::Text
@@ -205,13 +300,23 @@ pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> 
         {
             continue;
         }
-        let helper = symbol.name().ok().and_then(api);
+        let helper = symbol
+            .name()
+            .ok()
+            .and_then(|s| api(s).or_else(|| imports::prototype(s)))
+            .and_then(|h| local_contract(native, start, symbol.size(), h));
         bind(&mut anchors, start, helper);
         if let Some(w) = wrapper(native, start)
             && w.end - start <= symbol.size()
             && start != w.target
         {
-            bind(&mut anchors, w.target, helper.and_then(|h| w.callee(h)));
+            bind(
+                &mut anchors,
+                w.target,
+                helper
+                    .and_then(|h| w.callee(h))
+                    .filter(|h| !h.noreturn() || plausible_vm_exit(native, w.target)),
+            );
         }
     }
     // The public write barrier has two adapters: discard owner, then
@@ -249,20 +354,51 @@ pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> 
         return known;
     };
     let mut entries = table.iter(&bases);
+    let mut wrappers = Vec::new();
+    let mut sites = sites::Sites::default();
     while let Ok(Some((pointer, _))) = entries.next() {
         let Ok(start) = pointer.direct() else {
             continue;
         };
+        sites.consider(native, start);
         if let Some(w) = wrapper(native, start)
-            && let Some(&Some(vm)) = anchors.get(&w.target)
-            && let Some(helper) = w.caller(vm)
             && !anchors.contains_key(&start)
-            && native.function_end(start) == Some(w.end)
         {
-            known.insert(start, helper);
+            wrappers.push((start, w));
+        }
+    }
+    exceptions::collect(native, &sites, &mut known);
+    metadata::collect(native, &sites, &mut known);
+    let inits = interface::collect(native, &sites, &mut known);
+    known.retain(|a, _| !matches!(anchors.get(a), Some(None)));
+    // A class-init guard can branch to a runtime_class_init thunk.
+    propagate(native, &mut wrappers, &mut known);
+    classes::collect(native, &sites, &mut known, inits);
+    known.retain(|a, _| !matches!(anchors.get(a), Some(None)));
+    // Only proven targets can supply an identity. An unanchored cycle
+    // remains unresolved even if all of its edges are transparent.
+    for _ in 0..3 {
+        if !propagate(native, &mut wrappers, &mut known) {
+            break;
         }
     }
     known
+}
+
+fn propagate(n: &Native<'_>, wrappers: &mut Vec<(u64, Wrapper)>, known: &mut sites::Known) -> bool {
+    let mut found = Vec::new();
+    wrappers.retain(|(start, w)| {
+        let Some(helper) = known.get(&w.target).and_then(|&vm| w.caller(vm)) else {
+            return true;
+        };
+        if n.function_end(*start) == Some(w.end) {
+            found.push((*start, helper));
+        }
+        false
+    });
+    let changed = !found.is_empty();
+    known.extend(found);
+    changed
 }
 
 #[cfg(test)]
@@ -275,6 +411,38 @@ mod tests {
             end: 0,
             adapter,
         }
+    }
+
+    #[test]
+    fn local_return_stubs_override_the_noreturn_symbol_contract() {
+        for ret in [0xd65f03c0, 0xd65f0000, 0xd65f0bff, 0xd65f0fff] {
+            assert!(!consistent_exit(&[ret].map(u32::to_le_bytes)));
+            assert!(!consistent_exit(&[0x94000004, ret].map(u32::to_le_bytes)));
+            assert!(!consistent_exit(&[ret, 0x94000004].map(u32::to_le_bytes)));
+        }
+        assert!(consistent_exit(
+            &[0xf81f0ffe, 0x94000004].map(u32::to_le_bytes)
+        ));
+        assert!(!consistent_exit(&[]));
+    }
+
+    #[test]
+    fn noreturn_does_not_cross_a_balanced_call_wrapper() {
+        let raise = api("il2cpp_raise_exception").unwrap();
+        assert!(raise.noreturn());
+        assert!(thunk(Adapter::BalancedCall).callee(raise).is_none());
+        assert!(thunk(Adapter::BalancedCall).caller(raise).is_none());
+        assert_eq!(thunk(Adapter::Identity).callee(raise), Some(raise));
+        assert!(!api("il2cpp_runtime_class_init").unwrap().noreturn());
+    }
+
+    #[test]
+    fn a_tail_jump_cannot_replace_an_intermediate_call() {
+        assert_eq!(destination(0x110, 0x97fffffc, true), Some(0x100));
+        assert_eq!(destination(0x110, 0x17fffffc, false), Some(0x100));
+        assert_eq!(destination(0x110, 0x17fffffc, true), None);
+        assert_eq!(destination(0x110, 0x97fffffc, false), None);
+        assert_eq!(destination(4, 0x97fffffc, true), None);
     }
 
     #[test]

@@ -19,6 +19,9 @@ struct Cli {
     /// Parallel methods per package. Zero uses the available CPU count.
     #[arg(long, short = 'j', global = true, default_value_t = 0)]
     jobs: usize,
+    /// Diagnostic only. Also decode the fallthrough after non-returning calls.
+    #[arg(long, global = true)]
+    keep_fallthrough: bool,
     #[command(subcommand)]
     action: Command,
 }
@@ -79,6 +82,7 @@ fn main() -> Result<()> {
     let Cli {
         max_instructions: limit,
         jobs,
+        keep_fallthrough,
         action,
     } = Cli::parse();
     ensure!(
@@ -114,7 +118,8 @@ fn main() -> Result<()> {
                 (2..=3).contains(&args.len()),
                 "expected selector, output.cs and optional assembly"
             );
-            let model = Model::load(&pair)?;
+            let mut model = Model::load(&pair)?;
+            model.keep_fallthrough = keep_fallthrough;
             let id = model.resolve(&args[0], args.get(2).map(String::as_str))?;
             let method = &model.md.methods[id];
             let address = model.addresses[id].context("no registered implementation")?;
@@ -157,7 +162,8 @@ fn main() -> Result<()> {
                     "custom profiles are not supported"
                 )
             }
-            let model = Model::load(&pair)?;
+            let mut model = Model::load(&pair)?;
+            model.keep_fallthrough = keep_fallthrough;
             export(
                 &model,
                 Path::new(&args[0]),
@@ -168,9 +174,13 @@ fn main() -> Result<()> {
                 strict,
             )?;
         }
-        Command::Regress { input, output } => {
-            khymics::regress::regress(&input, &output, jobs, limit)?
-        }
+        Command::Regress { input, output } => khymics::regress::regress_with_fallthrough(
+            &input,
+            &output,
+            jobs,
+            limit,
+            keep_fallthrough,
+        )?,
     }
     eprintln!("wall_ms={}", started.elapsed().as_millis());
     Ok(())

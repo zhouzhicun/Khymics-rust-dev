@@ -306,10 +306,47 @@ impl<'a> Native<'a> {
 }
 
 impl Native<'_> {
-    pub(crate) fn method_spec(&self, index: u32) -> Option<u32> {
+    fn method_spec_row(&self, index: u32) -> Option<u64> {
         let address = self.metadata.as_ref()?.address.checked_add(0x40)?;
-        let slot = self.table(address, 12)?.row(index, 12)?;
-        self.word(slot)
+        self.table(address, 12)?.row(index, 12)
+    }
+    pub(crate) fn method_spec(&self, index: u32) -> Option<u32> {
+        self.word(self.method_spec_row(index)?)
+    }
+
+    /// Concrete arguments of a method-only MethodSpec. A class instance
+    /// needs a separate type context and cannot be silently discarded.
+    pub(crate) fn method_arguments(&self, index: u32, arity: u32) -> Option<Vec<u64>> {
+        let row = self.method_spec_row(index)?;
+        if self.word(row + 4)? != u32::MAX || arity == 0 || arity > u32::from(u16::MAX) {
+            return None;
+        }
+        let insts = self.table(self.metadata.as_ref()?.address.checked_add(0x10)?, 8)?;
+        let inst = self.pointer(insts.slot(self.word(row + 8)?)?)?;
+        if inst == 0 {
+            return None;
+        }
+        let args = self.table(inst, 8)?;
+        if args.count != arity {
+            return None;
+        }
+        (0..arity)
+            .map(|i| self.pointer(args.slot(i)?).filter(|&p| p != 0))
+            .collect()
+    }
+
+    pub(crate) fn type_indices(&self) -> HashMap<u64, i32> {
+        let mut result = HashMap::new();
+        if let Some(m) = &self.metadata {
+            for i in 0..m.types.count.min(i32::MAX as u32) {
+                if let Some(p) = m.types.slot(i).and_then(|s| self.pointer(s))
+                    && p != 0
+                {
+                    result.entry(p).or_insert(i as i32);
+                }
+            }
+        }
+        result
     }
 }
 

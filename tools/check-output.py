@@ -13,7 +13,7 @@ counts = collections.Counter()
 issues = []
 seen = set()
 strings = re.compile(r'"(?:[^"\\]|\\.)*"')
-temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+)\b'
+temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
 for r in rows:
     key = r['package'], r['method_index']
     if key in seen:

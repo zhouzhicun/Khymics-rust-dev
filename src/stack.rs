@@ -1,8 +1,13 @@
-//! Prove frame-relative addresses without making any assumptions about the
-//! lifetime of memory contents. All offsets are relative to SP on entry.
+//! First solve frame-relative addresses, then separately prove lifetime and
+//! non-escape before replacing stack memory. Offsets are relative to entry SP.
+mod plan;
+pub(crate) use plan::{Action, Plan};
+
 use crate::arm64::{Instruction, Memory, register_bits};
 use crate::graph::{Graph, Reg, SP, Step, reg};
-use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::VecDeque;
 
 /// (element width in bytes, element count) for ordinary loads and stores.
 /// Exclusive, ordered and atomic accesses must retain their native semantics.
@@ -26,18 +31,22 @@ fn gpr64(name: &str) -> Option<Reg> {
 #[derive(Clone, Copy, Default)]
 struct State {
     offsets: [Option<i64>; 32],
+    // Keep possible provenance when two paths disagree about the exact offset.
+    derived: u32,
 }
 
 #[derive(Default)]
 struct Effect {
     local: Option<i64>,
+    address: Option<i64>,
     assignment: Option<(Reg, i64)>,
 }
 
 impl State {
     /// The first edge seeds a block, subsequent edges can only discard facts.
     fn merge(&mut self, other: &Self) -> bool {
-        let mut changed = false;
+        let mut changed = other.derived & !self.derived != 0;
+        self.derived |= other.derived;
         for (old, new) in self.offsets.iter_mut().zip(&other.offsets) {
             if old.is_some() && old != new {
                 *old = None;
@@ -112,15 +121,17 @@ impl State {
             sp.is_some_and(|start| start <= address) && address <= -(width * count as i64);
         Some(Effect {
             local: in_frame.then_some(address),
+            address: Some(address),
             assignment: writeback,
         })
     }
 
-    fn step(&mut self, s: &Step) -> Option<i64> {
+    fn step(&mut self, s: &Step) -> Effect {
         let effect = match &s.ins.memory {
             Some(mem) => self.memory(&s.ins, mem).unwrap_or_default(),
             None => Effect {
                 local: None,
+                address: None,
                 assignment: self.assignment(&s.ins),
             },
         };
@@ -129,27 +140,28 @@ impl State {
         for &(r, _) in &s.outputs {
             if r <= SP {
                 self.offsets[r as usize] = None;
+                self.derived &= !(1u32 << r);
             }
         }
         if let Some((r, value)) = effect.assignment {
             self.offsets[r as usize] = Some(value);
+            self.derived |= 1u32 << r;
         }
-        effect.local
+        effect
     }
 }
 
-/// First byte of each transfer wholly contained in the allocated local frame.
-/// Caller arguments, dynamically indexed addresses and conflicting paths
-/// remain explicit. No stack value is forwarded across a load or call.
-pub(crate) fn analyze(g: &Graph) -> HashMap<u64, i64> {
-    let mut result = HashMap::new();
+// Consumers run only on final facts. A late predecessor or a loop backedge
+// can invalidate a slot, in which case even an earlier visit is unsafe.
+fn walk(g: &Graph, mut visit: impl FnMut(usize, usize, &State, &Effect)) {
     if g.blocks.is_empty() {
-        return result;
+        return;
     }
     // An unseen block differs from a reached block with no known offsets.
     let mut incoming = vec![None; g.blocks.len()];
     let mut entry = State::default();
     entry.offsets[SP as usize] = Some(0);
+    entry.derived = 1 << SP;
     incoming[0] = Some(entry);
     let mut pending = VecDeque::from([0]);
     let mut queued = vec![false; g.blocks.len()];
@@ -158,12 +170,7 @@ pub(crate) fn analyze(g: &Graph) -> HashMap<u64, i64> {
         let block = &g.blocks[b];
         let mut state = incoming[b].unwrap();
         for s in &g.steps[block.ops.clone()] {
-            if let Some(offset) = state.step(s) {
-                result.insert(s.ins.pc, offset);
-            } else if s.ins.memory.is_some() {
-                // A later backedge or predecessor can invalidate earlier facts.
-                result.remove(&s.ins.pc);
-            }
+            state.step(s);
         }
         for pc in &block.edges {
             let Some(&next) = g.index.get(pc) else {
@@ -182,7 +189,25 @@ pub(crate) fn analyze(g: &Graph) -> HashMap<u64, i64> {
             }
         }
     }
-    result
+    for (b, entry) in incoming.into_iter().enumerate() {
+        let Some(mut state) = entry else { continue };
+        for index in g.blocks[b].ops.clone() {
+            let before = state;
+            let effect = state.step(&g.steps[index]);
+            visit(b, index, &before, &effect);
+        }
+    }
+}
+
+#[cfg(test)]
+fn analyze(g: &Graph) -> HashMap<u64, i64> {
+    let mut slots = HashMap::new();
+    walk(g, |_, index, _, effect| {
+        if let Some(slot) = effect.local {
+            slots.insert(g.steps[index].ins.pc, slot);
+        }
+    });
+    slots
 }
 
 #[cfg(test)]
@@ -307,3 +332,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests_plan;

@@ -368,16 +368,21 @@ pub(crate) struct Batch<'a, 'data> {
     model: &'a Model<'data>,
     output: &'a Path,
     limit: usize,
-    large: Mutex<()>,
+    large: &'a Mutex<()>,
 }
 
 impl<'a, 'data> Batch<'a, 'data> {
-    pub(crate) fn new(model: &'a Model<'data>, output: &'a Path, limit: usize) -> Self {
+    pub(crate) fn new(
+        model: &'a Model<'data>,
+        output: &'a Path,
+        limit: usize,
+        large: &'a Mutex<()>,
+    ) -> Self {
         Self {
             model,
             output,
             limit,
-            large: Mutex::new(()),
+            large,
         }
     }
 
@@ -612,7 +617,8 @@ pub fn export(
         .stack_size(8 * 1024 * 1024)
         .build()?;
     let threads = pool.current_num_threads();
-    let batch = Batch::new(model, output, limit);
+    let large = Mutex::new(());
+    let batch = Batch::new(model, output, limit, &large);
     prepare(output)?;
     let mut log = create(output, "export.log")?;
     let mut methods = csv::WriterBuilder::new()

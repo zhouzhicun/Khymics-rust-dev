@@ -46,7 +46,12 @@ pub struct Model<'a> {
     pub image_of_type: Vec<usize>,
     boundaries: Vec<u64>,
     hfas: Vec<OnceLock<Option<Hfa>>>,
+    info_cache: Vec<OnceLock<Option<TypeInfo>>>,
+    pub(crate) type_ids: OnceLock<HashMap<u64, i32>>,
+    pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     specializations: HashMap<u64, usize>,
+    /// Diagnostic mode for comparing coverage with a conservative CFG.
+    pub keep_fallthrough: bool,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
 }
 pub fn ident(text: &str) -> String {
@@ -299,6 +304,11 @@ impl<'a> Model<'a> {
         });
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
+            type_ids: OnceLock::new(),
+            info_cache: (0..native.type_count().min(500_000))
+                .map(|_| OnceLock::new())
+                .collect(),
+            fields: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
             md,
             native,
             addresses,
@@ -307,7 +317,15 @@ impl<'a> Model<'a> {
             boundaries,
             specializations,
             helpers,
+            keep_fallthrough: false,
         })
+    }
+    pub(crate) fn info(&self, index: u32) -> Option<TypeInfo> {
+        if let Some(slot) = self.info_cache.get(index as usize) {
+            *slot.get_or_init(|| self.native.type_info(index))
+        } else {
+            self.native.type_info(index)
+        }
     }
     pub fn image(&self, id: usize) -> &str {
         let m = &self.md.methods[id];
@@ -410,8 +428,7 @@ impl<'a> Model<'a> {
         &self.md.types[i as usize]
     }
     pub fn ty(&self, index: i32) -> String {
-        self.native
-            .type_info(index as u32)
+        self.info(index as u32)
             .map(|t| self.render_type(t, 0))
             .unwrap_or_else(|| format!("T_{index}").replace('-', "_"))
     }
@@ -498,7 +515,7 @@ impl<'a> Model<'a> {
     /// number of consecutive SIMD argument/result registers. Scalars have
     /// their own classification. Field names play no part in this decision.
     pub fn hfa(&self, index: i32) -> Option<(u8, u8)> {
-        self.hfa_info(self.native.type_info(index as u32)?)
+        self.hfa_info(self.info(index as u32)?)
     }
 
     fn hfa_info(&self, info: TypeInfo) -> Option<Hfa> {
@@ -530,7 +547,7 @@ impl<'a> Model<'a> {
             .fields
             .get(ty.field_start as usize..(ty.field_start + ty.field_count) as usize)?;
         for (ordinal, field) in fields.iter().enumerate() {
-            let info = self.native.type_info(field.type_index as u32)?;
+            let info = self.info(field.type_index as u32)?;
             if info.attributes & (0x10 | 0x40) != 0 {
                 continue;
             } // static or literal
@@ -569,7 +586,7 @@ impl<'a> Model<'a> {
         Some((width, count))
     }
 
-    fn boxed_size(&self, definition: u32) -> Option<u32> {
+    pub(crate) fn boxed_size(&self, definition: u32) -> Option<u32> {
         if definition >= self.native.definition_count() {
             return None;
         }
@@ -608,8 +625,7 @@ impl<'a> Model<'a> {
         } // this is always a pointer
         for (n, p) in method.parameters.iter().enumerate() {
             let lanes = self
-                .native
-                .type_info(p.type_index as u32)
+                .info(p.type_index as u32)
                 .map_or(0, |info| self.vector_lanes(info));
             visit(n, slots.assign(lanes));
         }
@@ -638,13 +654,14 @@ impl<'a> Model<'a> {
         self.layout(method, |_, _| {})
     }
     pub fn is_float(&self, ty: i32) -> bool {
-        self.native
-            .type_info(ty as u32)
+        self.info(ty as u32)
             .is_some_and(|t| !t.by_ref && matches!(t.kind, 0xc | 0xd))
     }
     pub fn return_mask(&self, id: usize) -> u128 {
-        let m = &self.md.methods[id];
-        let info = self.native.type_info(m.return_type as u32);
+        self.result_mask(&self.md.methods[id])
+    }
+    pub(crate) fn result_mask(&self, m: &MethodDef) -> u128 {
+        let info = self.info(m.return_type as u32);
         if matches!(m.name.as_str(), ".ctor" | ".cctor")
             || info.is_some_and(|t| t.kind == 1 && !t.by_ref)
         {
@@ -660,6 +677,26 @@ impl<'a> Model<'a> {
     pub fn return_reg(&self, id: usize) -> Option<Reg> {
         let mask = self.return_mask(id);
         (mask != 0).then(|| mask.trailing_zeros() as Reg)
+    }
+    /// Prove that all arguments, including IL2CPP's MethodInfo*, fit
+    /// registers. Unknown composite ABI or stack placement stays unknown.
+    pub(crate) fn outgoing_stack(&self, target: u64) -> Option<u64> {
+        let m = &self.md.methods[self.unique(target)?];
+        let mut ok = true;
+        let mask = self.layout(m, |_, r| ok &= r < 64);
+        if !ok || mask & bit(7) != 0 {
+            return None;
+        }
+        for p in &m.parameters {
+            let t = self.info(p.type_index as u32)?;
+            if !t.by_ref
+                && matches!(t.kind, 0x11 | 0x13 | 0x15 | 0x1e)
+                && self.hfa_info(t).is_none()
+            {
+                return None;
+            }
+        }
+        Some(0)
     }
     pub fn call_mask(&self, addr: u64) -> u128 {
         if let Some(helper) = self.helpers.get(&addr) {
@@ -812,6 +849,31 @@ mod abi_tests {
         let mut explicit = aggregate(&pair, &[2, 2]);
         explicit.md.types[0].flags |= 0x10;
         assert_eq!(explicit.hfa(0), None);
+    }
+
+    #[test]
+    fn reassemble_unmodified_aggregate_only_in_original_order() {
+        let data = input(4, 24);
+        let mut model = aggregate(&data, &[1, 1]);
+        let m = &mut model.md.methods[0];
+        m.return_type = 0;
+        m.parameters = vec![Parameter {
+            name: "pair".into(),
+            type_index: 0,
+            token: 0,
+        }];
+        for (word, whole) in [
+            (0xd503201fu32, true),
+            (0x1e204001, false),
+            (0x1e604001, false),
+        ] {
+            let code = [word.to_le_bytes(), 0xd65f03c0u32.to_le_bytes()].concat();
+            let g = crate::graph::Graph::build(0x4100, &code, |_| 0, model.return_mask(0)).unwrap();
+            let facts = crate::usage::Facts::default();
+            let a = crate::infer::Analysis::new(&g, &model, 0, &facts);
+            let (text, _, _) = crate::emit::render(&model, &g, 0, facts, a).unwrap();
+            assert_eq!(text.contains("return pair;"), whole, "{text}");
+        }
     }
 
     #[test]

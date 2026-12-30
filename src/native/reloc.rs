@@ -4,17 +4,53 @@ use gimli::{EndianSlice, LittleEndian, Reader};
 use object::elf;
 use std::collections::HashMap;
 
+const DT_RELR: u32 = 36;
+const DT_ANDROID_REL: u32 = 0x6000_000f;
+const DT_ANDROID_RELR: u32 = 0x6fff_e000;
 const DT_ANDROID_RELA: u32 = 0x60000011;
 const DT_ANDROID_RELASZ: u32 = 0x60000012;
 
 impl Native<'_> {
     pub(super) fn read_relocations(
-        &self,
+        &mut self,
         dynamic: &HashMap<u32, u64>,
         file_len: usize,
-    ) -> Result<Vec<(u64, u64)>> {
+    ) -> Result<()> {
+        // Unsupported REL/RELR tables (including Android packed variants)
+        // leave the address space usable, but withhold immutable literals.
+        let mut blocked = [elf::DT_REL, DT_RELR, DT_ANDROID_REL, DT_ANDROID_RELR]
+            .iter()
+            .all(|tag| !dynamic.contains_key(tag))
+            .then(Vec::new);
+        let ro_end = self
+            .segments
+            .iter()
+            .filter(|s| s.flags == elf::PF_R)
+            .map(|s| s.start + s.bytes.len() as u64)
+            .max()
+            .unwrap_or_default();
+        let mut mark = |slot: u64, kind: u32| {
+            if slot >= ro_end {
+                return;
+            }
+            if kind == elf::R_AARCH64_COPY {
+                blocked = None; // symbol-sized write
+            } else if let Some(list) = &mut blocked
+                && self.segments.iter().any(|s| {
+                    s.flags == elf::PF_R
+                        && slot < s.start + s.bytes.len() as u64
+                        && s.start < slot.saturating_add(16)
+                })
+            {
+                list.push(slot);
+                if kind == elf::R_AARCH64_TLSDESC {
+                    list.push(slot.saturating_add(8));
+                }
+            }
+        };
         let mut fixups = Vec::new();
         let mut record = |slot: u64, info: u64, addend: i64| {
+            mark(slot, info as u32);
             let value = match info as u32 {
                 elf::R_AARCH64_RELATIVE => addend as u64,
                 elf::R_AARCH64_ABS64 | elf::R_AARCH64_GLOB_DAT | elf::R_AARCH64_JUMP_SLOT => {
@@ -72,7 +108,32 @@ impl Native<'_> {
         if !fixups.is_sorted_by_key(|r| r.0) {
             fixups.sort_unstable_by_key(|r| r.0);
         }
-        Ok(fixups)
+        // PLT targets may be unresolved imports. They still receive writes.
+        if let Some(&base) = dynamic.get(&elf::DT_JMPREL) {
+            let table = dynamic
+                .get(&elf::DT_PLTRELSZ)
+                .filter(|len| {
+                    len.is_multiple_of(24)
+                        && dynamic.get(&elf::DT_PLTREL) == Some(&(elf::DT_RELA as u64))
+                })
+                .and_then(|&len| self.bytes_at(base, usize::try_from(len).ok()?));
+            if let Some(table) = table {
+                for row in table.as_chunks::<24>().0 {
+                    mark(
+                        u64::from_le_bytes(row[..8].try_into().unwrap()),
+                        u32::from_le_bytes(row[8..12].try_into().unwrap()),
+                    );
+                }
+            } else {
+                blocked = None;
+            }
+        }
+        if let Some(list) = &mut blocked {
+            list.sort_unstable();
+        }
+        self.readonly_fixups = blocked;
+        self.relocations = fixups;
+        Ok(())
     }
 }
 

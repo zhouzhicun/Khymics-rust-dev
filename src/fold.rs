@@ -25,6 +25,25 @@ fn broadcast(layout: &str, value: u128) -> Option<u128> {
     Some((0..lanes).fold(0, |v, i| v | ((value & mask(bits)) << (bits * i))))
 }
 impl Constants {
+    pub(crate) fn stored_float(&self, step: &Step, n: usize, bytes: i64) -> Option<String> {
+        let r = step.ins.operands.get(n)?;
+        let bits = if matches!(r.as_str(), "xzr" | "wzr") {
+            0
+        } else {
+            *self.0.get(&step.read(reg(r)?)?)?
+        };
+        match bytes {
+            4 => {
+                let v = f32::from_bits(bits as u32);
+                v.is_finite().then(|| format!("{v:?}F"))
+            }
+            8 => {
+                let v = f64::from_bits(bits as u64);
+                v.is_finite().then(|| format!("{v:?}D"))
+            }
+            _ => None,
+        }
+    }
     fn evaluate(&self, step: &Step, dst: Reg) -> Option<u128> {
         let ins = &step.ins;
         let args = &ins.operands;

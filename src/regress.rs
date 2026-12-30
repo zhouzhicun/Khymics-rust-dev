@@ -12,6 +12,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Instant,
 };
 
@@ -161,29 +162,111 @@ fn replay(
     model: &Model<'_>,
     targets: &[Result<Target<'_>>],
     out: &Path,
-    pool: &rayon::ThreadPool,
+    gate: &Mutex<()>,
     limit: usize,
 ) -> Vec<Result<Row>> {
-    let batch = Batch::new(model, out, limit);
-    pool.install(|| {
-        targets
-            .par_iter()
-            .map(|item| {
-                let target = item.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                target.verify(model)?;
-                batch.recover(target.id, |source| {
-                    let path = out.join(format!("{}.cs", target.id));
-                    File::create_new(&path)
-                        .with_context(|| format!("creating {}", path.display()))?
-                        .write_all(source.as_bytes())?;
-                    Ok(())
-                })
+    let batch = Batch::new(model, out, limit, gate);
+    targets
+        .par_iter()
+        .map(|item| {
+            let target = item.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            target.verify(model)?;
+            batch.recover(target.id, |source| {
+                let path = out.join(format!("{}.cs", target.id));
+                File::create_new(&path)
+                    .with_context(|| format!("creating {}", path.display()))?
+                    .write_all(source.as_bytes())?;
+                Ok(())
             })
-            .collect()
-    })
+        })
+        .collect()
 }
 
+// Bound concurrent models independently of the method worker count.
+// Never duplicate the large-method permit when processing two inputs.
+fn group_size(workers: usize, first: Option<u64>, second: Option<u64>) -> usize {
+    const MAX_PAIR: u64 = 384 * 1024 * 1024;
+    if workers >= 2
+        && first
+            .zip(second)
+            .is_some_and(|(a, b)| a.saturating_add(b) <= MAX_PAIR)
+    {
+        2
+    } else {
+        1
+    }
+}
+fn input_size(dir: &Path) -> Option<u64> {
+    fs::metadata(dir.join("libil2cpp.so"))
+        .ok()?
+        .len()
+        .checked_add(fs::metadata(dir.join("global-metadata.dat")).ok()?.len())
+}
+struct Report<'a> {
+    targets: Vec<Result<Target<'a>>>,
+    results: Vec<Result<Row>>,
+    seconds: f64,
+}
+fn evaluate<'a>(
+    dir: &Path,
+    raw: &'a str,
+    folder: &Path,
+    gate: &Mutex<()>,
+    limit: usize,
+    keep_fallthrough: bool,
+) -> Report<'a> {
+    let start = Instant::now();
+    let mut seen = HashSet::new();
+    let targets: Vec<_> = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .enumerate()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(i, line)| {
+            Target::parse(line)
+                .and_then(|t| {
+                    ensure!(seen.insert(t.id), "duplicate target index {}", t.id);
+                    Ok(t)
+                })
+                .with_context(|| format!("targets.tsv line {}", i + 1))
+        })
+        .collect();
+
+    // Open a pair of paths explicitly. A package may use symlinks into
+    // an external corpus, and unrelated files must not affect this run.
+    let results = (|| -> Result<_> {
+        fs::create_dir(folder)?;
+        let pair = Inputs::open(
+            &dir.join("libil2cpp.so"),
+            Some(&dir.join("global-metadata.dat")),
+        )?;
+        let mut model = Model::load(&pair)?;
+        model.keep_fallthrough = keep_fallthrough;
+        Ok(replay(&model, &targets, folder, gate, limit))
+    })()
+    .unwrap_or_else(|err| {
+        targets
+            .iter()
+            .map(|_| Err(anyhow::anyhow!("{err:#}")))
+            .collect()
+    });
+
+    Report {
+        targets,
+        results,
+        seconds: start.elapsed().as_secs_f64(),
+    }
+}
 pub fn regress(input: &Path, out: &Path, jobs: usize, limit: usize) -> Result<()> {
+    regress_with_fallthrough(input, out, jobs, limit, false)
+}
+pub fn regress_with_fallthrough(
+    input: &Path,
+    out: &Path,
+    jobs: usize,
+    limit: usize,
+    keep_fallthrough: bool,
+) -> Result<()> {
     let start = Instant::now();
     let dirs = packages(input)?;
     prepare(out)?;
@@ -204,90 +287,85 @@ pub fn regress(input: &Path, out: &Path, jobs: usize, limit: usize) -> Result<()
     let mut partial = 0;
     let mut native_references = 0;
     let mut failures = 0;
-    for dir in dirs {
-        let package = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("invalid package name")?;
-        let package_start = Instant::now();
-        let mut seen = HashSet::new();
-        let raw = match fs::read_to_string(dir.join("targets.tsv")) {
-            Ok(raw) if !raw.trim().is_empty() => raw,
-            other => {
-                let message =
-                    other.map_or_else(|e| e.to_string(), |_| "empty targets.tsv".to_owned());
-                writeln!(log, "{package} {message}")?;
-                write_row(&mut csv, package, None, None, &message)?;
-                failures += 1;
-                continue;
-            }
-        };
-        let targets: Vec<_> = raw
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .enumerate()
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(i, line)| {
-                Target::parse(line)
-                    .and_then(|t| {
-                        ensure!(seen.insert(t.id), "duplicate target index {}", t.id);
-                        Ok(t)
-                    })
-                    .with_context(|| format!("targets.tsv line {}", i + 1))
-            })
-            .collect();
-        let folder = out.join(package);
-        // Open a pair of paths explicitly. A package may use symlinks into
-        // an external corpus, and unrelated files must not affect this run.
-        let results = (|| -> Result<_> {
-            fs::create_dir(&folder)?;
-            let pair = Inputs::open(
-                &dir.join("libil2cpp.so"),
-                Some(&dir.join("global-metadata.dat")),
-            )?;
-            let model = Model::load(&pair)?;
-            Ok(replay(&model, &targets, &folder, &pool, limit))
-        })()
-        .unwrap_or_else(|err| {
-            targets
-                .iter()
-                .map(|_| Err(anyhow::anyhow!("{err:#}")))
+    let gate = Mutex::new(());
+    let mut rest = dirs.as_slice();
+    while let Some(first) = rest.first() {
+        let n = group_size(
+            pool.current_num_threads(),
+            input_size(first),
+            rest.get(1).and_then(|p| input_size(p)),
+        );
+        let (chunk, tail) = rest.split_at(n);
+        rest = tail;
+        let mut jobs = Vec::with_capacity(n);
+        for dir in chunk {
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("invalid package name")?;
+            let raw = fs::read_to_string(dir.join("targets.tsv"));
+            jobs.push((dir, name, raw));
+        }
+        let reports: Vec<_> = pool.install(|| {
+            jobs.par_iter()
+                .map(|(dir, name, raw)| match raw {
+                    Ok(src) if !src.trim().trim_start_matches('\u{feff}').trim().is_empty() => Ok(
+                        evaluate(dir, src, &out.join(name), &gate, limit, keep_fallthrough),
+                    ),
+                    Ok(_) => Err("empty targets.tsv".to_owned()),
+                    Err(e) => Err(e.to_string()),
+                })
                 .collect()
         });
-        let before = emitted;
-        for (target, result) in targets.iter().zip(results.iter()) {
-            let t = target.as_ref().ok();
-            let err = result
-                .as_ref()
-                .err()
-                .map(|err| format!("{err:#}"))
-                .unwrap_or_default();
-            let row = result.as_ref().ok();
-            write_row(&mut csv, package, t, row, &err)?;
-            if let Some(row) = row
-                && matches!(row.status, Status::Emitted | Status::Partial)
-            {
-                emitted += 1;
-                partial += usize::from(row.status == Status::Partial);
-                native_references += row.native_references;
-            } else {
-                failures += 1;
-                writeln!(
-                    log,
-                    "{package} target={t:?} error={}",
-                    row.map_or(err.as_str(), |r| &r.diagnostic)
-                )?;
+        for ((_, package, _), report) in jobs.iter().zip(reports) {
+            let Report {
+                targets,
+                results,
+                seconds,
+            } = match report {
+                Ok(report) => report,
+                Err(message) => {
+                    writeln!(log, "{package} {message}")?;
+                    write_row(&mut csv, package, None, None, &message)?;
+                    failures += 1;
+                    continue;
+                }
+            };
+            let before = emitted;
+            for (target, result) in targets.iter().zip(results.iter()) {
+                let t = target.as_ref().ok();
+                let err = result
+                    .as_ref()
+                    .err()
+                    .map(|err| format!("{err:#}"))
+                    .unwrap_or_default();
+                let row = result.as_ref().ok();
+                write_row(&mut csv, package, t, row, &err)?;
+                if let Some(row) = row
+                    && matches!(row.status, Status::Emitted | Status::Partial)
+                {
+                    emitted += 1;
+                    partial += usize::from(row.status == Status::Partial);
+                    native_references += row.native_references;
+                } else {
+                    failures += 1;
+                    writeln!(
+                        log,
+                        "{package} target={t:?} error={}",
+                        row.map_or(err.as_str(), |r| &r.diagnostic)
+                    )?;
+                }
             }
+            csv.flush()?;
+            let summary = format!(
+                "{package} emitted {}/{} in {:.3}s",
+                emitted - before,
+                targets.len(),
+                seconds
+            );
+            writeln!(log, "{summary}")?;
+            eprintln!("{summary}");
         }
-        csv.flush()?;
-        let summary = format!(
-            "{package} emitted {}/{} in {:.3}s",
-            emitted - before,
-            targets.len(),
-            package_start.elapsed().as_secs_f64()
-        );
-        writeln!(log, "{summary}")?;
-        eprintln!("{summary}");
     }
     csv.flush()?;
     let totals = format!(
@@ -307,6 +385,16 @@ pub fn regress(input: &Path, out: &Path, jobs: usize, limit: usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_model_budget() {
+        assert_eq!(group_size(6, Some(1), Some(1)), 2);
+        assert_eq!(group_size(1, Some(1), Some(1)), 1);
+        assert_eq!(group_size(6, None, Some(1)), 1);
+        assert_eq!(group_size(6, Some(1), None), 1);
+        assert_eq!(group_size(6, Some(u64::MAX), Some(1)), 1);
+        assert_eq!(group_size(6, Some(200 << 20), Some(200 << 20)), 1);
+    }
 
     #[test]
     fn parse_target_identity() {

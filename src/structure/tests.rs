@@ -1,0 +1,256 @@
+use super::*;
+use crate::graph::{Block, Phi};
+use std::collections::HashMap;
+
+fn graph(edges: &[&[usize]]) -> (Graph, Vec<Code>, Vec<String>) {
+    let n = edges.len();
+    let mut blocks: Vec<Block> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, targets)| Block {
+            start: i as u64,
+            ops: 0..0,
+            edges: targets.iter().map(|&t| t as u64).collect(),
+            preds: vec![],
+            phis: vec![],
+        })
+        .collect();
+    let mut codes = Vec::new();
+    for (i, targets) in edges.iter().enumerate() {
+        let mut code = Code {
+            body: vec![format!("B{i};")],
+            condition: (targets.len() == 2).then(|| format!("C{i}")),
+            exit: targets.is_empty().then(|| "return;".to_owned()),
+            ..Code::default()
+        };
+        for &t in *targets {
+            if let Some(block) = blocks.get_mut(t) {
+                if !block.preds.contains(&i) {
+                    block.preds.push(i);
+                }
+            } else {
+                code.external.push((t as u64, format!("return E{t};")));
+            }
+        }
+        codes.push(code);
+    }
+    // Expose every traversed edge through a copy, even single-predecessor ones.
+    let mut values: Vec<_> = (0..n).map(|i| format!("p{i}")).collect();
+    values.extend((0..n).map(|i| format!("v{i}")));
+    for (i, b) in blocks.iter_mut().enumerate() {
+        b.phis.push(Phi {
+            reg: 0,
+            id: i as u32,
+            args: b.preds.iter().map(|&p| (Some(p), (n + p) as u32)).collect(),
+        });
+    }
+    let g = Graph {
+        blocks,
+        steps: vec![],
+        index: (0..n).map(|i| (i as u64, i)).collect(),
+        uses: vec![],
+        words: 0,
+    };
+    (g, codes, values)
+}
+
+// Independently interpret the emitted syntax from each observable block marker.
+// Compare the next marker, conditions and copies for BOTH possible test results.
+// This checks every transition, so back edges need no arbitrary trip limit.
+fn check(edges: &[&[usize]]) -> String {
+    check_copies(edges, false);
+    check_copies(edges, true)
+}
+fn check_copies(edges: &[&[usize]], copies: bool) -> String {
+    let (mut g, codes, values) = graph(edges);
+    if !copies {
+        for block in &mut g.blocks {
+            block.phis.clear();
+        }
+    }
+    let source = structure(&g, &codes, &values);
+    let rows: Vec<_> = source.lines().map(str::trim).collect();
+    let mut labels = HashMap::new();
+    let mut starts = vec![None; edges.len()];
+    let mut stack = vec![];
+    let mut scope = vec![];
+    let mut close = vec![0; rows.len()];
+    let mut back = vec![None; rows.len()];
+    let mut enclosing = vec![None; rows.len()];
+    for (i, &row) in rows.iter().enumerate() {
+        scope.push(stack.clone());
+        enclosing[i] = stack
+            .iter()
+            .copied()
+            .rev()
+            .find(|&j: &usize| rows[j - 1] == "while (true)");
+        match row {
+            "{" => stack.push(i),
+            "}" => {
+                let start = stack.pop().unwrap();
+                close[start] = i;
+                if rows[start - 1] == "while (true)" {
+                    back[i] = Some(start);
+                }
+            }
+            _ if row.starts_with('B') => {
+                let block: usize = row[1..row.len() - 1].parse().unwrap();
+                assert!(starts[block].replace(i).is_none(), "cloned block\n{source}");
+            }
+            _ if row.ends_with(':') => assert!(labels.insert(&row[..row.len() - 1], i).is_none()),
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty());
+    assert!(
+        rows[..starts[0].unwrap()]
+            .iter()
+            .all(|s| matches!(*s, "while (true)" | "{") || s.ends_with(':'))
+    );
+    for (i, targets) in edges.iter().enumerate() {
+        for test in [true, false] {
+            let mut pc = starts[i].unwrap() + 1;
+            let mut trace = vec![];
+            for _ in 0..=rows.len() {
+                let row = rows[pc];
+                match row {
+                    "{" | "while (true)" => pc += 1,
+                    "}" => pc = back[pc].unwrap_or(pc + 1),
+                    "else" => pc = close[pc + 1] + 1,
+                    "break;" => pc = close[enclosing[pc].unwrap()] + 1,
+                    "continue;" => pc = enclosing[pc].unwrap(),
+                    _ if row.starts_with("goto ") => {
+                        let jump = labels[&row[5..row.len() - 1]];
+                        assert!(
+                            scope[pc].starts_with(&scope[jump]),
+                            "jump into scope\n{source}"
+                        );
+                        pc = jump;
+                    }
+                    _ if row.ends_with(':') => pc += 1,
+                    _ if row.starts_with("if (") => {
+                        let cond = &row[4..row.len() - 1];
+                        let inv = cond.strip_prefix("!(").and_then(|s| s.strip_suffix(')'));
+                        trace.push(inv.unwrap_or(cond).to_string());
+                        pc = if test != inv.is_some() {
+                            pc + 1
+                        } else {
+                            let after = if rows[pc + 1] == "{" {
+                                close[pc + 1] + 1
+                            } else {
+                                pc + 2
+                            };
+                            if rows.get(after) == Some(&"else") {
+                                after + 1
+                            } else {
+                                after
+                            }
+                        };
+                    }
+                    _ => {
+                        trace.push(row.to_string());
+                        if row.starts_with('B') || row.starts_with("return") {
+                            break;
+                        }
+                        pc += 1;
+                    }
+                }
+            }
+            let mut expected = vec![];
+            if targets.len() == 2 {
+                expected.push(format!("C{i}"));
+            }
+            if targets.is_empty() {
+                expected.push("return;".to_owned());
+            } else {
+                let dst = targets[usize::from(targets.len() == 2 && !test)];
+                if dst < edges.len() {
+                    if copies {
+                        expected.push(format!("p{dst} = v{i};"));
+                    }
+                    expected.push(format!("B{dst};"));
+                } else {
+                    expected.push(format!("return E{dst};"));
+                }
+            }
+            assert_eq!(trace, expected, "B{i} test={test} {edges:?}\n{source}");
+        }
+    }
+    source
+}
+
+#[test]
+fn private_diamond_and_guard_paths() {
+    let src = check(&[&[3, 1], &[2], &[5], &[4], &[5], &[]]);
+    assert!(src.contains("else") && !src.contains("goto"));
+    let guard = check(&[&[2, 1], &[], &[5, 3], &[]]);
+    assert!(!guard.contains("goto"));
+}
+
+#[test]
+fn nested_loops_have_local_break_continue_and_outer_exits() {
+    let src = check(&[&[6, 1], &[4, 2], &[1, 3], &[1], &[0, 5], &[0], &[]]);
+    assert_eq!(src.matches("while (true)").count(), 2);
+    assert!(src.contains("break;") && src.contains("continue;") && !src.contains("goto"));
+    check(&[&[5, 1], &[4, 2], &[0, 3], &[1], &[0], &[]]);
+    let irreducible = check(&[&[2, 1], &[2], &[1, 3], &[]]);
+    assert!(irreducible.contains("goto"));
+}
+
+#[test]
+fn loop_edges_keep_parallel_swaps_and_distinct_exit_copies() {
+    let (mut g, codes, mut values) = graph(&[&[0, 1], &[]]);
+    values.extend(["x".to_owned(), "y".to_owned()]);
+    g.blocks[0].phis = vec![
+        Phi {
+            reg: 1,
+            id: 4,
+            args: vec![(Some(0), 5)],
+        },
+        Phi {
+            reg: 2,
+            id: 5,
+            args: vec![(Some(0), 4)],
+        },
+    ];
+    let src = structure(&g, &codes, &values);
+    assert_eq!(src.matches("(x, y) = (y, x);").count(), 1);
+    assert!(src.find("p1 = v0;").unwrap() < src.find("break;").unwrap());
+    assert!(src.find("break;").unwrap() < src.find("(x, y)").unwrap());
+}
+
+#[test]
+fn generated_graphs_preserve_all_successor_transitions() {
+    let mut seed = 17u64;
+    let mut next = |n| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as usize % n
+    };
+    for n in 1..=18 {
+        for _ in 0..64 {
+            let edges: Vec<Vec<usize>> = (0..n)
+                .map(|i| match next(7) {
+                    0 => vec![],
+                    1 => vec![next(n + 1)],
+                    2 => vec![next(n + 1), next(n + 1)],
+                    _ => vec![next(n + 1), i + 1],
+                })
+                .collect();
+            check(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn shared_returns_repeat_only_plain_values_after_edge_copies() {
+    let (g, mut codes, values) = graph(&[&[3, 1], &[3, 2], &[], &[]]);
+    codes[3].body.clear();
+    codes[3].exit = Some("return p3;".into());
+    let src = structure(&g, &codes, &values);
+    assert_eq!(src.matches("return p3;").count(), 2);
+    assert!(src.contains("p3 = v0;\n        return p3;"));
+    assert!(src.contains("p3 = v1;\n        return p3;"));
+    codes[3].exit = Some("return Native.After(p3);".into());
+    let src = structure(&g, &codes, &values);
+    assert_eq!(src.matches("Native.After(p3)").count(), 1);
+}

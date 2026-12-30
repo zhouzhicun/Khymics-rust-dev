@@ -153,7 +153,7 @@ impl Graph {
         args: impl Fn(u64) -> u128,
         returns: u128,
     ) -> Result<Self> {
-        Self::build_with_islands(entry, bytes, args, returns, |_| None)
+        Self::build_with_islands(entry, bytes, args, returns, |_| false, |_| None)
     }
 
     /// An out-of-range jump can be a linker island that rejoins this
@@ -163,6 +163,7 @@ impl Graph {
         bytes: &[u8],
         args: impl Fn(u64) -> u128,
         returns: u128,
+        stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
     ) -> Result<Self> {
         ensure!(
@@ -227,6 +228,7 @@ impl Graph {
                 decoded[i] = Some(inst);
                 pc += 4;
                 match flow {
+                    Flow::Call(t) if stops(t) => break,
                     Flow::Next | Flow::Call(_) | Flow::CallIndirect => continue,
                     Flow::Jump(t) => todo.push(t),
                     Flow::Conditional(t) => {
@@ -277,6 +279,7 @@ impl Graph {
         for b in 0..blocks.len() {
             let last = &steps[blocks[b].ops.end - 1].ins;
             let edges = match last.flow {
+                Flow::Call(t) if stops(t) => vec![],
                 Flow::Return | Flow::JumpIndirect | Flow::Trap => vec![],
                 Flow::Jump(t) => vec![t],
                 Flow::Conditional(t) => vec![t, last.pc + 4],
@@ -383,7 +386,7 @@ impl Graph {
     pub(crate) fn refine_arguments(
         &mut self,
         incoming: u128,
-        signature: impl Fn(u64) -> Option<u128>,
+        signature: impl Fn(&Step) -> Option<(u128, u128)>,
     ) {
         let mut defined = vec![false; self.uses.len()];
         for r in regs(incoming) {
@@ -391,8 +394,13 @@ impl Graph {
         }
         for step in &self.steps {
             let call = matches!(step.ins.flow, Flow::Call(_) | Flow::CallIndirect);
+            let results = if call {
+                signature(step).map_or(bit(0) | bit(V0), |x| x.1)
+            } else {
+                u128::MAX
+            };
             for &(r, id) in &step.outputs {
-                if !call || matches!(r, 0 | V0) {
+                if results & bit(r) != 0 {
                     defined[id as usize] = true;
                 }
             }
@@ -425,8 +433,7 @@ impl Graph {
         let mut changed = false;
         for s in &mut self.steps {
             let mask = match s.ins.flow {
-                Flow::Call(t) => signature(t),
-                Flow::CallIndirect => None,
+                Flow::Call(_) | Flow::CallIndirect => signature(s).map(|x| x.0),
                 _ => continue,
             };
             let required = s.ins.register_masks().0 | bit(MEM);
@@ -643,6 +650,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 |_| 0,
                 bit(0),
+                |_| false,
                 |addr| match addr {
                     0x1100 => Some(op),
                     0x1104 => Some(0x17ffffc0),
@@ -657,5 +665,17 @@ mod tests {
         assert!(g.index.contains_key(&0x1100));
         assert_eq!(build(0x94000001).steps.len(), 1);
         assert_eq!(build(0xd65f03c0).steps.len(), 1);
+    }
+
+    #[test]
+    fn only_trusted_noreturn_calls_stop_reachability() {
+        let bytes = [0x94000040u32, 0xd65f03c0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>();
+        let g = Graph::build_with_islands(0, &bytes, |_| 0, 0, |a| a == 0x100, |_| None).unwrap();
+        assert_eq!(g.steps.len(), 1);
+        assert!(g.blocks[0].edges.is_empty());
+        assert_eq!(Graph::build(0, &bytes, |_| 0, 0).unwrap().steps.len(), 2);
     }
 }

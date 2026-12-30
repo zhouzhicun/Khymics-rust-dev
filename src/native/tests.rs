@@ -143,3 +143,78 @@ fn reject_wrong_assembly_and_truncated_segment() {
     assert!(Native::parse(&b[..0x800], &[]).is_err());
     assert!(Native::parse(b"", &[]).is_err());
 }
+
+// Additional read-only load at 0x2000, with 128 file bytes followed by BSS.
+pub(crate) fn readonly_example() -> Vec<u8> {
+    let mut b = example();
+    b.resize(0x980, 0);
+    b[56] = 4;
+    write(&mut b, 232, &[0x400000001, 0x900, 0x2000, 0, 128, 256, 1]);
+    b
+}
+
+#[test]
+fn readonly_excludes_bss_code_writable_and_ambiguous_mappings() {
+    let mut b = readonly_example();
+    let n = Native::parse(&b, &[]).unwrap();
+    assert_eq!(n.readonly(0x2078, 8), Some([0; 8].as_slice()));
+    for (va, len) in [
+        (0x1fff, 4),
+        (0x2079, 8),
+        (0x2080, 4),
+        (0x4100, 4),
+        (0x620, 4),
+        (0x2000, 0),
+        (u64::MAX, 4),
+    ] {
+        assert!(n.readonly(va, len).is_none());
+    }
+    write(&mut b, 120 + 40, &[0x1e08]); // writable segment's BSS now touches the literal
+    let n = Native::parse(&b, &[]).unwrap();
+    assert!(n.readonly(0x2004, 8).is_none());
+    assert!(n.readonly(0x2008, 8).is_some());
+}
+
+#[test]
+fn readonly_blocks_partial_and_unresolved_loader_writes() {
+    for kind in [
+        elf::R_AARCH64_RELATIVE,
+        elf::R_AARCH64_GLOB_DAT,
+        elf::R_AARCH64_TLSDESC,
+    ] {
+        let mut b = readonly_example();
+        write(&mut b, 0x240, &[0x2010, kind as u64, 0]);
+        let n = Native::parse(&b, &[]).unwrap();
+        assert!(n.readonly(0x2008, 8).is_some());
+        assert!(n.readonly(0x200c, 8).is_none());
+        assert!(n.readonly(0x2014, 4).is_none());
+        assert_eq!(
+            n.readonly(0x2018, 4).is_none(),
+            kind == elf::R_AARCH64_TLSDESC
+        );
+    }
+    let mut b = readonly_example();
+    write(
+        &mut b,
+        0x200,
+        &[
+            elf::DT_JMPREL as u64,
+            0x240,
+            elf::DT_PLTRELSZ as u64,
+            24,
+            elf::DT_PLTREL as u64,
+            elf::DT_RELA as u64,
+        ],
+    );
+    write(&mut b, 0x240, &[0x2010, elf::R_AARCH64_JUMP_SLOT as u64, 0]);
+    let n = Native::parse(&b, &[]).unwrap();
+    assert!(n.readonly(0x2010, 4).is_none());
+    assert!(n.readonly(0x2018, 4).is_some());
+    write(&mut b, 0x200, &[36, 0x240]); // DT_RELR is not decoded here.
+    assert!(
+        Native::parse(&b, &[])
+            .unwrap()
+            .readonly(0x2018, 4)
+            .is_none()
+    );
+}

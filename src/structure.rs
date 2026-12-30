@@ -1,10 +1,13 @@
-//! Compact, iterative control-flow structuring. Fall back to labelled edges when
-//! ownership of a block or a loop exit cannot be proven locally.
+//! Structure only single-entry regions. Keep edge-specific parallel copies
+//! on the original path, including branches that become breaks or continues.
 use crate::graph::Graph;
 use std::fmt::Write;
 
 #[derive(Default)]
 pub(crate) struct Code {
+    /// Only for a proven entry guard with a private initialization block
+    /// and no live non-memory values escaping that block.
+    pub metadata_guard: bool,
     pub body: Vec<String>,
     pub condition: Option<String>,
     pub exit: Option<String>,
@@ -21,24 +24,8 @@ fn statements(dst: &mut String, depth: usize, code: &Code) {
         line(dst, depth, s)
     }
 }
-fn edge(
-    dst: &mut String,
-    depth: usize,
-    from: usize,
-    to: u64,
-    context: (&Graph, &[String], &[Code]),
-    jump: bool,
-) {
-    let (g, values, codes) = context;
-    let Some(&index) = g.index.get(&to) else {
-        let exit = codes[from]
-            .external
-            .iter()
-            .find(|(pc, _)| *pc == to)
-            .expect("missing external transfer");
-        line(dst, depth, &exit.1);
-        return;
-    };
+
+fn copies(dst: &mut String, depth: usize, from: usize, index: usize, g: &Graph, values: &[String]) {
     let mut lhs = vec![];
     let mut rhs = vec![];
     for phi in &g.blocks[index].phis {
@@ -63,116 +50,321 @@ fn edge(
             &format!("({}) = ({});", lhs.join(", "), rhs.join(", ")),
         ),
     }
-    if jump {
-        line(dst, depth, &format!("goto L_{to:X};"))
-    }
 }
-pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &[String]) -> String {
-    let blocks = &graph.blocks;
-    let context = (graph, values, codes);
-    let mut parts = vec![];
-    let mut i = 0usize;
-    while i < blocks.len() {
-        let b = &blocks[i];
-        let c = &codes[i];
-        let mut out = String::new();
-        let pc = b.start;
-        let next = blocks.get(i + 1).map(|b| b.start);
-        let mut advance = 1;
-        if let (Some(cond), [taken, fall]) = (&c.condition, b.edges.as_slice()) {
-            // Back edge into this very block. Preserve phi assignments on each
-            // path, including the final iteration.
-            if *taken == pc && Some(*fall) == next {
-                line(&mut out, 1, "while (true)");
-                line(&mut out, 1, "{");
-                statements(&mut out, 2, c);
-                line(&mut out, 2, &format!("if (!({cond})) break;"));
-                edge(&mut out, 2, i, *taken, context, false);
-                line(&mut out, 1, "}");
-                edge(&mut out, 1, i, *fall, context, false);
-            } else if Some(*fall) == next
-                && blocks
-                    .get(i + 2)
-                    .is_some_and(|arm| arm.start == *taken && arm.preds == [i])
-                && blocks[i + 1].preds == [i]
-                && blocks[i + 1].edges == blocks[i + 2].edges
-                && (blocks[i + 1].edges.is_empty()
-                    || blocks
-                        .get(i + 3)
-                        .is_some_and(|join| blocks[i + 1].edges == [join.start]))
-            {
-                // Both arms have a single owner. Perform the parallel phi
-                // copies on the original incoming edges, before the join.
-                statements(&mut out, 1, c);
-                line(&mut out, 1, &format!("if ({cond})"));
-                for arm in [i + 2, i + 1] {
-                    if arm == i + 1 {
-                        line(&mut out, 1, "else")
-                    }
-                    line(&mut out, 1, "{");
-                    edge(&mut out, 2, i, blocks[arm].start, context, false);
-                    statements(&mut out, 2, &codes[arm]);
-                    if let [join] = blocks[arm].edges.as_slice() {
-                        edge(&mut out, 2, arm, *join, context, false)
-                    }
-                    line(&mut out, 1, "}");
-                }
-                advance = 3;
-            } else if Some(*fall) == next
-                && blocks[i + 1].preds == [i]
-                && blocks.get(i + 2).is_some_and(|s| s.start == *taken)
-                && codes[i + 1].condition.is_none()
-                && blocks[i + 1].edges.len() <= 1
-            {
-                // The intervening block has exactly one entry. An outgoing
-                // branch other than the join remains a labelled transfer.
-                statements(&mut out, 1, c);
-                line(&mut out, 1, &format!("if (!({cond}))"));
-                line(&mut out, 1, "{");
-                edge(&mut out, 2, i, *fall, context, false);
-                statements(&mut out, 2, &codes[i + 1]);
-                if let [t] = blocks[i + 1].edges.as_slice() {
-                    edge(&mut out, 2, i + 1, *t, context, *t != *taken)
-                }
-                line(&mut out, 1, "}");
-                let mut alternate = String::new();
-                edge(&mut alternate, 2, i, *taken, context, false);
-                if !alternate.is_empty() {
-                    line(&mut out, 1, "else");
-                    line(&mut out, 1, "{");
-                    out.push_str(&alternate);
-                    line(&mut out, 1, "}")
-                }
-                advance = 2;
-            } else {
-                statements(&mut out, 1, c);
-                line(&mut out, 1, &format!("if ({cond})"));
-                line(&mut out, 1, "{");
-                edge(&mut out, 2, i, *taken, context, true);
-                line(&mut out, 1, "}");
-                edge(&mut out, 1, i, *fall, context, Some(*fall) != next);
-            }
+
+// Bound both nesting and lookahead. In particular, a series of forward jumps
+// cannot turn a large method into quadratic searches or a deep call stack.
+const MAX_DEPTH: usize = 4;
+const MAX_ARM: usize = 12;
+const MAX_LOOP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct Loop {
+    header: usize,
+    after: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    end: usize,
+    // Control after the final statement. This differs from the physical
+    // successor at the end of a diamond arm or inside a loop.
+    then: Option<usize>,
+    enclosing: Option<Loop>,
+    depth: usize,
+}
+impl Region {
+    fn next(self, end: usize) -> Option<usize> {
+        if end == self.end {
+            self.then
         } else {
-            statements(&mut out, 1, c);
-            if let [t] = b.edges.as_slice() {
-                edge(&mut out, 1, i, *t, context, Some(*t) != next)
+            Some(end)
+        }
+    }
+}
+
+struct Writer<'a> {
+    graph: &'a Graph,
+    codes: &'a [Code],
+    values: &'a [String],
+    loop_ends: Vec<usize>,
+    inline: Vec<bool>,
+    out: String,
+    marks: Vec<(usize, usize)>,
+    labels: Vec<bool>,
+}
+
+impl Writer<'_> {
+    // Only allow incoming edges from the owning branch and the region itself.
+    // For a loop, the header is outside this check and may have many entries.
+    fn closed(&self, owner: usize, start: usize, end: usize) -> bool {
+        self.graph.blocks[start..end].iter().all(|block| {
+            block
+                .preds
+                .iter()
+                .all(|&p| p == owner || (start..end).contains(&p))
+        })
+    }
+
+    fn edge(
+        &mut self,
+        from: usize,
+        to: u64,
+        depth: usize,
+        next: Option<usize>,
+        enclosing: Option<Loop>,
+    ) {
+        let Some(&index) = self.graph.index.get(&to) else {
+            let exit = self.codes[from]
+                .external
+                .iter()
+                .find(|(pc, _)| *pc == to)
+                .expect("missing external transfer");
+            line(&mut self.out, depth, &exit.1);
+            return;
+        };
+        copies(&mut self.out, depth, from, index, self.graph, self.values);
+        if self.inline[index] {
+            statements(&mut self.out, depth, &self.codes[index]);
+        } else if next != Some(index) {
+            match enclosing {
+                Some(l) if index == l.header => line(&mut self.out, depth, "continue;"),
+                Some(l) if Some(index) == l.after => line(&mut self.out, depth, "break;"),
+                _ => {
+                    self.labels[index] = true;
+                    line(&mut self.out, depth, &format!("goto L_{to:X};"));
+                }
             }
         }
-        parts.push((pc, out));
-        i += advance;
     }
-    let labels: std::collections::HashSet<_> = parts
-        .iter()
-        .flat_map(|(_, s)| s.lines())
-        .filter_map(|l| l.trim().strip_prefix("goto L_")?.strip_suffix(';'))
-        .filter_map(|hex| u64::from_str_radix(hex, 16).ok())
-        .collect();
-    let mut result = String::new();
-    for (pc, s) in parts {
-        if labels.contains(&pc) {
-            let _ = writeln!(result, "L_{pc:X}:");
+
+    fn arm(&mut self, owner: usize, start: usize, end: usize, region: Region) {
+        let d = region.depth;
+        line(&mut self.out, d, "{");
+        copies(&mut self.out, d + 1, owner, start, self.graph, self.values);
+        self.region(
+            start,
+            Region {
+                end,
+                depth: d + 1,
+                ..region
+            },
+        );
+        line(&mut self.out, d, "}");
+    }
+
+    fn branch(&mut self, i: usize, cond: &str, taken: u64, fall: u64, r: Region) -> Option<usize> {
+        let g = self.graph;
+        let t = *g.index.get(&taken)?;
+        let a = i + 1;
+        if r.depth >= MAX_DEPTH
+            || t <= a
+            || t > r.end
+            || t - a > MAX_ARM
+            || g.blocks[a].start != fall
+            || self.inline[t]
+            || self.inline[a]
+            || r.next(t) != Some(t)
+            || !self.closed(i, a, t)
+        {
+            return None;
         }
-        result.push_str(&s);
+        let d = r.depth;
+        // A branch over a second private arm to a common successor.
+        // The second arm cannot have an entrance from inside the first.
+        if let [pc] = g.blocks[t - 1].edges.as_slice()
+            && let Some(&join) = g.index.get(pc)
+            && join > t
+            && join <= r.end
+            && join - t <= MAX_ARM
+            && r.next(join) == Some(join)
+            && self.closed(i, t, join)
+        {
+            let arms = Region {
+                then: Some(join),
+                ..r
+            };
+            line(&mut self.out, d, &format!("if ({cond})"));
+            self.arm(i, t, join, arms);
+            line(&mut self.out, d, "else");
+            self.arm(i, a, t, arms);
+            return Some(join);
+        }
+
+        // A direct path to the join may have its own copies. Keep the
+        // original positive condition for this single (tuple) assignment.
+        // If the private arm always exits, emit those copies after the guard.
+        let has_phis = !g.blocks[t].phis.is_empty();
+        let reaches_join = has_phis && g.blocks[a..t].iter().any(|b| b.edges.contains(&taken));
+        let arm = Region { then: Some(t), ..r };
+        if reaches_join {
+            let position = self.out.len();
+            line(&mut self.out, d, &format!("if ({cond})"));
+            let body = self.out.len();
+            copies(&mut self.out, d + 1, i, t, g, self.values);
+            if self.out.len() != body {
+                line(&mut self.out, d, "else");
+                self.arm(i, a, t, arm);
+                return Some(t);
+            }
+            self.out.truncate(position);
+        }
+        line(&mut self.out, d, &format!("if (!({cond}))"));
+        self.arm(i, a, t, arm);
+        if has_phis && !reaches_join {
+            copies(&mut self.out, d, i, t, g, self.values);
+        }
+        Some(t)
     }
-    result
+
+    fn region(&mut self, mut i: usize, r: Region) {
+        let d = r.depth;
+        let g = self.graph;
+        while i < r.end {
+            if self.inline[i] {
+                i += 1;
+                continue;
+            }
+            if !r.enclosing.is_some_and(|l| l.header == i) {
+                self.marks.push((self.out.len(), i));
+                let end = self.loop_ends[i];
+                if d < MAX_DEPTH
+                    && end > i
+                    && end <= r.end
+                    && end - i <= MAX_LOOP
+                    && self.closed(i, i + 1, end)
+                {
+                    line(&mut self.out, d, "while (true)");
+                    line(&mut self.out, d, "{");
+                    self.region(
+                        i,
+                        Region {
+                            end,
+                            then: Some(i),
+                            enclosing: Some(Loop {
+                                header: i,
+                                after: r.next(end),
+                            }),
+                            depth: d + 1,
+                        },
+                    );
+                    line(&mut self.out, d, "}");
+                    i = end;
+                    continue;
+                }
+            }
+            let code = &self.codes[i];
+            statements(&mut self.out, d, code);
+            if code.metadata_guard {
+                debug_assert!(i == 0 && r.end >= 3 && g.blocks[i].preds.is_empty());
+                i += 2;
+                continue;
+            }
+            let next = r.next(i + 1);
+            if let (Some(cond), [taken, fall]) = (&code.condition, g.blocks[i].edges.as_slice()) {
+                if let Some(end) = self.branch(i, cond, *taken, *fall, r) {
+                    i = end;
+                    continue;
+                }
+                // A back edge from the latch can fall through the closing
+                // brace. Test the exit first, keeping each set of copies local.
+                let reverse = next.is_some_and(|n| g.blocks[n].start == *taken);
+                let (yes, no) = if reverse {
+                    line(&mut self.out, d, &format!("if (!({cond}))"));
+                    (*fall, *taken)
+                } else {
+                    line(&mut self.out, d, &format!("if ({cond})"));
+                    (*taken, *fall)
+                };
+                // A bare local transfer is one statement. Keep braces around
+                // copies, external tails, and moved terminals (possibly many
+                // statements even when their text occupies a single line).
+                let bare = g.index.get(&yes).is_some_and(|&j| {
+                    !self.inline[j] && g.blocks[j].phis.iter().all(|p| p.reg == crate::graph::MEM)
+                });
+                if !bare {
+                    line(&mut self.out, d, "{");
+                }
+                self.edge(i, yes, d + 1, None, r.enclosing);
+                if !bare {
+                    line(&mut self.out, d, "}");
+                }
+                self.edge(i, no, d, next, r.enclosing);
+            } else if let [t] = g.blocks[i].edges.as_slice() {
+                self.edge(i, *t, d, next, r.enclosing);
+            }
+            i += 1;
+        }
+    }
+
+    fn finish(self) -> String {
+        if !self.labels.contains(&true) {
+            return self.out;
+        }
+        let mut result = String::with_capacity(self.out.len());
+        let mut at = 0;
+        for (pos, index) in self.marks {
+            if self.labels[index] {
+                result.push_str(&self.out[at..pos]);
+                let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
+                at = pos;
+            }
+        }
+        result.push_str(&self.out[at..]);
+        result
+    }
 }
+
+pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &[String]) -> String {
+    let n = graph.blocks.len();
+    let mut loop_ends = vec![0; n];
+    let mut inline = vec![false; n];
+    for (i, block) in graph.blocks.iter().enumerate() {
+        // The last latch sets the interval. Check closure only when entering it.
+        if let Some(last) = block.preds.iter().copied().max().filter(|&p| p >= i) {
+            loop_ends[i] = last + 1;
+        }
+        if i > 0
+            && block.edges.is_empty()
+            && let Some(exit) = &codes[i].exit
+        {
+            // Move a private terminal once. Shared terminals may only repeat a
+            // small, plain return, never an expression or a Native operation.
+            let private = matches!(block.preds.as_slice(), [p] if *p+1 != i
+                && graph.blocks[*p].edges.iter().filter(|&&pc| pc==block.start).count()==1);
+            let plain = codes[i].body.is_empty()
+                && (exit == "return;"
+                    || exit
+                        .strip_prefix("return ")
+                        .and_then(|v| v.strip_suffix(';'))
+                        .is_some_and(|v| {
+                            v.len() <= 40
+                                && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        }));
+            inline[i] = private || (plain && block.preds.len() > 1);
+        }
+    }
+    let mut writer = Writer {
+        graph,
+        codes,
+        values,
+        loop_ends,
+        inline,
+        out: String::new(),
+        labels: vec![false; n],
+        marks: Vec::with_capacity(n),
+    };
+    writer.region(
+        0,
+        Region {
+            end: n,
+            then: None,
+            enclosing: None,
+            depth: 1,
+        },
+    );
+    writer.finish()
+}
+
+#[cfg(test)]
+mod tests;

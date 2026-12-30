@@ -77,12 +77,22 @@ pub(crate) struct Facts {
     pub slots: HashMap<Id, String>,
     pub derefs: HashMap<Id, String>,
     pub classes: HashMap<Id, i32>,
+    pub methods: HashMap<Id, usize>,
+    pub specs: HashMap<Id, u32>,
     pub init: HashSet<u64>,
 }
 fn input(s: &Step, n: usize) -> Option<Id> {
     s.read(reg(s.ins.operands.get(n)?)?)
 }
-fn address(s: &Step, values: &HashMap<Id, u64>, model: &Model<'_>) -> Option<(Reg, u64)> {
+// A mutable slot may suggest a metadata pointer, but does not prove a
+// constant load address. Keep that distinction through all address arithmetic.
+#[derive(Clone, Copy)]
+struct Address {
+    va: u64,
+    fixed: bool,
+}
+
+fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option<(Reg, Address)> {
     let i = &s.ins;
     let dst = i.operands.first()?;
     if !dst.starts_with('x') {
@@ -90,17 +100,21 @@ fn address(s: &Step, values: &HashMap<Id, u64>, model: &Model<'_>) -> Option<(Re
     }
     let r = reg(dst)?;
     let v = match i.mnemonic.as_str() {
-        "adr" | "adrp" => u64::from_str_radix(i.operands.get(1)?.strip_prefix("#0x")?, 16).ok()?,
+        "adr" | "adrp" => Address {
+            va: u64::from_str_radix(i.operands.get(1)?.strip_prefix("#0x")?, 16).ok()?,
+            fixed: true,
+        },
         "mov" => *values.get(&input(s, 1)?)?,
         "add" | "sub" if i.word & 0x1f000000 == 0x11000000 => {
             let delta =
                 u64::from((i.word >> 10) & 0xfff) << if i.word & (1 << 22) != 0 { 12 } else { 0 };
             let a = *values.get(&input(s, 1)?)?;
-            if i.mnemonic == "add" {
-                a.checked_add(delta)?
+            let va = if i.mnemonic == "add" {
+                a.va.checked_add(delta)?
             } else {
-                a.checked_sub(delta)?
-            }
+                a.va.checked_sub(delta)?
+            };
+            Address { va, ..a }
         }
         "ldr" | "ldur" => {
             let m = i.memory.as_ref()?;
@@ -108,21 +122,40 @@ fn address(s: &Step, values: &HashMap<Id, u64>, model: &Model<'_>) -> Option<(Re
                 return None;
             }
             let base = s.read(reg(&m.base)?)?;
-            let slot = values.get(&base)?.checked_add_signed(m.offset)?;
+            let slot = values.get(&base)?.va.checked_add_signed(m.offset)?;
             let pointer = model.native.pointer(slot)?;
             if !model.native.writable_slot(pointer) {
                 return None;
             }
-            pointer
+            Address {
+                va: pointer,
+                fixed: false,
+            }
         }
         _ => return None,
     };
     Some((r, v))
 }
 
+// Debug formatting uses the shortest round-tripping decimal and preserves
+// both the fractional part of whole values and the sign of negative zero.
+fn float_literal(native: &crate::native::Native<'_>, va: u64, dst: &str) -> Option<String> {
+    match dst.as_bytes().first()? {
+        b's' => {
+            let v = f32::from_le_bytes(native.readonly(va, 4)?.try_into().ok()?);
+            v.is_finite().then(|| format!("{v:?}F"))
+        }
+        b'd' => {
+            let v = f64::from_le_bytes(native.readonly(va, 8)?.try_into().ok()?);
+            v.is_finite().then(|| format!("{v:?}D"))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
     let mut f = Facts::default();
-    let mut values = HashMap::new();
+    let mut values: HashMap<Id, Address> = HashMap::new();
     let mut evidence: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut conflicts = HashSet::new();
     for s in &g.steps {
@@ -133,7 +166,7 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             if let Some(id) = s.read(0)
                 && f.slots.contains_key(&id)
             {
-                evidence.entry(t).or_default().insert(values[&id]);
+                evidence.entry(t).or_default().insert(values[&id].va);
             } else {
                 conflicts.insert(t);
             }
@@ -142,7 +175,7 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             && let Some(id) = s.written(r)
         {
             values.insert(id, v);
-            if let Some(text) = usage(model, v) {
+            if let Some(text) = usage(model, v.va) {
                 f.slots.insert(id, text);
             }
         }
@@ -150,25 +183,48 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             && let Some(m) = s.ins.memory.as_ref()
             && m.index.is_none()
             && !m.writeback
+            && !m.post_index
             && let Some(src) = reg(&m.base).and_then(|r| s.read(r))
-            && let Some(va) = values
-                .get(&src)
-                .and_then(|a| a.checked_add_signed(m.offset))
-            && let Some(dst) = s
-                .ins
-                .operands
-                .first()
-                .filter(|x| x.starts_with('x'))
-                .and_then(|x| reg(x))
-                .and_then(|r| s.written(r))
-            && let Some(label) = usage(model, va)
+            && let Some(addr) = values.get(&src)
+            && let Some(va) = addr.va.checked_add_signed(m.offset)
+            && let Some(target) = s.ins.operands.first()
+            && let Some(dst) = reg(target).and_then(|r| s.written(r))
         {
+            if !target.starts_with('x') {
+                if addr.fixed
+                    && let Some(value) = float_literal(&model.native, va, target)
+                {
+                    f.derefs.insert(dst, value);
+                }
+                continue;
+            }
+            let Some(label) = usage(model, va) else {
+                continue;
+            };
             if let Some((1, ty)) = model
                 .native
                 .pointer(va)
                 .and_then(|word| unpack(word, model.md.version))
             {
                 f.classes.insert(dst, ty as i32);
+            }
+            if let Some((kind, idx)) = model
+                .native
+                .pointer(va)
+                .and_then(|word| unpack(word, model.md.version))
+            {
+                match kind {
+                    3 => {
+                        f.methods.insert(dst, idx as usize);
+                    }
+                    6 => {
+                        if let Some(method) = model.native.method_spec(idx) {
+                            f.methods.insert(dst, method as usize);
+                            f.specs.insert(dst, idx);
+                        }
+                    }
+                    _ => {}
+                }
             }
             f.derefs.insert(dst, label);
         }
@@ -194,5 +250,77 @@ mod tests {
             assert_eq!(unpack(word, 31), None);
         }
         assert_eq!(unpack(0x20000001, 24), None);
+    }
+    #[test]
+    fn finite_literals_roundtrip_and_preserve_zero_sign() {
+        let mut b = crate::native::tests::readonly_example();
+        for (s, d) in [
+            (0.0f32, -0.0f64),
+            (-0.0, 0.0),
+            (f32::MAX, f64::MAX),
+            (f32::from_bits(1), f64::from_bits(1)),
+            (1.1, -9.012345678901234),
+        ] {
+            b[0x900..0x904].copy_from_slice(&s.to_le_bytes());
+            b[0x908..0x910].copy_from_slice(&d.to_le_bytes());
+            let n = crate::native::Native::parse(&b, &[]).unwrap();
+            let literal = float_literal(&n, 0x2000, "s0").unwrap();
+            assert_eq!(
+                literal
+                    .strip_suffix('F')
+                    .unwrap()
+                    .parse::<f32>()
+                    .unwrap()
+                    .to_bits(),
+                s.to_bits()
+            );
+            let literal = float_literal(&n, 0x2008, "d1").unwrap();
+            assert_eq!(
+                literal
+                    .strip_suffix('D')
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    .to_bits(),
+                d.to_bits()
+            );
+        }
+        b[0x900..0x904].copy_from_slice(&f32::NAN.to_le_bytes());
+        b[0x908..0x910].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+        let n = crate::native::Native::parse(&b, &[]).unwrap();
+        assert!(float_literal(&n, 0x2000, "s0").is_none());
+        assert!(float_literal(&n, 0x2008, "d1").is_none());
+    }
+
+    #[test]
+    fn fold_scalar_addressed_loads_without_index_or_writeback() {
+        let mut elf = crate::native::tests::readonly_example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x900..0x904].copy_from_slice(&(-0.0f32).to_le_bytes());
+        elf[0x908..0x910].copy_from_slice(&1.25f64.to_le_bytes());
+        let pair = crate::input::Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let model = Model::load(&pair).unwrap();
+        for (load, expected) in [
+            (0xbd400100, Some("-0.0F")), // ldr s0, [x8]
+            (0xfc408101, Some("1.25D")), // ldur d1, [x8, #8]
+            (0xbc404501, None),          // ldr s1,[x8],#4
+            (0xbc696901, None),          // ldr s1,[x8,x9]
+            (0x3dc00100, None),          // ldr q0,[x8]
+        ] {
+            let words = [0xd0ffffe8u32, load, 0xd65f03c0];
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let g = Graph::build(0x4000, &bytes, |_| 0, 0).unwrap();
+            assert!(g.steps[1].ins.memory.is_some(), "{}", g.dump());
+            let facts = analyze(&g, &model);
+            assert_eq!(
+                facts.derefs.values().next().map(String::as_str),
+                expected,
+                "{}",
+                g.dump()
+            );
+        }
     }
 }

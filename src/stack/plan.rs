@@ -1,0 +1,453 @@
+use super::{Effect, State, layout, walk};
+use crate::arm64::{Flow, register_bits};
+use crate::graph::{Graph, Id, Reg, SP, reg};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Action {
+    #[default]
+    Keep,
+    Drop,
+    Save(usize),
+    Load(usize),
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    slots: HashMap<u64, i64>,
+    actions: HashMap<(u64, usize), Action>,
+    silent: HashSet<Id>,
+    locals: usize,
+}
+impl Plan {
+    pub(crate) fn get(&self, pc: &u64) -> Option<&i64> {
+        self.slots.get(pc)
+    }
+    pub(crate) fn action(&self, pc: u64, element: usize) -> Action {
+        self.actions
+            .get(&(pc, element))
+            .copied()
+            .unwrap_or_default()
+    }
+    pub(crate) fn silent(&self, id: Id) -> bool {
+        self.silent.contains(&id)
+    }
+    pub(crate) fn locals(&self) -> usize {
+        self.locals
+    }
+
+    /// The callback bounds outgoing stack arguments in bytes, starting at
+    /// the caller's current SP. Unknown signatures include indirect calls.
+    pub(crate) fn new(g: &Graph, outgoing: impl Fn(u64) -> Option<u64>) -> Self {
+        let mut plan = Self::default();
+        let mut scan = Scan::default();
+        walk(g, |block, i, state, e| {
+            if let Some(slot) = e.local {
+                plan.slots.insert(g.steps[i].ins.pc, slot);
+            }
+            scan.observe(g, Site { block, i, n: 0 }, state, e, &outgoing);
+        });
+        scan.finish(g, &mut plan);
+        plan
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    block: usize,
+    i: usize,
+    n: usize,
+}
+impl Site {
+    fn reg(self, g: &Graph) -> Option<Reg> {
+        reg(&g.steps[self.i].ins.operands[self.n])
+    }
+    fn load(self, g: &Graph) -> bool {
+        g.steps[self.i].ins.mnemonic.starts_with("ld")
+    }
+}
+struct Slot {
+    end: i64,
+    view: u8,
+    blocked: bool,
+    sites: Vec<Site>,
+}
+
+#[derive(Default)]
+struct Scan {
+    slots: BTreeMap<i64, Slot>,
+    // Pure frame address definitions and their input IDs. A value that also
+    // feeds any other computation (including a phi) must stay materialized.
+    addresses: HashMap<Id, Id>,
+    live: HashSet<Id>,
+    invalid: bool,
+    unbounded_call: bool,
+    highest_escape: Option<i64>,
+    outgoing_end: Option<i64>,
+    first_call: Option<usize>,
+    pops: Vec<(Site, i64)>,
+    returns: usize,
+}
+
+// A restored frame can also end in an external direct or indirect tail
+// branch. Conditional exits with an in-method successor are not epilogues.
+fn terminal(g: &Graph, b: usize) -> bool {
+    let block = &g.blocks[b];
+    match g.steps[block.ops.end - 1].ins.flow {
+        Flow::Return => true,
+        Flow::Jump(t) => !g.index.contains_key(&t),
+        Flow::JumpIndirect => block.edges.is_empty(),
+        _ => false,
+    }
+}
+
+impl Scan {
+    fn observe(
+        &mut self,
+        g: &Graph,
+        site: Site,
+        state: &State,
+        e: &Effect,
+        outgoing: &impl Fn(u64) -> Option<u64>,
+    ) {
+        let s = &g.steps[site.i];
+        let ins = &s.ins;
+        let derived = |r: Reg| r <= SP && state.derived & (1u32 << r) != 0;
+        let base = ins.memory.as_ref().and_then(|m| reg(&m.base));
+        let call = matches!(ins.flow, Flow::Call(_) | Flow::CallIndirect);
+        let Some(sp) = state.offsets[SP as usize] else {
+            self.invalid = true;
+            return;
+        };
+        if ins.mnemonic == ".word" || s.written(SP).is_some() && e.assignment.is_none() {
+            self.invalid = true;
+        }
+        if let Some((SP, after)) = e.assignment
+            && after > sp
+        {
+            self.pops.push((site, after));
+        }
+        if call {
+            self.first_call.get_or_insert(site.i);
+            let size = if let Flow::Call(t) = ins.flow {
+                outgoing(t)
+            } else {
+                None
+            };
+            match size {
+                None => self.unbounded_call = true,
+                Some(0) => {}
+                Some(size) => {
+                    self.outgoing_end = Some(
+                        sp.saturating_add_unsigned(size)
+                            .max(self.outgoing_end.unwrap_or(i64::MIN)),
+                    )
+                }
+            }
+            // Include the hidden aggregate-return pointer even if a call's
+            // register read mask was narrowed using a managed signature.
+            for r in 0..=8 {
+                if derived(r) {
+                    if let Some(offset) = state.offsets[r as usize] {
+                        self.highest_escape =
+                            Some(offset.max(self.highest_escape.unwrap_or(i64::MIN)));
+                    } else {
+                        self.invalid = true;
+                    }
+                }
+            }
+        }
+        let block = &g.blocks[site.block];
+        let last = block.ops.end == site.i + 1;
+        if last && terminal(g, site.block) {
+            self.returns += 1;
+            self.invalid |= sp != 0;
+        } else if last
+            && sp != 0
+            && (ins.flow == Flow::JumpIndirect
+                || block.edges.iter().any(|pc| !g.index.contains_key(pc)))
+        {
+            // An unresolved jump with a live frame may have unseen readers.
+            self.invalid = true;
+        }
+        // A stored pointer can be reloaded elsewhere or escape via another
+        // object. Do not assume a bound for stores through such an alias.
+        let data_base = ins.mnemonic.starts_with("st")
+            && ins
+                .operands
+                .iter()
+                .take_while(|o| !o.starts_with('['))
+                .filter_map(|o| reg(o))
+                .any(derived);
+        self.invalid |= data_base;
+        if let Some(mem) = &ins.memory {
+            self.invalid |= base.is_some_and(derived) && e.address.is_none()
+                || mem.index.as_deref().and_then(reg).is_some_and(derived)
+                || e.address.is_some_and(|a| a < 0) && e.local.is_none();
+        }
+        let pure = e.assignment.is_some()
+            && (e.local.is_some() || matches!(ins.mnemonic.as_str(), "add" | "sub" | "mov"));
+        let source = if pure {
+            base.or_else(|| ins.operands.get(1).and_then(|o| reg(o)))
+        } else {
+            None
+        };
+        if let Some((r, _)) = e.assignment
+            && let Some(out) = s.written(r)
+            && let Some(input) = source.and_then(|r| s.read(r))
+        {
+            self.addresses.insert(out, input);
+        }
+        for &(r, id) in &s.inputs {
+            if !derived(r) {
+                continue;
+            }
+            if !call
+                && !(base == Some(r) && e.address.is_some())
+                && !(ins.memory.is_none() && e.assignment.is_some())
+            {
+                self.invalid = true;
+            }
+            if !data_base && (source == Some(r) || base == Some(r) && e.local.is_some()) {
+                continue;
+            }
+            self.live.insert(id);
+        }
+        if let Some(start) = e.local {
+            self.access(g, site, start);
+        }
+    }
+
+    fn access(&mut self, g: &Graph, site: Site, start: i64) {
+        let ins = &g.steps[site.i].ins;
+        let (width, count) = layout(ins).unwrap();
+        let duplicate = site.load(g) && count == 2 && site.reg(g) == (Site { n: 1, ..site }).reg(g);
+        for (n, name) in ins.operands.iter().take(count).enumerate() {
+            let site = Site { n, ..site };
+            let begin = start + width * n as i64;
+            let end = begin + width;
+            let view = name.as_bytes()[0];
+            let slot = self.slots.entry(begin).or_insert_with(|| Slot {
+                end,
+                view,
+                blocked: false,
+                sites: vec![],
+            });
+            slot.blocked |= slot.end != end
+                || slot.view != view
+                || duplicate
+                || register_bits(name).map(i64::from) != Some(width * 8)
+                || site.load(g) && site.reg(g).is_none();
+            slot.end = slot.end.max(end);
+            slot.sites.push(site);
+        }
+    }
+
+    fn finish(mut self, g: &Graph, plan: &mut Plan) {
+        if self.invalid {
+            return;
+        }
+        for b in &g.blocks {
+            for phi in &b.phis {
+                self.live.extend(phi.args.iter().map(|&(_, id)| id));
+            }
+        }
+        let mut pending = self.live.iter().copied().collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if let Some(&parent) = self.addresses.get(&id)
+                && self.live.insert(parent)
+            {
+                pending.push(parent);
+            }
+        }
+        plan.silent
+            .extend(self.addresses.keys().filter(|id| !self.live.contains(id)));
+        // Mark *both* participants, including the smaller contained range.
+        let mut high = i64::MIN;
+        let mut slots = self.slots.iter_mut().peekable();
+        while let Some((&start, slot)) = slots.next() {
+            slot.blocked |= start < high
+                || slots.peek().is_some_and(|(next, _)| slot.end > **next)
+                || self.outgoing_end.is_some_and(|limit| start < limit);
+            high = high.max(slot.end);
+        }
+        let mut candidates = vec![];
+        let mut boundary = 0;
+        let mut saved = 0u128;
+        let private_only = self.unbounded_call || self.highest_escape.is_some();
+        for (&start, slot) in self.slots.iter().rev() {
+            if slot.blocked || slot.sites.len() < 2 {
+                continue;
+            }
+            let save = self.preserved(g, slot);
+            if private_only {
+                // Only the contiguous ABI save area at the top of the frame
+                // can be disjoint from an unknown outgoing argument window.
+                // Require a complete LR save in that area as an anchor.
+                let Some(r) = save else { break };
+                if slot.end != boundary || saved & (1u128 << r) != 0 {
+                    break;
+                }
+                boundary = start;
+                saved |= 1u128 << r;
+            }
+            // Only lossless, same-view transfers can use a plain local.
+            // The emitter does not currently truncate W stores or pack SIMD.
+            if save.is_none() && (slot.view != b'x' || !slot.sites.iter().any(|s| s.load(g))) {
+                continue;
+            }
+            candidates.push((start, slot, save.is_some()));
+        }
+        if private_only
+            && (saved & (1 << 30) == 0 || self.highest_escape.is_some_and(|p| p >= boundary))
+        {
+            return;
+        }
+        for chunk in candidates.chunks(128) {
+            let bad = uninitialized(g, chunk, &self.pops);
+            for (index, (_, slot, drop)) in chunk.iter().enumerate() {
+                if bad & (1u128 << index) != 0 {
+                    continue;
+                }
+                for &site in &slot.sites {
+                    let action = if *drop {
+                        Action::Drop
+                    } else if site.load(g) {
+                        Action::Load(plan.locals)
+                    } else {
+                        Action::Save(plan.locals)
+                    };
+                    plan.actions
+                        .insert((g.steps[site.i].ins.pc, site.n), action);
+                }
+                if !drop {
+                    plan.locals += 1;
+                }
+            }
+        }
+    }
+
+    // Recognize a single entry-register store and one terminal restore in
+    // every returning block. No other load may observe the saved state.
+    fn preserved(&self, g: &Graph, slot: &Slot) -> Option<Reg> {
+        let (&store, loads) = slot.sites.split_first()?;
+        let r = store.reg(g)?;
+        let entry = &g.steps[store.i];
+        if store.block != 0
+            || store.load(g)
+            || entry.read(r) != Some(Id::from(r))
+            || self.first_call.is_some_and(|i| i <= store.i)
+            || entry.ins.memory.as_ref()?.base != "sp"
+            || !matches!((r, slot.view), (19..=30, b'x') | (40..=47, b'd' | b'q'))
+            || loads.len() != self.returns
+        {
+            return None;
+        }
+        let mut previous = None;
+        for &site in loads {
+            let s = &g.steps[site.i];
+            let last = &g.steps[g.blocks[site.block].ops.end - 1];
+            let id = s.written(r)?;
+            let used_to_return =
+                r == 30 && last.ins.flow == Flow::Return && last.read(r) == Some(id);
+            if previous == Some(site.block)
+                || !site.load(g)
+                || site.reg(g) != Some(r)
+                || !terminal(g, site.block)
+                || g.uses[id as usize] != u32::from(used_to_return)
+                || g.steps[site.i + 1..g.blocks[site.block].ops.end]
+                    .iter()
+                    .any(|after| {
+                        after.written(r).is_some()
+                            || matches!(after.ins.flow, Flow::Call(_) | Flow::CallIndirect)
+                    })
+            {
+                return None;
+            }
+            previous = Some(site.block);
+        }
+        Some(r)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Events {
+    loads: u128,
+    stores: u128,
+    kills: u128,
+}
+
+/// Definite assignment is a must property. Seed the first path, intersect
+/// subsequent paths and never assume a loop executes. A post-index load reads
+/// before the pop, which invalidates even a later reallocation at the same SP.
+fn uninitialized(g: &Graph, slots: &[(i64, &Slot, bool)], pops: &[(Site, i64)]) -> u128 {
+    // Summarize only real transfers, in machine order. Loop backedges
+    // recompute masks, never rescan all instructions in the block.
+    let mut events = Vec::new();
+    for (n, (_, slot, _)) in slots.iter().enumerate() {
+        let bit = 1u128 << n;
+        for &site in &slot.sites {
+            let (loads, stores) = if site.load(g) { (bit, 0) } else { (0, bit) };
+            events.push((
+                site.i,
+                false,
+                site.block,
+                Events {
+                    loads,
+                    stores,
+                    kills: 0,
+                },
+            ));
+        }
+    }
+    for &(site, sp) in pops {
+        let keep = slots.partition_point(|&(start, _, _)| start >= sp);
+        if keep < slots.len() {
+            events.push((
+                site.i,
+                true,
+                site.block,
+                Events {
+                    kills: u128::MAX << keep,
+                    ..Events::default()
+                },
+            ));
+        }
+    }
+    events.sort_unstable_by_key(|&(i, pop, _, _)| (i, pop));
+    let mut bad = 0;
+    let mut summary = vec![Events::default(); g.blocks.len()];
+    for (_, _, block, event) in events {
+        let e = &mut summary[block];
+        let before_store = event.loads & !e.stores;
+        bad |= before_store & e.kills;
+        e.loads |= before_store;
+        e.stores = (e.stores | event.stores) & !event.kills;
+        e.kills |= event.kills;
+    }
+    let mut entries = vec![None; g.blocks.len()];
+    entries[0] = Some(0u128);
+    let mut pending = VecDeque::from([0]);
+    let mut queued = vec![false; g.blocks.len()];
+    while let Some(b) = pending.pop_front() {
+        queued[b] = false;
+        let entry = entries[b].unwrap();
+        let e = &summary[b];
+        bad |= e.loads & !entry;
+        let initialized = (entry & !e.kills) | e.stores;
+        for pc in &g.blocks[b].edges {
+            let Some(&next) = g.index.get(pc) else {
+                continue;
+            };
+            let merged = entries[next].map_or(initialized, |old| old & initialized);
+            if entries[next] != Some(merged) {
+                entries[next] = Some(merged);
+                if !queued[next] {
+                    pending.push_back(next);
+                    queued[next] = true;
+                }
+            }
+        }
+    }
+    bad
+}

@@ -42,9 +42,11 @@ bin=./target/release/khymics
 
 1. [输入](src/input.rs)、[元数据](src/metadata.rs) 和 [ELF](src/native.rs) 读取各自的索引空间。按程序集和 token 查直接方法表，按 MethodSpec 与 GenericMethodFunctions 找共享泛型实现。优先使用异常展开表边界，并限制在下一已知入口之前。
 2. [ARM64 前端](src/arm64.rs) 使用 yaxpeax-arm 读取原始编码。Rust 层处理别名、条件码、位域、访存、寄存器副作用、控制流和 SIMD 移位。借鉴 xdec 分离输入与写回的语义和 zword 对向量宽度、通道及符号的显式建模。两者源码只供可选对照工具使用。普通指令的语义覆盖仍不完整。
-3. [控制流与 SSA](src/graph.rs) 用工作队列求可达块和活跃寄存器，消除冗余合并，保留调用破坏的寄存器和内存版本。直接调用只查索引。只合并能跳回方法内部的短直线指令块。对跳转表、异常边和不明确的尾调用保留诊断或显式操作。
-4. [栈分析](src/stack.rs)、[元数据引用](src/usage.rs)、[运行时函数](src/helpers.rs) 与 [常量求值](src/fold.rs) 在指令输入的 SSA 版本上分析。跨调用保留显式栈读取，动态移位只读取输入。遇到未知指令保留原始机器字和位置。
-5. [生成器](src/emit.rs) 和 [控制流结构化](src/structure.rs) 还原能证明的字段、调用、分支和简单循环，在控制流边上执行并行赋值。复杂路径保留 goto。使用 --ssa 可直接复核每一步输入和输出。
+3. [控制流与 SSA](src/graph.rs) 用工作队列求可达块和活跃寄存器。直接调用查元数据索引，间接调用核对接收者、槽位、函数指针和隐藏的 MethodInfo 参数。[运行时函数](src/helpers.rs) 的识别结合符号、重定位、调用链与指令语义。只在确认调用不会返回时截断后继。可用 --keep-fallthrough 单独诊断截断对覆盖量的影响，该模式会包含异常调用后可能无法执行的指令。
+4. [类型传播](src/infer.rs) 参考 xdec 的类型传递和 zword 的虚调用分析。用 SSA 定义区分对象、类指针和静态字段区，在合流处丢弃冲突信息。对可验证的 [泛型实例](src/specialize.rs) 用实际类型计算 AAPCS64 参数和返回寄存器。浮点聚合值各部分来源、顺序和类型一致时才重组。
+5. [栈分析](src/stack/plan.rs) 验证栈槽的覆盖范围、逃逸、所有前驱上的写入、调用影响和保存恢复配对。[访存还原](src/usage.rs) 区分外部指针、元数据槽及槽值。字段访问要求偏移、宽度和寄存器类型相容。常量折叠要求内存只读且不受重定位影响。
+6. [生成器](src/emit.rs) 只合并同一块内可证明连续的对象分配和对应构造调用。确认[元数据初始化保护块](src/guard.rs)没有其他效果或逃逸值时，伪代码保留初始化注释。--ssa 仍保留原始初始化路径。
+7. [结构化](src/structure.rs) 在验证区域入口和出口后生成条件、循环、break 和 continue。沿原控制流边执行并行赋值。不能证明等价时保留 goto 和显式机器操作。
 
 ## 可复现检查
 
@@ -53,9 +55,15 @@ bin=./target/release/khymics
 ~~~sh
 "$bin" regress cases out/regression -j 6
 python3 tools/check-output.py out/regression
+python3 tools/compare-output.py out/previous out/regression --native
+"$bin" regress cases out/diagnostic -j 6 --keep-fallthrough
 tools/xdec-check/run.sh /path/to/xdec-master out/xdec
 tools/zword-check/run.sh /path/to/zword
 ~~~
+
+回归命令在同一个线程池中最多同时分析两个包。只有两个输入文件对的总大小不超过 384 MiB 且至少有两个线程时才会并行，同一时刻只允许一个超过大方法阈值的任务。
+
+[对比脚本](tools/compare-output.py) 支持两份 export 或两份 regress 结果，校验身份、统计状态变更并报告逐方法指标增减。same_counts 表示指令数、块数、边数及跳过的字数相同，并不能证明路径或语义等价。--native 另按源文件去重，排除注释、字符串及名称末尾包含 Native 的其他类型。清单中的 native_references 延用旧版子串计数以便比较。
 
 检查脚本核对标签、临时量声明和统计信息，不执行导出的代码。参见 [xdec 对照说明](tools/xdec-check/README.md) 与 [zword 检查程序](tools/zword-check/check.rs)。机器字分类、数值对照、方法写出和语义正确率是不同指标。
 

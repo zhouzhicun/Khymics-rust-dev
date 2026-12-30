@@ -39,6 +39,9 @@ struct Unwind<'a> {
 pub struct Native<'a> {
     segments: Vec<Segment<'a>>,
     relocations: Vec<(u64, u64)>,
+    // All potential loader writes into read-only bytes, including unresolved
+    // imports. None disables literal folding for unsupported relocation tables.
+    readonly_fixups: Option<Vec<u64>>,
     modules: HashMap<&'a str, Table>,
     code: Option<u64>,
     metadata: Option<Metadata>,
@@ -94,12 +97,13 @@ impl<'a> Native<'a> {
         let mut image = Self {
             segments,
             relocations: vec![],
+            readonly_fixups: None,
             modules: HashMap::new(),
             code: None,
             metadata: None,
             unwind: None,
         };
-        image.relocations = image.read_relocations(&dynamic, data.len())?;
+        image.read_relocations(&dynamic, data.len())?;
         image.unwind = unwind_header.and_then(|(va, hdr)| {
             let bases = BaseAddresses::default().set_text(text).set_eh_frame_hdr(va);
             let header = EhFrameHdr::new(hdr, gimli::LittleEndian)
@@ -131,6 +135,29 @@ impl<'a> Native<'a> {
     /// Only return ranges fully backed by one file segment. BSS is not code.
     pub fn bytes_at(&self, va: u64, len: usize) -> Option<&'a [u8]> {
         self.tail(va)?.get(..len)
+    }
+
+    /// A literal must fit one unambiguous, file-backed, read-only PT_LOAD.
+    pub(crate) fn readonly(&self, va: u64, len: usize) -> Option<&'a [u8]> {
+        let end = va.checked_add(len as u64)?;
+        if len == 0 {
+            return None;
+        }
+        let mut matches = self
+            .segments
+            .iter()
+            .filter(|s| s.start < end && va < s.memory_end);
+        let segment = matches.next()?;
+        if matches.next().is_some() || segment.flags != elf::PF_R {
+            return None;
+        }
+        let fixups = self.readonly_fixups.as_ref()?;
+        let pos = fixups.partition_point(|&slot| slot < end);
+        if pos > 0 && fixups[pos - 1].saturating_add(8) > va {
+            return None;
+        }
+        let offset = usize::try_from(va.checked_sub(segment.start)?).ok()?;
+        segment.bytes.get(offset..)?.get(..len)
     }
 
     pub fn is_executable(&self, va: u64) -> bool {

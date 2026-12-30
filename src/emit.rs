@@ -1,7 +1,7 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 use crate::{
     arm64::{Flow, Op},
-    graph::{FLAGS, Graph, Id, MEM, Reg, SP, Step, V0, bit, name, reg},
+    graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, name, reg},
     model::{Model, bare, ident},
     structure::{Code, structure},
 };
@@ -29,6 +29,7 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
         bytes,
         |a| model.call_mask(a),
         model.return_mask(id),
+        |t| !model.keep_fallthrough && model.helpers.get(&t).is_some_and(|h| h.noreturn()),
         |pc| {
             if model.address_map.contains_key(&pc)
                 || model.unique(pc).is_some()
@@ -47,17 +48,32 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
         "outlined blocks exceed method limit"
     );
     let facts = crate::usage::analyze(&graph, model);
+    let analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
     let incoming = model.param_mask(&model.md.methods[id]);
-    graph.refine_arguments(incoming, |t| {
-        if facts.init.contains(&t) {
-            Some(bit(0))
-        } else if model.unique(t).is_some() || model.helpers.contains_key(&t) {
-            Some(model.call_mask(t))
-        } else {
-            None
+    graph.refine_arguments(incoming, |s| {
+        if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
+            return Some((model.param_mask(def), model.result_mask(def)));
         }
+        if let Some(&mid) = analysis.calls.get(&s.ins.pc) {
+            return Some((
+                model.param_mask(&model.md.methods[mid]),
+                model.return_mask(mid),
+            ));
+        }
+        if let Flow::Call(t) = s.ins.flow {
+            if let Some(h) = model.helpers.get(&t) {
+                return Some((model.call_mask(t), u128::from(h.returns)));
+            }
+            if facts.init.contains(&t) {
+                return Some((bit(0), bit(0)));
+            }
+            if let Some(mid) = model.unique(t) {
+                return Some((model.call_mask(t), model.return_mask(mid)));
+            }
+        }
+        None
     });
-    let (source, opaque, unresolved_calls) = Writer::new(model, &graph, id, facts).render()?;
+    let (source, opaque, unresolved_calls) = render(model, &graph, id, facts, analysis)?;
     let gotos = source.matches("goto L_").count();
     Ok(Recovered {
         ssa: if dump { graph.dump() } else { String::new() },
@@ -76,6 +92,16 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
         unresolved_calls,
         gotos,
     })
+}
+
+pub(crate) fn render(
+    model: &Model<'_>,
+    g: &Graph,
+    id: usize,
+    facts: crate::usage::Facts,
+    analysis: crate::infer::Analysis,
+) -> Result<(String, usize, usize)> {
+    Writer::new(model, g, id, facts, analysis).render()
 }
 
 fn imm(text: &str) -> Option<i64> {
@@ -112,22 +138,34 @@ struct Writer<'a> {
     g: &'a Graph,
     id: usize,
     values: Vec<String>,
-    types: Vec<i32>,
+    aggregates: std::collections::HashMap<Id, (i32, String)>,
+    parts: std::collections::HashMap<Id, (Id, u8)>,
+    consumed: std::collections::HashSet<Id>,
+    allocation: Option<(Id, i32, usize)>,
     decls: String,
     opaque: usize,
     calls: usize,
-    comparisons: std::collections::HashMap<Id, (String, String)>,
+    comparisons: std::collections::HashMap<Id, (String, String, bool)>,
     fp_comparisons: std::collections::HashMap<Id, (String, String)>,
     vector_defs: std::collections::HashSet<Id>,
     live_in: Vec<bool>,
-    stack: std::collections::HashMap<u64, i64>,
+    stack: crate::stack::Plan,
     facts: crate::usage::Facts,
+    analysis: crate::infer::Analysis,
     constants: crate::fold::Constants,
 }
 impl<'a> Writer<'a> {
-    fn new(model: &'a Model<'a>, g: &'a Graph, id: usize, facts: crate::usage::Facts) -> Self {
+    fn new(
+        model: &'a Model<'a>,
+        g: &'a Graph,
+        id: usize,
+        facts: crate::usage::Facts,
+        analysis: crate::infer::Analysis,
+    ) -> Self {
         let mut values = vec![String::new(); g.uses.len()];
-        let mut types = vec![-1; g.uses.len()];
+
+        let mut aggregates = std::collections::HashMap::new();
+        let mut parts = std::collections::HashMap::new();
         let mut live_in = vec![false; 66];
         for r in 0..66u8 {
             values[r as usize] = format!("Native.Input(\"{}\")", name(r));
@@ -137,13 +175,15 @@ impl<'a> Writer<'a> {
                 && let Some((_, count)) = model.hfa(t)
             {
                 for n in 0..count {
+                    parts.insert(Id::from(r + n), (Id::from(r), n));
                     let slot = usize::from(r + n);
                     values[slot] = format!("Native.HfaPart({label}, {n})");
                     live_in[slot] = true;
                 }
+                aggregates.insert(Id::from(r), (t, label));
             } else if r < 64 {
                 values[r as usize] = label;
-                types[r as usize] = t;
+
                 live_in[r as usize] = true
             }
         }
@@ -162,12 +202,24 @@ impl<'a> Writer<'a> {
                 values[p.id as usize] = label;
             }
         }
+        let stack = crate::stack::Plan::new(g, |target| {
+            if model.helpers.contains_key(&target) || facts.init.contains(&target) {
+                return Some(0);
+            }
+            model.outgoing_stack(target)
+        });
+        for n in 0..stack.locals() {
+            let _ = writeln!(decls, "    dynamic __stack{n};");
+        }
         Self {
             model,
             g,
             id,
             values,
-            types,
+            aggregates,
+            parts,
+            consumed: Default::default(),
+            allocation: None,
             decls,
             opaque: 0,
             calls: 0,
@@ -175,17 +227,42 @@ impl<'a> Writer<'a> {
             fp_comparisons: Default::default(),
             vector_defs: Default::default(),
             live_in,
-            stack: crate::stack::analyze(g),
+            stack,
             facts,
+            analysis,
             constants: Default::default(),
         }
     }
     fn render(mut self) -> Result<(String, usize, usize)> {
         let mut codes = Vec::with_capacity(self.g.blocks.len());
         let mut bytes = 0;
-        for b in &self.g.blocks {
+        let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
+        self.consumed =
+            self.analysis
+                .consumed_addresses(self.g, self.model, &self.facts, guard.as_ref());
+        for (index, b) in self.g.blocks.iter().enumerate() {
+            self.allocation = None;
             let mut c = Code::default();
+            if index == 1 && guard.is_some() {
+                codes.push(c);
+                continue;
+            }
             for i in b.ops.clone() {
+                if index == 0
+                    && let Some(guard) = &guard
+                {
+                    if i == guard.load {
+                        continue;
+                    }
+                    if i + 1 == b.ops.end {
+                        c.metadata_guard = true;
+                        c.body.push(format!(
+                            "// IL2CPP metadata initialization, slot count {}",
+                            guard.count
+                        ));
+                        continue;
+                    }
+                }
                 let op = &self.g.steps[i];
                 self.step(op, &mut c);
                 for &(r, id) in &op.outputs {
@@ -253,15 +330,20 @@ impl<'a> Writer<'a> {
             literal(a)
         }
     }
-    fn assign(&mut self, s: &Step, r: Reg, expr: String, ty: i32, effect: bool, c: &mut Code) {
+    fn assign(&mut self, s: &Step, r: Reg, expr: String, effect: bool, c: &mut Code) {
         let Some(id) = s.written(r) else {
             if effect {
                 c.body.push(format!("_ = {expr};"))
             }
             return;
         };
+        if !effect && self.stack.silent(id) {
+            return;
+        }
         let i = id as usize;
-        self.types[i] = ty;
+        if self.consumed.contains(&id) {
+            return;
+        }
         if self.g.uses[i] == 0 {
             if effect {
                 c.body.push(format!("_ = {expr};"))
@@ -296,13 +378,13 @@ impl<'a> Writer<'a> {
                 return format!("{} {cmp} {}", guarded(a), guarded(b));
             }
         }
-        if let Some((a, b)) = flag.and_then(|id| self.comparisons.get(&id)) {
+        if let Some((a, b, wide)) = flag.and_then(|id| self.comparisons.get(&id)) {
             let cmp = match cc {
                 "eq" => "==",
                 "ne" => "!=",
                 "ge" => ">=",
                 "gt" => ">",
-                "le" => "<",
+                "le" => "<=",
                 "lt" => "<",
                 "hs" | "cs" => ">=",
                 "lo" | "cc" => "<",
@@ -312,7 +394,8 @@ impl<'a> Writer<'a> {
             };
             if !cmp.is_empty() {
                 if matches!(cc, "hs" | "cs" | "lo" | "cc" | "hi" | "ls") {
-                    return format!("(ulong){} {cmp} (ulong){}", guarded(a), guarded(b));
+                    let cast = if *wide { "ulong" } else { "uint" };
+                    return format!("({cast}){} {cmp} ({cast}){}", guarded(a), guarded(b));
                 }
                 return format!("{} {cmp} {}", guarded(a), guarded(b));
             }
@@ -323,6 +406,23 @@ impl<'a> Writer<'a> {
         if first >= V0
             && let Some((_, count)) = self.model.hfa(ty)
         {
+            // Reconstruct an aggregate only from the same input/result,
+            // in order and with matching types. Spills and phis stop the proof.
+            if let Some(&(group, 0)) = s.read(first).and_then(|id| self.parts.get(&id))
+                && let Some((from, value)) = self.aggregates.get(&group)
+                && self
+                    .model
+                    .info(*from as u32)
+                    .zip(self.model.info(ty as u32))
+                    .is_some_and(|(a, b)| {
+                        a.kind == b.kind && a.data == b.data && a.by_ref == b.by_ref
+                    })
+                && (1..count).all(|n| {
+                    s.read(first + n).and_then(|id| self.parts.get(&id)) == Some(&(group, n))
+                })
+            {
+                return value.clone();
+            }
             let parts = (0..count)
                 .map(|n| self.get(s, first + n))
                 .collect::<Vec<_>>();
@@ -330,8 +430,12 @@ impl<'a> Writer<'a> {
         }
         self.get(s, first)
     }
-    fn invocation(&mut self, s: &Step, id: usize) -> String {
-        let m = &self.model.md.methods[id];
+    fn arguments(&mut self, s: &Step, id: usize) -> (String, Vec<String>) {
+        let m = self
+            .analysis
+            .specialized
+            .get(&s.ins.pc)
+            .map_or(&self.model.md.methods[id], |v| &v.0);
         let mut args = vec![];
         let mut receiver = bare(&self.model.typedef(m.declaring_type).name);
         for (r, label, ty) in self.model.params(m) {
@@ -348,21 +452,81 @@ impl<'a> Writer<'a> {
             }
         }
 
+        (receiver, args)
+    }
+    fn invocation(&mut self, s: &Step, id: usize) -> String {
+        let m = &self.model.md.methods[id];
+        let (receiver, args) = self.arguments(s, id);
         if m.name == ".ctor" {
             format!(
                 "Native.Constructor({receiver}{})",
                 args.iter().map(|a| format!(", {a}")).collect::<String>()
             )
         } else {
-            format!("{receiver}.{}({})", ident(&m.name), args.join(", "))
+            let suffix = self
+                .analysis
+                .specialized
+                .get(&s.ins.pc)
+                .map_or("", |v| v.1.as_str());
+            format!("{receiver}.{}{suffix}({})", ident(&m.name), args.join(", "))
         }
+    }
+    /// A new-expression represents exactly one allocation and one matching
+    /// constructor. Never move it across a write, read, call, or block edge.
+    fn construct(&mut self, s: &Step, id: usize, c: &mut Code) -> bool {
+        let Some((allocated, ty, lines)) = self.allocation.take() else {
+            return false;
+        };
+        let method = &self.model.md.methods[id];
+        if lines == 0
+            || c.body.len() != lines
+            || method.name != ".ctor"
+            || method.flags & 16 != 0
+            || s.read(0).map(|i| self.analysis.root(i)) != Some(allocated)
+            || !self.model.info(ty as u32).is_some_and(|v| {
+                v.definition == Some(method.declaring_type)
+                    && crate::infer::reference(self.model, v)
+            })
+            || self.model.param_mask(method) & (bit(7) | bit(V0 + 7)) != 0
+        {
+            return false;
+        }
+        let (receiver, args) = self.arguments(s, id);
+        let dst = &self.values[allocated as usize];
+        if receiver != *dst
+            || args
+                .iter()
+                .any(|v| v.contains(dst) || v.contains("Native.StackArg("))
+        {
+            return false;
+        }
+        c.body[lines - 1] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
+        true
     }
     fn helper(&self, s: &Step, addr: u64) -> Option<(String, bool, i32)> {
         let helper = self.model.helpers.get(&addr)?;
         let args = (0..helper.args).map(|r| self.get(s, r)).collect::<Vec<_>>();
-        let klass = s.read(0).and_then(|v| self.facts.classes.get(&v)).copied();
+        if helper.name == "il2cpp_codegen_isinst"
+            && let Some(t) = s.read(1).and_then(|v| self.analysis.class(v))
+            && self
+                .model
+                .info(t as u32)
+                .is_some_and(|i| crate::infer::reference(self.model, i))
+        {
+            return Some((format!("({} as {})", args[0], self.model.ty(t)), true, t));
+        }
+        let klass = s.read(0).and_then(|v| self.analysis.class(v));
         if let Some(t) = klass {
             let ty = self.model.ty(t);
+            if helper.name == "il2cpp_runtime_class_init" {
+                return Some((
+                    format!(
+                        "System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({ty}).TypeHandle)"
+                    ),
+                    false,
+                    -1,
+                ));
+            }
             if matches!(
                 helper.name,
                 "il2cpp_array_new_specific" | "il2cpp_codegen_array_new_specific_u32"
@@ -388,6 +552,9 @@ impl<'a> Writer<'a> {
     }
     fn tail(&mut self, s: &Step, edge: u64) -> String {
         let ret = self.model.return_reg(self.id);
+        if let Some(ex) = self.model.helpers.get(&edge).and_then(|h| h.exception()) {
+            return format!("throw new System.{ex}();");
+        }
         if let Flow::Jump(t) | Flow::Conditional(t) = s.ins.flow
             && t == edge
             && let Some(id) = self.model.unique(t)
@@ -418,9 +585,40 @@ impl<'a> Writer<'a> {
         }
     }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if !self.model.keep_fallthrough
+            && let Some(h) = addr.and_then(|a| self.model.helpers.get(&a))
+            && h.noreturn()
+        {
+            c.exit = Some(if let Some(ex) = h.exception() {
+                format!("throw new System.{ex}();")
+            } else if matches!(
+                h.name,
+                "il2cpp_raise_exception"
+                    | "il2cpp_codegen_raise_exception"
+                    | "il2cpp_codegen_raise_exception_reset_trace"
+            ) {
+                format!("throw {};", self.get(s, 0))
+            } else {
+                let args = (0..h.args)
+                    .map(|r| self.get(s, r))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Native.{}({args}); // does not return", h.name)
+            });
+            return;
+        }
         if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
             if ret {
-                self.assign(s, 0, inv, ty, true, c)
+                self.assign(s, 0, inv, true, c);
+                if ty >= 0
+                    && addr
+                        .and_then(|a| self.model.helpers.get(&a))
+                        .is_some_and(|h| h.name == "il2cpp_object_new")
+                    && let Some(id) = s.written(0)
+                    && self.g.uses[id as usize] > 0
+                {
+                    self.allocation = Some((id, ty, c.body.len()));
+                }
             } else {
                 c.body.push(format!("{inv};"))
             }
@@ -434,15 +632,22 @@ impl<'a> Writer<'a> {
                 s,
                 0,
                 format!("Native.InitializeMetadata(0x{a:X}UL, {label})"),
-                -1,
                 true,
                 c,
             );
             return;
         }
-        if let Some(id) = addr.and_then(|a| self.model.unique(a)) {
+        if let Some(id) = addr
+            .and_then(|a| self.model.unique(a))
+            .or_else(|| self.analysis.calls.get(&s.ins.pc).copied())
+        {
             let m = &self.model.md.methods[id];
+            if self.construct(s, id, c) {
+                return;
+            }
             let text = self.invocation(s, id);
+            let m = self.analysis.specialized.get(&s.ins.pc).map_or(m, |v| &v.0);
+            let mask = self.model.result_mask(m);
             if let Some((_, count)) = self.model.hfa(m.return_type) {
                 let result = format!("__result_{:X}", s.ins.pc);
                 if (0..count).any(|n| {
@@ -451,12 +656,20 @@ impl<'a> Writer<'a> {
                 }) {
                     let _ = writeln!(self.decls, "    dynamic {result};");
                     c.body.push(format!("{result} = {text};"));
+                    if let Some(group) = s.written(V0) {
+                        self.aggregates
+                            .insert(group, (m.return_type, result.clone()));
+                        for n in 0..count {
+                            if let Some(id) = s.written(V0 + n) {
+                                self.parts.insert(id, (group, n));
+                            }
+                        }
+                    }
                     for n in 0..count {
                         self.assign(
                             s,
                             V0 + n,
                             format!("Native.HfaPart({result}, {n})"),
-                            -1,
                             false,
                             c,
                         );
@@ -464,8 +677,9 @@ impl<'a> Writer<'a> {
                 } else {
                     c.body.push(format!("{text};"));
                 }
-            } else if let Some(r) = self.model.return_reg(id) {
-                self.assign(s, r, text, m.return_type, true, c)
+            } else if mask != 0 {
+                let r = mask.trailing_zeros() as Reg;
+                self.assign(s, r, text, true, c)
             } else {
                 c.body.push(format!("{text};"))
             }
@@ -490,43 +704,54 @@ impl<'a> Writer<'a> {
             } else {
                 "CallIndirect"
             };
-            self.assign(
-                s,
-                0,
-                format!("Native.{form}({})", args.join(", ")),
-                -1,
-                true,
-                c,
-            )
+            self.assign(s, 0, format!("Native.{form}({})", args.join(", ")), true, c)
         }
     }
-    fn field(&self, s: &Step, base: Reg, offset: i64) -> Option<(String, i32)> {
-        let mut class = self
-            .model
-            .native
-            .type_info(self.types[s.read(base)? as usize] as u32)?
-            .definition?;
-        for _ in 0..16 {
-            let d = self.model.md.types.get(class as usize)?;
-            for n in 0..d.field_count {
-                if self.model.native.field_offset(class, n).map(i64::from) == Some(offset) {
-                    let field = self.model.md.fields.get((d.field_start + n) as usize)?;
-                    let info = self.model.native.type_info(field.type_index as u32)?;
-                    if info.attributes & 0x10 == 0 {
-                        return Some((
-                            format!("{}.{}", guarded(&self.get(s, base)), ident(&field.name)),
-                            field.type_index,
-                        ));
+    fn managed_access(&self, s: &Step, n: usize, bytes: i64) -> Option<(String, i32)> {
+        use crate::infer::Access;
+        let value = |id: Id| {
+            self.values
+                .get(id as usize)
+                .filter(|s| !s.is_empty())
+                .map(|s| guarded(s))
+        };
+        let field = |index: usize| ident(&self.model.md.fields[index].name);
+        Some(match self.analysis.access(self.model, s, n, bytes)? {
+            Access::Member(root, f) => (format!("{}.{}", value(root)?, field(f.number)), f.ty),
+            Access::Static(t, f) => (format!("{}.{}", self.model.ty(t), field(f.number)), f.ty),
+            Access::Length(root) => (
+                format!(
+                    "{}.{}",
+                    value(root)?,
+                    if bytes == 8 { "LongLength" } else { "Length" }
+                ),
+                -1,
+            ),
+            Access::Index {
+                base,
+                subscript,
+                extend,
+                delta,
+                element,
+            } => {
+                let index = if let Some(arg) = subscript {
+                    let expr = value(arg)?;
+                    let expr = match extend {
+                        Some(true) => format!("(int)({expr})"),
+                        Some(false) => format!("(uint)({expr})"),
+                        None => expr,
+                    };
+                    if delta != 0 {
+                        format!("{expr} + {delta}")
+                    } else {
+                        expr
                     }
-                }
+                } else {
+                    delta.to_string()
+                };
+                (format!("{}[{index}]", value(base)?), element.unwrap_or(-1))
             }
-            class = self
-                .model
-                .native
-                .type_info(d.parent_type as u32)?
-                .definition?;
-        }
-        None
+        })
     }
     fn memory(&mut self, s: &Step, c: &mut Code) -> bool {
         let ins = &s.ins;
@@ -547,20 +772,35 @@ impl<'a> Writer<'a> {
                 && let Some(id) = s.written(r)
             {
                 if let Some(value) = self.facts.derefs.get(&id) {
-                    self.assign(s, r, value.clone(), -1, false, c);
+                    self.assign(s, r, value.clone(), false, c);
                     continue;
                 }
                 if let Some(value) = self.facts.slots.get(&id) {
-                    self.assign(s, r, format!("Native.MetadataSlot({value})"), -1, false, c);
+                    self.assign(s, r, format!("Native.MetadataSlot({value})"), false, c);
                     continue;
                 }
             }
             if let Some(slot) = self.stack.get(&ins.pc) {
                 let offset = slot + bytes * n as i64;
+                use crate::stack::Action;
+                match self.stack.action(ins.pc, n) {
+                    Action::Drop => continue,
+                    Action::Save(k) => {
+                        c.body.push(format!("__stack{k} = {};", self.arg(s, n)));
+                        continue;
+                    }
+                    Action::Load(k) if target.is_some() => {
+                        if let Some(r) = target {
+                            self.assign(s, r, format!("__stack{k}"), true, c);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 if load {
                     let expr = format!("Native.StackRead_{}{}({offset})", ins.mnemonic, bytes);
                     if let Some(r) = target {
-                        self.assign(s, r, expr, -1, true, c)
+                        self.assign(s, r, expr, true, c)
                     } else {
                         c.body.push(format!("_ = {expr};"))
                     }
@@ -572,18 +812,40 @@ impl<'a> Writer<'a> {
                 }
                 continue;
             }
-            let field = if mem.index.is_none() && !mem.writeback && base != SP {
-                self.field(s, base, off)
-            } else {
-                None
-            };
+            let field = self.managed_access(s, n, bytes);
             if let Some((text, ty)) = field {
+                let info = self.model.info(ty as u32).filter(|v| !v.by_ref);
                 if load {
+                    let text = match (ins.mnemonic.as_str(), info.map(|t| t.kind)) {
+                        ("ldrb" | "ldurb", Some(4)) => format!("unchecked((byte){text})"),
+                        ("ldrh" | "ldurh", Some(6)) => format!("unchecked((ushort){text})"),
+                        _ => text,
+                    };
                     if let Some(r) = ins.operands.get(n).and_then(|o| reg(o)) {
-                        self.assign(s, r, text, ty, true, c)
+                        self.assign(s, r, text, true, c)
+                    } else {
+                        c.body.push(format!("_ = {text};"))
                     }
                 } else {
-                    c.body.push(format!("{text} = {};", self.arg(s, n)))
+                    let val = self.arg(s, n);
+                    if info.is_some_and(|i| matches!(i.kind, 12 | 13))
+                        && ins.operands[n].starts_with(['x', 'w'])
+                    {
+                        let exact=self.constants.stored_float(s,n,bytes).unwrap_or_else(||if bytes==4{
+                            format!("System.BitConverter.Int32BitsToSingle(unchecked((int)({val})))")
+                        }else{
+                            format!("System.BitConverter.Int64BitsToDouble(unchecked((long)({val})))")
+                        });
+                        c.body.push(format!("{text} = {exact};"));
+                        continue;
+                    }
+                    let literal = match (val.as_str(), info) {
+                        ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",
+                        ("0", Some(t)) if t.kind == 2 && !t.by_ref => "false",
+                        ("1", Some(t)) if t.kind == 2 && !t.by_ref => "true",
+                        _ => &val,
+                    };
+                    c.body.push(format!("{text} = {literal};"))
                 }
             } else {
                 let mut address = baseval.clone();
@@ -604,7 +866,7 @@ impl<'a> Writer<'a> {
                 if load {
                     let text = format!("Native.{mode}{bytes}({address})");
                     if let Some(r) = ins.operands.get(n).and_then(|o| reg(o)) {
-                        self.assign(s, r, text, -1, true, c)
+                        self.assign(s, r, text, true, c)
                     } else {
                         c.body.push(format!("_ = {text};"))
                     }
@@ -617,14 +879,7 @@ impl<'a> Writer<'a> {
             }
         }
         if mem.writeback {
-            self.assign(
-                s,
-                base,
-                format!("({baseval} {:+})", mem.offset),
-                -1,
-                false,
-                c,
-            )
+            self.assign(s, base, format!("({baseval} {:+})", mem.offset), false, c)
         }
         true
     }
@@ -764,6 +1019,32 @@ impl<'a> Writer<'a> {
                 } else {
                     "!="
                 };
+                if let Some(t) = ins
+                    .operands
+                    .first()
+                    .and_then(|a| reg(a))
+                    .and_then(|r| s.read(r))
+                    .and_then(|id| self.analysis.ty(id))
+                    .and_then(|ty| self.model.info(ty as u32))
+                    && matches!(op, "cbz" | "cbnz")
+                {
+                    if t.kind == 2 && !t.by_ref {
+                        c.condition = Some(if op == "cbz" {
+                            format!("!({})", self.arg(s, 0))
+                        } else {
+                            self.arg(s, 0)
+                        });
+                        return;
+                    }
+                    if ins.operands[0].starts_with('x') && crate::infer::reference(self.model, t) {
+                        c.condition = Some(format!(
+                            "{} is {}null",
+                            self.arg(s, 0),
+                            if op == "cbz" { "" } else { "not " }
+                        ));
+                        return;
+                    }
+                }
                 c.condition = Some(match op {
                     "cbz" | "cbnz" => format!("{} {test} 0", self.arg(s, 0)),
                     "tbz" | "tbnz" => format!(
@@ -796,13 +1077,13 @@ impl<'a> Writer<'a> {
             if let Some(id) = s.written(FLAGS)
                 && matches!(op, "cmp" | "subs")
             {
-                self.comparisons.insert(id, (left.clone(), right.clone()));
+                self.comparisons
+                    .insert(id, (left.clone(), right.clone(), ins.word >> 31 != 0));
             }
             self.assign(
                 s,
                 FLAGS,
                 format!("Native.Flags(\"{op}\", {left}, {right})"),
-                -1,
                 false,
                 c,
             );
@@ -820,13 +1101,13 @@ impl<'a> Writer<'a> {
                 self.vector_defs.insert(id);
             }
             if let Some(value) = self.constants.fold(s, r) {
-                self.assign(s, r, value, -1, false, c);
+                self.assign(s, r, value, false, c);
                 return;
             }
             let a = self.arg(s, 1);
             let b = self.arg(s, 2);
             let third = || self.arg(s, 3);
-            let mut ty = -1;
+
             let val = if matches!(ins.op, Op::Vector | Op::VectorShift)
                 || matches!(op, "addv" | "saddlv" | "uaddlv" | "movi" | "mvni")
             {
@@ -882,13 +1163,18 @@ impl<'a> Writer<'a> {
                             Some(a)
                         }
                         "mov" | "fmov" => {
-                            if let Some(i) = ins
-                                .operands
-                                .get(1)
-                                .and_then(|v| reg(v))
-                                .and_then(|v| s.read(v))
+                            if op == "fmov"
+                                && let Some(dst) = s.written(r)
+                                && let Some(src) = ins.operands.get(1)
+                                && let Some(id) = reg(src).and_then(|r| s.read(r))
+                                && let Some(&(group, n)) = self.parts.get(&id)
+                                && let Some((ty, _)) = self.aggregates.get(&group)
+                                && let Some((bits, _)) = self.model.hfa(*ty)
+                                && [src.as_str(), dest]
+                                    .iter()
+                                    .all(|v| v.starts_with(if bits == 32 { 's' } else { 'd' }))
                             {
-                                ty = self.types[i as usize]
+                                self.parts.insert(dst, (group, n));
                             }
                             Some(a)
                         }
@@ -976,7 +1262,7 @@ impl<'a> Writer<'a> {
                 }
             };
             if let Some(expr) = val {
-                self.assign(s, r, expr, ty, false, c);
+                self.assign(s, r, expr, false, c);
                 return;
             }
         }

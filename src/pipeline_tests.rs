@@ -89,3 +89,129 @@ fn scalar_dup_reads_the_selected_source_lane() {
     );
     assert!(!b.source.contains("Native.After"));
 }
+
+#[test]
+fn signed_comparison_includes_equal_boundary() {
+    // cmp w1,#5 ; b.le +12
+    let b = run(&[
+        0x7100143f, 0x5400006d, 0x52800000, 0xd65f03c0, 0x52800020, 0xd65f03c0,
+    ]);
+    assert!(
+        b.source.contains("arg <= 5") || b.source.contains("arg > 5"),
+        "{}",
+        b.source
+    );
+}
+#[test]
+fn unrelated_partial_access_is_not_a_field_assignment() {
+    let b = run(&[0x39404000, 0xd65f03c0]); // ldrb w0,[x0,#16] for a 32-bit field
+    assert!(!b.source.contains("this.Field"), "{}", b.source);
+}
+
+#[test]
+fn interface_dispatch_needs_receiver_slot_and_companion() {
+    for (slot, restore, pair, expected) in [
+        (0x2a1f03e2, 0xaa1303e0, 0xa9400408, true),
+        (0x52800022, 0xaa1303e0, 0xa9400408, false),
+        (0x2a1f03e2, 0xaa1403e0, 0xa9400408, false),
+        (0x2a1f03e2, 0xaa1303e0, 0xf9400008, false),
+    ] {
+        // x19 = receiver, x1 = interface type, w2 = slot, then load
+        // the pair (function, MethodInfo) from the lookup result.
+        let words = [
+            0xaa0003f3, 0xf9400001, slot, 0x94000020, pair, restore, 0xd63f0100, 0xd65f03c0,
+        ];
+        let data = example(&words);
+        let mut model = Model::load(&data).unwrap();
+        model.md.types[0].flags |= 0x20;
+        let method = &mut model.md.methods[0];
+        method.flags |= 64;
+        method.slot = 0;
+        method.parameters.clear();
+        model.helpers.insert(
+            0x418c,
+            crate::helpers::Helper {
+                name: "il2cpp_codegen_get_interface_invoke_data",
+                args: 3,
+                returns: true,
+            },
+        );
+        let g = crate::graph::Graph::build(0x4100, &data.elf[0x100..0x120], |_| 7, 1).unwrap();
+        let mut facts = crate::usage::Facts::default();
+        facts.classes.insert(g.steps[1].written(1).unwrap(), 16);
+        let a = crate::infer::Analysis::new(&g, &model, 0, &facts);
+        assert_eq!(
+            a.calls.get(&0x4118).copied(),
+            expected.then_some(0),
+            "{}",
+            g.dump()
+        );
+    }
+}
+
+#[test]
+fn unsigned_comparison_uses_the_instruction_width() {
+    let b = run(&[
+        0x7100143f, 0x54000068, 0x52800000, 0xd65f03c0, 0x52800020, 0xd65f03c0,
+    ]);
+    assert!(b.source.contains("(uint)arg"), "{}", b.source);
+}
+
+#[test]
+fn allocation_fusion_does_not_cross_a_store() {
+    for (middle, fuse) in [(0xd503201f, true), (0xb9000261, false), (0xaa1303e0, false)] {
+        // ldr x0,[x0]; bl object_new; ...; bl .ctor; ret
+        let data = example(&[0xf9400000, 0x94000020, middle, 0x9400002d, 0xd65f03c0]);
+        let mut model = Model::load(&data).unwrap();
+        let method = &mut model.md.methods[0];
+        method.name = ".ctor".into();
+        method.parameters.clear();
+        model.helpers.insert(
+            0x4184,
+            crate::helpers::Helper {
+                name: "il2cpp_object_new",
+                args: 1,
+                returns: true,
+            },
+        );
+        let g = crate::graph::Graph::build(0x4100, &data.elf[0x100..0x114], |_| 1, 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.classes.insert(g.steps[0].written(0).unwrap(), 16);
+        let a = crate::infer::Analysis::new(&g, &model, 0, &f);
+        let (text, _, _) = crate::emit::render(&model, &g, 0, f, a).unwrap();
+        assert_eq!(!text.contains("Native.Constructor"), fuse, "{text}");
+        assert_eq!(text.contains(" = new "), fuse, "{text}");
+    }
+}
+
+#[test]
+fn same_width_in_a_different_register_bank_is_not_a_typed_read() {
+    let b = run(&[0xbd401000, 0xd65f03c0]); // ldr s0,[x0,#16] aliases int, not float
+    assert!(!b.source.contains("this.Field"), "{}", b.source);
+}
+
+#[test]
+fn exact_bits_are_required_for_raw_float_stores() {
+    for (word, expected) in [
+        (0x52b7f008, "-1.0F"),
+        (0x52b00008, "-0.0F"),
+        (0x52aff008, "Int32BitsToSingle"),
+    ] {
+        let mut pair = example(&[word, 0xb9001008, 0xd65f03c0]);
+        pair.elf[0x818..0x820].copy_from_slice(&0xc0000u64.to_le_bytes());
+        let model = Model::load(&pair).unwrap();
+        let text = recover(&model, 0, 128, false).unwrap().source;
+        assert!(
+            text.contains("this.Field = ") && text.contains(expected),
+            "{text}"
+        );
+    }
+}
+#[test]
+fn unsigned_halfword_read_of_signed_field_preserves_zero_extension() {
+    let mut pair = example(&[0x79402000, 0xd65f03c0]);
+    pair.elf[0x818..0x820].copy_from_slice(&0x60000u64.to_le_bytes());
+    let model = Model::load(&pair).unwrap();
+    let text = recover(&model, 0, 128, false).unwrap().source;
+    assert!(text.contains("unchecked((ushort)this.Field)"), "{text}");
+}
