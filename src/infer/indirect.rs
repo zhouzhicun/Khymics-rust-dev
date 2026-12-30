@@ -102,7 +102,13 @@ impl Analysis {
             if slot >= d.vtable_count {
                 return None;
             }
-            let token = *m.md.vtable_methods.get((d.vtable_start + slot) as usize)?;
+            let token = *m
+                .md
+                .vtable_methods
+                .get(d.vtable_start.checked_add(slot)? as usize)?;
+            if m.md.version > 24 && token & 1 == 0 {
+                return None;
+            }
             let index = (token & 0x1fff_ffff) >> u32::from(m.md.version > 24);
             match token >> 29 {
                 3 => index as usize,

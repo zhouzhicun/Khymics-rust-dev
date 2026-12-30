@@ -148,6 +148,47 @@ fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
     }
 }
 
+/// Only a fully closed element can be named at a specialized call site.
+/// Share a budget across siblings so malformed generic graphs stay bounded.
+pub(crate) fn closed_element(m: &Model<'_>, t: TypeInfo) -> bool {
+    fn check(m: &Model<'_>, t: TypeInfo, depth: u8, budget: &mut usize) -> Option<()> {
+        *budget = budget.checked_sub(1)?;
+        if depth > 12 || (depth > 0 && t.by_ref) {
+            return None;
+        }
+        match t.kind {
+            2..=14 | 0x18 | 0x19 | 0x1c => Some(()),
+            0x11 | 0x12 => {
+                (m.md.types.get(t.definition? as usize)?.generic_container == -1).then_some(())
+            }
+            0x15 if depth < 5 => {
+                let parts = expression(m, t)?;
+                if parts.is_empty() || parts.len() > 32 {
+                    return None;
+                }
+                for index in parts {
+                    check(m, m.info(index as u32)?, depth + 1, budget)?;
+                }
+                Some(())
+            }
+            0x14 | 0x1d => {
+                let ptr = if t.kind == 0x14 {
+                    m.native.pointer(t.data)?
+                } else {
+                    t.data
+                };
+                let index = *m
+                    .type_ids
+                    .get_or_init(|| m.native.type_indices())
+                    .get(&ptr)?;
+                check(m, m.info(index as u32)?, depth + 1, budget)
+            }
+            _ => None,
+        }
+    }
+    check(m, t, 0, &mut 128).is_some()
+}
+
 fn constructed(m: &Model<'_>) -> Constructed {
     let mut result = Constructed::new();
     for i in 0..m.native.type_count().min(i32::MAX as u32) {
@@ -159,6 +200,29 @@ fn constructed(m: &Model<'_>) -> Constructed {
         }
     }
     result
+}
+
+/// A ref to a value type points at its unboxed storage even when the
+/// by-value ABI would use one register or the floating-point bank. The
+/// by-value identity is only for field lookup, never for argument placement.
+pub(crate) fn referenced_struct(m: &Model<'_>, t: TypeInfo) -> Option<i32> {
+    if !t.by_ref || !matches!(t.kind, 0x11 | 0x15) {
+        return None;
+    }
+    let d = m.md.types.get(t.definition? as usize)?;
+    if d.bitfield & 3 != 1 || d.flags & 0x10 != 0 {
+        return None;
+    }
+    let byval = match t.kind {
+        0x11 if d.generic_container == -1 => d.byval_type,
+        0x15 => *m
+            .constructed_types
+            .get_or_init(|| constructed(m))
+            .get(&(t.definition, expression(m, t)?))?,
+        _ => return None,
+    };
+    let target = m.info(byval as u32)?;
+    (!target.by_ref && target.kind == t.kind && target.definition == t.definition).then_some(byval)
 }
 
 struct Walker<'m, 'a> {

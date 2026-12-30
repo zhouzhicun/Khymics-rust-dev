@@ -28,6 +28,38 @@ fn argument(
     args.get(p.number as usize).copied()
 }
 
+fn substitute(
+    m: &Model<'_>,
+    index: i32,
+    result: bool,
+    owner: u32,
+    container: &GenericContainer,
+    args: &[i32],
+) -> Option<i32> {
+    let t = m.info(u32::try_from(index).ok()?)?;
+    if !matches!(t.kind, 0x13 | 0x1e) {
+        return ((!result && borrowed(m, t)) || supported(m, index, t, result)).then_some(index);
+    }
+    if t.by_ref && result {
+        return None;
+    }
+    let inner = argument(
+        TypeInfo { by_ref: false, ..t },
+        owner,
+        container,
+        &m.md.generic_parameters,
+        args,
+    )?;
+    // A closed reference and its address both take one X register.
+    // Keep the concrete element for formatting. The original VAR or
+    // MVAR determines the call site's ref/out modifier.
+    if t.by_ref && !crate::infer::reference(m, m.info(inner as u32)?) {
+        m.reference_to(inner)
+    } else {
+        Some(inner)
+    }
+}
+
 fn supported(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
     if t.by_ref {
         return false;
@@ -59,13 +91,22 @@ fn register_only(mask: u128, regs: impl Iterator<Item = u8>) -> bool {
     mask & bit(7) == 0 && regs.into_iter().all(|r| r < 8 || (V0..V0 + 8).contains(&r))
 }
 
+/// A managed by-reference argument occupies one integer register. Reject
+/// open types and by-reference returns, which need a different result model.
+fn borrowed(m: &Model<'_>, t: TypeInfo) -> bool {
+    t.by_ref && crate::layout::closed_element(m, t)
+}
+
 /// Interface calls may also use reference-type generic instances. Reject
 /// signatures requiring unmodelled composite returns, generic parameters,
 /// or a stack argument in place of the trailing MethodInfo pointer.
 pub(crate) fn register_call(m: &Model<'_>, method: &MethodDef) -> bool {
     let known = |index: i32, result| {
-        m.info(index as u32)
-            .is_some_and(|t| crate::infer::reference(m, t) || supported(m, index, t, result))
+        m.info(index as u32).is_some_and(|t| {
+            (!result && borrowed(m, t))
+                || crate::infer::reference(m, t)
+                || supported(m, index, t, result)
+        })
     };
     method.generic_container == -1
         && known(method.return_type, true)
@@ -118,14 +159,7 @@ pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<Metho
         }
         args.push(index);
     }
-    let replace = |index: i32, result| {
-        let t = m.info(index as u32)?;
-        if t.kind == 0x13 {
-            argument(t, owner, c, &m.md.generic_parameters, &args)
-        } else {
-            supported(m, index, t, result).then_some(index)
-        }
-    };
+    let replace = |index, result| substitute(m, index, result, owner, c, &args);
     let mut signature = method.clone();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;
@@ -159,14 +193,7 @@ pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, Str
         }
         args.push(index);
     }
-    let replace = |index: i32, result: bool| {
-        let t = m.info(u32::try_from(index).ok()?)?;
-        if t.kind == 0x1e {
-            argument(t, owner, c, &m.md.generic_parameters, &args)
-        } else {
-            supported(m, index, t, result).then_some(index)
-        }
-    };
+    let replace = |index, result| substitute(m, index, result, owner, c, &args);
     let mut signature = original.clone();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;

@@ -14,6 +14,26 @@ pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
     format!("(unchecked(({ty})({value})) >> {count})")
 }
 
+// A register literal has no intrinsic managed type. Use the proven
+// parameter signature only at this specific call, never at its definition.
+pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Option<String> {
+    let number = imm(value)?;
+    let t = model.info(ty as u32)?;
+    if t.by_ref {
+        return None;
+    }
+    if t.kind == 2 && matches!(number, 0 | 1) {
+        return Some((number == 1).to_string());
+    }
+    if number == 0 && crate::infer::reference(model, t) {
+        let name = model.ty(ty);
+        if name != "nint" && !name.is_empty() {
+            return Some(format!("({name})null"));
+        }
+    }
+    crate::infer::enum_storage(model, ty).map(|_| format!("unchecked(({}){value})", model.ty(ty)))
+}
+
 impl Writer<'_> {
     pub(super) fn compare_value(&self, s: &Step, n: usize, value: String) -> String {
         let Some(r) = s.ins.operands.get(n).and_then(|v| reg(v)) else {
@@ -110,6 +130,41 @@ pub(super) fn long_product(op: &str, a: &str, b: &str, acc: impl FnOnce() -> Str
                 "-"
             };
             format!("unchecked(({wide})({}) {sign} {product})", acc())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Inputs;
+    #[test]
+    fn bound_argument_literals_respect_references_integers_and_byrefs() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put = |p: usize, v: u64| elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x530, 20);
+        put(0x538, 0x740);
+        for i in 0..20 {
+            put(0x740 + i * 8, 0x800 + (i as u64 % 4) * 16);
+        }
+        for (i, kind) in [0x00020000, 0x001c0000, 0x00080000, 0x20020000]
+            .into_iter()
+            .enumerate()
+        {
+            put(0x808 + i * 16, kind);
+        }
+        let pair = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let m = Model::load(&pair).unwrap();
+        let lit = |t, v| argument_literal(&m, t, v);
+        assert_eq!(lit(0, "0").as_deref(), Some("false"));
+        assert_eq!(lit(0, "1").as_deref(), Some("true"));
+        assert_eq!(lit(1, "0").as_deref(), Some("(object)null"));
+        for (t, v) in [(0, "2"), (1, "1"), (2, "0"), (3, "0"), (0, "arg")] {
+            assert_eq!(lit(t, v), None);
         }
     }
 }

@@ -78,6 +78,7 @@ pub struct Model<'a> {
     boundaries: Vec<u64>,
     hfas: Vec<OnceLock<Option<Hfa>>>,
     info_cache: Vec<OnceLock<Option<TypeInfo>>>,
+    byref_types: OnceLock<HashMap<(u8, u64), i32>>,
     pub(crate) type_ids: OnceLock<HashMap<u64, i32>>,
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
@@ -347,6 +348,7 @@ impl<'a> Model<'a> {
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
             type_ids: OnceLock::new(),
+            byref_types: OnceLock::new(),
             constructed_types: OnceLock::new(),
             info_cache: (0..native.type_count().min(500_000))
                 .map(|_| OnceLock::new())
@@ -368,6 +370,28 @@ impl<'a> Model<'a> {
             interface_count_offset,
             class_init_offset,
         })
+    }
+    /// Look up the exact T& record for a closed T. Never substitute a
+    /// by-value type: a floating or composite T would use a different ABI.
+    pub(crate) fn reference_to(&self, ty: i32) -> Option<i32> {
+        let t = self.info(ty as u32)?;
+        if t.by_ref {
+            return None;
+        }
+        self.byref_types
+            .get_or_init(|| {
+                let mut map = HashMap::new();
+                for i in 0..self.native.type_count().min(i32::MAX as u32) {
+                    if let Some(info) = self.native.type_info(i)
+                        && info.by_ref
+                    {
+                        map.entry((info.kind, info.data)).or_insert(i as i32);
+                    }
+                }
+                map
+            })
+            .get(&(t.kind, t.data))
+            .copied()
     }
     pub(crate) fn info(&self, index: u32) -> Option<TypeInfo> {
         if let Some(slot) = self.info_cache.get(index as usize) {
@@ -565,6 +589,43 @@ impl<'a> Model<'a> {
     /// their own classification. Field names play no part in this decision.
     pub fn hfa(&self, index: i32) -> Option<(u8, u8)> {
         self.hfa_info(self.info(index as u32)?)
+    }
+
+    /// Names are safe only for a flat, fully measured aggregate. Nested and
+    /// explicit layouts still use positional extraction in the renderer.
+    pub(crate) fn hfa_members(&self, ty: i32) -> Option<Vec<String>> {
+        let (bits, count) = self.hfa(ty)?;
+        let t = self.info(ty as u32)?;
+        let owner = t.definition?;
+        let d = self.md.types.get(owner as usize)?;
+        let bytes = u32::from(bits / 8);
+        if t.kind != 0x11
+            || d.generic_container != -1
+            || self.boxed_size(owner)? != 16 + bytes * u32::from(count)
+        {
+            return None;
+        }
+        let mut names = Vec::with_capacity(count as usize);
+        for i in 0..d.field_count {
+            let field = self.md.fields.get(d.field_start.checked_add(i)? as usize)?;
+            let f = self.info(field.type_index as u32)?;
+            if f.attributes & 0x50 != 0 {
+                continue;
+            }
+            if f.attributes & 7 != 6
+                || f.by_ref
+                || !matches!((bits, f.kind), (32, 12) | (64, 13))
+                || self.native.field_offset(owner, i)? != 16 + bytes as i32 * names.len() as i32
+            {
+                return None;
+            }
+            let name = ident(&field.name);
+            if name != field.name || name.is_empty() || names.contains(&name) {
+                return None;
+            }
+            names.push(name);
+        }
+        (names.len() == usize::from(count)).then_some(names)
     }
 
     fn hfa_info(&self, info: TypeInfo) -> Option<Hfa> {
@@ -793,7 +854,16 @@ impl<'a> Model<'a> {
             .params(m)
             .into_iter()
             .filter(|(_, s, _)| s != "this")
-            .map(|(_, s, t)| format!("{} {s}", self.ty(t)))
+            .map(|(_, s, t)| {
+                let mut ty = self.ty(t);
+                if self
+                    .info(t as u32)
+                    .is_some_and(|v| v.by_ref && v.attributes & 3 == 2)
+                {
+                    ty = ty.replacen("ref ", "out ", 1);
+                }
+                format!("{ty} {s}")
+            })
             .collect::<Vec<_>>();
         format!("{prefix}{fun}({})", parameters.join(", "))
     }
@@ -900,6 +970,66 @@ mod abi_tests {
             })
             .collect();
         m
+    }
+
+    #[test]
+    fn reference_index_preserves_element_identity_and_struct_layout() {
+        let data = input(4, 24);
+        let mut m = aggregate(&data, &[1, 1]);
+        m.md.types[0].generic_container = -1;
+        assert_eq!(
+            crate::layout::referenced_struct(&m, m.info(7).unwrap()),
+            Some(0)
+        );
+        assert_eq!(m.reference_to(0), Some(7));
+        assert_eq!(m.reference_to(1), Some(4));
+        assert_eq!(m.reference_to(5), None);
+        assert_eq!(m.reference_to(7), None);
+        assert_eq!(
+            crate::layout::referenced_struct(&m, m.info(4).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn borrowed_array_elements_must_be_closed_and_acyclic() {
+        for (kind, target, expected) in [
+            (0x000c0000, 0x810, true),
+            (0x00130000, 0x810, false),
+            (0x001e0000, 0x810, false),
+            (0x000c0000, 0x870, false),
+        ] {
+            let mut data = input(4, 24);
+            data.elf[0x818..0x820].copy_from_slice(&u64::to_le_bytes(kind));
+            data.elf[0x870..0x878].copy_from_slice(&u64::to_le_bytes(target));
+            data.elf[0x878..0x880].copy_from_slice(&0x201d0000u64.to_le_bytes());
+            let m = aggregate(&data, &[1, 1]);
+            assert_eq!(
+                crate::layout::closed_element(&m, m.info(7).unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn flat_hfa_names_require_public_unambiguous_fields_and_offsets() {
+        fn named(d: &Inputs) -> Model<'_> {
+            let mut m = aggregate(d, &[1, 1]);
+            m.md.types[0].generic_container = -1;
+            m.md.fields[0].name = "first".into();
+            m.md.fields[1].name = "second".into();
+            m
+        }
+        let mut data = input(4, 24);
+        assert!(named(&data).hfa_members(0).is_none());
+        data.elf[0x818] = 6;
+        let mut m = named(&data);
+        assert_eq!(m.hfa_members(0).unwrap(), ["first", "second"]);
+        m.md.fields[1].name = "first".into();
+        assert!(m.hfa_members(0).is_none());
+        let mut gap = input(8, 24);
+        gap.elf[0x818] = 6;
+        assert!(named(&gap).hfa_members(0).is_none());
     }
 
     #[test]

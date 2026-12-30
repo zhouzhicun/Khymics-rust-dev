@@ -1,5 +1,6 @@
 //! Propagate types on SSA identities before rendering. A disagreement at
 //! a join kills the fact. No inference depends on emitted variable names.
+mod abstract_slots;
 mod delegate;
 mod generic;
 mod indirect;
@@ -362,6 +363,27 @@ impl Analysis {
             _ => None,
         }
     }
+    /// An address of a field is a managed lvalue only if both its extent
+    /// and its element type match. Width alone would confuse int and float.
+    pub fn reference_access(&self, m: &Model<'_>, id: Id, mut element: TypeInfo) -> Option<Access> {
+        element.by_ref = false;
+        let address = self.origin(id);
+        let access = self.classify(m, address, width(m, element)?, false)?;
+        let actual = match access {
+            Access::Member(_, f) | Access::Static(_, f) => {
+                let field_type = m.info(f.ty as u32)?;
+                if field_type.attributes & 0x20 != 0 {
+                    return None;
+                }
+                field_type
+            }
+            Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
+            Access::Length(_) => return None,
+        };
+        (!actual.by_ref && element.kind == actual.kind && element.data == actual.data)
+            .then_some(access)
+    }
+
     pub fn access(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Access> {
         let a = self.memory(s, n, bytes)?;
         let load = s.ins.op == Op::Load;
@@ -506,6 +528,14 @@ impl Analysis {
         }
         self.tags.fill(Unknown);
         for (r, label, t) in m.params(&m.md.methods[method]) {
+            if r < SP
+                && let Some(storage) = m
+                    .info(t as u32)
+                    .and_then(|i| crate::layout::referenced_struct(m, i))
+            {
+                self.tags[r as usize] = Value(storage);
+                continue;
+            }
             if r < SP
                 && (label == "this"
                     || m.info(t as u32).is_some_and(|i| {
@@ -687,6 +717,7 @@ impl Analysis {
         if !a.calls.is_empty() {
             a.solve(g, m, method, facts)
         }
+        a.rebind_virtuals(g, m, method, facts);
         a
     }
 }

@@ -144,6 +144,13 @@ fn guarded(s: &str) -> String {
 fn ident_of(r: Reg, id: Id) -> String {
     format!("__{}_{id}", name(r))
 }
+fn hfa_part(root: &str, n: u8, members: Option<&[String]>) -> String {
+    if let Some(field) = members.and_then(|v| v.get(n as usize)) {
+        format!("{root}.{field}")
+    } else {
+        format!("Native.HfaPart({root}, {n})")
+    }
+}
 fn vector_lane(dst: &str, index: &str) -> Option<(Reg, &'static str, u8)> {
     let (name, suffix) = dst.split_once('.')?;
     let r = reg(name).filter(|r| name.starts_with('v') && (V0..V0 + 32).contains(r))?;
@@ -174,6 +181,7 @@ struct Writer<'a> {
     fp_comparisons: std::collections::HashMap<Id, (String, String)>,
     vector_defs: std::collections::HashSet<Id>,
     bool_outputs: std::collections::HashSet<Id>,
+    managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
     wide_results: std::collections::HashSet<Id>,
     live_in: Vec<bool>,
@@ -207,10 +215,11 @@ impl<'a> Writer<'a> {
             if (V0..V0 + 8).contains(&r)
                 && let Some((_, count)) = model.hfa(t)
             {
+                let members = model.hfa_members(t);
                 for n in 0..count {
                     parts.insert(Id::from(r + n), (Id::from(r), n));
                     let slot = usize::from(r + n);
-                    values[slot] = format!("Native.HfaPart({label}, {n})");
+                    values[slot] = hfa_part(&label, n, members.as_deref());
                     live_in[slot] = true;
                 }
                 aggregates.insert(Id::from(r), (t, label));
@@ -288,6 +297,7 @@ impl<'a> Writer<'a> {
             fp_comparisons: Default::default(),
             vector_defs: Default::default(),
             bool_outputs,
+            managed_bools: Default::default(),
             raw_integers: Default::default(),
             wide_results: Default::default(),
             live_in,
@@ -589,6 +599,7 @@ impl<'a> Writer<'a> {
             .map_or(&self.model.md.methods[id], |v| &v.0);
         let mut args = vec![];
         let mut receiver = bare(&self.model.typedef(m.declaring_type).name);
+        let mut original = self.model.md.methods[id].parameters.iter();
         for (r, label, ty) in self.model.params(m) {
             let val = if r < 64 {
                 self.pack(s, r, ty)
@@ -601,15 +612,53 @@ impl<'a> Writer<'a> {
                     .analysis
                     .delegate_receivers
                     .get(&s.ins.pc)
-                    .map_or_else(|| guarded(&val), |&id| guarded(&self.values[id as usize]))
-            } else if self.analysis.calls.contains_key(&s.ins.pc)
-                && imm(&val).is_some()
-                && crate::infer::enum_storage(self.model, ty).is_some()
-            {
-                args.push(format!("unchecked(({}){val})", self.model.ty(ty)))
-            } else {
-                args.push(val)
+                    .map_or_else(|| guarded(&val), |&id| guarded(&self.values[id as usize]));
+                continue;
             }
+            let parameter = original.next();
+            if let Some(formal) = parameter.and_then(|p| self.model.info(p.type_index as u32))
+                && formal.by_ref
+                && let Some(t) = self.model.info(ty as u32)
+                && crate::layout::closed_element(self.model, t)
+                && (t.by_ref
+                    || (matches!(formal.kind, 0x13 | 0x1e)
+                        && crate::infer::reference(self.model, t)))
+            {
+                let rendered = self.model.ty(ty);
+                let element = rendered.strip_prefix("ref ").unwrap_or(&rendered);
+                let mode = if formal.attributes & 3 == 2 {
+                    "out"
+                } else {
+                    "ref"
+                };
+                let forwarded = s.read(r).and_then(|id| {
+                    let root = self.analysis.root(id) as usize;
+                    let declared = (*self.argument_types.get(root)?)?;
+                    let v = self.model.info(declared as u32)?;
+                    (v.by_ref && v.kind == t.kind && v.data == t.data).then(|| &self.values[root])
+                });
+                // Preserve the original effective address. It may alias
+                // a later stack read or another argument to this call.
+                args.push(if let Some(name) = forwarded {
+                    format!("{mode} {name}")
+                } else if let Some((place, _)) = s
+                    .read(r)
+                    .and_then(|id| self.analysis.reference_access(self.model, id, t))
+                    .and_then(|access| self.render_access(access, 0))
+                {
+                    format!("{mode} {place}")
+                } else {
+                    format!("{mode} Native.ByRef<{element}>({val})")
+                });
+                continue;
+            }
+            if self.analysis.calls.contains_key(&s.ins.pc)
+                && let Some(arg) = scalar::argument_literal(self.model, ty, &val)
+            {
+                args.push(arg);
+                continue;
+            }
+            args.push(val);
         }
 
         (receiver, args)
@@ -852,11 +901,12 @@ impl<'a> Writer<'a> {
                             }
                         }
                     }
+                    let members = self.model.hfa_members(m.return_type);
                     for n in 0..count {
                         self.assign(
                             s,
                             V0 + n,
-                            format!("Native.HfaPart({result}, {n})"),
+                            hfa_part(&result, n, members.as_deref()),
                             false,
                             c,
                         );
@@ -866,6 +916,15 @@ impl<'a> Writer<'a> {
                 }
             } else if mask != 0 {
                 let r = mask.trailing_zeros() as Reg;
+                if r == 0
+                    && let Some(id) = s.written(r)
+                    && self
+                        .model
+                        .info(m.return_type as u32)
+                        .is_some_and(|t| t.kind == 2 && !t.by_ref)
+                {
+                    self.managed_bools.insert(id);
+                }
                 self.assign(s, r, text, true, c)
             } else {
                 c.body.push(format!("{text};"))
@@ -895,6 +954,9 @@ impl<'a> Writer<'a> {
         }
     }
     fn managed_access(&self, s: &Step, n: usize, bytes: i64) -> Option<(String, i32)> {
+        self.render_access(self.analysis.access(self.model, s, n, bytes)?, bytes)
+    }
+    fn render_access(&self, access: crate::infer::Access, bytes: i64) -> Option<(String, i32)> {
         use crate::infer::Access;
         let value = |id: Id| {
             self.values
@@ -903,7 +965,7 @@ impl<'a> Writer<'a> {
                 .map(|s| guarded(s))
         };
         let field = |index: usize| ident(&self.model.md.fields[index].name);
-        Some(match self.analysis.access(self.model, s, n, bytes)? {
+        Some(match access {
             Access::Member(root, f) => (format!("{}.{}", value(root)?, field(f.number)), f.ty),
             Access::Static(t, f) => (format!("{}.{}", self.model.ty(t), field(f.number)), f.ty),
             Access::Length(root) => (
@@ -983,6 +1045,9 @@ impl<'a> Writer<'a> {
                 && let Some(r) = target
                 && let Some(id) = s.written(r)
             {
+                if bytes == 16 && ins.operands[n].starts_with('q') {
+                    self.vector_defs.insert(id);
+                }
                 // The real managed call/access is emitted at its use site.
                 // No unresolved operation is attributed to these proven reads.
                 if self.consumed.contains(&id) {
@@ -1254,6 +1319,25 @@ impl<'a> Writer<'a> {
                 return;
             }
             Flow::Conditional(_) => {
+                // Managed boolean returns are already C# bool expressions.
+                // Do not give the same treatment to an arbitrary byte read.
+                if matches!(op, "tbz" | "tbnz")
+                    && ins.operands.get(1).and_then(|v| imm(v)) == Some(0)
+                    && ins
+                        .operands
+                        .first()
+                        .and_then(|v| reg(v))
+                        .and_then(|r| s.read(r))
+                        .is_some_and(|v| self.managed_bools.contains(&self.analysis.root(v)))
+                {
+                    let value = self.arg(s, 0);
+                    c.condition = Some(if op == "tbz" {
+                        format!("!({value})")
+                    } else {
+                        value
+                    });
+                    return;
+                }
                 let test = if matches!(op, "tbz" | "cbz") {
                     "=="
                 } else {
@@ -1336,8 +1420,14 @@ impl<'a> Writer<'a> {
         if let Some(r) = reg(dest)
             && s.written(r).is_some()
         {
+            // A full register move changes no bits. A scalar field, HFA
+            // part or argument carried through it remains a scalar value.
             if dest.starts_with('v')
                 && let Some(id) = s.written(r)
+                && (!(op == "mov" && dest.ends_with(".16b") && ins.operands.len() == 2)
+                    || reg(&ins.operands[1])
+                        .and_then(|src| s.read(src))
+                        .is_some_and(|v| self.vector_defs.contains(&v)))
             {
                 self.vector_defs.insert(id);
             }

@@ -545,3 +545,141 @@ fn simd_lane_updates_use_prior_values_and_preserve_load_order() {
     let unknown = run(&[0x0ddf1920, 0x1e260000, 0xd65f03c0]);
     assert!(!unknown.source.contains("LoadLane_b("));
 }
+
+#[test]
+fn abstract_slots_require_the_exact_declaration_receiver_and_companion() {
+    const CLASS: u32 = 0xf9400008; // ldr x8,[x0]
+    const PAIR: u32 = 0xa9538509; // ldp x9,x1,[x8,#312]
+    const CALL: u32 = 0xd63f0120; // blr x9
+    const RET: u32 = 0xd65f03c0;
+    let input = example(&[]);
+    let check = |code: &[u32], mutate: fn(&mut Model<'_>)| {
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.flags = 0x81;
+        d.vtable_start = 0;
+        d.vtable_count = 1;
+        m.md.vtable_methods = vec![1];
+        let f = &mut m.md.methods[0];
+        f.flags = 0x446;
+        f.slot = 0;
+        f.parameters.clear();
+        f.return_type = 16;
+        mutate(&mut m);
+        let bytes = code
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+        let a = crate::infer::Analysis::new(&g, &m, 0, &crate::usage::Facts::default());
+        a.calls.len()
+    };
+    let ok = [CLASS, PAIR, CALL, RET];
+    assert_eq!(check(&ok, |_| {}), 1);
+    assert_eq!(
+        check(&[CLASS, PAIR, CALL, CLASS, PAIR, CALL, RET], |_| {}),
+        2
+    );
+    assert_eq!(check(&ok, |m| m.md.version = 24), 0);
+    assert_eq!(check(&ok, |m| m.md.vtable_methods[0] = 3), 0);
+    assert_eq!(check(&ok, |m| m.md.vtable_methods[0] = 0x60000000), 0);
+    assert_eq!(check(&ok, |m| m.md.vtable_methods[0] = 0x60000001), 1);
+    assert_eq!(check(&ok, |m| m.md.vtable_methods[0] = 0x6000ffff), 0);
+    assert_eq!(check(&ok, |m| m.md.methods[0].flags = 0x46), 0);
+    assert_eq!(check(&ok, |m| m.md.methods[0].flags |= 0x10), 0);
+    assert_eq!(check(&ok, |m| m.md.types[0].flags = 1), 0);
+    assert_eq!(check(&ok, |m| m.md.types[0].generic_container = 0), 0);
+    assert_eq!(check(&ok, |m| m.md.methods[0].generic_container = 0), 0);
+    assert_eq!(
+        check(&ok, |m| {
+            m.md.methods.push(m.md.methods[0].clone());
+            m.md.types[0].method_count = 2;
+        }),
+        0
+    );
+    assert_eq!(check(&[CLASS, PAIR, 0xaa0203e0, CALL, RET], |_| {}), 0); // wrong receiver
+    assert_eq!(check(&[CLASS, PAIR, 0xaa0203e1, CALL, RET], |_| {}), 0); // wrong MethodInfo
+    assert_eq!(check(&[CLASS, PAIR, 0xf9000043, CALL, RET], |_| {}), 0); // intervening store
+}
+
+#[test]
+fn out_arguments_preserve_forwarded_references_and_stack_addresses() {
+    for (arg, call, expected) in [
+        (0xd503201f, 0xd63f0120, "this.Do(out arg)"),
+        (0x910003e1, 0xd63f0120, "this.Do(out Native.ByRef<float>("),
+        (0xd503201f, 0x9400002d, "this.Do(out arg)"),
+        (0x910003e1, 0x9400002d, "this.Do(out Native.ByRef<float>("),
+    ] {
+        // ldr x8,[x0] ; ldp x9,x2,[x8,#312] ; nop or mov x1,sp ; blr x9 or bl ; ret
+        let mut input = example(&[0xf9400008, 0xa9538909, arg, call, 0xd65f03c0]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        input.elf[0x838..0x840].copy_from_slice(&0x200c0002u64.to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.flags = 0x81;
+        d.vtable_start = 0;
+        d.vtable_count = 1;
+        m.md.vtable_methods = vec![1];
+        let f = &mut m.md.methods[0];
+        f.flags = 0x446;
+        f.slot = 0;
+        f.parameters[0].type_index = 17;
+        f.return_type = 18;
+        let b = recover(&m, 0, 128, true).unwrap();
+        assert!(b.source.contains("Do(out float arg)"), "{}", b.source);
+        assert!(b.source.contains(expected), "{}", b.source);
+        assert_eq!(b.unresolved_calls, 0);
+    }
+}
+
+#[test]
+fn reference_argument_requires_exact_field_type_and_address() {
+    for (offset, kind, expected) in [
+        (16, 8, "this.Do(ref this.Field)"),
+        (20, 8, "this.Do(ref Native.ByRef<int>("),
+        (16, 12, "this.Do(ref Native.ByRef<float>("),
+    ] {
+        // add x1,x0,#offset ; bl ; ret
+        let mut input = example(&[0x91000001 | offset << 10, 0x9400002f, 0xd65f03c0]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        input.elf[0x838..0x840].copy_from_slice(&(0x20000000u64 | kind << 16).to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        m.md.methods[0].parameters[0].type_index = 17;
+        m.md.methods[0].return_type = 18;
+        m.md.fields[0].type_index = 18;
+        let b = recover(&m, 0, 128, true).unwrap();
+        assert!(b.source.contains(expected), "{}", b.source);
+    }
+}
+
+#[test]
+fn vector_copy_keeps_scalar_or_vector_provenance() {
+    // ldr s8,[x0,#16] ; mov v0.16b,v8.16b ; fmov w0,s0 ; ret
+    let scalar = run(&[0xbd401008, 0x4ea81d00, 0x1e260000, 0xd65f03c0]);
+    assert!(
+        !scalar.source.contains("Native.Lane_s"),
+        "{}",
+        scalar.source
+    );
+    // dup v8.4s,w1 ; mov v0.16b,v8.16b ; fmov w0,s0 ; ret
+    let vector = run(&[0x4e040c28, 0x4ea81d00, 0x1e260000, 0xd65f03c0]);
+    assert!(vector.source.contains("Native.Lane_s"), "{}", vector.source);
+}
+
+#[test]
+fn first_bit_branches_on_managed_booleans_keep_their_polarity() {
+    let recover = |kind: u8, branch: u32| {
+        let mut input = example(&[0x94000030, branch, 0x52800020, 0xd65f03c0]);
+        input.elf[0x81a] = kind;
+        let model = Model::load(&input).unwrap();
+        recover(&model, 0, 128, false).unwrap().source
+    };
+    let zero = recover(2, 0x36000040);
+    let one = recover(2, 0x37000040);
+    assert!(!zero.contains("1UL <<"), "{zero}");
+    assert!(!one.contains("1UL <<"), "{one}");
+    assert_ne!(zero, one);
+    assert!(recover(8, 0x36000040).contains("1UL <<"));
+    assert!(recover(2, 0x36080040).contains("1UL <<"));
+}

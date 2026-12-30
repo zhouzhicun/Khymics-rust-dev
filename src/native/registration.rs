@@ -32,6 +32,25 @@ pub(super) struct Metadata {
     by_ref_bit: u8,
 }
 
+/// Only actual value representations carry the new valuetype bit. A run
+/// of by-reference entries can precede all ordinary structs. Ignore both
+/// possible byref positions until the layout itself is established.
+fn infer_byref(entries: impl Iterator<Item = Option<u32>>) -> Option<u8> {
+    let (mut values, mut flagged) = (0, 0);
+    for bits in entries {
+        let bits = bits?;
+        if (bits >> 16) as u8 != 0x11 || bits & (3 << 29) != 0 {
+            continue;
+        }
+        values += 1;
+        flagged += bits >> 31;
+        if values == 256 {
+            break;
+        }
+    }
+    Some(if flagged * 2 < values { 30 } else { 29 })
+}
+
 impl<'a> Native<'a> {
     pub fn registration(&self) -> (Option<u64>, Option<u64>) {
         (self.code, self.metadata.as_ref().map(|m| m.address))
@@ -230,25 +249,10 @@ impl<'a> Native<'a> {
                 return None;
             }
         }
-        let mut values = 0;
-        let mut flagged = 0;
-        for i in 0..types.count {
+        let by_ref_bit = infer_byref((0..types.count).map(|i| {
             let ty = self.pointer(types.slot(i)?)?;
-            let bits = self.word(ty.checked_add(8)?)?;
-            if (bits >> 16) as u8 == 0x11 {
-                values += 1;
-                flagged += bits >> 31;
-                if values == 256 {
-                    break;
-                }
-            }
-        }
-        // Unity added valuetype at bit 31 and moved byref down one bit.
-        let by_ref_bit = if values > 0 && flagged * 2 < values {
-            30
-        } else {
-            29
-        };
+            self.word(ty.checked_add(8)?)
+        }))?;
         Some(Metadata {
             address,
             types,
@@ -393,4 +397,14 @@ fn method_spec_stride_differs_from_pointer_stride() {
     assert_eq!(table.row(2, 12), Some(0x1018));
     assert_eq!(table.slot(2), Some(0x1010));
     assert_eq!(table.row(5, 12), None);
+}
+
+#[test]
+fn byref_prefix_cannot_vote_against_the_value_type_layout() {
+    for (prefix, ordinary, bit) in [(0x20110002, 0x80110000, 29), (0x40110002, 0x00110000, 30)] {
+        let entries = std::iter::repeat_n(Some(prefix), 512).chain([Some(ordinary); 8]);
+        assert_eq!(infer_byref(entries), Some(bit));
+    }
+    assert_eq!(infer_byref([Some(0x00120000)].into_iter()), Some(29));
+    assert_eq!(infer_byref([None].into_iter()), None);
 }
