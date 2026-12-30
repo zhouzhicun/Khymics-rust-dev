@@ -977,3 +977,98 @@ fn nullable_test_requires_the_core_type_and_exact_flag_byte() {
     m.md.properties[0].get = -1;
     assert!(!emit(&m, 0xf2401c1f).contains(".HasValue"));
 }
+
+#[test]
+fn scalar_array_field_requires_complete_storage_and_real_element_stride() {
+    let mut input = collection_input();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x8e0..0x8e8].copy_from_slice(&0x7d0u64.to_le_bytes());
+    input.elf[0x7ba] = 12;
+    input.elf[0x798] = 6;
+    fn build(input: &Inputs) -> Model<'_> {
+        let mut m = model(input, &[2, 1]);
+        m.md.types[0].flags = 9;
+        m.md.types[0].name = "Pair`1".into();
+        m.md.types[0].namespace = "Demo".into();
+        m.md.fields[1].name = "Reading".into();
+        m
+    }
+    let mut m = build(&input);
+    let read = [0xbd402400, 0xd65f03c0]; // ldr s0,[x0,#36]
+    let store = [0x1e2e1000, 0xbd002400, 0xd65f03c0]; // fmov s0,#1; str s0,[x0,#36]
+    for words in [&read[..], &store] {
+        let text = access_source(&mut m, 10, words);
+        assert!(
+            text.contains("global::Demo.Pair<float>[]") && text.contains("[0].Reading"),
+            "{text}"
+        );
+    }
+    let indexed = [0x8b010c08, 0xbd402500, 0xd65f03c0]; // add x8,x0,x1,lsl #3
+    let text = access_source(&mut m, 10, &indexed);
+    assert!(text.contains("].Reading"), "{text}");
+    for bad in [
+        [0x8b010808, 0xbd402500, 0xd65f03c0], // stride 4
+        [0x8b010c08, 0xbd402100, 0xd65f03c0], // bool and padding
+        [0x8b010c08, 0xb9402500, 0xd65f03c0], // wrong bank
+        [0x8b010c08, 0xfd401100, 0xd65f03c0],
+    ] {
+        assert!(!access_source(&mut m, 10, &bad).contains("].Reading"));
+    }
+    for flags in [8, 17, 1] {
+        m.md.types[0].flags = flags;
+        assert!(!access_source(&mut m, 10, &read).contains(".Reading"));
+    }
+    input.elf[0x798] = 0x26;
+    let mut m = build(&input);
+    assert!(access_source(&mut m, 10, &read).contains(".Reading"));
+    assert!(!access_source(&mut m, 10, &store).contains(".Reading"));
+    input.elf[0x798] = 1;
+    assert!(!access_source(&mut build(&input), 10, &read).contains(".Reading"));
+}
+
+#[test]
+fn string_length_requires_matching_core_getter_and_native_load() {
+    let mut input = fixture();
+    input.elf[0x788..0x790].copy_from_slice(&0xe0000u64.to_le_bytes());
+    input.elf[0xf0..0xf8].copy_from_slice(&0xd65f03c0_b9401000u64.to_le_bytes());
+    fn core(input: &Inputs) -> Model<'_> {
+        let mut m = model(input, &[]);
+        m.md.images[0].name = "mscorlib.dll".into();
+        let d = &mut m.md.types[0];
+        d.namespace = "System".into();
+        d.name = "String".into();
+        d.generic_container = -1;
+        d.flags = 0x101;
+        d.bitfield = 0;
+        d.property_start = 0;
+        d.property_count = 1;
+        d.method_start = 1;
+        d.method_count = 1;
+        m.md.properties = vec![crate::metadata::PropertyDef {
+            name: "Length".into(),
+            get: 0,
+            set: -1,
+            attributes: 0,
+            token: 0,
+        }];
+        let mut f = m.md.methods[0].clone();
+        f.flags = 0x886;
+        f.name = "get_Length".into();
+        f.parameters.clear();
+        f.return_type = 3;
+        m.md.methods.push(f);
+        m.addresses.push(Some(0x40f0));
+        m
+    }
+    let mut m = core(&input);
+    let read = [0xb9401000, 0xd65f03c0];
+    let text = access_source(&mut m, 0, &read);
+    assert!(text.contains(".Length"), "{text} {:?}", m.body(1, 32));
+    for bad in [0xb9401400, 0xf9400800, 0xb9001000, 0xbd401000] {
+        assert!(!access_source(&mut m, 0, &[bad, 0xd65f03c0]).contains(".Length"));
+    }
+    m.md.images[0].name = "Example.dll".into();
+    assert!(!access_source(&mut m, 0, &read).contains(".Length"));
+    input.elf[0xf1] = 0x14;
+    assert!(!access_source(&mut core(&input), 0, &read).contains(".Length"));
+}

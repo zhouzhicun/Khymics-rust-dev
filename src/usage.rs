@@ -80,6 +80,9 @@ pub(crate) struct Facts {
     // can contain two floats, or even a non-finite double hiding two ints.
     pub literals: crate::fold::Constants,
     pub classes: HashMap<Id, i32>,
+    // A resolver has a call effect in addition to its typed result.
+    // Keep these separate from removable TypeInfo loads.
+    pub resolved_classes: HashMap<Id, i32>,
     // TypeInfo read through a proven loop-carried metadata slot.
     pub joined_classes: HashMap<Id, i32>,
     pub methods: HashMap<Id, usize>,
@@ -95,6 +98,7 @@ fn input(s: &Step, n: usize) -> Option<Id> {
 struct Address {
     va: u64,
     fixed: bool,
+    via_relro: bool,
 }
 
 fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option<(Reg, Address)> {
@@ -108,6 +112,7 @@ fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option
         "adr" | "adrp" => Address {
             va: u64::from_str_radix(i.operands.get(1)?.strip_prefix("#0x")?, 16).ok()?,
             fixed: true,
+            via_relro: false,
         },
         "mov" => *values.get(&input(s, 1)?)?,
         "add" | "sub" if i.word & 0x1f000000 == 0x11000000 => {
@@ -135,6 +140,7 @@ fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option
             Address {
                 va: pointer,
                 fixed: false,
+                via_relro: values.get(&base)?.fixed && model.native.fixed_pointer(slot),
             }
         }
         _ => return None,
@@ -275,7 +281,27 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             if let Some(id) = s.read(0)
                 && f.slots.contains_key(&id)
             {
-                evidence.entry(t).or_default().insert(values[&id].va);
+                let slot = values[&id];
+                evidence.entry(t).or_default().insert(slot.va);
+                if (slot.fixed || slot.via_relro)
+                    && let Some(out) = s.written(0)
+                    && model.helpers.get(&t).is_some_and(|h| {
+                        h.returns
+                            && h.args == 1
+                            && matches!(
+                                h.name,
+                                "il2cpp_codegen_initialize_runtime_metadata_inline"
+                                    | "il2cpp_codegen_initialize_runtime_metadata"
+                            )
+                    })
+                    && let Some((1, ty)) = model
+                        .native
+                        .pointer(slot.va)
+                        .and_then(|w| unpack(w, model.md.version))
+                    && model.info(ty).is_some()
+                {
+                    f.resolved_classes.insert(out, ty as i32);
+                }
             } else {
                 conflicts.insert(t);
             }

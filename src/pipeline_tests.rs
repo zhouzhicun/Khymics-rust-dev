@@ -1264,3 +1264,150 @@ fn imported_fp_calls_bind_separate_input_and_return_banks() {
         assert_eq!(out.unresolved_calls, 0);
     }
 }
+
+#[test]
+fn metadata_resolver_return_carries_class_but_preserves_the_call_effect() {
+    use crate::helpers::Helper;
+    let mut input = example(&[
+        0x90ffffe0, // adrp x0,0
+        0xf9425400, // ldr x0,[x0,#0x4a8]
+        0x9400003e, // bl init
+        0x52800041, // mov w1,2
+        0x94000040, // bl new
+        0xd65f03c0,
+    ]);
+    crate::native::tests::metadata_pointer(&mut input.elf);
+    input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    input.elf[0x830..0x838].copy_from_slice(&0x810u64.to_le_bytes());
+    input.elf[0x838..0x840].copy_from_slice(&0x1d0000u64.to_le_bytes());
+    let check = |input: &Inputs, helper| {
+        let mut m = Model::load(input).unwrap();
+        m.md.methods[0].return_type = 17;
+        m.helpers.insert(0x4200, Helper::new(helper, 1, true));
+        m.helpers.insert(
+            0x4210,
+            Helper::new("il2cpp_codegen_array_new_specific_u32", 2, true),
+        );
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let initialize = "il2cpp_codegen_initialize_runtime_metadata_inline";
+    let ok = check(&input, initialize);
+    assert!(
+        ok.contains("new int[") && ok.matches(initialize).count() == 1,
+        "{ok}"
+    );
+    assert!(!check(&input, "other").contains("new int["));
+    let mut changed = Inputs {
+        elf: input.elf.clone(),
+        metadata: input.metadata.clone(),
+    };
+    changed.elf[0x873] = 0x40; // Type, not TypeInfo
+    assert!(!check(&changed, initialize).contains("new int["));
+    input.elf[56] = 3; // no RELRO
+    assert!(!check(&input, initialize).contains("new int["));
+}
+
+#[test]
+fn barrier_is_not_a_result_and_preserves_the_incoming_value() {
+    let input = example(&[0xaa0103e0, 0x9400003f, 0xd65f03c0]);
+    let mut m = Model::load(&input).unwrap();
+    m.helpers.insert(0x4200, crate::helpers::memory::FENCE);
+    let b = recover(&m, 0, 128, true).unwrap();
+    assert!(
+        b.source
+            .contains("System.Threading.Thread.MemoryBarrier();")
+            && b.source.contains("return arg;"),
+        "{}",
+        b.source
+    );
+    assert!(!b.source.contains("Native."));
+    m.helpers.insert(
+        0x4200,
+        crate::helpers::Helper::new("unknown_effect", 0, false),
+    );
+    assert!(
+        recover(&m, 0, 128, true)
+            .unwrap()
+            .source
+            .contains("Native.After")
+    );
+}
+
+#[test]
+fn use_reference_identity_only_for_complete_managed_pointers() {
+    let test = |op, ty| {
+        let data = example(&[op, 0x1a9f17e0, 0xd65f03c0]);
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].parameters[0].type_index = ty;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let managed = test(0xeb01001f, 16);
+    assert!(managed.contains("object.ReferenceEquals"), "{managed}");
+    assert!(!test(0x6b01001f, 16).contains("ReferenceEquals"));
+    assert!(!test(0xeb01001f, 0).contains("ReferenceEquals"));
+    assert!(!test(0xeb01041f, 16).contains("ReferenceEquals"));
+}
+
+#[test]
+fn reference_stores_need_a_reference_array_and_a_zero_extended_index() {
+    let render = |element: u64, idx| {
+        let mut data = example(&[idx, 0xaa1f03e2, 0x9400003e, 0xd65f03c0]);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x830, element),
+            (0x838, 0x1d0000),
+            (0x7d0, 0x840),
+            (0x848, 0x10000),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        m.helpers.insert(0x4200, crate::helpers::memory::STORE);
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        f.parameters[0].type_index = 17;
+        f.return_type = 18;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let ok = render(0x800, 0x52800041);
+    assert!(
+        ok.contains("((object[])(arg))[2] = (object)(null);"),
+        "{ok}"
+    );
+    for bad in [render(0x810, 0x52800041), render(0x800, 0xd2c00021)] {
+        assert!(
+            bad.contains("Native.il2cpp_codegen_array_store_ref("),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn atomic_exchange_requires_a_writable_reference_field_at_the_exact_address() {
+    let emit = |ty, offset: u32| {
+        let data = example(&[
+            0x91000000 | (offset << 10),
+            0xaa1f03e2,
+            0x9400003e,
+            0xd65f03c0,
+        ]);
+        let mut m = Model::load(&data).unwrap();
+        m.md.fields[0].type_index = ty;
+        m.md.methods[0].parameters[0].type_index = 16;
+        m.md.methods[0].return_type = 16;
+        m.helpers.insert(0x4200, crate::helpers::memory::CAS);
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let ok = emit(16, 16);
+    assert!(
+        ok.contains("System.Threading.Interlocked.CompareExchange<")
+            && ok.contains(">(ref this.Field,"),
+        "{ok}"
+    );
+    for bad in [emit(0, 16), emit(16, 20)] {
+        assert!(
+            bad.contains("Native.il2cpp_codegen_compare_exchange_ref"),
+            "{bad}"
+        );
+    }
+}

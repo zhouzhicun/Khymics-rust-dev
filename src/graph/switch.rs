@@ -8,6 +8,9 @@ use std::collections::HashMap;
 pub struct Switch {
     pub load: usize,
     pub index: Reg,
+    /// The checked register and the actual index may differ after a
+    /// call. In this case keep the physical dispatch for the default.
+    pub(crate) residual: bool,
     pub(crate) cases: Vec<(u64, Vec<usize>)>,
     branch: usize,
     suppressed: u32,
@@ -54,7 +57,7 @@ fn all_definitions(
     blocks: &[Block],
     steps: &[Step],
     guard: usize,
-    check: impl Fn(&Step, u64) -> Option<bool>,
+    mut check: impl FnMut(&Step, u64) -> Option<bool>,
 ) -> bool {
     let mut pending = vec![guard];
     let mut visited = std::collections::HashSet::new();
@@ -118,6 +121,32 @@ fn exact_spill(blocks: &[Block], steps: &[Step], guard: usize, store: u32) -> bo
     })
 }
 
+// Some paths store the checked value, others reload it from the very
+// same slot. This proves a common source for a candidate table extent,
+// but *not* equality of the two reads across aliases and calls. Require
+// both paths and an unchanged frame. Only specialize known index values.
+fn joined_spill(blocks: &[Block], steps: &[Step], guard: usize, store: u32) -> bool {
+    let checked = (store & 31) as Reg;
+    let mut kinds = 0;
+    let valid = all_definitions(blocks, steps, guard, |s, _| {
+        if s.ins.word == store {
+            kinds |= 1;
+        } else if s.ins.word == store | 0x00400000 {
+            // LDR Wn,[sp,#same]
+            kinds |= 2;
+        } else if s.written(checked).is_some()
+            || s.written(super::SP).is_some()
+            || s.ins.mnemonic == ".word"
+        {
+            return Some(false);
+        } else {
+            return None;
+        }
+        Some(true)
+    });
+    valid && kinds == 3
+}
+
 struct Hoisted {
     reg: Reg,
     page: u64,
@@ -176,9 +205,6 @@ impl Candidate {
             || self
                 .upper
                 .is_some_and(|r| !upper_half_zero(blocks, steps, pred, r))
-            || self
-                .spill
-                .is_some_and(|store| !exact_spill(blocks, steps, pred, store))
             || self.hoisted.is_some_and(|base| {
                 !all_definitions(blocks, steps, pred, |step, start| {
                     step.written(base.reg)?;
@@ -193,6 +219,15 @@ impl Candidate {
             return None;
         }
         let mut sw = self.data;
+        if let Some(store) = self.spill
+            && !exact_spill(blocks, steps, pred, store)
+        {
+            if !joined_spill(blocks, steps, pred, store) {
+                return None;
+            }
+            sw.residual = true;
+            sw.suppressed = 0;
+        }
         let delta = sw.branch.checked_sub(sw.load)?;
         sw.branch = b.ops.end - 1;
         sw.load = sw.branch.checked_sub(delta)?;
@@ -513,6 +548,7 @@ pub(super) fn recognize<'a>(
             load,
             branch,
             suppressed: d.mask,
+            residual: false,
             cases,
         },
     })
@@ -628,6 +664,68 @@ mod tests {
         preserved(&build(&scheduled(&[0xf90017ff; 32], &[], &[]), &[0, 2, 2]));
     }
 
+    #[test]
+    fn joined_spill_keeps_the_actual_reload_and_an_indirect_default() {
+        let mut words = vec![
+            0x2a0003f3, // mov w19,w0
+            0xb9001ff3, // str w19,[sp,#28]
+            0x34000062, // cbz w2,compare
+            0xb9401ff3, // ldr w19,[sp,#28]
+            0x94001000, // external call may change *slot
+            0x71000a7f, // compare: cmp w19,#2
+            WORDS[2] + 2 * 32,
+            0xb9401fe3, // ldr w3,[sp,#28]
+            0x2a0303e3,
+            WORDS[3] - 6 * 32,
+            WORDS[4],
+            0x3863690a, // table[w3]
+        ];
+        words.extend_from_slice(&WORDS[6..]);
+        let g = build(&words, &[0, 2, 2]);
+        let block = &g.blocks[g.index[&0x401c]];
+        let sw = block.switch.as_ref().unwrap();
+        assert!(sw.residual);
+        assert_eq!(sw.cases, [(0x4038, vec![0]), (0x4040, vec![1, 2])]);
+        assert_eq!(g.steps[sw.load].read(sw.index), g.steps[8].written(3));
+        assert!(block.ops.clone().all(|i| !sw.skip(i)));
+        let codes: Vec<_> = g
+            .blocks
+            .iter()
+            .map(|b| Code {
+                condition: (b.edges.len() == 2 && b.switch.is_none()).then(|| "test".into()),
+                switch: b.switch.as_ref().map(|_| "reloaded".into()),
+                switch_default: b
+                    .switch
+                    .as_ref()
+                    .map(|_| "return Native.Jump(target);".into()),
+                exit: b.edges.is_empty().then(|| "return value;".into()),
+                ..Code::default()
+            })
+            .collect();
+        let text = structure(&g, &codes, &vec!["v".into(); g.uses.len()]);
+        assert_eq!(text.matches("reloaded").count(), 1);
+        assert_eq!(text.matches("Native.Jump").count(), 1);
+        assert!(
+            text.split_once("default:")
+                .unwrap()
+                .1
+                .trim_start()
+                .starts_with("return Native.Jump")
+        );
+        assert!(!text.contains("unreachable"));
+        for (i, op) in [
+            (1, 0xb9001bf3),
+            (3, 0xb9401bf3),
+            (4, 0xd10043ff),
+            (4, 0x52800013),
+            (4, 0xffffffff),
+            (7, 0xb9401be3),
+        ] {
+            let mut bad = words.clone();
+            bad[i] = op;
+            preserved(&build(&bad, &[0, 2, 2]));
+        }
+    }
     #[test]
     fn dispatch_reload_needs_an_exact_spill_on_every_path() {
         let mut words = WORDS.to_vec();

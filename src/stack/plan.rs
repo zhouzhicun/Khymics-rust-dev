@@ -1,4 +1,5 @@
 mod borrow;
+mod dynamic;
 #[cfg(test)]
 mod tests_unwind;
 mod unwind;
@@ -354,6 +355,9 @@ impl Scan {
 
     fn finish(mut self, g: &Graph, plan: &mut Plan, managed: Option<(&Model<'_>, &Analysis)>) {
         if self.invalid {
+            if let Some((m, _)) = managed {
+                dynamic::restores(g, m, plan);
+            }
             return;
         }
         self.mark_overlaps();

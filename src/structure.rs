@@ -17,6 +17,7 @@ pub(crate) struct Code {
     pub class_guard: bool,
     pub body: Vec<String>,
     pub switch: Option<String>,
+    pub switch_default: Option<String>,
     pub condition: Option<String>,
     pub exit: Option<String>,
     pub external: Vec<(u64, String)>,
@@ -303,13 +304,23 @@ impl Writer<'_> {
                         line(&mut self.out, d + 2, "break;");
                     }
                 }
-                // The guard already handles out-of-range selectors. Make
-                // exhaustiveness explicit to C# even if every arm returns.
-                line(
-                    &mut self.out,
-                    d + 1,
-                    "default: throw new System.InvalidOperationException(); // unreachable after range check",
-                );
+                if dispatch.residual {
+                    line(&mut self.out, d + 1, "default:");
+                    line(
+                        &mut self.out,
+                        d + 2,
+                        code.switch_default
+                            .as_deref()
+                            .expect("missing residual jump"),
+                    );
+                } else {
+                    // Only a proven range guard makes the default impossible.
+                    line(
+                        &mut self.out,
+                        d + 1,
+                        "default: throw new System.InvalidOperationException(); // unreachable after range check",
+                    );
+                }
                 line(&mut self.out, d, "}");
             } else if let (Some(cond), [taken, fall]) =
                 (&code.condition, g.blocks[i].edges.as_slice())

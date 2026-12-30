@@ -902,6 +902,18 @@ impl<'a> Model<'a> {
         }
         Some(0)
     }
+    pub(crate) fn effects(&self, addr: u64) -> crate::graph::CallEffects {
+        if let Some(&h) = self.helpers.get(&addr) {
+            if h == crate::helpers::memory::FENCE {
+                return crate::graph::CallEffects {
+                    inputs: 0,
+                    clobbers: 0,
+                };
+            }
+            return h.inputs().into();
+        }
+        self.call_mask(addr).into()
+    }
     pub fn call_mask(&self, addr: u64) -> u128 {
         if let Some(helper) = self.helpers.get(&addr) {
             return helper.inputs();

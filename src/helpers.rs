@@ -6,6 +6,7 @@ mod exceptions;
 mod imports;
 mod interface;
 pub(crate) mod libm;
+pub(crate) mod memory;
 mod metadata;
 mod sites;
 
@@ -396,6 +397,11 @@ pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> 
             break;
         }
     }
+    // Bounds failures, type checks and dirty marking often go through
+    // distinct veneers. Only inspect compound helpers after their leaves.
+    memory::collect(native, &sites, &mut known);
+    known.retain(|a, _| !matches!(anchors.get(a), Some(None)));
+    propagate(native, &mut wrappers, &mut known);
     known
 }
 

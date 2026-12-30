@@ -2,7 +2,7 @@
 //! Never treat the bits of a value in a register as a pointer to its copy.
 use super::*;
 
-fn container(fields: &[Field], start: i64, bytes: i64) -> Option<Field> {
+pub(super) fn container(fields: &[Field], start: i64, bytes: i64) -> Option<Field> {
     let end = start.checked_add(bytes)?;
     let mut owner = None;
     for &f in fields {

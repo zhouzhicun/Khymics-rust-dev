@@ -3,9 +3,11 @@ mod barrier;
 mod condition;
 mod constructors;
 mod cursors;
+mod elements;
 mod packed;
 mod pair;
 mod receiver;
+mod runtime;
 mod scalar;
 use crate::{
     arm64::{Flow, Op},
@@ -35,7 +37,7 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
     let mut graph = Graph::build_with_tables(
         start,
         bytes,
-        |a| model.call_mask(a),
+        |a| model.effects(a),
         model.return_mask(id),
         |t| !model.keep_fallthrough && model.helpers.get(&t).is_some_and(|h| h.noreturn()),
         |pc| {
@@ -416,6 +418,14 @@ impl<'a> Writer<'a> {
                 if let Some(sw) = &b.switch {
                     if i == sw.load {
                         c.switch = Some(self.get(&self.g.steps[i], sw.index));
+                        if sw.residual {
+                            self.dispatch_read(&self.g.steps[i], sw.index, &mut c);
+                            continue;
+                        }
+                    }
+                    if sw.residual && i + 1 == b.ops.end {
+                        c.switch_default = Some(self.unresolved_jump(&self.g.steps[i], true));
+                        continue;
                     }
                     if sw.skip(i) {
                         continue;
@@ -986,6 +996,9 @@ impl<'a> Writer<'a> {
             return None;
         }
         let args = (0..helper.args).map(|r| self.get(s, r)).collect::<Vec<_>>();
+        if let Some(expr) = self.runtime(s, *helper, &args) {
+            return Some((expr, helper.returns, -1));
+        }
         if helper.name == "il2cpp_codegen_isinst"
             && let Some(t) = s.read(1).and_then(|v| self.analysis.class(v))
             && self
@@ -1032,6 +1045,20 @@ impl<'a> Writer<'a> {
             helper.returns,
             -1,
         ))
+    }
+    fn unresolved_jump(&mut self, s: &Step, residual: bool) -> String {
+        self.calls += 1;
+        let target = self.arg(s, 0);
+        let tail = if residual {
+            format!("Native.Jump(unchecked({target}));")
+        } else {
+            format!("Native.Jump({target});")
+        };
+        if self.model.return_reg(self.id).is_some() {
+            format!("return {tail}")
+        } else {
+            format!("{tail} return;")
+        }
     }
     fn tail_result(&self, s: &Step, id: usize) -> bool {
         let callee = self
@@ -1452,7 +1479,9 @@ impl<'a> Writer<'a> {
                     c.body.push(format!("{text} = {literal};"))
                 }
             } else {
-                if self.packed(s, n, bytes, c).is_some() {
+                if self.scalar_path(s, n, bytes, c).is_some()
+                    || self.packed(s, n, bytes, c).is_some()
+                {
                     continue;
                 }
                 let mut address = baseval.clone();
@@ -1643,13 +1672,7 @@ impl<'a> Writer<'a> {
                     });
                     return;
                 }
-                self.calls += 1;
-                let tail = format!("Native.Jump({});", self.arg(s, 0));
-                c.exit = Some(if ret.is_some() {
-                    format!("return {tail}")
-                } else {
-                    format!("{tail} return;")
-                });
+                c.exit = Some(self.unresolved_jump(s, false));
                 return;
             }
             Flow::Conditional(_) => {

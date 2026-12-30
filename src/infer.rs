@@ -4,6 +4,8 @@ mod abstract_slots;
 mod context;
 mod delegate;
 mod direct_results;
+mod elements;
+pub(crate) use elements::ScalarPath;
 mod generic;
 mod indirect;
 pub(crate) mod lookup;
@@ -382,6 +384,36 @@ impl Analysis {
             _ => None,
         }
     }
+    /// Interlocked<T> must take a real writable field, never a dynamic
+    /// receiver, a boxed copy or an inherited field hidden by name.
+    pub(crate) fn atomic_field(
+        &self,
+        m: &Model<'_>,
+        addr: Id,
+        method: usize,
+    ) -> Option<(Access, i32)> {
+        let owner = m.md.methods.get(method)?;
+        let d = m.md.types.get(owner.declaring_type as usize)?;
+        let access = self.classify(m, self.origin(addr), 8, false)?;
+        let f = match access {
+            Access::Member(0, f) if owner.flags & 16 == 0 && d.bitfield & 1 == 0 => f,
+            Access::Static(t, f) if t == d.byval_type => f,
+            _ => return None,
+        };
+        let num = u32::try_from(f.number).ok()?;
+        if num.checked_sub(d.field_start)? >= d.field_count {
+            return None;
+        }
+        let declared = m.info(m.md.fields.get(f.number)?.type_index as u32)?;
+        let t = m.info(f.ty as u32)?;
+        if declared.attributes & 0x60 != 0
+            || !reference(m, t)
+            || !crate::layout::closed_element(m, t)
+        {
+            return None;
+        }
+        Some((self.reference_access(m, addr, t)?, f.ty))
+    }
     /// An address of a field is a managed lvalue only if both its extent
     /// and its element type match. Width alone would confuse int and float.
     pub fn reference_access(&self, m: &Model<'_>, id: Id, mut element: TypeInfo) -> Option<Access> {
@@ -546,6 +578,7 @@ impl Analysis {
             Copy(Id),
             Memory(Origin, i64),
             Alloc(Id),
+            Atomic(Id),
             As(Id),
         }
         // Only a whole pointer field is a receiver. Never propagate the
@@ -606,6 +639,10 @@ impl Analysis {
             for s in &g.steps[b.ops.clone()] {
                 if matches!(s.ins.flow, Flow::Call(_) | Flow::CallIndirect) {
                     let Some(out) = s.written(0) else { continue };
+                    if let Some(&ty) = facts.resolved_classes.get(&out) {
+                        self.tags[out as usize] = Class(ty);
+                        continue;
+                    }
                     let target = if let Flow::Call(a) = s.ins.flow {
                         m.unique(a)
                     } else {
@@ -645,6 +682,11 @@ impl Analysis {
                         && let Some(src) = s.read(1)
                     {
                         rules.push((out, Expr::As(src)));
+                    } else if let Flow::Call(t) = s.ins.flow
+                        && m.helpers.get(&t) == Some(&crate::helpers::memory::CAS)
+                        && let Some(addr) = s.read(0)
+                    {
+                        rules.push((out, Expr::Atomic(addr)));
                     }
                     continue;
                 }
@@ -719,6 +761,12 @@ impl Analysis {
                             Pending => Pending,
                             _ => Unknown,
                         },
+                        Expr::Atomic(addr) => match get(self.origin(addr).root) {
+                            Pending => Pending,
+                            _ => self
+                                .atomic_field(m, addr, method)
+                                .map_or(Unknown, |(_, ty)| Value(ty)),
+                        },
                         Expr::Alloc(src) => match get(src) {
                             Class(t) => Value(t),
                             Pending => Pending,
@@ -772,6 +820,7 @@ impl Analysis {
             a.solve(g, m, method, facts)
         }
         a.rebind_virtuals(g, m, method, facts);
+        a.bind_context_methods(g, m, facts);
         a
     }
 }

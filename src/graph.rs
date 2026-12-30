@@ -94,7 +94,28 @@ pub struct Graph {
     pub uses: Vec<u32>,
     pub words: usize,
 }
-fn effects(ins: &Instruction, args: &impl Fn(u64) -> u128, returns: u128) -> (u128, u128) {
+/// An exact clobber set is available only for verified leaf bodies
+/// and their register-transparent thunks. BL still writes LR and each
+/// call keeps a new memory version, including a zero-argument fence.
+pub(crate) struct CallEffects {
+    pub inputs: u128,
+    pub clobbers: u128,
+}
+
+impl From<u128> for CallEffects {
+    fn from(inputs: u128) -> Self {
+        Self {
+            inputs,
+            clobbers: ((1u128 << 19) - 1) | bit(FLAGS) | (0xff << V0) | (0xffff << 48),
+        }
+    }
+}
+
+fn effects<A: Into<CallEffects>>(
+    ins: &Instruction,
+    args: &impl Fn(u64) -> A,
+    returns: u128,
+) -> (u128, u128) {
     let (mut read, mut write) = ins.register_masks();
     let m = &ins.mnemonic;
     if m == ".word" {
@@ -109,19 +130,13 @@ fn effects(ins: &Instruction, args: &impl Fn(u64) -> u128, returns: u128) -> (u1
     }
     match ins.flow {
         Flow::Call(_) | Flow::CallIndirect => {
-            read |= bit(MEM)
-                | if let Flow::Call(address) = ins.flow {
-                    args(address)
-                } else {
-                    0xff | (0xff << V0)
-                };
-            // AAPCS64 caller-saved registers. Keep callee-saved x19..x29 and v8..v15.
-            write |= ((1u128 << 19) - 1)
-                | bit(30)
-                | bit(FLAGS)
-                | bit(MEM)
-                | (0xff << V0)
-                | (0xffff << 48);
+            let effect = if let Flow::Call(address) = ins.flow {
+                args(address).into()
+            } else {
+                CallEffects::from(0xff | (0xff << V0))
+            };
+            read |= bit(MEM) | effect.inputs;
+            write |= bit(30) | bit(MEM) | effect.clobbers;
         }
         Flow::Return => read |= returns,
         _ => {}
@@ -163,10 +178,10 @@ impl Graph {
 
     /// An out-of-range jump can be a linker island that rejoins this
     /// method. Never follow calls or import another method as a block.
-    pub(crate) fn build_with_islands(
+    pub(crate) fn build_with_islands<A: Into<CallEffects>>(
         entry: u64,
         bytes: &[u8],
-        args: impl Fn(u64) -> u128,
+        args: impl Fn(u64) -> A,
         returns: u128,
         stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
@@ -174,10 +189,10 @@ impl Graph {
         Self::build_with_tables(entry, bytes, args, returns, stops, code, |_, _| None)
     }
 
-    pub(crate) fn build_with_tables<'a>(
+    pub(crate) fn build_with_tables<'a, A: Into<CallEffects>>(
         entry: u64,
         bytes: &[u8],
-        args: impl Fn(u64) -> u128,
+        args: impl Fn(u64) -> A,
         returns: u128,
         stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
@@ -186,10 +201,10 @@ impl Graph {
         Self::build_cfg(entry, bytes, args, returns, stops, code, (table, true))
     }
 
-    fn build_cfg<'a>(
+    fn build_cfg<'a, A: Into<CallEffects>>(
         entry: u64,
         bytes: &[u8],
-        args: impl Fn(u64) -> u128,
+        args: impl Fn(u64) -> A,
         returns: u128,
         stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
@@ -316,7 +331,7 @@ impl Graph {
                 && !local(t)
                 && !islands.contains(&t)
             {
-                r |= args(t);
+                r |= args(t).into().inputs;
             }
             // A terminal BR may forward the argument banks to a managed
             // method. Table dispatches never have this ABI. The speculative

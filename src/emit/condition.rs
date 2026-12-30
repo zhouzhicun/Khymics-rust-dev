@@ -294,6 +294,31 @@ impl Writer<'_> {
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
         let direct = self.common_test(id);
+        // Comparing object pointers must not dispatch a user-defined ==
+        // operator. Delegate equality in a CompareExchange retry loop, for
+        // example, can succeed for distinct objects with identical targets.
+        if let Some(cc @ (Eq | Ne)) = direct
+            && matches!(op, "cmp" | "subs")
+            && s.ins.operands.len() == n + 2
+            && s.ins.operands[n..].iter().all(|arg| {
+                arg.starts_with('x')
+                    && reg(arg)
+                        .and_then(|r| s.read(r))
+                        .and_then(|id| self.analysis.ty(id))
+                        .and_then(|ty| self.model.info(ty as u32))
+                        .is_some_and(|t| crate::infer::reference(self.model, t))
+            })
+        {
+            let test = format!("object.ReferenceEquals((object)({a}), (object)({b}))");
+            self.boolean_flags(
+                s,
+                id,
+                cc,
+                if cc == Ne { format!("!{test}") } else { test },
+                c,
+            );
+            return;
+        }
         if let Some(cc @ (Eq | Ne)) = direct
             && op == "tst"
             && n == 0

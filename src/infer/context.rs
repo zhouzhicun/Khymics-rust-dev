@@ -1,8 +1,9 @@
-//! Resolve only the runtime class argument supplied to an interface lookup.
+//! Resolve typed runtime generic context entries.
 //! Class initialization and the RGCTX loads remain at the original program
 //! points. A join is transparent only if its two alternatives identify the
 //! same class before and after a known class-initialization helper.
 use super::*;
+mod method;
 
 #[derive(Default)]
 pub(super) struct Initializers(HashMap<Id, Id>);

@@ -76,7 +76,18 @@ impl Native<'_> {
             .map(|s| s.start + s.bytes.len() as u64)
             .max()
             .unwrap_or_default();
-        let mut mark = |slot: u64, kind: u32| {
+        let mut relro = self.relro.take();
+        let mut mark = |slot: u64, info: u64| {
+            let kind = info as u32;
+            // An unaligned or variable-width write can overlap another
+            // slot. Do not infer any new constant pointers in that case.
+            if !slot.is_multiple_of(8)
+                || matches!(kind, elf::R_AARCH64_COPY | elf::R_AARCH64_TLSDESC)
+            {
+                relro = None;
+            } else if let Some(r) = &mut relro {
+                r.record(slot, info);
+            }
             if slot >= ro_end {
                 return;
             }
@@ -97,7 +108,7 @@ impl Native<'_> {
         };
         let mut fixups = Vec::new();
         let mut record = |slot: u64, info: u64, addend: i64| {
-            mark(slot, info as u32);
+            mark(slot, info);
             let value = match info as u32 {
                 elf::R_AARCH64_RELATIVE => addend as u64,
                 elf::R_AARCH64_ABS64 | elf::R_AARCH64_GLOB_DAT | elf::R_AARCH64_JUMP_SLOT => {
@@ -168,7 +179,7 @@ impl Native<'_> {
                 for row in table.as_chunks::<24>().0 {
                     mark(
                         u64::from_le_bytes(row[..8].try_into().unwrap()),
-                        u32::from_le_bytes(row[8..12].try_into().unwrap()),
+                        u64::from_le_bytes(row[8..16].try_into().unwrap()),
                     );
                 }
             } else {
@@ -177,6 +188,7 @@ impl Native<'_> {
         }
         if let Some(list) = &mut blocked {
             list.sort_unstable();
+            self.relro = relro;
         }
         self.readonly_fixups = blocked;
         self.relocation_index = Index::build(&fixups);

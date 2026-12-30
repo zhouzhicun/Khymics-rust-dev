@@ -507,3 +507,63 @@ fn unwind_compares_every_call_across_split_rows() {
     assert_eq!(query(&[0x41c4, 0x41c0]), None);
     assert_eq!(query(&[]), None);
 }
+
+pub(crate) fn metadata_pointer(b: &mut Vec<u8>) {
+    // Move the program headers away from the synthetic text at 0x100.
+    b.resize(0xa00, 0);
+    b.copy_within(64..64 + 3 * 56, 0x900);
+    write(b, 32, &[0x900]);
+    b[56] = 4;
+    write(
+        b,
+        0x900 + 3 * 56,
+        &[
+            0x400000000 | u64::from(elf::PT_GNU_RELRO),
+            0x4a8,
+            0x4a8,
+            0,
+            8,
+            8,
+            1,
+        ],
+    );
+    write(b, 0x218, &[48]);
+    write(b, 0x258, &[0x4a8, elf::R_AARCH64_RELATIVE as u64, 0x870]);
+    write(b, 0x870, &[0x20000023]); // class 17
+}
+
+#[test]
+fn relro_only_proves_a_unique_local_relocation_and_never_the_pointee() {
+    let mut b = example();
+    metadata_pointer(&mut b);
+    let parse = |b: &[u8]| {
+        Native::parse(b, &["A.dll".into()])
+            .unwrap()
+            .fixed_pointer(0x4a8)
+    };
+    let n = Native::parse(&b, &["A.dll".into()]).unwrap();
+    assert_eq!(n.pointer(0x4a8), Some(0x870));
+    assert!(n.fixed_pointer(0x4a8));
+    for addr in [0x4a0, 0x4a9, 0x4b0, 0x870] {
+        assert!(!n.fixed_pointer(addr));
+    }
+    for (pos, word) in [
+        (0x900 + 3 * 56 + 8, 0x4b0),
+        (0x900 + 3 * 56 + 32, 7),
+        (0x258, 0x4a9),
+        (0x260, u64::from(elf::R_AARCH64_GLOB_DAT)),
+        (0x260, (1 << 32) | u64::from(elf::R_AARCH64_RELATIVE)),
+        (0x220, 36), // DT_RELR
+    ] {
+        let mut bad = b.clone();
+        write(&mut bad, pos, &[word]);
+        assert!(!parse(&bad), "{pos:x}");
+    }
+    write(&mut b, 0x218, &[72]);
+    write(
+        &mut b,
+        0x270,
+        &[0x4a8, elf::R_AARCH64_RELATIVE as u64, 0x870],
+    );
+    assert!(!parse(&b));
+}

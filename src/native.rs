@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 mod registration;
 mod reloc;
+mod relro;
 use registration::{Metadata, Module};
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +43,7 @@ pub struct Native<'a> {
     sections: &'a [elf::SectionHeader64<Le>],
     relocations: Vec<(u64, u64)>,
     relocation_index: Option<reloc::Index>,
+    relro: Option<relro::Relro>,
     // All potential loader writes into read-only bytes, including unresolved
     // imports. None disables literal folding for unsupported relocation tables.
     readonly_fixups: Option<Vec<u64>>,
@@ -61,6 +63,7 @@ impl<'a> Native<'a> {
         let mut segments = Vec::new();
         let mut dynamic = HashMap::new();
         let mut unwind_header = None;
+        let mut relro = None;
         for ph in elf.program_headers(Le, data)? {
             let start = ph.p_vaddr(Le);
             match ph.p_type(Le) {
@@ -89,6 +92,14 @@ impl<'a> Native<'a> {
                         }
                     }
                 }
+                elf::PT_GNU_RELRO => {
+                    let len = if relro.is_none() && ph.p_filesz(Le) <= ph.p_memsz(Le) {
+                        ph.p_filesz(Le)
+                    } else {
+                        0
+                    };
+                    relro = Some((start, len, ph.p_offset(Le)));
+                }
                 elf::PT_GNU_EH_FRAME => unwind_header = ph.data(Le, data).ok().map(|s| (start, s)),
                 _ => {}
             }
@@ -99,6 +110,7 @@ impl<'a> Native<'a> {
             .context("no executable PT_LOAD")?
             .start;
         let mut image = Self {
+            relro: relro.and_then(|r| relro::Relro::new(&segments, r)),
             segments,
             sections: elf
                 .section_headers(Le, data)

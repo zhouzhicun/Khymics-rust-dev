@@ -36,6 +36,7 @@ pub(super) struct Sites {
     pub interface: Vec<u64>,
     pub isinst: Vec<u64>,
     pub cast: Vec<u64>,
+    pub memory: Vec<u64>,
     pub generic_lookup: Vec<u64>,
 }
 impl Sites {
@@ -48,6 +49,9 @@ impl Sites {
             return;
         };
         let [a, b, c] = words.map(u32::from_le_bytes);
+        if super::memory::candidate(a, b, c) {
+            self.memory.push(start);
+        }
         match a {
             PUSH_LR if b >> 26 == 0x25 || b & 0xffc07fff == 0xa9007c1f => self.calls.push(start),
             0xd100c3ff if matches!(b, 0xa9024ffe | 0xa9027bf3) && c == 0xf9400008 => {
