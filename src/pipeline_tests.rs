@@ -1582,3 +1582,65 @@ fn zero_return_needs_a_managed_reference_signature_for_null() {
         assert!(src.contains(&format!("return {want};")), "{src}");
     }
 }
+
+#[test]
+fn managed_consumers_require_the_exact_metadata_resolver_output() {
+    use crate::helpers::Helper;
+    let run = |slot: u64, extra: u32, alloc: bool, relro: bool| {
+        let mut data = example(&[
+            0x90ffffe0, 0xf9425400, 0x9400003e, // resolve at 4200
+            extra, 0xaa1303e0, 0x9400003f, 0xd65f03c0, // move x0,x19; raise at 4210
+        ]);
+        if alloc {
+            data.elf[0x10c..0x110].copy_from_slice(&0x94000041u32.to_le_bytes());
+            data.elf[0x110..0x114].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+        }
+        crate::native::tests::metadata_pointer(&mut data.elf);
+        data.elf[0x870..0x878].copy_from_slice(&slot.to_le_bytes());
+        if !relro {
+            data.elf[56] = 3;
+        }
+        let mut m = Model::load(&data).unwrap();
+        // A verbose label must not leave an otherwise dead slot load.
+        m.md.methods[0].name = "LongName".repeat(24);
+        m.md.types[0].generic_container = -1;
+        m.helpers.insert(
+            0x4200,
+            Helper::new("il2cpp_codegen_initialize_runtime_metadata_inline", 1, true),
+        );
+        m.helpers.insert(
+            0x4210,
+            if alloc {
+                Helper::new("il2cpp_object_new", 1, true)
+            } else {
+                Helper::new("il2cpp_codegen_raise_exception", 2, false)
+            },
+        );
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let class = 0x20000021;
+    let current = 0x60000001;
+    let mov = 0xaa0003e1;
+    let init = "il2cpp_codegen_initialize_runtime_metadata_inline";
+    for (s, expected) in [
+        (run(class, 0, true, true), "Native.Allocate<"),
+        (run(current, mov, false, true), "throw "),
+    ] {
+        assert!(
+            s.contains(expected)
+                && !s.contains(init)
+                && !s.contains("Native.MetadataSlot(")
+                && s.contains("IL2CPP metadata initialization"),
+            "{s}"
+        );
+    }
+    for s in [
+        run(current, 0x2a0003e1, false, true),
+        run(current, mov, false, false),
+        run(class, mov, false, true),
+        run(class, 0, true, false),
+        run(current, 0, true, true),
+    ] {
+        assert!(s.contains(init), "{s}");
+    }
+}

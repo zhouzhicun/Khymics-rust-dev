@@ -4,6 +4,74 @@ use super::*;
 use crate::helpers::{Helper, memory::*};
 
 impl Writer<'_> {
+    // An inline metadata publication is implicit in a managed allocation
+    // or the current method's exception context. Preserve its position in
+    // the listing. Never move a resolver across a memory effect or consume
+    // a MethodSpec, an arbitrary method, or a shared result.
+    pub(super) fn metadata_role(&mut self, s: &Step) -> Option<&'static str> {
+        let result = s.written(0)?;
+        let memory = s.written(MEM)?;
+        if self.g.uses[result as usize] != 1 {
+            return None;
+        }
+        let next = |n: usize| {
+            let op = self.g.steps.get(self.at + n)?;
+            (!self.g.index.contains_key(&op.ins.pc)).then_some(op)
+        };
+        let helper = |op: &Step| {
+            let Flow::Call(pc) = op.ins.flow else {
+                return None;
+            };
+            (op.read(MEM) == Some(memory))
+                .then(|| self.model.helpers.get(&pc).copied())
+                .flatten()
+        };
+        let first = next(1)?;
+        if let Some(&ty) = self.facts.resolved_classes.get(&result) {
+            let h = helper(first)?;
+            let info = self.model.info(ty as u32)?;
+            return (first.read(0) == Some(result)
+                && self.analysis.class(result) == Some(ty)
+                && h.name == "il2cpp_object_new"
+                && h.args == 1
+                && h.returns
+                && self.g.uses[first.written(0)? as usize] > 0
+                && crate::infer::reference(self.model, info)
+                && crate::layout::closed_element(self.model, info))
+            .then_some("allocation type");
+        }
+        // Only the exact full-width move of the returned MethodInfo.
+        if self.model.keep_fallthrough
+            || self.facts.resolved_methods.get(&result) != Some(&self.id)
+            || first.ins.word != 0xaa00_03e1
+            || first.read(0) != Some(result)
+        {
+            return None;
+        }
+        let context = first.written(1)?;
+        if self.g.uses[context as usize] != 1 {
+            return None;
+        }
+        let receive = next(2)?;
+        // Move the thrown value into X0, without overwriting MethodInfo.
+        if receive.ins.word & 0xffe0ffff != 0xaa0003e0 {
+            return None;
+        }
+        let raise = next(3)?;
+        let h = helper(raise)?;
+        if h.name != "il2cpp_codegen_raise_exception"
+            && h.name != "il2cpp_codegen_raise_exception_reset_trace"
+            || !h.noreturn()
+            || h.args != 2
+            || raise.read(0) != Some(receive.written(0)?)
+            || raise.read(1) != Some(context)
+        {
+            return None;
+        }
+        self.consumed.insert(context);
+        Some("throw context")
+    }
+
     // A partial switch must execute the original read exactly once.
     // Zero-extend a reloaded W selector before scaling (except SXTW),
     // and extend the table entry by its own signedness before target ADD.

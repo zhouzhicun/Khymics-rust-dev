@@ -38,6 +38,10 @@ impl Scan {
     }
 
     pub(super) fn saved_area(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>; 20]) {
+        if self.returns == 0 {
+            self.terminal_pair(g, plan, offsets);
+            return;
+        }
         if self.try_area(g, plan, offsets).is_some() {
             return;
         }
@@ -53,6 +57,46 @@ impl Scan {
         }
     }
 
+    // A single-block throw may save a nonvolatile register next to LR
+    // without restoring either. Keep the same no-escape and outgoing
+    // argument checks as for an unread LR. Require the unwind row to
+    // identify both words at every call, including the terminating call.
+    fn terminal_pair(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>; 20]) {
+        if g.blocks.len() != 1
+            || self.slots.len() != 2
+            || self.call_sp != Some(-16)
+            || !self.arguments.is_empty()
+            || !self.pointer_slots.is_empty()
+            || self.outgoing_end.is_some()
+            || !self.unbounded.is_empty()
+            || offsets[11] != Some(-16)
+        {
+            return;
+        }
+        let sole = |start| {
+            let slot = self.slots.get(&start)?;
+            let [site] = slot.sites.as_slice() else {
+                return None;
+            };
+            (!slot.blocked && site.i == 0).then_some(*site)
+        };
+        let first = &g.steps[0];
+        if first.ins.mnemonic == "stp"
+            && first
+                .ins
+                .memory
+                .as_ref()
+                .is_some_and(|mem| mem.writeback && !mem.post_index && mem.offset == -16)
+            && layout(&first.ins) == Some((8, 2))
+            && sole(-16).is_some_and(|s| s.unread_link_save(g))
+            && let Some(r @ 19..=29) = sole(-8).and_then(|s| s.reg(g))
+            && first.read(r) == Some(Id::from(r))
+            && offsets[(r - 19) as usize] == Some(-8)
+        {
+            plan.actions.insert((first.ins.pc, 1), Action::Drop);
+        }
+    }
+
     // A temporary can reuse storage that was previously read as an
     // overlapping aggregate. Keep every application operation. Only the
     // unwind-backed save area may be elided, and only if no later path
@@ -64,26 +108,38 @@ impl Scan {
         // layout() has at most 16 bytes per component. Both components
         // of a pair have their own start in the map. Check the actual
         // transfer width, not the union of a slot's overlapping views.
-        let mut readers = HashSet::new();
+        // The first overlapping read or complete overwrite decides each
+        // path. Unknown or partial writes cannot retire the old pointer.
+        // Start inside the store block, then use whole-block effects for
+        // successors (including any loop back through the store block).
+        let mut effects = HashMap::new();
+        let mut tail = (usize::MAX, true);
         for (&start, slot) in self.slots.range(p.saturating_sub(15)..p + 8) {
             if slot.end <= p {
                 continue;
             }
-            for &read in &slot.sites {
-                if !read.load(g) {
+            for &site in &slot.sites {
+                let (width, _) = layout(&g.steps[site.i].ins)?;
+                let end = start + width;
+                if end <= p {
                     continue;
                 }
-                let (width, _) = layout(&g.steps[read.i].ins)?;
-                if start + width <= p {
+                let kills = !site.load(g);
+                if kills && !(start <= p && end >= p + 8) {
                     continue;
                 }
-                if read.block == store.block && read.i > store.i {
-                    return None;
+                let event = (site.i, kills);
+                let first = effects.entry(site.block).or_insert(event);
+                *first = (*first).min(event);
+                if site.block == store.block && site.i > store.i {
+                    tail = tail.min(event);
                 }
-                readers.insert(read.block);
             }
         }
-        if readers.is_empty() {
+        if tail.0 != usize::MAX {
+            return tail.1.then_some(());
+        }
+        if effects.values().all(|&(_, kill)| kill) {
             return Some(());
         }
         // Start from the successors so that an earlier read in the same
@@ -95,7 +151,10 @@ impl Scan {
                 let Some(&next) = g.index.get(pc) else {
                     continue;
                 };
-                if readers.contains(&next) {
+                if let Some(&(_, kill)) = effects.get(&next) {
+                    if kill {
+                        continue;
+                    }
                     return None;
                 }
                 if !std::mem::replace(&mut seen[next], true) {

@@ -44,7 +44,7 @@ pub struct Native<'a> {
     relocations: Vec<(u64, u64)>,
     relocation_index: Option<reloc::Index>,
     relro: Option<relro::Relro>,
-    // All potential loader writes into read-only bytes, including unresolved
+    // All potential loader writes into read-only bytes or BSS, including unresolved
     // imports. None disables literal folding for unsupported relocation tables.
     readonly_fixups: Option<Vec<u64>>,
     modules: HashMap<&'a str, Module>,
@@ -373,5 +373,22 @@ impl Native<'_> {
             && self
                 .segment(address)
                 .is_some_and(|s| s.flags & (elf::PF_W | elf::PF_X) == elf::PF_W)
+    }
+
+    /// Guard flags often live after p_filesz. Do not widen file-backed
+    /// metadata or instruction reads to include the zero-filled range.
+    pub(crate) fn bss_flag(&self, address: u64) -> bool {
+        let mut hits = self
+            .segments
+            .iter()
+            .filter(|s| s.start <= address && address < s.memory_end);
+        let Some(s) = hits.next() else { return false };
+        hits.next().is_none()
+            && s.flags == (elf::PF_R | elf::PF_W)
+            && address - s.start >= s.bytes.len() as u64
+            && self.readonly_fixups.as_ref().is_some_and(|fixups| {
+                let n = fixups.partition_point(|&va| va <= address);
+                n == 0 || address - fixups[n - 1] >= 8
+            })
     }
 }

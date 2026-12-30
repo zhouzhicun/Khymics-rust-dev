@@ -217,7 +217,7 @@ struct Writer<'a> {
     cursors: cursors::Cursors,
     allocation: Option<(Id, i32, usize)>,
     constructed: std::collections::HashSet<Id>,
-    constructor_store: Option<usize>,
+    constructor_steps: Option<[usize; 4]>,
     decls: String,
     opaque: usize,
     calls: usize,
@@ -350,7 +350,7 @@ impl<'a> Writer<'a> {
             cursors,
             allocation: None,
             constructed: Default::default(),
-            constructor_store: None,
+            constructor_steps: None,
             decls,
             opaque: 0,
             calls: 0,
@@ -375,7 +375,7 @@ impl<'a> Writer<'a> {
         }
     }
     fn render(mut self) -> Result<(String, usize, usize)> {
-        let mut codes = Vec::with_capacity(self.g.blocks.len());
+        let mut codes: Vec<Code> = Vec::with_capacity(self.g.blocks.len());
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
         let initializer = self.base_initializer(guard.as_ref());
         let base = initializer.as_ref().map(|(i, _)| *i);
@@ -403,22 +403,32 @@ impl<'a> Writer<'a> {
         self.consumed.extend(class_init.consumed);
         self.consumed
             .extend(self.analysis.consumed_delegate(self.g));
+        let mut internal =
+            crate::guard::interior(self.g, self.model, &self.facts, &self.stack, &self.lookup)
+                .into_iter()
+                .peekable();
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
-            if self.lookup.skip.get(index) == Some(&true) || (index == 1 && guard.is_some()) {
+            if self.lookup.skip.get(index) == Some(&true)
+                || (index > 0 && codes[index - 1].metadata_guard)
+            {
                 codes.push(c);
                 continue;
             }
+            let other = internal.next_if(|(i, _)| *i == index);
+            let current = if index == 0 {
+                guard.as_ref()
+            } else {
+                other.as_ref().map(|(_, g)| g)
+            };
             let class_head = class_init.heads.contains(&index);
             let scan = self.lookup.redirect.contains_key(&index);
             for i in b.ops.clone() {
                 if scan && self.lookup.silent.contains(&i) {
                     continue;
                 }
-                if index == 0
-                    && let Some(guard) = &guard
-                {
+                if let Some(guard) = current {
                     if i == guard.load {
                         continue;
                     }
@@ -456,7 +466,10 @@ impl<'a> Writer<'a> {
                         continue;
                     }
                 }
-                if self.constructor_store == Some(i) {
+                if self
+                    .constructor_steps
+                    .is_some_and(|steps| steps.contains(&i))
+                {
                     continue;
                 }
                 self.at = i;
@@ -473,7 +486,7 @@ impl<'a> Writer<'a> {
                 }
                 if !scan
                     && !class_head
-                    && (index != 0 || guard.is_none())
+                    && current.is_none()
                     && b.ops.end - i == 3
                     && !self.managed_bools.is_empty()
                     && let Some(condition) = self.boolean_test(&self.g.steps[i..b.ops.end])
@@ -1007,9 +1020,9 @@ impl<'a> Writer<'a> {
         {
             return false;
         }
-        if let constructors::Forward::ZeroAt(store) = forward {
-            self.constructor_store = Some(store);
-            args.push("0".to_string());
+        if let constructors::Forward::Inline { argument, steps } = forward {
+            self.constructor_steps = Some(steps);
+            args.push(argument.to_string());
         } else if args.len() == 2
             && let Some(group) = self.delegate_group(s, ty, method, &args)
         {
@@ -1238,6 +1251,16 @@ impl<'a> Writer<'a> {
             } else {
                 c.body.push(format!("{inv};"));
             }
+            return;
+        }
+        if addr
+            .and_then(|a| self.model.helpers.get(&a))
+            .is_some_and(|h| h.name == "il2cpp_codegen_initialize_runtime_metadata_inline")
+            && let Some(role) = self.metadata_role(s)
+        {
+            c.body.push(format!(
+                "// IL2CPP metadata initialization, slot count 1 ({role})"
+            ));
             return;
         }
         if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
@@ -1483,6 +1506,9 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if bytes == 16 && count == 1 && load && self.record_load(s, c).is_some() {
+            return true;
+        }
         if !load
             && count == 2
             && let Some(clear) = self.clear_pair(s, bytes)
@@ -1520,7 +1546,22 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 if let Some(value) = self.facts.slots.get(&id) {
-                    self.assign(s, r, format!("Native.MetadataSlot({value})"), false, c);
+                    // Keep a private immutable slot address attached to its
+                    // immediately following resolver. Long metadata names
+                    // must not leave dead address temporaries after folding.
+                    let slot = format!("Native.MetadataSlot({value})");
+                    if self.g.uses[id as usize] == 1
+                        && self.facts.fixed_slot_addresses.contains(&id)
+                        && let Some(next) = self.g.steps.get(self.at + 1)
+                        && next.read(0) == Some(id)
+                        && let Some(dst) = next.written(0)
+                        && (self.facts.resolved_classes.contains_key(&dst)
+                            || self.facts.resolved_methods.contains_key(&dst))
+                    {
+                        self.values[id as usize] = slot;
+                    } else {
+                        self.assign(s, r, slot, false, c);
+                    }
                     continue;
                 }
             }

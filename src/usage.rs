@@ -88,6 +88,8 @@ pub(crate) struct Facts {
     // A resolver has a call effect in addition to its typed result.
     // Keep these separate from removable TypeInfo loads.
     pub resolved_classes: HashMap<Id, i32>,
+    // Unlike a MethodSpec this denotes one concrete MethodDef.
+    pub resolved_methods: HashMap<Id, usize>,
     // TypeInfo read through a proven loop-carried metadata slot.
     pub joined_classes: HashMap<Id, i32>,
     pub methods: HashMap<Id, usize>,
@@ -302,13 +304,16 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                                     | "il2cpp_codegen_initialize_runtime_metadata"
                             )
                     })
-                    && let Some((1, ty)) = model
+                    && let Some((tag, index)) = model
                         .native
                         .pointer(slot.va)
                         .and_then(|w| unpack(w, model.md.version))
-                    && model.info(ty).is_some()
                 {
-                    f.resolved_classes.insert(out, ty as i32);
+                    if tag == 1 && model.info(index).is_some() {
+                        f.resolved_classes.insert(out, index as i32);
+                    } else if tag == 3 && (index as usize) < model.md.methods.len() {
+                        f.resolved_methods.insert(out, index as usize);
+                    }
                 }
             } else {
                 conflicts.insert(t);

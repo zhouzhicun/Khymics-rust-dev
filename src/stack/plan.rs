@@ -364,6 +364,13 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if self.returns == 0
+            && g.blocks.len() == 1
+            && self.slots.len() == 2
+            && let Some((m, _)) = managed
+        {
+            self.unwind_saves(g, m, plan);
+        }
         // Resolve complete register signatures before treating the whole
         // outgoing argument window as a possible reader of the frame.
         if !self.unbounded.is_empty()

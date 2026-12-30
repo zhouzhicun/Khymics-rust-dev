@@ -1293,6 +1293,55 @@ mod abi_tests {
     }
 
     #[test]
+    fn record_transfers_keep_the_source_order_and_the_stack_access() {
+        let data = pair_field_input();
+        let mut m = pair_field(&data);
+        m.md.types[0].generic_container = -1;
+        m.md.types[1].declaring_type = -1;
+        m.md.types[1].name = "Record".into();
+        m.md.types[1].namespace = "Example".into();
+        let field_read = 0x3dc00401; // ldr q1,[x0,#16]
+        let field_write = 0x3d800401; // str q1,[x0,#16]
+        let clear = 0xa9017c1f; // stp xzr,xzr,[x0,#16]
+        let save = 0x3d8003e1; // str q1,[sp]
+        let reload = 0x3dc003e1; // ldr q1,[sp]
+        let ret = 0xd65f03c0;
+        let frame = |m: &Model<'_>, body: &[u32]| {
+            let mut words = vec![0xd10043ff, 0x910003e1]; // sub sp,sp,#16; mov x1,sp
+            words.extend_from_slice(&body[..body.len() - 1]);
+            words.extend_from_slice(&[0x910043ff, ret]);
+            pair_render(m, 0, &words)
+        };
+        let read = frame(&m, &[field_read, clear, save, ret]);
+        assert!(
+            read.contains(" = this.Captured;") && read.contains("Native.StackWrite16("),
+            "{read}"
+        );
+        assert!(
+            read.find(" = this.Captured;") < read.find("this.Captured = default;")
+                && read.find("this.Captured = default;") < read.find("Native.StackWrite16("),
+            "{read}"
+        );
+        let write = frame(&m, &[reload, field_write, ret]);
+        assert!(
+            write.contains("Native.StackRead16<global::Example.Record>(")
+                && write.contains("this.Captured = __v1_"),
+            "{write}"
+        );
+        for ops in [
+            vec![field_read, save, save, ret],       // second use
+            vec![field_read, 0xfd0003e1, ret],       // str d1, [sp]
+            vec![field_read, 0x14000001, save, ret], // cross block
+            vec![field_read, 0x3d800421, ret],       // unknown address
+        ] {
+            let output = frame(&m, &ops);
+            assert!(!output.contains(" = this.Captured;"), "{ops:x?} {output}");
+        }
+        m.md.types[1].flags = 16;
+        assert!(!frame(&m, &[reload, field_write, ret]).contains("this.Captured = __v1_"));
+    }
+
+    #[test]
     fn clearing_a_pair_requires_one_whole_writable_record_on_this() {
         let mut data = pair_field_input();
         let clear = 0xa9017c1f; // stp xzr,xzr,[x0,#16]

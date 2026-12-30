@@ -11,7 +11,7 @@ use std::fmt::Write;
 
 #[derive(Default)]
 pub(crate) struct Code {
-    /// Only for a proven entry guard with a private initialization block
+    /// Only for a proven metadata guard with a private initialization block
     /// and no live non-memory values escaping that block.
     pub metadata_guard: bool,
     pub class_guard: bool,
@@ -272,8 +272,16 @@ impl Writer<'_> {
             let code = &self.codes[i];
             statements(&mut self.out, d, code);
             if code.metadata_guard {
-                debug_assert!(i == 0 && r.end >= 3 && g.blocks[i].preds.is_empty());
-                i += 2;
+                // Preserve the original block distances for region selection.
+                // The arm is private and has no live register outputs. At a
+                // region boundary still transfer to the actual continuation.
+                let join = i + 2;
+                debug_assert_eq!(g.blocks[i].edges[0], g.blocks[join].start);
+                // The join may be a shared return emitted only at its uses.
+                // Route it through edge() even when physically adjacent.
+                let next = if join <= r.end { r.next(join) } else { None };
+                self.edge(i, g.blocks[join].start, d, next, r.enclosing);
+                i = join;
                 continue;
             }
             let next = r.next(i + 1);

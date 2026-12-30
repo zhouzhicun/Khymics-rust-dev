@@ -597,3 +597,88 @@ fn generic_base_needs_exact_method_and_identical_closed_type_arguments() {
         );
     }
 }
+
+#[test]
+fn two_stage_initializer_requires_the_same_private_call_result_and_object() {
+    // Parent(); this.a = arg; this.b = Read();  The call at 0x4120 targets 0x4300.
+    let body = [
+        INT_CTOR[0],
+        INT_CTOR[1],
+        INT_CTOR[2],
+        INT_CTOR[3],
+        INT_CTOR[4],
+        INT_CTOR[5],
+        0xaa1f03e0,
+        INT_CTOR[6],
+        0x94000078,
+        0xb9001680,
+        INT_CTOR[7],
+        INT_CTOR[8],
+        INT_CTOR[9],
+    ];
+    let mut input = extended(&body);
+    input.elf[0x6f4..0x6f8].copy_from_slice(&20u32.to_le_bytes());
+    let mut m = with_int(&input);
+    let mut field = m.md.fields[0].clone();
+    field.name = "Other".into();
+    m.md.fields.push(field);
+    m.md.types[0].field_count = 2;
+    let mut read = m.md.methods[0].clone();
+    read.name = "Read".into();
+    read.flags = 0x16;
+    read.parameters.clear();
+    read.return_type = 19;
+    m.md.methods.push(read);
+    m.addresses.push(Some(0x4300));
+    m.address_map
+        .insert(0x4300, crate::model::AddressMethods::Single(2));
+    let site = [
+        ZERO_SITE[0],
+        ZERO_SITE[1],
+        ZERO_SITE[2],
+        ZERO_SITE[3],
+        ZERO_SITE[4],
+        ZERO_SITE[5],
+        0x12800028,
+        0xaa1f03e0,
+        0xb9001268,
+        0x94000077,
+        0x2a0003e8,
+        0xaa1303e0,
+        0xb9001668,
+        ZERO_SITE[8],
+        ZERO_SITE[9],
+    ];
+    let src = source(&m, &site, true);
+    assert!(
+        src.contains("new Example(-2)")
+            && !src.contains("Read()")
+            && !src.contains("Native.Constructor"),
+        "{src}"
+    );
+    let mut shifted = site;
+    shifted[6] = 0x52a00028; // movz w8, #1, lsl #16
+    assert!(source(&m, &shifted, true).contains("new Example(65536)"));
+    let mut zero = site;
+    zero[6] = 0xd503201f;
+    zero[8] = 0xb900127f;
+    assert!(source(&m, &zero, true).contains("new Example(0)"));
+    for (at, word) in [
+        (6, 0x2a0103e8),  // source unknown
+        (7, 0xaa0203e0),  // non-null context
+        (8, 0xb9001668),  // different first field
+        (9, 0x94000076),  // different target
+        (10, 0x2a0103e8), // different call result
+        (11, 0xf9400260), // unrelated load
+        (11, 0x2a0003e9), // shared result
+        (12, 0xb9001688), // different object
+        (12, 0xb9001268), // different field
+    ] {
+        let mut bad = site;
+        bad[at] = word;
+        let src = source(&m, &bad, true);
+        assert!(src.contains("Native.Constructor"), "{at} {src}");
+    }
+    m.md.methods[2].flags = 6;
+    assert!(source(&m, &site, true).contains("Native.Constructor"));
+}

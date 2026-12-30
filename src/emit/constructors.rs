@@ -421,7 +421,7 @@ impl Writer<'_> {
             {
                 return None;
             }
-            return self.zero_initializer(allocated, ty, id, addr);
+            return self.integer_initializer(allocated, ty, id, addr);
         }
         empty_thunk(m, id, addr)?;
         Some(Forward::Empty)

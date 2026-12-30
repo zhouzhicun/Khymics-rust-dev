@@ -1,23 +1,33 @@
-//! Compare an inlined parent call and following store with the complete
+//! Compare an inlined parent call and ordered field assignments with the complete
 //! body of a concrete int constructor. Never infer an initializer from the
 //! object name, the field name, or the mere presence of a zero store.
 use super::*;
 
 pub(in crate::emit) enum Forward {
     Empty,
-    ZeroAt(usize),
+    // First store, optional static call, optional result copy and final store.
+    // Missing indices use usize::MAX, outside every instruction range.
+    Inline { argument: i32, steps: [usize; 4] },
 }
 
-fn field_offset(m: &Model<'_>, id: usize, parent: u64) -> Option<u32> {
-    let (pc, bytes) = m.body(id, 10).ok()?;
-    if m.unique(pc) != Some(id) || bytes.len() != 40 {
+struct Initializer {
+    field: u32,
+    // Optional second assignment from a static, parameterless int call.
+    computed: Option<(u64, u32)>,
+}
+
+fn constructor_body(m: &Model<'_>, id: usize, parent: u64) -> Option<Initializer> {
+    let (pc, bytes) = m.body(id, 13).ok()?;
+    if m.unique(pc) != Some(id) || !matches!(bytes.len(), 40 | 52) {
         return None;
     }
-    let words: [u32; 10] =
-        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap()));
-    let [lr, save, a, b, c, call, store, restore, pop, ret] = words;
+    let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    let [lr, save, a, b, c, call] = std::array::from_fn(word);
+    let last = bytes.len() / 4 - 1;
+    let (restore, pop, ret) = (word(last - 2), word(last - 1), word(last));
+    let store = word(if last == 9 { 6 } else { 7 });
     // Balanced private frame: save LR and two distinct callee-saved
-    // registers, restore them in the same slots after the one write.
+    // registers, restore them in the same slots after the field assignments.
     if lr != 0xf81e0ffe
         || pop != 0xf84207fe
         || ret != 0xd65f03c0
@@ -45,7 +55,35 @@ fn field_offset(m: &Model<'_>, id: usize, parent: u64) -> Option<u32> {
     if arg >= clear || !moves.contains(&(0xaa0003e0 | object)) {
         return None;
     }
-    Some(((store >> 10) & 0xfff) * 4)
+    let computed = if last == 12 {
+        let Flow::Call(addr) = crate::arm64::decode(word(8), pc + 32).flow else {
+            return None;
+        };
+        let target = m.unique(addr)?;
+        let method = &m.md.methods[target];
+        let ty = m.info(method.return_type as u32)?;
+        let result = word(9);
+        if !null_context((word(6) & !31) | 1)
+            || word(6) & 31 != 0
+            || result & 0xffc003ff != (0xb9000000 | object << 5)
+            || method.flags & 16 == 0
+            || !method.parameters.is_empty()
+            || method.generic_container != -1
+            || m.typedef(method.declaring_type).generic_container != -1
+            || ty.kind != 8
+            || ty.by_ref
+            || m.addresses.get(target) != Some(&Some(addr))
+        {
+            return None;
+        }
+        Some((addr, ((result >> 10) & 0xfff) * 4))
+    } else {
+        None
+    };
+    Some(Initializer {
+        field: ((store >> 10) & 0xfff) * 4,
+        computed,
+    })
 }
 
 // A public constructor alone does not make a nested type visible.
@@ -76,7 +114,7 @@ fn visible(m: &Model<'_>, mut owner: u32, caller: u32) -> Option<()> {
 }
 
 impl Writer<'_> {
-    pub(super) fn zero_initializer(
+    pub(super) fn integer_initializer(
         &self,
         allocated: Id,
         ty: i32,
@@ -93,45 +131,126 @@ impl Writer<'_> {
         if info.kind != 8 || info.by_ref {
             return None;
         }
-        let offset = field_offset(m, id, parent)?;
-        if offset < 16 {
-            return None;
-        }
+        let init = constructor_body(m, id, parent)?;
         let members = crate::layout::fields(m, ty)?;
-        let owner = m.md.types.get(ctor.declaring_type as usize)?;
-        if owner.flags & 0x10 != 0 {
+        if m.typedef(ctor.declaring_type).flags & 0x10 != 0 {
             return None;
         }
-        let mut overlaps = members.iter().filter(|f| {
-            !f.is_static
-                && f.offset < i64::from(offset) + 4
-                && f.offset + f.width > i64::from(offset)
-        });
-        let field = overlaps.next()?;
-        let field_ty = m.info(field.ty as u32)?;
-        if overlaps.next().is_some()
-            || field.offset != i64::from(offset)
-            || field.width != 4
-            || field_ty.kind != 8
-            || field_ty.by_ref
-        {
-            return None;
-        }
-        // The only effect after BL must be the same non-writeback STR,
-        // with the same SSA object (not merely an equal rendered name).
-        for (index, next) in self.g.steps.iter().enumerate().skip(self.at + 1).take(6) {
-            if self.g.index.contains_key(&next.ins.pc) {
+        let check = |offset: u32| {
+            let mut overlaps = members.iter().filter(|f| {
+                !f.is_static
+                    && f.offset < i64::from(offset) + 4
+                    && f.offset + f.width > i64::from(offset)
+            });
+            let field = overlaps.next()?;
+            let t = m.info(field.ty as u32)?;
+            (offset >= 16
+                && overlaps.next().is_none()
+                && field.offset == i64::from(offset)
+                && field.width == 4
+                && t.kind == 8
+                && !t.by_ref)
+                .then_some(())
+        };
+        check(init.field)?;
+        if let Some((_, offset)) = init.computed {
+            if init.field == offset {
                 return None;
             }
-            let word = next.ins.word;
+            check(offset)?;
+        }
+        let store = |s: &Step, offset: u32| {
+            let w = s.ins.word;
+            let base = ((w >> 5) & 31) as Reg;
+            if base == 31
+                || w & !0x3ff != (0xb9000000 | (offset / 4) << 10)
+                || self.analysis.root(s.read(base)?) != allocated
+            {
+                return None;
+            }
+            Some((w & 31) as Reg)
+        };
+        let uses = |id: Id| self.g.uses[id as usize];
+        let mut steps = [usize::MAX; 4];
+        let mut literal = None;
+        let mut clear = false;
+        // Before the first store allow only moves, a single immediate
+        // definition of the argument and the private context setup.
+        for (index, s) in self.g.steps.iter().enumerate().skip(self.at + 1).take(6) {
+            if self.g.index.contains_key(&s.ins.pc) {
+                return None;
+            }
+            let word = s.ins.word;
+            if s.written(0).is_some() {
+                clear = null_context((word & !31) | 1);
+            }
             if copy(word) {
                 continue;
             }
-            let base = ((word >> 5) & 31) as Reg;
-            return (base != 31
-                && word & !0x3e0 == (0xb900001f | (offset / 4) << 10)
-                && next.read(base).map(|v| self.analysis.root(v)) == Some(allocated))
-            .then_some(Forward::ZeroAt(index));
+            // MOVN/MOVZ Wd, #imm16. ARM64 permits an optional 16-bit shift.
+            if matches!(word & 0xff800000, 0x12800000 | 0x52800000) && literal.is_none() {
+                let id = s.written((word & 31) as Reg)?;
+                let n = (((word >> 5) & 0xffff) << ((word >> 21 & 1) * 16)) as i32;
+                literal = Some((id, if word >> 30 == 0 { !n } else { n }));
+                continue;
+            }
+            let source = store(s, init.field)?;
+            let argument = match (source, literal) {
+                (31, None) => 0,
+                (0..=30, Some((id, n))) if s.read(source) == Some(id) && uses(id) == 1 => n,
+                _ => return None,
+            };
+            steps[0] = index;
+            if let Some((addr, offset)) = init.computed {
+                let call = self.g.steps.get(index + 1)?;
+                if !clear
+                    || call.ins.flow != Flow::Call(addr)
+                    || self.g.index.contains_key(&call.ins.pc)
+                    || call
+                        .outputs
+                        .iter()
+                        .any(|&(reg, id)| reg != MEM && reg != 0 && uses(id) > 0)
+                {
+                    return None;
+                }
+                steps[1] = index + 1;
+                let mut result = call.written(0)?;
+                if uses(result) != 1 {
+                    return None;
+                }
+                // Require sole use by the corresponding STR, possibly via
+                // one private W move. Keep independent register moves.
+                for (j, op) in self.g.steps.iter().enumerate().skip(index + 2).take(4) {
+                    if self.g.index.contains_key(&op.ins.pc) {
+                        return None;
+                    }
+                    if let Some(r) = store(op, offset) {
+                        if r == 31 || op.read(r) != Some(result) {
+                            return None;
+                        }
+                        steps[3] = j;
+                        break;
+                    }
+                    let word = op.ins.word;
+                    if !copy(word) {
+                        return None;
+                    }
+                    if op.inputs.iter().any(|&(_, id)| id == result) {
+                        if steps[2] != usize::MAX || word & !31 != 0x2a0003e0 {
+                            return None;
+                        }
+                        result = op.written((word & 31) as Reg)?;
+                        if uses(result) != 1 {
+                            return None;
+                        }
+                        steps[2] = j;
+                    }
+                }
+                if steps[3] == usize::MAX {
+                    return None;
+                }
+            }
+            return Some(Forward::Inline { argument, steps });
         }
         None
     }

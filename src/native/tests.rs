@@ -567,3 +567,23 @@ fn relro_only_proves_a_unique_local_relocation_and_never_the_pointee() {
     );
     assert!(!parse(&b));
 }
+
+#[test]
+fn guard_byte_requires_private_zero_fill() {
+    let mut image = example();
+    let n = Native::parse(&image, &[]).unwrap();
+    assert!(n.bss_flag(0x900) && n.bss_flag(0x9ff));
+    assert!(!n.writable_slot(0x900));
+    for addr in [0x8ff, 0xa00, 0x4100, u64::MAX] {
+        assert!(!n.bss_flag(addr));
+    }
+    write(
+        &mut image,
+        0x240,
+        &[0x910, elf::R_AARCH64_RELATIVE as u64, 0x4100],
+    );
+    let n = Native::parse(&image, &[]).unwrap();
+    assert!(!n.bss_flag(0x910) && !n.bss_flag(0x917) && n.bss_flag(0x918));
+    write(&mut image, 120, &[0x700000001]);
+    assert!(!Native::parse(&image, &[]).unwrap().bss_flag(0x900));
+}

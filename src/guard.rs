@@ -1,4 +1,4 @@
-//! Recognize the entry-only fast path around IL2CPP metadata publication.
+//! Recognize a private fast path around IL2CPP metadata publication.
 //! Detection runs after call input refinement and does not change the graph.
 pub(crate) mod class;
 use crate::{
@@ -44,18 +44,67 @@ fn recognize(
     stack: &crate::stack::Plan,
     helper: impl Fn(u64) -> Option<&'static str>,
 ) -> Option<Guard> {
-    let [head, init, join, ..] = g.blocks.as_slice() else {
+    recognize_at(g, facts, stack, helper, 0, |_| true)
+}
+
+// Keep the actual graph for SSA, call effects and metrics. Only project
+// closed diamonds after the IL2CPP slot identities have been established.
+pub(crate) fn interior(
+    g: &Graph,
+    m: &Model<'_>,
+    facts: &Facts,
+    stack: &crate::stack::Plan,
+    plan: &crate::infer::lookup::LookupPlan,
+) -> Vec<(usize, Guard)> {
+    let mut result = Vec::new();
+    if facts.slots.is_empty() {
+        return result;
+    }
+    for i in 1..g.blocks.len().saturating_sub(2) {
+        if g.blocks[i].edges.len() != 2
+            || plan.redirect.contains_key(&i)
+            || plan.redirect.contains_key(&(i + 1))
+            || (i..=i + 2).any(|j| plan.skip.get(j) == Some(&true))
+        {
+            continue;
+        }
+        if let Some(guard) = recognize_at(
+            g,
+            facts,
+            stack,
+            |pc| m.helpers.get(&pc).map(|h| h.name),
+            i,
+            |address| m.native.bss_flag(address),
+        ) {
+            result.push((i, guard));
+        }
+    }
+    result
+}
+
+fn recognize_at(
+    g: &Graph,
+    facts: &Facts,
+    stack: &crate::stack::Plan,
+    helper: impl Fn(u64) -> Option<&'static str>,
+    index: usize,
+    writable: impl Fn(u64) -> bool,
+) -> Option<Guard> {
+    let [head, init, join, ..] = g.blocks.get(index..)? else {
         return None;
     };
-    if !head.preds.is_empty()
+    if (index == 0 && !head.preds.is_empty())
+        || (index > 0 && join.preds.len() != 2)
         || head.edges != [join.start, init.start]
-        || init.preds != [0]
+        || init.preds != [index]
         || init.edges != [join.start]
         || !init.phis.is_empty()
-        || join
-            .phis
-            .iter()
-            .any(|p| p.reg != MEM && p.args.iter().any(|a| matches!(a.0, Some(0 | 1))))
+        || join.phis.iter().any(|p| {
+            p.reg != MEM
+                && p.args
+                    .iter()
+                    .any(|a| a.0 == Some(index) || a.0 == Some(index + 1))
+        })
     {
         return None;
     }
@@ -90,11 +139,15 @@ fn recognize(
     // Equal numerical registers are insufficient across the helper calls.
     // Require the very same SSA page definition and the same byte offset.
     let addr = byte_address(load)?;
-    if !prefix[..pos].iter().any(|s| {
+    let page = prefix[..pos].iter().find(|s| {
         matches!(s.ins.mnemonic.as_str(), "adrp" | "adr")
             && s.outputs.iter().any(|&(_, id)| id == addr.0)
-    }) {
-        return None;
+    })?;
+    if index > 0 {
+        let va = u64::from_str_radix(page.ins.operands.get(1)?.strip_prefix("#0x")?, 16).ok()?;
+        if !writable(va.checked_add_signed(addr.1)?) {
+            return None;
+        }
     }
     let mut body = g.steps.get(init.ops.clone())?;
     if body.last()?.ins.flow == Flow::Jump(join.start) {
@@ -123,6 +176,7 @@ fn recognize(
                 "il2cpp_codegen_initialize_runtime_metadata"
                     | "il2cpp_codegen_initialize_runtime_metadata_inline"
             ) || !facts.slots.contains_key(&arg)
+                || (index > 0 && pending.is_none() && !facts.fixed_slot_addresses.contains(&arg))
                 || pending.take().is_some_and(|id| id != arg)
                 || s.outputs
                     .iter()
@@ -144,6 +198,16 @@ fn recognize(
             "mov" if facts.slots.contains_key(&id) => Some(s.read(reg(i.operands.get(1)?)?)?),
             _ => return None,
         };
+        if index > 0
+            && match i.mnemonic.as_str() {
+                "ldr" | "ldur" => !facts.fixed_slot_addresses.contains(&id),
+                "mov" if pending.is_none() => !facts.fixed_slot_addresses.contains(&source?),
+                "add" if pending.is_none() => true,
+                _ => false,
+            }
+        {
+            return None;
+        }
         if pending.is_some() && source != pending {
             return None;
         }
@@ -247,5 +311,41 @@ mod tests {
         let out = g.steps[6].written(0).unwrap();
         g.uses[out as usize] += 1;
         assert!(detected(&g, &f).is_none());
+    }
+
+    #[test]
+    fn interior_publication_requires_private_fixed_slot_and_closed_join() {
+        // An unrelated branch either enters the guard or returns early.
+        let mut seq = vec![0xb4000040, 0xd65f03c0];
+        seq.extend(WORDS);
+        let (mut g, mut f) = fixture(&seq, 0);
+        let detect = |g: &Graph, f: &Facts, ok| {
+            recognize_at(
+                g,
+                f,
+                &crate::stack::Plan::new(g, |_| None),
+                |_| Some(INIT),
+                2,
+                |_| ok,
+            )
+        };
+        assert_eq!(g.blocks.len(), 5, "{}", g.dump());
+        assert!(detect(&g, &f, true).is_none());
+        f.fixed_slot_addresses.extend(f.slots.keys());
+        assert_eq!(
+            detect(&g, &f, true),
+            Some(Guard { load: 3, count: 1 }),
+            "{}",
+            g.dump()
+        );
+        assert!(detect(&g, &f, false).is_none());
+        g.blocks[4].preds.push(0);
+        assert!(detect(&g, &f, true).is_none());
+        g.blocks[4].preds.pop();
+        g.blocks[3].preds.push(0);
+        assert!(detect(&g, &f, true).is_none());
+        let (g, mut f) = fixture(&seq, 1);
+        f.fixed_slot_addresses.extend(f.slots.keys());
+        assert!(detect(&g, &f, true).is_none());
     }
 }

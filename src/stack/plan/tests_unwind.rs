@@ -145,3 +145,70 @@ fn unwind_checks_reachable_byte_reads_of_reused_pointer_storage() {
     let (_, p) = check(&[WIDE, PTR, COPY, CALL], Some(16), |_| {});
     assert_eq!(p.action(PC + 4, 0), Keep);
 }
+
+#[test]
+fn private_terminal_pair_needs_the_entire_unwind_proof() {
+    let check = |start: u32, body: &[u32], stop: bool, outgoing, lr, other| {
+        let words = [&[start][..], body, &[CALL]].concat();
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build_with_islands(PC, &bytes, |_| 0xff, 0, |_| stop, |_| None).unwrap();
+        let mut scan = Scan::default();
+        walk(&g, |block, i, s, e| {
+            scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, None)
+        });
+        let mut offsets = [None; 20];
+        offsets[11] = lr;
+        offsets[0] = other;
+        let mut plan = Plan::default();
+        scan.mark_overlaps();
+        scan.saved_area(&g, &mut plan, &offsets);
+        plan.action(PC, 1)
+    };
+    let save = 0xa9bf4ffe; // stp x30,x19,[sp,#-16]!
+    let zero = Some(0);
+    let lr = Some(-16);
+    let other = Some(-8);
+    assert_eq!(check(save, &[CALL], true, zero, lr, other), Drop);
+    assert_eq!(check(save, &[], true, zero, None, other), Keep);
+    assert_eq!(check(save, &[], true, zero, lr, Some(-4)), Keep);
+    assert_eq!(check(save, &[], false, zero, lr, other), Keep);
+    assert_eq!(check(save, &[], true, None, lr, other), Keep);
+    assert_eq!(check(save, &[], true, Some(8), lr, other), Keep);
+    assert_eq!(check(0xa9bf53fe, &[], true, zero, lr, other), Keep); // wrong register
+    for op in [0xf94007e0, 0xb9400fe0, 0x910023e0, 0xf90007e0] {
+        assert_eq!(check(save, &[op], true, zero, lr, other), Keep);
+    }
+}
+
+#[test]
+fn a_full_overwrite_must_dominate_all_reads_of_the_copied_address() {
+    const CLEAR: u32 = 0xf90007ff; // str xzr,[sp,#8]
+    const LOW: u32 = 0xb9000bff; // str wzr,[sp,#8]
+    const WIDE: u32 = 0x3d8003e0; // str q0,[sp]
+    const LAST: u32 = 0x39403fe3; // ldrb w3,[sp,#15]
+    const SKIP: u32 = 0xb4000040; // cbz x0,+8
+    for body in [
+        vec![CLEAR, LAST],
+        vec![WIDE, LAST],
+        vec![SKIP, LOW, CLEAR, LAST],
+        vec![0xb4000060, CLEAR, 0x14000002, WIDE, LAST],
+    ] {
+        let (g, p) = check(&[&[PTR, COPY, CALL][..], &body].concat(), None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Drop, "{}", g.dump());
+        for i in 4..7 + body.len() {
+            assert_eq!(p.action(PC + 4 * i as u64, 0), Keep);
+        }
+    }
+    for body in [
+        vec![LOW, LAST],
+        vec![LAST, CLEAR],
+        vec![SKIP, CLEAR, LAST],
+        vec![SKIP, LAST, CLEAR],
+    ] {
+        let (g, p) = check(&[&[PTR, COPY, CALL][..], &body].concat(), None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+    }
+}

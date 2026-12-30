@@ -76,6 +76,17 @@ impl Native<'_> {
             .map(|s| s.start + s.bytes.len() as u64)
             .max()
             .unwrap_or_default();
+        // A loader write may also target zero-fill outside file-backed
+        // data. Keep only sites that could overlap a guard or a literal.
+        let bss_start = self
+            .segments
+            .iter()
+            .filter(|s| s.flags == (elf::PF_R | elf::PF_W))
+            .map(|s| (s.start + s.bytes.len() as u64, s.memory_end))
+            .filter(|&(start, end)| start < end)
+            .map(|(start, _)| start.saturating_sub(15))
+            .min()
+            .unwrap_or(u64::MAX);
         let mut relro = self.relro.take();
         let mut mark = |slot: u64, info: u64| {
             let kind = info as u32;
@@ -88,16 +99,22 @@ impl Native<'_> {
             } else if let Some(r) = &mut relro {
                 r.record(slot, info);
             }
-            if slot >= ro_end {
+            if slot >= ro_end && slot < bss_start && kind != elf::R_AARCH64_COPY {
                 return;
             }
             if kind == elf::R_AARCH64_COPY {
                 blocked = None; // symbol-sized write
             } else if let Some(list) = &mut blocked
                 && self.segments.iter().any(|s| {
-                    s.flags & !elf::PF_X == elf::PF_R
-                        && slot < s.start + s.bytes.len() as u64
-                        && s.start < slot.saturating_add(16)
+                    let file_end = s.start + s.bytes.len() as u64;
+                    let (start, end) = if s.flags & !elf::PF_X == elf::PF_R {
+                        (s.start, file_end)
+                    } else if s.flags == (elf::PF_R | elf::PF_W) {
+                        (file_end, s.memory_end)
+                    } else {
+                        return false;
+                    };
+                    slot < end && start < slot.saturating_add(16)
                 })
             {
                 list.push(slot);

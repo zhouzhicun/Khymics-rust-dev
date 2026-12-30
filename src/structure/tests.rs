@@ -278,3 +278,28 @@ fn projection_preserves_an_interleaved_business_branch_and_its_phi() {
     assert_eq!(g.blocks[6].preds, [4, 5]);
     assert_eq!(g.blocks[6].phis[0].args, [(Some(4), 11), (Some(5), 12)]);
 }
+
+#[test]
+fn metadata_guard_keeps_its_shared_plain_return_including_inside_an_arm() {
+    // The old register-only guard edges converge on a return. Plain
+    // returns are normally emitted on each incoming edge, not at a label.
+    for (edges, head) in [
+        (vec![&[2, 1][..], &[2], &[]], 0),
+        (vec![&[4, 1][..], &[3, 2], &[3], &[], &[]], 1),
+    ] {
+        let (mut g, mut codes, values) = graph(&edges);
+        for b in &mut g.blocks {
+            b.phis.clear();
+        }
+        codes[head].metadata_guard = true;
+        codes[head + 1] = Code::default();
+        codes[head + 2].body.clear();
+        codes[head + 2].exit = Some("return result;".into());
+        let text = structure(&g, &codes, &values);
+        assert_eq!(text.matches("return result;").count(), 1, "{text}");
+        assert!(!text.contains(&format!("B{};", head + 1)), "{text}");
+        if head == 1 {
+            assert_eq!(text.matches("B4;").count(), 1, "{text}");
+        }
+    }
+}

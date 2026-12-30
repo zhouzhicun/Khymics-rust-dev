@@ -90,13 +90,18 @@ impl Writer<'_> {
         {
             return None;
         }
+        let (name, _) = self.whole_record(s, bytes * 2, true)?;
+        Some(format!("this.{name} = default;"))
+    }
+
+    fn whole_record(&self, s: &Step, width: i64, store: bool) -> Option<(String, i32)> {
         let m = self.model;
         let method = &m.md.methods[self.id];
-        let span = self.analysis.span(m, s, 0, bytes * 2)?;
+        let span = self.analysis.span(m, s, 0, width)?;
         let [f] = span.fields.as_slice() else {
             return None;
         };
-        if span.root != 0 || method.flags & 16 != 0 || span.delta != 0 || f.width != bytes * 2 {
+        if span.root != 0 || method.flags & 16 != 0 || span.delta != 0 || f.width != width {
             return None;
         }
         let owner = m.typedef(method.declaring_type);
@@ -111,7 +116,8 @@ impl Writer<'_> {
             || owner.byval_type != ty
             || m.info(ty as u32)?.definition != Some(method.declaring_type)
             || f.ty != field.type_index
-            || info.attributes & 0x70 != 0
+            || info.attributes & 0x50 != 0
+            || store && info.attributes & 0x20 != 0
             || !crate::layout::complete_value(m, info, f.width)
         {
             return None;
@@ -120,7 +126,7 @@ impl Writer<'_> {
         if declared.iter().filter(|v| ident(&v.name) == name).count() != 1 {
             return None;
         }
-        Some(format!("this.{name} = default;"))
+        Some((name, f.ty))
     }
 
     fn pieces(&self, span: &Span) -> Option<Vec<(String, u8)>> {
