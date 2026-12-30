@@ -542,7 +542,7 @@ impl<'a> Model<'a> {
             .map(|t| self.render_type(t, 0))
             .unwrap_or_else(|| format!("T_{index}").replace('-', "_"))
     }
-    fn render_type(&self, t: TypeInfo, depth: usize) -> String {
+    pub(crate) fn render_type(&self, t: TypeInfo, depth: usize) -> String {
         if depth > 12 {
             return "nint".into();
         }
@@ -1266,13 +1266,16 @@ mod abi_tests {
         crate::emit::render(model, &g, method, facts, a).unwrap().0
     }
 
-    #[test]
-    fn adjacent_loads_need_the_same_field_and_exact_return_width() {
+    fn pair_field_input() -> Inputs {
         let mut data = input(8, 32);
         data.elf[0x828..0x830].copy_from_slice(&0xa0000u64.to_le_bytes());
         data.elf[0x8c4..0x8c8].copy_from_slice(&24u32.to_le_bytes());
         data.elf[0x8f0..0x8f4].copy_from_slice(&32u32.to_le_bytes());
-        let mut m = aggregate(&data, &[5]);
+        data
+    }
+
+    fn pair_field(data: &Inputs) -> Model<'_> {
+        let mut m = aggregate(data, &[5]);
         m.fields.push(Default::default());
         m.hfas.push(Default::default());
         m.md.types[0].bitfield = 0;
@@ -1286,6 +1289,48 @@ mod abi_tests {
         m.md.methods[0].flags = 6;
         m.md.methods[0].parameters.clear();
         m.md.methods[0].return_type = 5;
+        m
+    }
+
+    #[test]
+    fn clearing_a_pair_requires_one_whole_writable_record_on_this() {
+        let mut data = pair_field_input();
+        let clear = 0xa9017c1f; // stp xzr,xzr,[x0,#16]
+        let emit = |m: &Model<'_>, op| pair_render(m, 0, &[op, 0xd65f03c0]);
+        {
+            let mut m = pair_field(&data);
+            m.md.types[0].generic_container = -1;
+            let text = emit(&m, clear);
+            assert_eq!(
+                text.matches("this.Captured = default;").count(),
+                1,
+                "{text}"
+            );
+            assert!(!text.contains("Native.stp"), "{text}");
+            for op in [
+                0xa901041f, // x1 supplies the high word
+                0xa9017c01, // x1 supplies the low word
+                0xa901fc1f, // shifted offset
+                0x29027c1f, // only the first eight bytes
+                0xa9817c1f, // pre-index updates the base
+                0xa9017c3f, // not this
+            ] {
+                let text = emit(&m, op);
+                assert!(!text.contains(" = default;"), "{op:x} {text}");
+            }
+            m.md.types[1].flags = 16;
+            assert!(!emit(&m, clear).contains(" = default;"));
+        }
+        data.elf[0x858] = 0x20; // initonly
+        let mut m = pair_field(&data);
+        m.md.types[0].generic_container = -1;
+        assert!(!emit(&m, clear).contains(" = default;"));
+    }
+
+    #[test]
+    fn adjacent_loads_need_the_same_field_and_exact_return_width() {
+        let data = pair_field_input();
+        let m = pair_field(&data);
         let lo = 0xf9400800;
         let hi = 0xf9400c01;
         let ret = 0xd65f03c0;

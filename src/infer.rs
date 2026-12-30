@@ -821,12 +821,6 @@ impl Analysis {
         a.track(g);
         a.solve(g, m, method, facts);
         a.bind_calls(g, m, facts, method);
-        a.bind_delegates(g, m);
-        a.direct_results(g, m, facts);
-        if !a.calls.is_empty() || !a.specialized.is_empty() {
-            a.solve(g, m, method, facts)
-        }
-        a.rebind_virtuals(g, m, method, facts);
         a.bind_context_methods(g, m, facts);
         a.track_static_joins(g, facts);
         a

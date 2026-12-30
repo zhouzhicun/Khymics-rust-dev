@@ -1194,3 +1194,16 @@ fn multiplied_array_stride_needs_an_exact_constant_and_all_address_uses() {
         assert!(!text.contains("].left"), "{text}");
     }
 }
+
+#[test]
+fn whole_record_storage_requires_closed_arguments_and_an_exact_size() {
+    let input = fixture();
+    let mut m = model(&input, &[2, 1]);
+    m.md.types[0].flags = 8;
+    assert!(complete_value(&m, m.info(5).unwrap(), 8)); // Marker<int>
+    for (ty, bytes) in [(0, 8), (6, 8), (7, 8), (8, 8), (5, 16)] {
+        assert!(!complete_value(&m, m.info(ty).unwrap(), bytes));
+    }
+    m.md.types[0].flags = 16;
+    assert!(!complete_value(&m, m.info(5).unwrap(), 8));
+}

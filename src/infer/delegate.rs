@@ -99,10 +99,10 @@ fn companions<'a>(rx: Id, ids: [Id; 3], read: impl Fn(Id) -> Option<(Id, &'a str
 }
 
 impl Analysis {
-    // A scheduler can keep method_code in a scratch register until the
-    // previous X0 has been moved to an argument. Require one exact 64-bit
+    // A scheduler may hold method_code or MethodInfo in a scratch
+    // register during argument setup. Require one exact 64-bit
     // move inside the same proof window. Never erase a shared source.
-    fn delegate_origin(&self, prior: &[Step], id: Id) -> Option<Id> {
+    pub(super) fn pointer_source(&self, prior: &[Step], id: Id) -> Option<Id> {
         let root = self.root(id);
         if root == id {
             return Some(id);
@@ -151,7 +151,7 @@ impl Analysis {
         s: &Step,
     ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
         let mem = s.read(MEM)?;
-        let read = |id| self.delegate_read(m, prior, self.delegate_origin(prior, id)?, mem);
+        let read = |id| self.delegate_read(m, prior, self.pointer_source(prior, id)?, mem);
         let (rx, target) = read(op_id(s, 0)?)?;
         if m.md.fields.get(target)?.name != "invoke_impl" {
             return None;
@@ -303,9 +303,9 @@ mod tests {
             let id = s.read(0).unwrap();
             let mut a = Analysis::default();
             a.track(&g);
-            assert_eq!(a.delegate_origin(&g.steps[..n], id) == Some(src), ok);
+            assert_eq!(a.pointer_source(&g.steps[..n], id) == Some(src), ok);
             if ok {
-                assert!(a.delegate_origin(&[], id).is_none());
+                assert!(a.pointer_source(&[], id).is_none());
                 a.delegate_inputs.insert(s.ins.pc, arguments(s, 1).unwrap());
                 a.calls.insert(s.ins.pc, 1);
                 assert!(a.consumed_delegate(&g).contains(&src));

@@ -14,6 +14,8 @@ use std::{
     time::Instant,
 };
 
+mod bases;
+
 const LARGE_METHOD: usize = 16_384;
 // File bodies stream to disk. Bound the pending manifest by row count
 // as well as type count, while permitting one indivisible oversized type.
@@ -570,9 +572,10 @@ impl<'a, 'data> Batch<'a, 'data> {
         }
         writeln!(
             out,
-            "{access} {kind} {}{}\n{{",
+            "{access} {kind} {}{}{}\n{{",
             bare(&ty.name),
-            model.generic(ty.generic_container)
+            model.generic(ty.generic_container),
+            bases::suffix(model, tid)
         )?;
         write_fields(model, tid, &mut out)?;
         let mut rows = Vec::with_capacity(ty.method_count as usize);

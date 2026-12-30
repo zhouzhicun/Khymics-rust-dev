@@ -69,6 +69,60 @@ fn member_literal(m: &Model<'_>, f: &Field, kind: u8, bits: u128) -> Option<Stri
     })
 }
 impl Writer<'_> {
+    /// A single STP may clear a struct, including all its padding. Match
+    /// the whole footprint at once, before considering individual lanes.
+    /// Do not combine distinct stores or move any following write barrier.
+    pub(super) fn clear_pair(&self, s: &Step, bytes: i64) -> Option<String> {
+        let ins = &s.ins;
+        let zero = match bytes {
+            4 => "wzr",
+            8 => "xzr",
+            _ => return None,
+        };
+        if ins.mnemonic != "stp" || ins.operands.first()? != zero || ins.operands.get(1)? != zero {
+            return None;
+        }
+        let mem = ins.memory.as_ref()?;
+        if mem.writeback
+            || mem.post_index
+            || mem.index.is_some()
+            || self.stack.get(&ins.pc).is_some()
+        {
+            return None;
+        }
+        let m = self.model;
+        let method = &m.md.methods[self.id];
+        let span = self.analysis.span(m, s, 0, bytes * 2)?;
+        let [f] = span.fields.as_slice() else {
+            return None;
+        };
+        if span.root != 0 || method.flags & 16 != 0 || span.delta != 0 || f.width != bytes * 2 {
+            return None;
+        }
+        let owner = m.typedef(method.declaring_type);
+        let ty = self.analysis.ty(span.root)?;
+        let declared = m.md.fields.get(
+            owner.field_start as usize..owner.field_start.checked_add(owner.field_count)? as usize,
+        )?;
+        let ordinal = f.number.checked_sub(owner.field_start as usize)?;
+        let field = declared.get(ordinal)?;
+        let info = m.info(field.type_index as u32)?;
+        if owner.generic_container >= 0
+            || owner.byval_type != ty
+            || m.info(ty as u32)?.definition != Some(method.declaring_type)
+            || f.ty != field.type_index
+            || info.attributes & 0x70 != 0
+            || !crate::layout::complete_value(m, info, f.width)
+        {
+            return None;
+        }
+        let name = ident(&field.name);
+        if declared.iter().filter(|v| ident(&v.name) == name).count() != 1 {
+            return None;
+        }
+        Some(format!("this.{name} = default;"))
+    }
+
     fn pieces(&self, span: &Span) -> Option<Vec<(String, u8)>> {
         let object = self.values.get(span.root as usize)?;
         if object.is_empty() {

@@ -234,6 +234,7 @@ struct Writer<'a> {
     bool_masks: std::collections::HashMap<Id, String>,
     live_in: Vec<bool>,
     argument_types: [Option<i32>; 8],
+    integer_moves: std::collections::HashMap<Id, u8>,
     stack: crate::stack::Plan,
     facts: crate::usage::Facts,
     analysis: crate::infer::Analysis,
@@ -366,6 +367,7 @@ impl<'a> Writer<'a> {
             bool_masks: Default::default(),
             live_in,
             argument_types,
+            integer_moves: Default::default(),
             stack,
             constants: std::mem::take(&mut facts.literals),
             facts,
@@ -768,6 +770,13 @@ impl<'a> Writer<'a> {
             return src.clone();
         }
         let value = self.get(s, first);
+        if first < V0
+            && let Some(from) = s.read(first).and_then(|id| self.entry_integer(id))
+            && let Some(to) = self.model.info(ty as u32).filter(|t| !t.by_ref)
+            && matches!((from, to.kind), (8, 9) | (9, 8) | (10, 11) | (11, 10))
+        {
+            return format!("unchecked(({})({value}))", self.model.ty(ty));
+        }
         // A register containing a raw byte slice may be wider than the
         // managed return value or call parameter. Apply the ABI narrowing
         // at this use, without changing the value for other consumers.
@@ -1474,6 +1483,13 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if !load
+            && count == 2
+            && let Some(clear) = self.clear_pair(s, bytes)
+        {
+            c.body.push(clear);
+            return true;
+        }
         if !load && bytes == 8 && count == 2 && self.store_pair(s, c).is_some() {
             return true;
         }
@@ -1760,15 +1776,13 @@ impl<'a> Writer<'a> {
         match ins.flow {
             Flow::Return => {
                 c.exit = Some(if let Some(r) = ret {
-                    let mut val = self.pack(s, r, self.model.md.methods[self.id].return_type);
-                    if self
-                        .model
-                        .info(self.model.md.methods[self.id].return_type as u32)
-                        .is_some_and(|t| t.kind == 2 && !t.by_ref)
-                    {
-                        val = match val.as_str() {
-                            "1" => "true".into(),
-                            "0" => "false".into(),
+                    let ty = self.model.md.methods[self.id].return_type;
+                    let mut val = self.pack(s, r, ty);
+                    if let Some(t) = self.model.info(ty as u32).filter(|v| !v.by_ref) {
+                        val = match (val.as_str(), t.kind) {
+                            ("1", 2) => "true".into(),
+                            ("0", 2) => "false".into(),
+                            ("0", _) if crate::infer::reference(self.model, t) => "null".into(),
                             _ => val,
                         };
                     }
@@ -1902,6 +1916,9 @@ impl<'a> Writer<'a> {
         if let Some(r) = reg(dest)
             && s.written(r).is_some()
         {
+            if r < crate::graph::SP && op == "mov" {
+                self.track_integer_move(s, r);
+            }
             if r < crate::graph::SP && matches!(op, "mov" | "and") && self.copy_word(s, r).is_some()
             {
                 return;

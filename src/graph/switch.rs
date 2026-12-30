@@ -937,6 +937,34 @@ mod tests {
     }
 
     #[test]
+    fn late_invalid_case_only_rolls_back_its_own_dispatch() {
+        let mut words = WORDS.to_vec();
+        words[8] = 0x14000004; // case zero enters an independent guard
+        words.extend(WORDS);
+        words[15] -= 12 * 32; // same table base from the second ADR
+        words[20] = 0x17fffffb; // speculative case jumps past guard two
+        let g = build(&words, &[0, 2, 2]);
+        assert!(g.blocks[g.index[&0x400c]].switch.is_some());
+        assert!(g.blocks[g.index[&0x403c]].switch.is_none());
+        assert!(g.blocks[g.index[&0x403c]].edges.is_empty());
+        assert!(!g.index.contains_key(&0x4050));
+    }
+
+    #[test]
+    fn dispatch_reached_only_through_a_rejected_arm_disappears() {
+        let mut words = WORDS.to_vec();
+        words[8] = 0x17fffffb; // case zero bypasses the first bounds check
+        words[9] = 0x14000003; // case one is the only edge to guard two
+        words.extend(WORDS);
+        words[15] -= 12 * 32;
+        let g = build(&words, &[0, 1, 1]);
+        preserved(&g);
+        assert!(!g.index.contains_key(&0x4020));
+        assert!(!g.index.contains_key(&0x4030));
+        assert!(!g.index.contains_key(&0x403c));
+    }
+
+    #[test]
     fn scheduled_fp_immediates_and_dispatch_mask_boundary() {
         let gap = [0x1e6c100a]; // fmov d10, #0.5
         let words = scheduled(&gap, &[0xd503201f; 27], &[]);

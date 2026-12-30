@@ -447,6 +447,24 @@ impl<'m, 'a> Walker<'m, 'a> {
     }
 }
 
+/// A whole-record zero store needs an exact storage footprint, independent
+/// of ABI classification. Closed generic fields have no reliable size on
+/// the uninstantiated definition, so measure them with their own arguments.
+pub(crate) fn complete_value(m: &Model<'_>, t: TypeInfo, bytes: i64) -> bool {
+    let Some(id) = t.definition else { return false };
+    let Some(d) = m.md.types.get(id as usize) else {
+        return false;
+    };
+    !t.by_ref
+        && d.bitfield & 3 == 1
+        && d.flags & 0x18 == 8
+        && (t.kind == 0x15 || t.kind == 0x11 && registered_size(m, id) == Some(bytes))
+        && closed_element(m, t)
+        && Walker::new(m)
+            .measure(t, None)
+            .is_some_and(|s| s.bytes == bytes)
+}
+
 /// AAPCS64 places the same small aggregate in a single X register both
 /// as a parameter and as a result. A failed HFA query is not evidence:
 /// a closed generic of floats may have an unresolved definition-level HFA.

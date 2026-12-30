@@ -1521,3 +1521,64 @@ fn scalar_consumers_narrow_movi_through_phi_only_at_known_width() {
     let src = recover_fp(&[0x0f026440, 0xd65f03c0], 12);
     assert!(src.contains("return 32.0F;"), "{src}");
 }
+
+#[test]
+fn entry_integer_bits_are_reinterpreted_at_the_managed_use_only() {
+    let invoke = |actual: u64, expected: u64, narrow: bool| {
+        // mov w19,w1; mov w1,w19; bl callee; ret
+        let mut input = example(&[
+            if narrow { 0x2a0103f3 } else { 0xaa0103f3 },
+            if narrow { 0x2a1303e1 } else { 0xaa1303e1 },
+            0x9400007e,
+            0xd65f03c0,
+        ]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        input.elf[0x838..0x840].copy_from_slice(&(actual << 16).to_le_bytes());
+        input.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+        input.elf[0x848..0x850].copy_from_slice(&(expected << 16).to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        m.md.methods[0].parameters[0].type_index = 17;
+        let mut called = m.md.methods[0].clone();
+        called.name = "Take".into();
+        called.parameters[0].type_index = 18;
+        m.md.methods.push(called);
+        m.addresses.push(Some(0x4300));
+        m.address_map
+            .insert(0x4300, crate::model::AddressMethods::Single(1));
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    for (a, b, narrow, want) in [
+        (9, 8, true, "int"),
+        (8, 9, false, "uint"),
+        (10, 11, false, "ulong"),
+        (11, 10, false, "long"),
+    ] {
+        let src = invoke(a, b, narrow);
+        assert!(
+            src.contains(&format!("Take(unchecked(({want})(arg)))")),
+            "{src}"
+        );
+    }
+    assert!(!invoke(10, 11, true).contains("Take(unchecked((ulong)"));
+    assert!(invoke(9, 9, true).contains("Take(arg)"));
+}
+
+#[test]
+fn zero_return_needs_a_managed_reference_signature_for_null() {
+    for (kind, want) in [
+        (0x1cu64, "null"),
+        (0x12, "null"),
+        (0xe, "null"),
+        (8, "0"),
+        (0x18, "0"),
+        (0x13, "0"),
+    ] {
+        let mut input = example(&[0xaa1f03e0, 0xd65f03c0]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        input.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        m.md.methods[0].return_type = 17;
+        let src = recover(&m, 0, 128, true).unwrap().source;
+        assert!(src.contains(&format!("return {want};")), "{src}");
+    }
+}

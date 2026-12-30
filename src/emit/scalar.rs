@@ -241,6 +241,31 @@ pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Optio
 }
 
 impl Writer<'_> {
+    // Integer parameter signedness can be lost even when its bits are
+    // untouched. Follow only register moves, stopping at truncation or
+    // redefinition. Do not turn a W copy into an X pointer alias.
+    pub(super) fn entry_integer(&self, id: Id) -> Option<u8> {
+        if id >= 8 {
+            return self.integer_moves.get(&id).copied();
+        }
+        let t = self.model.info(self.argument_types[id as usize]? as u32)?;
+        (!t.by_ref && matches!(t.kind, 8..=11)).then_some(t.kind)
+    }
+
+    pub(super) fn track_integer_move(&mut self, s: &Step, r: Reg) {
+        let [to, from] = s.ins.operands.as_slice() else {
+            return;
+        };
+        if let Some(input) = reg(from).and_then(|src| s.read(src))
+            && let Some(kind) = self.entry_integer(input)
+            && (to.starts_with('x') && from.starts_with('x')
+                || kind <= 9 && to.starts_with('w') && from.starts_with('w'))
+            && let Some(output) = s.written(r)
+        {
+            self.integer_moves.insert(output, kind);
+        }
+    }
+
     fn managed_bool(&self, id: Id) -> bool {
         let root = self.analysis.root(id);
         self.managed_bools.contains(&root)

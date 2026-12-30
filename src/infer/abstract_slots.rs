@@ -472,6 +472,44 @@ mod tests {
     }
 
     #[test]
+    fn tail_receiver_can_be_the_result_of_a_prior_abstract_call() {
+        let input = input();
+        let mut m = hierarchy(&input);
+        m.md.methods[0].return_type = 1;
+        let check = |first, second, expected| {
+            // Save LR, call slot 0, use the returned object to dispatch
+            // slot 0 again as a tail call after restoring the entry LR.
+            let bytes = [
+                0xa9bf7bfdu32,
+                0xf9400009,
+                first,
+                0xd63f0100,
+                0xf9400009,
+                second,
+                0xa8c17bfd,
+                0xd61f0100,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            let a = Analysis::new(&g, &m, 0, &Facts::default());
+            assert_eq!(
+                a.calls.get(&0x101c).copied(),
+                expected,
+                "{:?}\n{}",
+                a.calls,
+                g.dump()
+            );
+        };
+        let good = 0xa9538528; // ldp x8,x1,[x9,#312]
+        let bad = 0xa9538928; // MethodInfo in x2 instead of x1
+        check(good, good, Some(0));
+        check(bad, good, None);
+        check(good, bad, None);
+    }
+
+    #[test]
     fn tail_binding_requires_a_private_pair_and_the_entry_link() {
         let input = input();
         let m = hierarchy(&input);
@@ -513,6 +551,13 @@ mod tests {
         let save = 0xa9bf7bfd;
         let restore = 0xa8c17bfd;
         check(&[base, pair, br], true);
+        let scratch = 0xa953a928; // ldp x8, x10, [x9,#312]
+        let copy = 0xaa0a03e1; // mov x1,x10
+        check(&[base, scratch, copy, br], true);
+        check(&[base, scratch, 0x2a0a03e1, br], false); // mov w1,w10
+        check(&[base, scratch, copy, 0xf900013f, br], false); // stale pair
+        check(&[base, scratch, copy, 0xaa0a03e5, br], false); // shared scratch
+
         check(&[save, base, pair, restore, br], true);
         check(&[base, 0xa9538928, br], false); // wrong MethodInfo register
         check(&[base, pair, 0xf900013f, br], false); // intervening store

@@ -4,7 +4,7 @@ mod arity;
 mod switch;
 use crate::arm64::{Flow, Instruction, decode};
 use anyhow::{Result, ensure};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 pub use switch::Switch;
 
@@ -175,6 +175,16 @@ fn effects<A: Into<CallEffects>>(
     }
     (read, write)
 }
+
+// A bad speculative arm must be removed along with the blocks it made
+// reachable. Rebuild once without rejected sites, then use the existing
+// local-only and table-free fallbacks. Never retry once per table.
+enum TableScope {
+    All,
+    Excluding(HashSet<u64>),
+    Local,
+}
+
 impl Graph {
     pub fn build(
         entry: u64,
@@ -207,7 +217,15 @@ impl Graph {
         code: impl Fn(u64) -> Option<u32>,
         table: impl Fn(u64, usize) -> Option<&'a [u8]>,
     ) -> Result<Self> {
-        Self::build_cfg(entry, bytes, args, returns, stops, code, (table, true))
+        Self::build_cfg(
+            entry,
+            bytes,
+            args,
+            returns,
+            stops,
+            code,
+            (table, TableScope::All),
+        )
     }
 
     fn build_cfg<'a, A: Into<CallEffects>>(
@@ -217,7 +235,7 @@ impl Graph {
         returns: u128,
         stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
-        (table, cross_block): (impl Fn(u64, usize) -> Option<&'a [u8]>, bool),
+        (table, scope): (impl Fn(u64, usize) -> Option<&'a [u8]>, TableScope),
     ) -> Result<Self> {
         ensure!(
             entry & 3 == 0 && !bytes.is_empty() && bytes.len().is_multiple_of(4),
@@ -237,8 +255,8 @@ impl Graph {
         let mut decoded: Vec<Option<Instruction>> =
             std::iter::repeat_with(|| None).take(count).collect();
         let mut leaders = vec![false; count];
-        let mut islands = std::collections::HashSet::new();
-        let mut occupied = std::collections::HashSet::new();
+        let mut islands = HashSet::new();
+        let mut occupied = HashSet::new();
         while let Some((mut pc, guard)) = todo.pop() {
             if !local(pc) {
                 if pc.is_multiple_of(4) && !islands.contains(&pc) && islands.len() < 1024 {
@@ -291,6 +309,7 @@ impl Graph {
                     Flow::Jump(t) => todo.push((t, None)),
                     Flow::JumpIndirect => {
                         if let Some(guard) = guard
+                            && !matches!(&scope, TableScope::Excluding(sites) if sites.contains(&(pc - 4)))
                             && let Some(dispatch) = switch::recognize(
                                 &decoded,
                                 (guard, i),
@@ -298,7 +317,7 @@ impl Graph {
                                 limit,
                                 &table,
                                 &mut case_budget,
-                                cross_block,
+                                !matches!(scope, TableScope::Local),
                             )
                         {
                             todo.extend(dispatch.targets().map(|pc| (pc, None)));
@@ -382,28 +401,31 @@ impl Graph {
             }
             blocks[b].edges = edges;
         }
-        // A speculative dispatch may invalidate another site's incoming
-        // edges. Retry once with local proofs to preserve independent tables.
-        let retry_local = tables.values().any(|t| t.cross_block());
-        for dispatch in tables.into_values() {
-            let Some((i, sw)) = dispatch.bind(&blocks, &steps, &index) else {
-                // Newly reached alternatives invalidated the proof. Rebuild
-                // without speculative successors, restoring Native.Jump.
-                drop((blocks, steps, index, reads, writes));
-                if retry_local {
-                    return Self::build_cfg(
-                        entry,
-                        bytes,
-                        args,
-                        returns,
-                        stops,
-                        code,
-                        (table, false),
-                    );
+        if !tables.is_empty() {
+            // Bind every site against the same final predecessor graph before
+            // deciding which to exclude. Hash iteration order must not affect
+            // recovery. Every retained site is proved again after rebuilding.
+            let retry_local = tables.values().any(|t| t.cross_block());
+            let proposed = tables.len();
+            let mut rejected = HashSet::new();
+            for (branch, dispatch) in tables {
+                if let Some((i, sw)) = dispatch.bind(&blocks, &steps, &index) {
+                    blocks[i].switch = Some(sw);
+                } else {
+                    rejected.insert(branch);
                 }
-                return Self::build_with_islands(entry, bytes, args, returns, stops, code);
-            };
-            blocks[i].switch = Some(sw);
+            }
+            if !rejected.is_empty() {
+                drop((blocks, steps, index, reads, writes));
+                let next = if rejected.len() < proposed && matches!(scope, TableScope::All) {
+                    TableScope::Excluding(rejected)
+                } else if retry_local {
+                    TableScope::Local
+                } else {
+                    return Self::build_with_islands(entry, bytes, args, returns, stops, code);
+                };
+                return Self::build_cfg(entry, bytes, args, returns, stops, code, (table, next));
+            }
         }
         // Pruned SSA. Solve liveness by a backwards work queue, then rename in
         // forward order. A late predecessor gets a placeholder only for live-ins.

@@ -80,9 +80,18 @@ fn signature(
 // Require the receiver's vtable pair in this block, read at the same
 // memory version as the exit. In particular never merge a stale MethodInfo
 // after an intervening write or a call that could replace the target.
-fn paired(g: &Graph, prior: &[Step], s: &Step, (target, hidden): (Id, Id)) -> bool {
+fn paired(a: &Analysis, g: &Graph, prior: &[Step], s: &Step, (target, hidden): (Id, Id)) -> bool {
+    // The compiler may load MethodInfo into a scratch register before
+    // moving it into the hidden argument. Require one private full-width
+    // move in this block and check the original load's memory version.
+    let Some(source) = a.pointer_source(prior, hidden) else {
+        return false;
+    };
+    if source != hidden && g.uses[hidden as usize] != 1 {
+        return false;
+    }
     let Some(mem) = s.read(MEM) else { return false };
-    [target, hidden].into_iter().all(|id| {
+    [target, source].into_iter().all(|id| {
         g.uses[id as usize] == 1
             && prior.iter().rev().any(|p| {
                 p.ins.op == Op::Load
@@ -242,7 +251,7 @@ impl Analysis {
             if !self
                 .dispatch_reads
                 .get(&pc)
-                .is_some_and(|&ids| paired(g, prior, s, ids))
+                .is_some_and(|&ids| paired(self, g, prior, s, ids))
                 || !signature(m, caller, sig, s, |id| {
                     !unavailable.contains(&self.root(id))
                 })
