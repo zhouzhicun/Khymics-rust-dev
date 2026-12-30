@@ -238,6 +238,37 @@ impl<'a> Native<'a> {
             .or_else(|| self.raw(address))
     }
 
+    /// Query one unwind row for a function with this exact entry point.
+    /// Limit optional metadata work independently of the function size.
+    pub(crate) fn frame_row<T>(
+        &self,
+        va: u64,
+        pc: u64,
+        read: impl FnOnce(&gimli::UnwindTableRow<usize>) -> Option<T>,
+    ) -> Option<T> {
+        let unwind = self.unwind.as_ref()?;
+        let fde = unwind
+            .header
+            .table()?
+            .fde_for_address(&unwind.frames, &unwind.bases, va, EhFrame::cie_from_offset)
+            .ok()?;
+        if fde.initial_address() != va
+            || !self.is_executable(va)
+            || !self.is_executable(va.checked_add(fde.len())?.checked_sub(1)?)
+        {
+            return None;
+        }
+        let mut ctx = gimli::UnwindContext::new();
+        let mut rows = fde.rows(&unwind.frames, &unwind.bases, &mut ctx).ok()?;
+        for _ in 0..256 {
+            let row = rows.next_row().ok()??;
+            if row.contains(pc) {
+                return read(row);
+            }
+        }
+        None
+    }
+
     /// Exact exclusive end from DWARF. Do not infer a function extent from
     /// the next managed pointer, which could cross thunks and padding.
     pub fn function_end(&self, va: u64) -> Option<u64> {

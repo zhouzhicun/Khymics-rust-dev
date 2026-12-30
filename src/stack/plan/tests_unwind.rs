@@ -1,0 +1,84 @@
+use super::*;
+use Action::*;
+const PC: u64 = 0x1000;
+const CALL: u32 = 0x94000008;
+const PTR: u32 = 0x910003e9;
+const COPY: u32 = 0xf90007e9;
+
+fn check(
+    middle: &[u32],
+    outgoing: Option<u64>,
+    edit: impl FnOnce(&mut [Option<i64>; 12]),
+) -> (Graph, Plan) {
+    let mut words = vec![
+        0xd10103ff, // sub sp,sp,#64
+        0xf90013fe, // str lr,[sp,#32]
+        0xa9034ff4, // stp x20,x19,[sp,#48]
+        0xb9002fe8, // str w8,[sp,#44] in the other half of LR's unit
+    ];
+    words.extend_from_slice(middle);
+    words.extend([0xa9434ff4, 0xf94013fe, 0x910103ff, 0xd65f03c0]);
+    let bytes = words
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(PC, &bytes, |_| 0xff, 0).unwrap();
+    let mut scan = Scan::default();
+    walk(&g, |block, i, s, e| {
+        scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, None)
+    });
+    let mut plan = Plan::default();
+    let mut offsets = [None; 12];
+    offsets[0] = Some(-8);
+    offsets[1] = Some(-16);
+    offsets[11] = Some(-32);
+    edit(&mut offsets);
+    assert!(!scan.invalid, "{}", g.dump());
+    scan.mark_overlaps();
+    scan.saved_area(&g, &mut plan, &offsets);
+    (g, plan)
+}
+
+#[test]
+fn unwind_slots_exclude_the_application_word_and_local_pointer_copy() {
+    let (g, p) = check(&[PTR, COPY, CALL, 0xb9402fe1], None, |_| {});
+    for (i, n) in [(1, 0), (2, 0), (2, 1), (8, 0), (8, 1), (9, 0)] {
+        assert_eq!(p.action(PC + 4 * i, n), Drop, "{}", g.dump());
+    }
+    for i in [3, 5, 7] {
+        assert_eq!(p.action(PC + 4 * i, 0), Keep);
+    }
+    assert_eq!(p.locals(), 0);
+    assert!(!p.silent(g.steps[4].written(9).unwrap()));
+    let p = Plan::new(&g, |_| None);
+    assert_eq!(p.action(PC + 4, 0), Keep); // no unwind corroboration
+}
+
+#[test]
+fn reject_unmatched_or_exposed_saved_locations() {
+    for middle in [
+        vec![0x910083e0, CALL],                         // direct address of LR
+        vec![0x910083e9, COPY, CALL],                   // copy of address of LR
+        vec![PTR, COPY, CALL, 0xf94007e1],              // reloaded pointer
+        vec![PTR, COPY, 0x910023e0, CALL],              // alias of the pointer slot
+        vec![0xb90027e8, CALL],                         // partial write to the LR slot
+        vec![CALL, 0xb94027e8],                         // partial read
+        vec![CALL, 0xb4000060, 0x910103ff, 0xd10103ff], // pop on only one path
+        vec![CALL, 0xd10043ff, CALL, 0x910043ff],       // changing SP across calls
+    ] {
+        let (g, p) = check(&middle, None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+    }
+    let (_, p) = check(&[CALL], Some(40), |_| {});
+    assert_eq!(p.action(PC + 4, 0), Keep);
+    for (reg, offset) in [
+        (11, None),
+        (0, Some(-16)),
+        (1, None),
+        (11, Some(-31)),
+        (3, Some(i64::MIN)),
+    ] {
+        let (_, p) = check(&[CALL], None, |a| a[reg] = offset);
+        assert_eq!(p.action(PC + 4, 0), Keep);
+    }
+}

@@ -1,4 +1,7 @@
 mod borrow;
+#[cfg(test)]
+mod tests_unwind;
+mod unwind;
 use super::{Effect, State, layout, walk};
 use crate::arm64::{Flow, register_bits};
 use crate::graph::{Graph, Id, Reg, SP, reg};
@@ -124,6 +127,8 @@ struct Scan {
     pointer_slots: Vec<(i64, i64)>,
     outgoing_end: Option<i64>,
     first_call: Option<usize>,
+    call_sp: Option<i64>,
+    last_call_pc: u64,
     pops: Vec<(Site, i64)>,
     returns: usize,
 }
@@ -180,7 +185,13 @@ impl Scan {
             self.pops.push((site, after));
         }
         if call {
-            self.first_call.get_or_insert(site.i);
+            if self.first_call.is_none() {
+                self.first_call = Some(site.i);
+                self.call_sp = Some(sp);
+            } else if self.call_sp != Some(sp) {
+                self.call_sp = None;
+            }
+            self.last_call_pc = ins.pc;
             let size = if let Flow::Call(t) = ins.flow {
                 outgoing(t)
             } else {
@@ -328,10 +339,7 @@ impl Scan {
         }
     }
 
-    fn finish(mut self, g: &Graph, plan: &mut Plan, managed: Option<(&Model<'_>, &Analysis)>) {
-        if self.invalid {
-            return;
-        }
+    fn mark_overlaps(&mut self) {
         // Mark *both* participants, including the smaller contained range.
         let mut high = i64::MIN;
         let mut slots = self.slots.iter_mut().peekable();
@@ -341,6 +349,13 @@ impl Scan {
                 || self.outgoing_end.is_some_and(|limit| start < limit);
             high = high.max(slot.end);
         }
+    }
+
+    fn finish(mut self, g: &Graph, plan: &mut Plan, managed: Option<(&Model<'_>, &Analysis)>) {
+        if self.invalid {
+            return;
+        }
+        self.mark_overlaps();
         // Resolve complete register signatures before treating the whole
         // outgoing argument window as a possible reader of the frame.
         if !self.unbounded.is_empty()
@@ -360,6 +375,9 @@ impl Scan {
         if !self.pointer_slots.is_empty()
             && (!self.unbounded.is_empty() || self.highest_escape.is_some())
         {
+            if let Some((m, _)) = managed {
+                self.unwind_saves(g, m, plan);
+            }
             return;
         }
         for (p, ptr) in &self.pointer_slots {
@@ -460,6 +478,9 @@ impl Scan {
             // is no contiguous save area, use a separate byte-range proof.
             // Keep all application slots, even below this boundary.
             let Some(floor) = managed.and_then(|(m, _)| self.read_floor(g, m)) else {
+                if let Some((m, _)) = managed {
+                    self.unwind_saves(g, m, plan);
+                }
                 return;
             };
             candidates.clear();

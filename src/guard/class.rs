@@ -1,91 +1,257 @@
-//! RuntimeHelpers.RunClassConstructor already implements the once-only
-//! protocol. Collapse an exact inline test only if the runtime itself
-//! independently supplies the flag displacement for this build.
+//! RuntimeHelpers.RunClassConstructor implements the same once-only test.
+//! Require a runtime-confirmed flag displacement and the exact class value
+//! on both paths. Never move a user load across the initialization call.
 use crate::{
     arm64::Flow,
-    graph::{Graph, Id, MEM, reg},
+    graph::{Block, Graph, Id, MEM, Step, reg},
+    infer::Analysis,
     model::Model,
     usage::Facts,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct Initializers {
     pub(crate) loads: HashSet<usize>,
     pub(crate) heads: HashSet<usize>,
     pub(crate) consumed: HashSet<Id>,
+    pub(crate) retired_phis: Vec<Id>,
 }
-pub(crate) fn initializers(g: &Graph, m: &Model<'_>, facts: &Facts) -> Initializers {
-    let Some(offset) = m.class_init_offset else {
-        return Initializers::default();
-    };
-    recognize(g, facts, offset, |pc| {
+pub(crate) fn initializers(
+    g: &Graph,
+    m: &Model<'_>,
+    facts: &Facts,
+    analysis: &Analysis,
+    addresses: HashMap<Id, u32>,
+    paired: impl Fn(&Block, usize) -> bool,
+) -> Initializers {
+    let known = |pc| {
         m.helpers
             .get(&pc)
-            .is_some_and(|h| h.name == "il2cpp_runtime_class_init")
-    })
+            .is_some_and(|h| h.name == "il2cpp_runtime_class_init" && h.args == 1 && !h.returns)
+    };
+    recognize(
+        g,
+        facts,
+        Addresses::collect(
+            g,
+            facts,
+            addresses,
+            crate::infer::statics_offset(m.md.version),
+            paired,
+        ),
+        m.class_init_offset,
+        known,
+        |id| analysis.class(id),
+    )
 }
 
-fn recognize(g: &Graph, facts: &Facts, offset: i64, init: impl Fn(u64) -> bool) -> Initializers {
-    let mut proof = Initializers::default();
-    if facts.classes.is_empty() {
-        return proof;
+// Equality of a displayed type name is insufficient. In particular the
+// runtime type of an arbitrary object is not its declared class.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    base: Id,
+    offset: i64,
+    ty: i32,
+}
+#[derive(Default)]
+struct Addresses {
+    // A class or storage address can have several kinds of uses: an
+    // ordinary field access, a barrier, a guard, or an incoming phi edge.
+    // Only the sum of all justified uses may retire its definition.
+    classes: HashMap<Id, Slot>,
+    storage: HashMap<Id, Id>,
+    covered: HashMap<Id, u32>,
+}
+
+fn pointer(s: &Step) -> Option<(Id, Id, i64)> {
+    let m = s.ins.memory.as_ref()?;
+    let dst = s.ins.operands.first()?;
+    if !matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
+        || !dst.starts_with('x')
+        || m.writeback
+        || m.post_index
+        || m.index.is_some()
+    {
+        return None;
     }
-    for (i, window) in g.blocks.windows(3).enumerate() {
+    Some((s.written(reg(dst)?)?, s.read(reg(&m.base)?)?, m.offset))
+}
+
+impl Addresses {
+    fn collect(
+        g: &Graph,
+        f: &Facts,
+        addresses: HashMap<Id, u32>,
+        statics: Option<i64>,
+        paired: impl Fn(&Block, usize) -> bool,
+    ) -> Self {
+        let mut a = Self {
+            covered: addresses,
+            ..Self::default()
+        };
+        if f.classes.is_empty() {
+            return a;
+        }
+        for b in &g.blocks {
+            // Only forward, grounded pairs. A loop or an unclassified
+            // predecessor cannot supply the missing slot evidence.
+            for p in &b.phis {
+                if let [(_, x), (_, y)] = p.args.as_slice()
+                    && let Some(&slot) = a.classes.get(x)
+                    && a.classes.get(y) == Some(&slot)
+                {
+                    a.classes.insert(p.id, slot);
+                }
+            }
+            for i in b.ops.clone() {
+                let s = &g.steps[i];
+                // Count the barrier argument only for an adjacent, proven
+                // same-slot reference store. A pre-index update is a second
+                // SSA definition, which cannot escape this pair.
+                if matches!(s.ins.mnemonic.as_str(), "str" | "stur")
+                    && i + 1 < b.ops.end
+                    && let Some(mem) = &s.ins.memory
+                    && mem.base == "x0"
+                    && !mem.post_index
+                    && mem.index.is_none()
+                    && let Some(base) = s.read(0)
+                    && let Some(&owner) = a.storage.get(&base)
+                    && let Some(arg) = g.steps[i + 1].read(0)
+                    && (if mem.writeback {
+                        s.written(0) == Some(arg) && g.uses[arg as usize] == 1
+                    } else {
+                        mem.offset == 0 && base == arg
+                    })
+                    && paired(b, i + 1)
+                {
+                    // The field pass counts non-writeback stores already.
+                    // With writeback it counts neither the base nor the output.
+                    if mem.writeback {
+                        a.cover(base, 1);
+                    }
+                    a.cover(arg, 1);
+                    if a.retired(g, base) {
+                        a.cover(owner, 1);
+                    }
+                }
+                let Some((dst, base, offset)) = pointer(s) else {
+                    continue;
+                };
+                if let Some(&ty) = f.classes.get(&dst) {
+                    a.classes.insert(dst, Slot { base, offset, ty });
+                } else if statics == Some(offset) && a.classes.contains_key(&base) {
+                    a.storage.insert(dst, base);
+                    if a.retired(g, dst) {
+                        a.cover(base, 1)
+                    }
+                }
+            }
+        }
+        a
+    }
+    fn cover(&mut self, id: Id, count: u32) {
+        *self.covered.entry(id).or_default() += count;
+    }
+    fn retired(&self, g: &Graph, id: Id) -> bool {
+        self.covered.get(&id) == Some(&g.uses[id as usize])
+    }
+}
+
+fn flag(g: &Graph, end: usize, start: usize, offset: i64, facts: &Facts) -> Option<(usize, Id)> {
+    let test = &g.steps[end - 1];
+    let dst = test.ins.operands.first().filter(|r| r.starts_with('w'))?;
+    let r = reg(dst)?;
+    let id = test.read(r)?;
+    if test.ins.mnemonic != "cbnz" || g.uses[id as usize] != 1 {
+        return None;
+    }
+    for index in (start..end - 1).rev().take(8) {
+        let s = &g.steps[index];
+        if s.written(r) == Some(id) {
+            let m = s.ins.memory.as_ref()?;
+            if !matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
+                || s.ins.operands.first() != Some(dst)
+                || m.offset != offset
+                || m.writeback
+                || m.post_index
+                || m.index.is_some()
+            {
+                return None;
+            }
+            return Some((index, s.read(reg(&m.base)?)?));
+        }
+        // Scheduling may interleave register setup and metadata reads.
+        // Keep these in place. Stores, calls and unknown memory stop the proof.
+        if !matches!(
+            s.ins.mnemonic.as_str(),
+            "mov" | "movz" | "movk" | "adrp" | "adr" | "add" | "sub"
+        ) && !pointer(s).is_some_and(|(id, _, _)| {
+            facts.slots.contains_key(&id) || facts.derefs.contains_key(&id)
+        }) {
+            return None;
+        }
+    }
+    None
+}
+
+fn recognize(
+    g: &Graph,
+    facts: &Facts,
+    mut a: Addresses,
+    offset: Option<i64>,
+    init: impl Fn(u64) -> bool,
+    class: impl Fn(Id) -> Option<i32>,
+) -> Initializers {
+    let mut proof = Initializers::default();
+    // Visit later guards first. A use of a joined pointer counts only
+    // after the downstream access has been fully accounted for.
+    for (i, window) in g.blocks.windows(3).enumerate().rev() {
         let [head, arm, join] = window else {
             unreachable!()
+        };
+        let Some(offset) = offset.filter(|_| !a.classes.is_empty()) else {
+            break;
         };
         if head.edges != [join.start, arm.start]
             || arm.edges != [join.start]
             || arm.preds != [i]
             || !arm.phis.is_empty()
-            || arm.ops.len() != 1
+            || !(1..=4).contains(&arm.ops.len())
             || head.ops.len() < 2
+            || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(join.start)
         {
             continue;
         }
-        let call = &g.steps[arm.ops.start];
+        let Some((index, klass)) = flag(g, head.ops.end, head.ops.start, offset, facts) else {
+            continue;
+        };
+        let Some(&slot) = a.classes.get(&klass) else {
+            continue;
+        };
+        let mut ops = &g.steps[arm.ops.clone()];
+        if let [copy, rest @ ..] = ops
+            && copy.ins.mnemonic == "mov"
+        {
+            // ORR X0, XZR, Xm (MOV X0, Xm), no shift or narrowing.
+            if copy.ins.word & !0x1f0000 != 0xaa0003e0
+                || copy.read(((copy.ins.word >> 16) & 31) as u8) != Some(klass)
+                || !copy.written(0).is_some_and(|id| {
+                    g.uses[id as usize] == 1 && rest.first().and_then(|s| s.read(0)) == Some(id)
+                })
+            {
+                continue;
+            }
+            ops = rest;
+        } else if ops[0].read(0) != Some(klass) {
+            continue;
+        }
+        let [call, reload @ ..] = ops else { continue };
         let Flow::Call(pc) = call.ins.flow else {
             continue;
         };
         if !init(pc)
-            || join.phis.iter().any(|p| {
-                p.reg != MEM
-                    && p.args
-                        .iter()
-                        .any(|&(pred, _)| pred == Some(i) || pred == Some(i + 1))
-            })
-        {
-            continue;
-        }
-        let load = &g.steps[head.ops.end - 2];
-        let test = &g.steps[head.ops.end - 1];
-        if test.ins.mnemonic != "cbnz"
-            || test.ins.flow != Flow::Conditional(join.start)
-            || !matches!(load.ins.mnemonic.as_str(), "ldr" | "ldur")
-        {
-            continue;
-        }
-        let Some(mem) = &load.ins.memory else {
-            continue;
-        };
-        let Some(dst) = load.ins.operands.first().filter(|r| r.starts_with('w')) else {
-            continue;
-        };
-        let Some(flag) = reg(dst).and_then(|r| load.written(r)) else {
-            continue;
-        };
-        let Some(klass) = reg(&mem.base).and_then(|r| load.read(r)) else {
-            continue;
-        };
-        if mem.offset != offset
-            || mem.writeback
-            || mem.index.is_some()
-            || test.ins.operands.first() != Some(dst)
-            || test.read(reg(dst).unwrap()) != Some(flag)
-            || g.uses[flag as usize] != 1
-            || !facts.classes.contains_key(&klass)
-            || call.read(0) != Some(klass)
+            || call.read(0).and_then(&class) != Some(slot.ty)
             || call
                 .outputs
                 .iter()
@@ -93,43 +259,57 @@ fn recognize(g: &Graph, facts: &Facts, offset: i64, init: impl Fn(u64) -> bool) 
         {
             continue;
         }
-        proof.loads.insert(head.ops.end - 2);
-        proof.heads.insert(i);
-        if g.uses[klass as usize] == 2 {
-            proof.consumed.insert(klass);
+        let mut regs = join.phis.iter().filter(|p| p.reg != MEM);
+        match (regs.next(), reload) {
+            (None, []) => {}
+            (Some(phi), [read, ..])
+                if regs.next().is_none() && join.preds.len() == 2 && phi.args.len() == 2 =>
+            {
+                let Some((after, _, _)) = pointer(read) else {
+                    continue;
+                };
+                let arm_arg = |pred| phi.args.iter().find(|(p, _)| *p == Some(pred)).map(|p| p.1);
+                let (Some(fast), Some(slow)) = (arm_arg(i), arm_arg(i + 1)) else {
+                    continue;
+                };
+                if a.classes.get(&after) != Some(&slot) || g.uses[after as usize] != 1 {
+                    continue;
+                }
+                match reload {
+                    [_] if fast == klass && slow == after && a.retired(g, phi.id) => {
+                        a.cover(klass, 1);
+                    }
+                    [_, last]
+                        if a.retired(g, phi.id)
+                            && a.storage.get(&fast) == Some(&klass)
+                            && a.storage.get(&slow) == Some(&after)
+                            && pointer(last).is_some_and(|(id, _, _)| id == slow)
+                            && g.uses[slow as usize] == 1 =>
+                    {
+                        a.cover(fast, 1);
+                        a.cover(slow, 1);
+                        if a.retired(g, fast) {
+                            a.cover(klass, 1);
+                        }
+                    }
+                    _ => continue,
+                }
+                proof.retired_phis.push(phi.id);
+                a.cover(after, 1);
+            }
+            _ => continue,
         }
+        a.cover(klass, 2);
+        proof.loads.insert(index);
+        proof.heads.insert(i);
     }
+    proof.consumed = a
+        .covered
+        .into_iter()
+        .filter_map(|(id, count)| (count == g.uses[id as usize]).then_some(id))
+        .collect();
     proof
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn requires_matching_helper_slot_class_and_branch() {
-        for (branch, off, load, helper, expected) in [
-            (0x35000048, 224, 0xb940e008, true, true),
-            (0x34000048, 224, 0xb940e008, true, false),
-            (0x35000048, 228, 0xb940e008, true, false),
-            (0x35000048, 224, 0xb940e028, true, false),
-            (0x35000048, 224, 0xb940e008, false, false),
-        ] {
-            let ops = [
-                0xf9400000u32,
-                load,
-                branch,
-                0x94000030,
-                0xaa1303fe,
-                0xd65f03c0,
-            ];
-            let code: Vec<_> = ops.into_iter().flat_map(u32::to_le_bytes).collect();
-            let g = Graph::build(0, &code, |_| 1, 0).unwrap();
-            let mut f = Facts::default();
-            let class = g.steps[0].written(0).unwrap();
-            f.classes.insert(class, 1);
-            let a = recognize(&g, &f, off, |_| helper);
-            assert_eq!(a.heads.contains(&0), expected, "{}", g.dump());
-            assert_eq!(a.consumed.contains(&class), expected);
-        }
-    }
-}
+mod tests;

@@ -1,4 +1,4 @@
-//! Elide only the card mark already implied by a managed reference-field
+//! Elide only the card mark already implied by a managed reference
 //! assignment. Never consume the instructions producing its address or value.
 use super::*;
 use crate::{graph::Block, infer::Access};
@@ -62,10 +62,63 @@ fn same_slot(
 }
 
 impl Writer<'_> {
+    // A TypeDef-level element may be absent for string[] and object[].
+    // Recover the actual element from the registered SZARRAY, including
+    // its by-reference flag and any constructed generic arguments.
+    pub(super) fn reference_array_store(&self, s: &Step, n: usize) -> bool {
+        let Some(Access::Index { base, .. }) = self.analysis.access(self.model, s, n, 8) else {
+            return false;
+        };
+        self.analysis
+            .ty(base)
+            .and_then(|i| self.model.info(i as u32))
+            .filter(|a| a.kind == 0x1d && !a.by_ref)
+            .and_then(|a| self.model.native.type_at(a.data))
+            .is_some_and(|t| {
+                crate::infer::reference(self.model, t)
+                    && crate::layout::closed_element(self.model, t)
+            })
+    }
+
+    // A tail transfer can follow the callee-save epilogue. Only pass
+    // restores already proven private and redundant by the frame plan.
+    fn private_restore(&self, s: &Step) -> bool {
+        if !matches!(s.ins.mnemonic.as_str(), "ldr" | "ldp")
+            || !s
+                .ins
+                .memory
+                .as_ref()
+                .is_some_and(|m| m.base == "sp" && m.index.is_none())
+            || self.stack.get(&s.ins.pc).is_none()
+        {
+            return false;
+        }
+        let Some((8, count)) = crate::stack::layout(&s.ins) else {
+            return false;
+        };
+        (0..count).all(|n| {
+            s.ins
+                .operands
+                .get(n)
+                .and_then(|v| reg(v))
+                .is_some_and(|r| (19..=30).contains(&r))
+                && self.stack.action(s.ins.pc, n) == crate::stack::Action::Drop
+        })
+    }
+
     pub(super) fn paired_barrier(&self, block: &Block, index: usize) -> bool {
         let call = &self.g.steps[index];
-        let Flow::Call(target) = call.ins.flow else {
-            return false;
+        let (target, tail) = match call.ins.flow {
+            Flow::Call(t) => (t, false),
+            Flow::Jump(t)
+                if block.ops.end == index + 1
+                    && !self.g.index.contains_key(&t)
+                    && self.model.return_mask(self.id) == 0
+                    && self.model.unique(t).is_none() =>
+            {
+                (t, true)
+            }
+            _ => return false,
         };
         if !self.model.helpers.get(&target).is_some_and(|h| {
             h.name == "il2cpp_codegen_write_barrier_dirty" && h.args == 1 && !h.returns
@@ -76,21 +129,25 @@ impl Writer<'_> {
         {
             return false;
         }
-        let (Some(slot), Some(version)) = (call.read(0), call.read(MEM)) else {
+        let Some(slot) = call.read(0) else {
             return false;
         };
-        // Stay in this block and never look past another access, call, or
-        // unknown operation. Argument preparation itself is still emitted.
+        // No intervening observable access, call, or branch. Argument
+        // preparation and the actual write are still emitted.
         let Some(store) = self.g.steps[block.ops.start..index].iter().rev().find(|s| {
-            !matches!(
+            !(matches!(
                 s.ins.mnemonic.as_str(),
                 "mov" | "movz" | "movn" | "movk" | "add" | "sub" | "nop"
-            )
+            ) || tail && self.private_restore(s))
         }) else {
             return false;
         };
         if !matches!(store.ins.mnemonic.as_str(), "str" | "stur")
-            || store.written(MEM) != Some(version)
+            // An external B has no implicit MEM input. Its immediately
+            // preceding store is the reaching definition because the
+            // intervening instructions cannot write memory.
+            || store.written(MEM).is_none()
+            || (!tail && store.written(MEM) != call.read(MEM))
             || !store
                 .ins
                 .operands
@@ -120,21 +177,22 @@ impl Writer<'_> {
         // one. same_slot also walks the base writeback definition itself.
         let offset = if mem.post_index { 0 } else { mem.offset };
         // Use the same binding and materialization checks as memory(). A raw
-        // store, unknown root, array element or value field is not proof.
+        // store, unknown root or value field is not proof.
         // Static fields use a runtime storage pointer. A matching class or
         // field name alone cannot identify that pointer: same_slot below
         // must still prove identity with the actual address passed in x0.
-        let Some(Access::Member(_, field) | Access::Static(_, field)) =
-            self.analysis.access(self.model, store, 0, 8)
-        else {
+        let Some((_, ty)) = self.managed_access(store, 0, 8) else {
             return false;
         };
-        if !self
-            .model
-            .info(field.ty as u32)
-            .is_some_and(|t| crate::infer::reference(self.model, t))
-            || self.managed_access(store, 0, 8).is_none()
-        {
+        let reference = match self.analysis.access(self.model, store, 0, 8) {
+            Some(Access::Member(..) | Access::Static(..)) => self
+                .model
+                .info(ty as u32)
+                .is_some_and(|t| crate::infer::reference(self.model, t)),
+            Some(Access::Index { .. }) => self.reference_array_store(store, 0),
+            _ => false,
+        };
+        if !reference {
             return false;
         }
         same_slot(&self.g.steps[..index], (base, offset), (slot, 0), |id| {
@@ -233,6 +291,16 @@ mod tests {
             let text = src(seq, true, false);
             assert!(text.contains(DIRTY.name), "{seq:x?} {text}");
         }
+        let exact = src(&[0xf8010c01], true, false);
+        assert!(
+            !exact.contains("Native.ldr8") && !exact.contains("Native.TypeInfo"),
+            "{exact}"
+        );
+        let live = src(&[0xf8010c01], true, true);
+        assert!(
+            live.contains(DIRTY.name) && live.contains("Native.ldr8"),
+            "{live}"
+        );
         let integer = src(&[STORE, ADD], false, false);
         assert!(
             integer.contains("Example.Field =") && integer.contains(DIRTY.name),
@@ -310,6 +378,112 @@ mod tests {
         ] {
             let src = source(seq, Some(DIRTY), true, false);
             assert!(src.contains(DIRTY.name), "{seq:x?} {src}");
+        }
+    }
+    fn transfer(seq: &[u32], array: Option<u64>, tail: bool, returns: bool) -> String {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        // object or array element, Example, void, SZARRAY of type 0
+        for (addr, bits) in [
+            (0x688, array.unwrap_or(0x1c0000)),
+            (0x698, 0x120000),
+            (0x6a8, 0x10000),
+            (0x6b0, 0x680),
+        ] {
+            elf[addr..addr + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+        let input = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut model = Model::load(&input).unwrap();
+        model.md.types[0].byval_type = 1;
+        model.md.fields[0].type_index = 0;
+        model.md.methods[0].parameters[0].type_index = if array.is_some() { 3 } else { 0 };
+        model.md.methods[0].return_type = if returns { 0 } else { 2 };
+        let mut words = if tail { Vec::new() } else { vec![0xaa1e03f3] }; // preserve LR
+        words.extend_from_slice(seq);
+        let target = 0x2400 + 4 * words.len() as u64;
+        model.helpers.insert(target, DIRTY);
+        if tail {
+            words.push(0x14000100)
+        } else {
+            words.extend([0x94000100, 0xaa1303fe, 0xd65f03c0])
+        }
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let graph = Graph::build(
+            0x2000,
+            &bytes,
+            |pc| model.call_mask(pc),
+            model.return_mask(0),
+        )
+        .unwrap();
+        let facts = crate::usage::analyze(&graph, &model);
+        let analysis = Analysis::new(&graph, &model, 0, &facts);
+        super::super::render(&model, &graph, 0, facts, analysis)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn dirty_tail_requires_void_and_same_slot_through_proven_restores() {
+        const PRE: u32 = 0xf8010c01;
+        const SAVE: u32 = 0xa9bf7bfd; // stp x29,x30,[sp,#-16]!
+        const POP: u32 = 0xa8c17bfd; // ldp x29,x30,[sp],#16
+        for seq in [&[PRE][..], &[STORE, ADD], &[SAVE, PRE, POP]] {
+            let text = transfer(seq, None, true, false);
+            assert!(
+                text.contains("this.Field = arg;") && !text.contains(DIRTY.name),
+                "{seq:x?} {text}"
+            );
+        }
+        for seq in [
+            &[PRE, POP][..],      // an unproved stack load
+            &[PRE, 0xf940000a],   // a potentially throwing load
+            &[PRE, 0xb900001f],   // overwrite the address
+            &[PRE, 0x14000001],   // different block
+            &[STORE, 0x91006000], // different location
+            &[PRE, 0x94000120],   // intervening call
+        ] {
+            assert!(
+                transfer(seq, None, true, false).contains(DIRTY.name),
+                "{seq:x?}"
+            );
+        }
+        assert!(transfer(&[PRE], None, true, true).contains("Native.Tail("));
+    }
+
+    #[test]
+    fn array_slot_needs_exact_closed_reference_element_and_address() {
+        // str x0,[x1,#32] ; add x0,x1,#32
+        let data = [0xf9001020, 0x91008020];
+        for tail in [true, false] {
+            let run = |seq: &[u32], element| transfer(seq, Some(element), tail, false);
+            let text = run(&data, 0x1c0000);
+            assert!(
+                text.contains("arg[0] = this;") && !text.contains(DIRTY.name),
+                "{text}"
+            );
+            let clear = run(&[0xf900103f, data[1]], 0x1c0000);
+            assert!(
+                clear.contains("arg[0] = null;") && !clear.contains(DIRTY.name),
+                "{clear}"
+            );
+            for element in [0x0a0000, 0x201c0000, 0x130000] {
+                assert!(run(&data, element).contains(DIRTY.name));
+            }
+            for seq in [
+                &[data[0], 0x9100a020][..],      // another index
+                &[data[0], 0x91008040],          // different base
+                &[0xf9000c20, 0x91006020],       // array header
+                &[data[0], 0xf9400023, data[1]], // intervening read
+                &[data[0], 0xb900203f, data[1]], // partial overwrite
+            ] {
+                assert!(run(seq, 0x1c0000).contains(DIRTY.name), "{seq:x?}");
+            }
         }
     }
 }

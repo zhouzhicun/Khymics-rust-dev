@@ -206,6 +206,7 @@ struct Writer<'a> {
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
     allocation: Option<(Id, i32, usize)>,
+    constructor_store: Option<usize>,
     decls: String,
     opaque: usize,
     calls: usize,
@@ -329,6 +330,7 @@ impl<'a> Writer<'a> {
             lookup,
             cursors,
             allocation: None,
+            constructor_store: None,
             decls,
             opaque: 0,
             calls: 0,
@@ -350,17 +352,25 @@ impl<'a> Writer<'a> {
     }
     fn render(mut self) -> Result<(String, usize, usize)> {
         let mut codes = Vec::with_capacity(self.g.blocks.len());
-        let base = self.base_initializer();
+        let initializer = self.base_initializer();
+        let base = initializer.as_ref().map(|(i, _)| *i);
         let mut initialized = false;
         let mut bytes = 0;
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
-        self.consumed.extend(self.analysis.consumed_addresses(
+        let addresses =
+            self.analysis
+                .address_use_counts(self.g, self.model, &self.facts, guard.as_ref());
+        let class_init = crate::guard::class::initializers(
             self.g,
             self.model,
             &self.facts,
-            guard.as_ref(),
-        ));
-        let class_init = crate::guard::class::initializers(self.g, self.model, &self.facts);
+            &self.analysis,
+            addresses,
+            |b, i| self.paired_barrier(b, i),
+        );
+        for id in class_init.retired_phis {
+            self.values[id as usize].clear();
+        }
         self.consumed.extend(class_init.consumed);
         self.consumed
             .extend(self.analysis.consumed_delegate(self.g));
@@ -408,6 +418,9 @@ impl<'a> Writer<'a> {
                     if sw.skip(i) {
                         continue;
                     }
+                }
+                if self.constructor_store == Some(i) {
+                    continue;
                 }
                 self.at = i;
                 let op = &self.g.steps[i];
@@ -461,9 +474,8 @@ impl<'a> Writer<'a> {
             for &edge in &b.edges {
                 if !self.g.index.contains_key(&edge) {
                     let last = b.ops.end - 1;
-                    let tail = if initialized
-                        && base == Some(last)
-                        && matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
+                    let tail = if matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
+                        && ((initialized && base == Some(last)) || self.paired_barrier(b, last))
                     {
                         "return;".to_owned()
                     } else {
@@ -502,7 +514,10 @@ impl<'a> Writer<'a> {
         let source = format!(
             "{}{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),
-            if initialized { " : base()" } else { "" },
+            initializer
+                .as_ref()
+                .filter(|_| initialized)
+                .map_or("", |(_, suffix)| suffix.as_str()),
             self.decls,
             body.trim_end()
         );
@@ -861,16 +876,25 @@ impl<'a> Writer<'a> {
             || method.name != ".ctor"
             || method.flags & 16 != 0
             || s.read(0).map(|i| self.analysis.root(i)) != Some(allocated)
-            || !self.model.info(ty as u32).is_some_and(|v| {
-                crate::infer::reference(self.model, v)
-                    && (v.definition == Some(method.declaring_type)
-                        || self.forwarding_constructor(s, allocated, ty, id).is_some())
-            })
             || self.model.param_mask(method) & (bit(7) | bit(V0 + 7)) != 0
         {
             return false;
         }
-        let (receiver, args) = self.arguments(s, id);
+        let Some(info) = self
+            .model
+            .info(ty as u32)
+            .filter(|v| crate::infer::reference(self.model, *v))
+        else {
+            return false;
+        };
+        let forward = if info.definition == Some(method.declaring_type) {
+            constructors::Forward::Empty
+        } else if let Some(f) = self.forwarding_constructor(s, allocated, ty, id) {
+            f
+        } else {
+            return false;
+        };
+        let (receiver, mut args) = self.arguments(s, id);
         let dst = &self.values[allocated as usize];
         if receiver != *dst
             || args
@@ -878,6 +902,10 @@ impl<'a> Writer<'a> {
                 .any(|v| v.contains(dst) || v.contains("Native.StackArg("))
         {
             return false;
+        }
+        if let constructors::Forward::ZeroAt(store) = forward {
+            self.constructor_store = Some(store);
+            args.push("0".to_string());
         }
         c.body[lines - 1] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
         true
@@ -1307,6 +1335,7 @@ impl<'a> Writer<'a> {
                     }
                     let literal = match (val.as_str(), info) {
                         ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",
+                        ("0", None) if bytes == 8 && self.reference_array_store(s, n) => "null",
                         ("0", Some(t)) if t.kind == 2 && !t.by_ref => "false",
                         ("1", Some(t)) if t.kind == 2 && !t.by_ref => "true",
                         _ => &val,

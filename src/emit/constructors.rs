@@ -1,9 +1,11 @@
 //! A managed initializer requires an exact owner and an unconditional
 //! call on the original receiver. A derived allocation is stronger evidence
 //! only if its own constructor is a verified forwarding thunk.
+mod inline;
 use super::*;
 use crate::metadata::MethodDef;
 use crate::stack::Action;
+pub(super) use inline::Forward;
 
 fn instance(m: &Model<'_>, f: &MethodDef) -> bool {
     f.name == ".ctor"
@@ -14,7 +16,7 @@ fn instance(m: &Model<'_>, f: &MethodDef) -> bool {
 }
 
 fn direct_base(m: &Model<'_>, child: u32, target: &MethodDef) -> Option<()> {
-    if child == target.declaring_type || !instance(m, target) || !target.parameters.is_empty() {
+    if child == target.declaring_type || !instance(m, target) {
         return None;
     }
     let derived = m.md.types.get(child as usize)?;
@@ -52,21 +54,88 @@ fn copy(word: u32) -> bool {
     word == 0xd503201f || word & 0x7fe0_ffe0 == 0x2a00_03e0 || null_context(word)
 }
 
+// An inlined immediate parent is admissible only when its complete
+// implementation is an unconditional call to this exact ancestor.
+fn empty_thunk(m: &Model<'_>, id: usize, addr: u64) -> Option<()> {
+    let (pc, body) = m.body(id, 2).ok()?;
+    if m.unique(pc) != Some(id)
+        || body.len() != 8
+        || !null_context(u32::from_le_bytes(body[..4].try_into().ok()?))
+    {
+        return None;
+    }
+    let tail = u32::from_le_bytes(body[4..].try_into().ok()?);
+    (crate::arm64::decode(tail, pc + 4).flow == Flow::Jump(addr)).then_some(())
+}
+
+fn inlined_parent(m: &Model<'_>, child: u32, target: &MethodDef, addr: u64) -> Option<()> {
+    let derived = m.md.types.get(child as usize)?;
+    let owner = m.info(derived.parent_type as u32)?.definition?;
+    direct_base(m, owner, target)?;
+    let d = m.md.types.get(owner as usize)?;
+    if d.method_count > 512 {
+        return None;
+    }
+    let start = d.method_start as usize;
+    let end = d.method_start.checked_add(d.method_count)? as usize;
+    let mut matches =
+        m.md.methods
+            .get(start..end)?
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name == ".ctor" && f.parameters.is_empty());
+    let (index, f) = matches.next()?;
+    if matches.next().is_some() || f.declaring_type != owner {
+        return None;
+    }
+    direct_base(m, child, f)?;
+    empty_thunk(m, start + index, addr)
+}
+
 impl Writer<'_> {
-    pub(super) fn base_initializer(&self) -> Option<usize> {
+    // Only pass through a single incoming parameter with identical managed
+    // type and register class. No casts, expressions, defaults or byrefs.
+    fn forwarded_parameter(&self, s: &Step, target_ty: i32) -> Option<&str> {
+        let id = self.analysis.root(s.read(1)?) as usize;
+        if !(1..=7).contains(&id) {
+            return None;
+        }
+        let m = self.model;
+        let caller = &m.md.methods[self.id];
+        // A composite may occupy multiple registers. Require a known,
+        // contiguous scalar prefix before using an incoming ABI position.
+        if !caller.parameters.get(..id)?.iter().all(|p| {
+            m.info(p.type_index as u32)
+                .is_some_and(|t| !t.by_ref && matches!(t.kind, 2..=11 | 14 | 0x12 | 0x1c))
+        }) {
+            return None;
+        }
+        let input = m.info(self.argument_types[id]? as u32)?;
+        let ty = m.info(target_ty as u32)?;
+        if ty.by_ref
+            || input.by_ref
+            || ty.kind != input.kind
+            || !matches!(ty.kind, 2..=11 | 14 | 0x12 | 0x1c)
+            || (ty.kind == 0x12 && ty.definition? != input.definition?)
+        {
+            return None;
+        }
+        Some(self.values[id].as_str())
+    }
+
+    pub(super) fn base_initializer(&self) -> Option<(usize, String)> {
         let m = self.model;
         let caller = m.md.methods.get(self.id)?;
         let entry = self.g.blocks.first()?;
         if !instance(m, caller) || !entry.preds.is_empty() {
             return None;
         }
-        let mut context = false;
+        let mut context = [false; 2];
         for i in entry.ops.clone().take(24) {
             let s = &self.g.steps[i];
             match s.ins.flow {
                 Flow::Jump(addr) | Flow::Call(addr) => {
-                    if !context
-                        || s.read(0).map(|id| self.analysis.root(id)) != Some(0)
+                    if s.read(0).map(|id| self.analysis.root(id)) != Some(0)
                         || self.g.index.contains_key(&addr)
                         || s.outputs
                             .iter()
@@ -75,14 +144,28 @@ impl Writer<'_> {
                         return None;
                     }
                     let target = m.md.methods.get(m.unique(addr)?)?;
-                    direct_base(m, caller.declaring_type, target)?;
-                    return Some(i);
+                    let arg = match target.parameters.as_slice() {
+                        [] if context[0] => {
+                            direct_base(m, caller.declaring_type, target).or_else(|| {
+                                inlined_parent(m, caller.declaring_type, target, addr)
+                            })?;
+                            ""
+                        }
+                        [param] if context[1] => {
+                            direct_base(m, caller.declaring_type, target)?;
+                            self.forwarded_parameter(s, param.type_index)?
+                        }
+                        _ => return None,
+                    };
+                    return Some((i, format!(" : base({arg})")));
                 }
                 Flow::Next => {}
                 _ => return None,
             }
-            if s.written(1).is_some() {
-                context = null_context(s.ins.word);
+            for (n, zero) in context.iter_mut().enumerate() {
+                if s.written(n as Reg + 1).is_some() {
+                    *zero = null_context((s.ins.word & !31) | 1);
+                }
             }
             // Copies, NOP, or sub sp,sp,#imm.
             if copy(s.ins.word) || s.ins.word & 0xff80_03ff == 0xd100_03ff {
@@ -107,7 +190,7 @@ impl Writer<'_> {
         allocated: Id,
         ty: i32,
         target_id: usize,
-    ) -> Option<()> {
+    ) -> Option<Forward> {
         let Flow::Call(addr) = s.ins.flow else {
             return None;
         };
@@ -124,7 +207,11 @@ impl Writer<'_> {
         {
             return None;
         }
-        direct_base(m, owner, m.md.methods.get(target_id)?)?;
+        let parent = m.md.methods.get(target_id)?;
+        if !parent.parameters.is_empty() {
+            return None;
+        }
+        direct_base(m, owner, parent)?;
         // The original sequence must pass a null hidden argument just as
         // the thunk does. No intervening effects, escaping stores or calls.
         let mut allocated_here = false;
@@ -151,25 +238,40 @@ impl Writer<'_> {
                 .get(start..end)?
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.name == ".ctor" && f.parameters.is_empty());
-        let (index, ctor) = ctors.next()?;
+                .filter(|(_, f)| f.name == ".ctor");
+        // Keep an existing unambiguous no-arg overload. Parameterized
+        // reconstruction requires the type to have exactly one constructor.
+        let mut empty = ctors.clone().filter(|(_, f)| f.parameters.is_empty());
+        let (index, ctor) = if let Some(item) = empty.next() {
+            if empty.next().is_some() {
+                return None;
+            }
+            item
+        } else {
+            let item = ctors.next()?;
+            if ctors.next().is_some() {
+                return None;
+            }
+            item
+        };
         let id = start + index;
-        if ctors.next().is_some()
-            || ctor.declaring_type != owner
+        if ctor.declaring_type != owner
             || !instance(m, ctor)
             || (ctor.flags & 7 != 6 && m.md.methods[self.id].declaring_type != owner)
         {
             return None;
         }
-        let (pc, body) = m.body(id, 2).ok()?;
-        if m.unique(pc) != Some(id)
-            || body.len() != 8
-            || !null_context(u32::from_le_bytes(body[..4].try_into().ok()?))
-        {
-            return None;
+        if !ctor.parameters.is_empty() {
+            if s.outputs
+                .iter()
+                .any(|&(r, v)| r != MEM && self.g.uses[v as usize] != 0)
+            {
+                return None;
+            }
+            return self.zero_initializer(allocated, ty, id, addr);
         }
-        let tail = u32::from_le_bytes(body[4..].try_into().ok()?);
-        (crate::arm64::decode(tail, pc + 4).flow == Flow::Jump(addr)).then_some(())
+        empty_thunk(m, id, addr)?;
+        Some(Forward::Empty)
     }
 }
 

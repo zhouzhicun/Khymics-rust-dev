@@ -74,7 +74,8 @@ fn source(m: &Model<'_>, words: &[u32], allocate: bool) -> String {
     let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
     let mut f = crate::usage::Facts::default();
     if allocate {
-        f.classes.insert(g.steps[0].written(0).unwrap(), 16);
+        f.classes
+            .insert(g.steps.iter().find_map(|s| s.written(0)).unwrap(), 16);
     }
     let a = crate::infer::Analysis::new(&g, m, 0, &f);
     crate::emit::render(m, &g, 0, f, a).unwrap().0
@@ -149,5 +150,174 @@ fn inlined_allocation_requires_an_exact_forwarder_and_no_escape() {
             text.contains("Native.Allocate") && text.contains("Native.Constructor"),
             "{text}"
         );
+    }
+}
+
+// Parent::.ctor(); this.Field = arg; return
+const INT_CTOR: [u32; 10] = [
+    0xf81e0ffe, 0xa9014ff4, 0x2a0103f3, 0xaa1f03e1, 0xaa0003f4, 0x9400002b, 0xb9001293, 0xa9414ff4,
+    0xf84207fe, 0xd65f03c0,
+];
+const ZERO_SITE: [u32; 10] = [
+    0xf81f0ffe, 0xf9400000, 0x9400001f, THUNK[0], 0xaa0003f3, 0x9400002b, 0xaa1303e0, 0xb900127f,
+    0xf84107fe, 0xd65f03c0,
+];
+
+fn extended(body: &[u32]) -> Inputs {
+    let mut data = image(THUNK);
+    data.elf[0x400..0x408].copy_from_slice(&(0x4100 + 4 * body.len() as u64).to_le_bytes());
+    for (i, w) in body.iter().enumerate() {
+        data.elf[0x100 + 4 * i..0x104 + 4 * i].copy_from_slice(&w.to_le_bytes());
+    }
+    data
+}
+
+fn with_int(data: &Inputs) -> Model<'_> {
+    let mut m = model(data);
+    m.md.types[0].field_count = 1;
+    m.md.fields[0].type_index = 19;
+    m.md.methods[0].parameters.push(crate::metadata::Parameter {
+        name: "arg".into(),
+        type_index: 19,
+        token: 0x08000001,
+    });
+    m
+}
+
+#[test]
+fn inlined_int_constructor_matches_parent_and_one_exact_store() {
+    let data = extended(&INT_CTOR);
+    let m = with_int(&data);
+    let text = source(&m, &ZERO_SITE, true);
+    assert!(
+        text.contains(" = new Example(0);")
+            && !text.contains("Native.Constructor")
+            && !text.contains(".Field ="),
+        "{text}"
+    );
+    // No write on the wrong path, no nonzero value, no alternate
+    // receiver, no shifted offset, no intervening read or escape.
+    for (idx, word) in [
+        (6, 0xb4000053),
+        (7, 0xb9001261),
+        (7, 0xb900129f),
+        (7, 0xb900167f),
+        (6, 0xf9400260),
+        (6, 0xf9000260),
+        (7, 0xf900127f),
+    ] {
+        let mut site = ZERO_SITE;
+        site[idx] = word;
+        let text = source(&m, &site, true);
+        assert!(
+            text.contains("Native.Allocate") && text.contains("Native.Constructor"),
+            "{idx} {word:x} {text}"
+        );
+    }
+    for (idx, word) in [
+        (5, 0x9400002a),
+        (6, 0xb900129f),
+        (6, 0xb9001693),
+        (1, 0xa90153f4),
+        (3, 0xaa0103e1),
+        (4, 0xaa0103f4),
+        (7, 0xa9414bf4),
+        (9, 0xd503201f),
+    ] {
+        let mut ctor = INT_CTOR;
+        ctor[idx] = word;
+        let data = extended(&ctor);
+        let text = source(&with_int(&data), &ZERO_SITE, true);
+        assert!(
+            text.contains("Native.Allocate") && text.contains("Native.Constructor"),
+            "{idx} {word:x} {text}"
+        );
+    }
+    let mut wrong = with_int(&data);
+    wrong.md.fields[0].type_index = 16;
+    assert!(source(&wrong, &ZERO_SITE, true).contains("Native.Allocate"));
+    let mut wrong = with_int(&data);
+    wrong.md.methods[0].parameters[0].type_index = 16;
+    assert!(source(&wrong, &ZERO_SITE, true).contains("Native.Allocate"));
+}
+
+#[test]
+fn exact_incoming_argument_is_preserved_in_the_initializer() {
+    let data = image(THUNK);
+    let mut m = with_int(&data);
+    let arg = m.md.methods[0].parameters[0].clone();
+    m.md.methods[1].parameters.push(arg);
+    let code = [0xaa1f03e2, THUNK[1]];
+    let text = source(&m, &code, false);
+    assert!(
+        text.contains("Example(int arg) : base(arg)") && !text.contains("Native.Constructor"),
+        "{text}"
+    );
+    for first in [0x2a0103e1, 0xaa0003e1, 0xaa1f03e1, 0xf9400001, 0xb9001001] {
+        let text = source(&m, &[first, code[0], 0x1400002e], false);
+        assert!(
+            !text.contains(" : base(") && text.contains("Native.Constructor"),
+            "{first:x} {text}"
+        );
+    }
+    assert!(!source(&m, &THUNK, false).contains(" : base("));
+    m.md.methods[1].parameters[0].type_index = 16;
+    assert!(!source(&m, &code, false).contains(" : base("));
+    m.md.methods[1].flags = 0x1881;
+    m.md.methods[1].parameters[0].type_index = 19;
+    assert!(!source(&m, &code, false).contains(" : base("));
+}
+
+#[test]
+fn bypassed_parent_requires_an_accessible_exact_forwarder() {
+    // Child -> Example -> Parent. The original call targets Parent directly.
+    for (words, visibility, ok) in [
+        (THUNK, 0x1884, true),
+        ([0xb900101f, THUNK[1]], 0x1886, false),
+        ([THUNK[0], 0x1400002e], 0x1886, false),
+        (THUNK, 0x1881, false),
+    ] {
+        let data = image(words);
+        let mut m = model(&data);
+        let mut child = m.md.types[0].clone();
+        child.name = "Child".into();
+        child.parent_type = 16;
+        child.method_start = 2;
+        m.md.types.push(child);
+        m.image_of_type.push(0);
+        let mut ctor = m.md.methods[0].clone();
+        ctor.declaring_type = 2;
+        m.md.methods.push(ctor);
+        m.md.methods[0].flags = visibility;
+        m.addresses.push(Some(0x4160));
+        let bytes: Vec<_> = [THUNK[0], 0x14000017]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let g = Graph::build(0x4160, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let f = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 2, &f);
+        let text = crate::emit::render(&m, &g, 2, f, a).unwrap().0;
+        assert_eq!(text.contains("Child() : base()"), ok, "{text}");
+        assert_eq!(text.contains("Native.Constructor"), !ok, "{text}");
+    }
+}
+
+#[test]
+fn a_public_constructor_cannot_make_an_internal_type_public() {
+    let data = extended(&INT_CTOR);
+    let mut m = with_int(&data);
+    m.md.types[0].flags = 0;
+    let graph_bytes: Vec<_> = ZERO_SITE.into_iter().flat_map(u32::to_le_bytes).collect();
+    for (image, allowed) in [(1, false), (0, true)] {
+        m.image_of_type[1] = image;
+        let g = Graph::build(0x4100, &graph_bytes, |t| m.call_mask(t), 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.classes
+            .insert(g.steps.iter().find_map(|s| s.written(0)).unwrap(), 16);
+        let a = crate::infer::Analysis::new(&g, &m, 1, &f);
+        let text = crate::emit::render(&m, &g, 1, f, a).unwrap().0;
+        assert_eq!(text.contains("new Example(0)"), allowed, "{text}");
+        assert_eq!(text.contains("Native.Allocate"), !allowed, "{text}");
     }
 }

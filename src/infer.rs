@@ -28,6 +28,9 @@ struct Layout {
     statics: i64,
     vtable: i64,
 }
+pub(crate) fn statics_offset(version: u32) -> Option<i64> {
+    Some(layout(version)?.statics)
+}
 fn layout(version: u32) -> Option<Layout> {
     match version {
         24 => Some(Layout {
@@ -442,16 +445,15 @@ impl Analysis {
         }
         Some(access)
     }
-    /// Retire address temporaries only when every use is already expressed
-    /// as a symbolic metadata value or field. Aliases, phis and escaping
-    /// addresses still need the explicit low-level load.
-    pub fn consumed_addresses(
+    /// Count uses already expressed as a symbolic metadata value or
+    /// field. A class guard can account for additional phi-edge uses.
+    pub fn address_use_counts(
         &self,
         g: &Graph,
         m: &Model<'_>,
         facts: &Facts,
         guard: Option<&crate::guard::Guard>,
-    ) -> std::collections::HashSet<Id> {
+    ) -> HashMap<Id, u32> {
         let mut accounted = HashMap::new();
         for (i, s) in g.steps.iter().enumerate() {
             if guard.is_some() && g.blocks[1].ops.contains(&i) {
@@ -497,9 +499,6 @@ impl Analysis {
             }
         }
         accounted
-            .into_iter()
-            .filter_map(|(id, n)| (g.uses[id as usize] == n).then_some(id))
-            .collect()
     }
     fn loaded(&self, m: &Model<'_>, a: Origin, bytes: i64) -> Tag {
         use Tag::*;
