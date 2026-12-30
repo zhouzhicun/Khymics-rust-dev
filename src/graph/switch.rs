@@ -1,6 +1,6 @@
 //! Recover bounded, relative AArch64 jump tables. The machine instructions
 //! stay in SSA, including the selector read and any live address arithmetic.
-use super::{Block, Id, Reg, Step, bit, reg};
+use super::{Block, FLAGS, Id, Reg, Step, bit, reg};
 use crate::arm64::{Flow, Instruction};
 use std::collections::HashMap;
 
@@ -117,6 +117,42 @@ fn definition(ins: &[Option<Instruction>], start: usize, end: usize, r: Reg) -> 
     None
 }
 
+// Scheduling may mix the dispatch with unrelated work. Leave these
+// instructions in SSA and in program order. Only Dispatch::def can select
+// an instruction for removal and Switch::prune checks all its consumers.
+fn interleaved(op: &Instruction) -> bool {
+    if op.flow != Flow::Next {
+        return false;
+    }
+    match op.mnemonic.as_str() {
+        "adr" | "adrp" | "add" | "mov" | "movz" | "movn" | "nop" => true,
+        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "ldp" | "str" | "strb" | "strh"
+        | "stp" => op
+            .memory
+            .as_ref()
+            .is_some_and(|m| !m.writeback && !m.post_index && m.index.is_none()),
+        _ => false,
+    }
+}
+
+// Prove the bounds branch reads this CMP's flags, and the selector
+// arriving at the branch is still the value compared. Candidate::bind
+// rejects any newly discovered edge bypassing the comparison.
+fn bounds_cmp(ins: &[Option<Instruction>], guard: usize) -> Option<usize> {
+    let mut changed = 0;
+    for i in (guard.saturating_sub(16)..guard).rev() {
+        let op = ins[i].as_ref()?;
+        if op.word & 0x7fc0_001f == 0x7100_001f {
+            return (changed & (bit(FLAGS) | bit(rn(op.word))) == 0).then_some(i);
+        }
+        if !interleaved(op) {
+            return None;
+        }
+        changed |= op.register_masks().1;
+    }
+    None
+}
+
 struct Dispatch<'a> {
     ins: &'a [Option<Instruction>],
     start: usize,
@@ -162,13 +198,10 @@ pub(super) fn recognize<'a>(
     let guard = (branch.saturating_sub(16)..branch)
         .rev()
         .find(|&p| !matches!(ins[p].as_ref().map(|i| i.flow), Some(Flow::Next)))?;
-    let cmp = guard.checked_sub(1)?;
-    let test = ins[cmp].as_ref()?;
     let check = ins[guard].as_ref()?;
     // CMP Wn/Xn, #limit, followed by B.HI (inclusive) or B.HS (exclusive).
-    if test.word & 0x7fc0_001f != 0x7100_001f {
-        return None;
-    }
+    let cmp = bounds_cmp(ins, guard)?;
+    let test = ins[cmp].as_ref()?;
     let limit = ((test.word >> 10) & 0xfff) as usize;
     let count = match check.word & 0xff00_001f {
         0x5400_0008 => limit + 1,
@@ -178,7 +211,7 @@ pub(super) fn recognize<'a>(
     if !(2..=4096).contains(&count) {
         return None;
     }
-    let index = rn(test.word);
+    let checked = rn(test.word);
     let mut d = Dispatch {
         ins,
         start: guard + 1,
@@ -206,8 +239,9 @@ pub(super) fn recognize<'a>(
         _ => return None,
     };
     let extend = (word >> 13) & 7;
-    if rm(word) != index
-        || index == 31
+    let index = rm(word);
+    if index == 31
+        || checked == 31
         || !matches!(extend, 2 | 3 | 6 | 7)
         || (width > 1 && word & (1 << 12) == 0)
     {
@@ -215,19 +249,35 @@ pub(super) fn recognize<'a>(
     }
     for (i, slot) in ins.iter().enumerate().take(branch).skip(d.start) {
         let op = slot.as_ref()?;
-        if (i != load && !matches!(op.mnemonic.as_str(), "adr" | "adrp" | "add" | "mov" | "nop"))
-            || (i < load && op.register_masks().1 & bit(index) != 0)
-        {
+        if i != load && !interleaved(op) {
             return None;
         }
     }
-    // A W comparison cannot constrain the upper half used by an X offset.
-    // Require a reaching zero-extending W definition in the guard block.
-    let proof = if test.word >> 31 == 0 && matches!(extend, 3 | 7) {
-        let pos = definition(ins, cmp.saturating_sub(16), cmp, index)?;
+    // Trace only exact MOV aliases of ORR Wd,WZR,Wm or ORR Xd,XZR,Xm.
+    // A W copy zero-extends even if the physical register is unchanged.
+    // Keep the actual load operand as the switch selector. A later write
+    // to the original register must not change the selected case.
+    let mut source = index;
+    let mut before = load;
+    let mut zero_extended = false;
+    while let Some(i) = definition(ins, d.start, before, source) {
+        let copy = ins[i].as_ref()?.word;
+        if copy & 0x7fe0_ffe0 != 0x2a00_03e0 || rm(copy) == 31 {
+            return None;
+        }
+        source = rm(copy);
+        zero_extended |= copy >> 31 == 0;
+        before = i;
+    }
+    if source != checked {
+        return None;
+    }
+    // A W comparison alone cannot constrain the upper half of an X offset.
+    let proof = if test.word >> 31 == 0 && matches!(extend, 3 | 7) && !zero_extended {
+        let pos = definition(ins, cmp.saturating_sub(16), cmp, checked)?;
         let op = ins[pos].as_ref()?;
         let dst = op.operands.first()?;
-        if !dst.starts_with('w') || reg(dst) != Some(index) {
+        if !dst.starts_with('w') || reg(dst) != Some(checked) {
             return None;
         }
         op.pc
@@ -354,6 +404,128 @@ mod tests {
             .flat_map(i32::to_le_bytes)
             .collect();
         assert_eq!(build(&signed, &table).blocks[1].edges, dispatch.edges);
+    }
+
+    // Insert unrelated instructions while keeping the table at 0x410c
+    // and the relative case offsets unchanged.
+    fn scheduled(gap: &[u32], setup: &[u32], tail: &[u32]) -> Vec<u32> {
+        let mut v = WORDS[..2].to_vec();
+        v.extend(gap);
+        v.push(WORDS[2] + ((setup.len() + tail.len()) as u32 * 32));
+        v.push(WORDS[3] - gap.len() as u32 * 32);
+        v.extend(setup);
+        v.push(WORDS[4] + tail.len() as u32 * 32);
+        v.extend(&WORDS[5..7]);
+        v.extend(tail);
+        v.extend(&WORDS[7..]);
+        v
+    }
+
+    #[test]
+    fn dispatch_traces_exact_selector_copies_and_zero_extension() {
+        fn copied(setup: &[u32], index: u32, known_high: bool) -> Graph {
+            let mut words = scheduled(&[], setup, &[]);
+            if !known_high {
+                words[0] = 0xaa0003e1; // mov x1,x0. CMP W1 only restricts the low bits
+            }
+            words[5 + setup.len()] = 0x3860690a | (index << 16);
+            build(&words, &[0, 2, 2])
+        }
+        for (setup, index, high) in [
+            (&[0x2a0103e1][..], 1, false), // mov w1,w1
+            (&[0x2a0103e3], 3, false),     // mov w3,w1
+            (&[0xaa0103e3], 3, true),      // mov x3,x1 with known high bits
+            (&[0x2a0103e3, 0xaa0303e4], 4, false),
+            (&[0x2a0103e3, 0x52800021], 3, false), // later write to w1 preserves w3
+        ] {
+            let g = copied(setup, index, high);
+            let sw = g.blocks[1]
+                .switch
+                .as_ref()
+                .unwrap_or_else(|| panic!("selector {setup:x?} {index}"));
+            assert_eq!(sw.index, index as Reg);
+            assert!(!sw.skip(4));
+            assert_eq!(
+                g.steps[sw.load].read(index as Reg),
+                g.steps[if index == 4 { 5 } else { 4 }].written(index as Reg)
+            );
+        }
+        for bad in [
+            &[0xaa0103e3][..],         // mov x3,x1 with unknown high bits
+            &[0x2a0203e3],             // wrong source
+            &[0x2a0107e3],             // shifted register
+            &[0x52800021, 0x2a0103e3], // clobbered source
+            &[0x2a0103e3, 0x52800023], // clobbered copy
+        ] {
+            preserved(&copied(bad, 3, false));
+        }
+    }
+
+    #[test]
+    fn separated_bounds_preserve_flags_stores_and_selector() {
+        let words = scheduled(&[0xf90017ff; 8], &[], &[]); // str xzr,[sp,#40]
+        let g = build(&words, &[0, 2, 2]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4040, vec![0]), (0x4048, vec![1, 2])]);
+        assert_eq!(g.steps[10].read(FLAGS), g.steps[1].written(FLAGS));
+        assert_eq!(g.steps[sw.load].read(1), g.steps[0].written(1));
+        for i in 2..10 {
+            assert!(!sw.skip(i));
+            assert!(g.steps[i].written(MEM).is_some());
+            if i > 2 {
+                assert_eq!(g.steps[i].read(MEM), g.steps[i - 1].written(MEM));
+            }
+        }
+        assert_eq!(g.steps[sw.load].read(MEM), g.steps[9].written(MEM));
+    }
+
+    #[test]
+    fn interleaved_dispatch_keeps_effects_and_their_dependencies() {
+        let words = scheduled(
+            &[0x90000018],             // adrp x24, page
+            &[0xf9401e74],             // ldr x20,[x19,#56]
+            &[0xf900026a, 0xf9400261], // str x10,[x19] ; ldr x1,[x19]
+        );
+        let g = build(&words, &[0, 2, 2]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert_eq!(sw.load, 7);
+        assert_eq!(g.steps[sw.load].read(1), g.steps[0].written(1));
+        assert!(g.steps[5].written(20).is_some());
+        assert_eq!(g.steps[9].read(10), g.steps[sw.load].written(10));
+        assert_eq!(g.steps[10].read(MEM), g.steps[9].written(MEM));
+        // The store consumes the table row, so its load and base must
+        // survive. The private ADD and BR are the only live-tail removals.
+        for i in [4, 5, 7, 9, 10] {
+            assert!(!sw.skip(i));
+        }
+        assert!(sw.skip(6) && sw.skip(8) && sw.skip(11));
+    }
+
+    #[test]
+    fn clobbers_and_entries_between_cmp_and_branch_abort_recovery() {
+        for gap in [
+            0x3100044a, // adds w10,w2,#1 overwrites NZCV
+            0x52800021, // mov w1,#1 overwrites checked index
+            0xb9400261, // ldr w1,[x19]
+            0xf8008c29, // str x9,[x1,#8]!
+            0xd5033bbf, // dmb ish
+            0xffffffff, // unknown effects
+        ] {
+            preserved(&build(&scheduled(&[gap], &[], &[]), &[0, 2, 2]));
+        }
+        for setup in [
+            0xf9400268, // overwrites table base
+            0xf9400261, // overwrites selector
+            0xf8008c29, // writeback to selector
+        ] {
+            preserved(&build(&scheduled(&[], &[setup], &[]), &[0, 2, 2]));
+        }
+        preserved(&build(&scheduled(&[], &[], &[0xf9400269]), &[0, 2, 2])); // clobber computed target
+        let mut bypass = scheduled(&[0xf90017ff], &[], &[]);
+        bypass[9] = 0x17fffff9; // enters after CMP, before B.HI
+        let g = build(&bypass, &[0, 2, 2]);
+        preserved(&g);
+        assert!(!g.index.contains_key(&0x4024));
     }
 
     #[test]

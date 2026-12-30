@@ -683,3 +683,60 @@ fn first_bit_branches_on_managed_booleans_keep_their_polarity() {
     assert!(recover(8, 0x36000040).contains("1UL <<"));
     assert!(recover(2, 0x36080040).contains("1UL <<"));
 }
+
+#[test]
+fn scheduled_switch_uses_original_value_and_keeps_memory_order() {
+    let input = example(&[]);
+    let model = Model::load(&input).unwrap();
+    let code = [
+        0xb9401001u32, // ldr w1,[x0,#16]
+        0x7100083f,    // cmp w1,#2
+        0xb900101f,    // str wzr,[x0,#16]
+        0x54000148,    // b.hi default
+        0x100007e8,    // adr x8,table
+        0xb9401014,    // ldr w20,[x0,#16]
+        0x100000a9,    // adr x9,case0
+        0x3861690a,    // ldrb w10,[x8,x1]
+        0x8b0a0929,    // add x9,x9,x10,lsl #2
+        0xb9001014,    // str w20,[x0,#16]
+        0xd61f0120,    // br x9
+        0x52800020,    // case0: mov w0,#1
+        0x14000002,    // b done
+        0x52800040,    // default: mov w0,#2
+        0xd65f03c0,    // done: ret
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let g = crate::graph::Graph::build_with_tables(
+        0x4000,
+        &code,
+        |_| 0,
+        1,
+        |_| false,
+        |_| None,
+        |base, len| ((base, len) == (0x410c, 3)).then_some(&[0, 2, 2]),
+    )
+    .unwrap();
+    let f = crate::usage::Facts::default();
+    let a = crate::infer::Analysis::new(&g, &model, 0, &f);
+    let (text, _, unresolved) = crate::emit::render(&model, &g, 0, f, a).unwrap();
+    assert_eq!(unresolved, 0, "{text}");
+    let selector = format!("__x1_{}", g.steps[0].written(1).unwrap());
+    let second = format!("__x20_{}", g.steps[5].written(20).unwrap());
+    let mut rest = text.as_str();
+    for token in [
+        format!("{selector} = this.Field;"),
+        "this.Field = 0;".to_string(),
+        format!("(uint){selector} > (uint)2"),
+        format!("{second} = this.Field;"),
+        format!("this.Field = {second};"),
+        format!("switch (unchecked((uint)({selector})))"),
+    ] {
+        rest = rest
+            .split_once(&token)
+            .unwrap_or_else(|| panic!("missing {token} in {text}"))
+            .1;
+    }
+    assert_eq!(text.matches("this.Field").count(), 4, "{text}");
+}

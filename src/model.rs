@@ -91,9 +91,30 @@ pub struct Model<'a> {
     pub(crate) class_init_offset: Option<i64>,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
 }
+#[test]
+fn identifier_preserves_unicode_letters_and_escapes_non_decimal_numbers() {
+    assert_eq!(ident("½A²"), "_u00BD_A_u00B2_");
+    assert_ne!(ident("a¼"), ident("a¾"));
+    assert_eq!(ident("Ȁ汉字β١"), "Ȁ汉字β١");
+    assert_eq!(ident("0x"), "_0x");
+    assert_eq!(ident("return"), "@return");
+}
+
 pub fn ident(text: &str) -> String {
-    let mut s = String::new();
+    let mut s = String::with_capacity(text.len());
     for (i, c) in text.chars().enumerate() {
+        // Rust's alphanumeric class includes vulgar fractions and
+        // superscripts. Keep their identities distinct in C# identifiers.
+        if !c.is_ascii()
+            && c.is_alphanumeric()
+            && (c.len_utf16() != 1
+                || !unicode_ident::is_xid_continue(c)
+                || (i == 0 && !c.is_numeric() && !unicode_ident::is_xid_start(c)))
+        {
+            use std::fmt::Write;
+            let _ = write!(s, "_u{:04X}_", c as u32);
+            continue;
+        }
         if i == 0 && c.is_numeric() {
             s.push('_')
         }
