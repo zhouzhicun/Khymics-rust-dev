@@ -39,6 +39,7 @@ struct Unwind<'a> {
 pub struct Native<'a> {
     segments: Vec<Segment<'a>>,
     relocations: Vec<(u64, u64)>,
+    relocation_index: Option<reloc::Index>,
     // All potential loader writes into read-only bytes, including unresolved
     // imports. None disables literal folding for unsupported relocation tables.
     readonly_fixups: Option<Vec<u64>>,
@@ -97,6 +98,7 @@ impl<'a> Native<'a> {
         let mut image = Self {
             segments,
             relocations: vec![],
+            relocation_index: None,
             readonly_fixups: None,
             modules: HashMap::new(),
             code: None,
@@ -175,10 +177,16 @@ impl<'a> Native<'a> {
     /// Dynamic RELA addends are often the only place the pointer is stored.
     /// RELR and unrelocated values already contain the link-time value in situ.
     pub fn pointer(&self, address: u64) -> Option<u64> {
-        match self.relocations.binary_search_by_key(&address, |r| r.0) {
-            Ok(i) => Some(self.relocations[i].1),
-            Err(_) => self.raw(address),
-        }
+        let position = match &self.relocation_index {
+            Some(index) => index.position(address),
+            None => self
+                .relocations
+                .binary_search_by_key(&address, |r| r.0)
+                .ok(),
+        };
+        position
+            .map(|i| self.relocations[i].1)
+            .or_else(|| self.raw(address))
     }
 
     /// Exact exclusive end from DWARF. Do not infer a function extent from

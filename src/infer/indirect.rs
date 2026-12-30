@@ -58,8 +58,31 @@ pub(super) fn register_call(m: &Model<'_>, method: &crate::metadata::MethodDef) 
         && m.result_mask(&lowered) == m.result_mask(method)
 }
 
+/// The literal fact comes from a fixed address in a read-only segment.
+/// Unlike a general LDR, it cannot alias the receiver or dispatch data.
+pub(super) fn argument_step(s: &Step, facts: &Facts) -> bool {
+    match s.ins.mnemonic.as_str() {
+        "mov" | "movz" | "movn" | "movk" | "fmov" | "movi" | "add" | "sub" | "adr" | "adrp"
+        | "nop" => true,
+        "ldr" | "ldur" => {
+            s.ins
+                .operands
+                .first()
+                .filter(|r| r.starts_with(['s', 'd']))
+                .and_then(|r| reg(r))
+                .and_then(|r| s.written(r))
+                .is_some_and(|id| facts.derefs.contains_key(&id))
+                && s.ins
+                    .memory
+                    .as_ref()
+                    .is_some_and(|m| m.index.is_none() && !m.writeback && !m.post_index)
+        }
+        _ => false,
+    }
+}
+
 impl Analysis {
-    fn virtual_method(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
+    pub(super) fn virtual_method(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
         let info = m.info(ty as u32)?;
         let d = m.md.types.get(info.definition? as usize)?;
         let mid = if d.flags & 0x20 != 0 {
@@ -308,10 +331,17 @@ impl Analysis {
         {
             let mid = lookup.method;
             let method = &m.md.methods[mid];
-            let specialized = if lookup.indexed && !register_call(m, method) {
-                Some(crate::specialize::interface_signature(m, lookup.ty, mid)?)
-            } else {
+            // Slot zero and immediate-offset fast paths need the closed
+            // signature too. VAR can change both the register bank of an
+            // argument and the type propagated from the managed result.
+            let specialized = if register_call(m, method) {
                 None
+            } else {
+                let closed = crate::specialize::interface_signature(m, lookup.ty, mid);
+                if lookup.indexed && closed.is_none() {
+                    return None;
+                }
+                closed
             };
             let signature = specialized.as_ref().unwrap_or(method);
             let hidden = (m.param_mask(signature) & 255).count_ones() as u8;
@@ -363,7 +393,7 @@ impl Analysis {
     }
     /// The trailing MethodInfo is a hidden ABI input. Remember the pair
     /// here, before register refinement can remove that input from the call.
-    fn confirm_pair(&mut self, s: &Step, a: Origin, r: u8) -> bool {
+    pub(super) fn confirm_pair(&mut self, s: &Step, a: Origin, r: u8) -> bool {
         if r >= 8 {
             return false;
         }
@@ -391,7 +421,11 @@ impl Analysis {
     /// a bound BLR. Other reads, writes, barriers and control transfers end
     /// the window. The hidden input may already have been pruned by ABI
     /// refinement. No stand-alone dead load is evidence for elimination.
-    pub(crate) fn consumed_dispatch(&self, g: &Graph) -> std::collections::HashSet<Id> {
+    pub(crate) fn consumed_dispatch(
+        &self,
+        g: &Graph,
+        facts: &Facts,
+    ) -> std::collections::HashSet<Id> {
         let mut consumed = std::collections::HashSet::new();
         if self.dispatch_reads.is_empty() {
             return consumed;
@@ -457,20 +491,7 @@ impl Analysis {
                 {
                     moved = Some((src, dst));
                 }
-                if matches!(
-                    op,
-                    "mov"
-                        | "movz"
-                        | "movn"
-                        | "movk"
-                        | "fmov"
-                        | "movi"
-                        | "add"
-                        | "sub"
-                        | "adr"
-                        | "adrp"
-                        | "nop"
-                ) {
+                if argument_step(s, facts) {
                     continue;
                 }
                 pair = None;

@@ -255,3 +255,26 @@ fn shared_returns_repeat_only_plain_values_after_edge_copies() {
     let src = structure(&g, &codes, &values);
     assert_eq!(src.matches("Native.After(p3)").count(), 1);
 }
+
+#[test]
+fn projection_preserves_an_interleaved_business_branch_and_its_phi() {
+    // Entry chooses the lookup head or block 4. In physical order block 4
+    // happens to sit between the slow and fast sides of the lookup.
+    let (g, mut codes, values) = graph(&[&[1, 4], &[2, 3], &[5], &[5], &[6], &[6], &[]]);
+    codes[1].condition = None;
+    let plan = crate::infer::lookup::LookupPlan {
+        skip: vec![false, false, true, true, false, false, false],
+        redirect: HashMap::from([(1, 5)]),
+        ..Default::default()
+    };
+    let src = projected(&g, codes, &values, &plan);
+    for text in ["B0;", "B1;", "B4;", "B5;", "B6;", "p6 = v4;", "p6 = v5;"] {
+        assert_eq!(src.matches(text).count(), 1, "{src}");
+    }
+    for text in ["B2;", "B3;", "p5 =", "C1"] {
+        assert!(!src.contains(text), "{src}");
+    }
+    assert_eq!(g.blocks[1].edges, [2, 3]);
+    assert_eq!(g.blocks[6].preds, [4, 5]);
+    assert_eq!(g.blocks[6].phis[0].args, [(Some(4), 11), (Some(5), 12)]);
+}

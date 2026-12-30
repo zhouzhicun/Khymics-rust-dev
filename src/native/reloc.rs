@@ -4,6 +4,53 @@ use gimli::{EndianSlice, LittleEndian, Reader};
 use object::elf;
 use std::collections::HashMap;
 
+/// Dense aligned slots are common in generated registration tables. Each
+/// group covers 64 consecutive pointer slots. Its bitmap plus the rank of
+/// the first slot gives an exact position in the original sorted array.
+pub(super) struct Index {
+    base: u64,
+    groups: Vec<(u64, usize)>,
+}
+
+impl Index {
+    fn build(fixups: &[(u64, u64)]) -> Option<Self> {
+        let base = fixups.first()?.0;
+        let count = usize::try_from((fixups.last()?.0 - base) / 512 + 1).ok()?;
+        // Keep the ordinary binary search on small or sparse tables. Cap
+        // the index at one group per 16 fixups regardless of the VA span.
+        if fixups.len() < 512 || count > fixups.len() / 16 {
+            return None;
+        }
+        let mut groups = vec![(0, 0); count];
+        for (i, &(slot, _)) in fixups.iter().enumerate() {
+            if slot & 7 != 0 {
+                return None;
+            }
+            let offset = slot - base;
+            let (bits, first) = &mut groups[(offset / 512) as usize];
+            let bit = 1u64 << ((offset / 8) & 63);
+            if *bits == 0 {
+                *first = i;
+            } else if *bits & bit != 0 {
+                // Preserve the existing binary-search tie break.
+                return None;
+            }
+            *bits |= bit;
+        }
+        Some(Self { base, groups })
+    }
+
+    pub(super) fn position(&self, slot: u64) -> Option<usize> {
+        if slot & 7 != 0 {
+            return None;
+        }
+        let offset = slot.checked_sub(self.base)?;
+        let &(bits, first) = self.groups.get(usize::try_from(offset / 512).ok()?)?;
+        let bit = 1u64 << ((offset / 8) & 63);
+        (bits & bit != 0).then(|| first + (bits & (bit - 1)).count_ones() as usize)
+    }
+}
+
 const DT_RELR: u32 = 36;
 const DT_ANDROID_REL: u32 = 0x6000_000f;
 const DT_ANDROID_RELR: u32 = 0x6fff_e000;
@@ -132,6 +179,7 @@ impl Native<'_> {
             list.sort_unstable();
         }
         self.readonly_fixups = blocked;
+        self.relocation_index = Index::build(&fixups);
         self.relocations = fixups;
         Ok(())
     }
@@ -192,7 +240,33 @@ fn android_rela(bytes: &[u8], limit: usize, mut record: impl FnMut(u64, u64, i64
 
 #[cfg(test)]
 mod tests {
-    use super::android_rela;
+    use super::{Index, android_rela};
+
+    #[test]
+    fn bitmap_matches_binary_search_across_gaps_and_group_edges() {
+        let base = u64::MAX - 8191;
+        let slots: Vec<_> = (0..1024)
+            .filter(|i| !(64..128).contains(i) && i % 7 != 1)
+            .map(|i| (base + i * 8, i))
+            .collect();
+        let index = Index::build(&slots).unwrap();
+        for slot in base - 8..=u64::MAX {
+            let expected = slots.binary_search_by_key(&slot, |r| r.0).ok();
+            assert_eq!(index.position(slot), expected, "slot {slot:#x}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_unaligned_and_sparse_relocations_keep_original_lookup() {
+        let mut slots: Vec<_> = (0..512).map(|i| (i * 8, i)).collect();
+        assert!(Index::build(&slots).is_some());
+        for end in [510 * 8, 511 * 8 + 1, u64::MAX - 7] {
+            slots[511].0 = end;
+            assert!(Index::build(&slots).is_none());
+        }
+        assert!(Index::build(&slots[..1]).is_none());
+        assert!(Index::build(&[]).is_none());
+    }
 
     #[test]
     fn android_groups_share_deltas_and_reset_addends() {

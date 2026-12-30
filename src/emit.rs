@@ -7,7 +7,7 @@ use crate::{
     arm64::{Flow, Op},
     graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, name, reg},
     model::{Model, bare, ident},
-    structure::{Code, structure},
+    structure::{Code, projected},
 };
 use anyhow::{Result, ensure};
 use std::fmt::Write;
@@ -144,6 +144,19 @@ fn guarded(s: &str) -> String {
 fn ident_of(r: Reg, id: Id) -> String {
     format!("__{}_{id}", name(r))
 }
+fn vector_lane(dst: &str, index: &str) -> Option<(Reg, &'static str, u8)> {
+    let (name, suffix) = dst.split_once('.')?;
+    let r = reg(name).filter(|r| name.starts_with('v') && (V0..V0 + 32).contains(r))?;
+    let (kind, limit) = match suffix {
+        "b" => ("b", 16),
+        "h" => ("h", 8),
+        "s" => ("s", 4),
+        "d" => ("d", 2),
+        _ => return None,
+    };
+    let lane = index.strip_suffix(']')?.parse::<u8>().ok()?;
+    (lane < limit).then_some((r, kind, lane))
+}
 struct Writer<'a> {
     model: &'a Model<'a>,
     g: &'a Graph,
@@ -152,6 +165,7 @@ struct Writer<'a> {
     aggregates: std::collections::HashMap<Id, (i32, String)>,
     parts: std::collections::HashMap<Id, (Id, u8)>,
     consumed: std::collections::HashSet<Id>,
+    lookup: crate::infer::lookup::LookupPlan,
     allocation: Option<(Id, i32, usize)>,
     decls: String,
     opaque: usize,
@@ -224,10 +238,19 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        let mut consumed = analysis.consumed_dispatch(g, &facts);
+        let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
+        consumed.extend(
+            lookup
+                .retired
+                .iter()
+                .copied()
+                .filter(|v| facts.classes.contains_key(v)),
+        );
         let mut decls = String::new();
         for b in &g.blocks {
             for p in &b.phis {
-                if p.reg == MEM {
+                if p.reg == MEM || lookup.retired.contains(&p.id) {
                     continue;
                 }
                 let label = ident_of(p.reg, p.id);
@@ -255,7 +278,8 @@ impl<'a> Writer<'a> {
             values,
             aggregates,
             parts,
-            consumed: Default::default(),
+            consumed,
+            lookup,
             allocation: None,
             decls,
             opaque: 0,
@@ -278,24 +302,29 @@ impl<'a> Writer<'a> {
         let mut codes = Vec::with_capacity(self.g.blocks.len());
         let mut bytes = 0;
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
-        self.consumed =
-            self.analysis
-                .consumed_addresses(self.g, self.model, &self.facts, guard.as_ref());
+        self.consumed.extend(self.analysis.consumed_addresses(
+            self.g,
+            self.model,
+            &self.facts,
+            guard.as_ref(),
+        ));
         let class_init = crate::guard::class::initializers(self.g, self.model, &self.facts);
         self.consumed.extend(class_init.consumed);
-        self.consumed
-            .extend(self.analysis.consumed_dispatch(self.g));
         self.consumed
             .extend(self.analysis.consumed_delegate(self.g));
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
-            if index == 1 && guard.is_some() {
+            if self.lookup.skip.get(index) == Some(&true) || (index == 1 && guard.is_some()) {
                 codes.push(c);
                 continue;
             }
             let class_head = class_init.heads.contains(&index);
+            let scan = self.lookup.redirect.contains_key(&index);
             for i in b.ops.clone() {
+                if scan && self.lookup.silent.contains(&i) {
+                    continue;
+                }
                 if index == 0
                     && let Some(guard) = &guard
                 {
@@ -361,7 +390,7 @@ impl<'a> Writer<'a> {
             );
             codes.push(c);
         }
-        let body = structure(self.g, &codes, &self.values);
+        let body = projected(self.g, codes, &self.values, &self.lookup);
         let source = format!(
             "{}\n{{\n{}{}\n}}\n",
             self.model.signature(self.id),
@@ -487,9 +516,23 @@ impl<'a> Writer<'a> {
         }
         format!("Native.Test({}, \"{cc}\")", self.get(s, FLAGS))
     }
+    // AAPCS64 passes scalar arguments and each HFA element in the low
+    // portion of its own SIMD register. A splat is not a scalar float.
+    fn scalar_arg(&self, s: &Step, r: Reg, width: u8) -> String {
+        if let Some(id) = s.read(r)
+            && self.vector_defs.contains(&id)
+        {
+            if let Some(value) = self.constants.scalar_float(id, width) {
+                return value;
+            }
+            let lane = if width == 32 { "s" } else { "d" };
+            return format!("Native.Lane_{lane}({}, 0)", self.get(s, r));
+        }
+        self.get(s, r)
+    }
     fn pack(&self, s: &Step, first: Reg, ty: i32) -> String {
         if first >= V0
-            && let Some((_, count)) = self.model.hfa(ty)
+            && let Some((width, count)) = self.model.hfa(ty)
         {
             // Reconstruct an aggregate only from the same input/result,
             // in order and with matching types. Spills and phis stop the proof.
@@ -509,9 +552,16 @@ impl<'a> Writer<'a> {
                 return value.clone();
             }
             let parts = (0..count)
-                .map(|n| self.get(s, first + n))
+                .map(|n| self.scalar_arg(s, first + n, width))
                 .collect::<Vec<_>>();
             return format!("Native.Hfa<{}>({})", self.model.ty(ty), parts.join(", "));
+        }
+        if first >= V0
+            && let Some(info) = self.model.info(ty as u32)
+            && !info.by_ref
+            && matches!(info.kind, 0xc | 0xd)
+        {
+            return self.scalar_arg(s, first, if info.kind == 0xc { 32 } else { 64 });
         }
         let value = self.get(s, first);
         // A register containing a raw byte slice may be wider than the
@@ -896,6 +946,31 @@ impl<'a> Writer<'a> {
         let Some(base) = reg(&mem.base) else {
             return false;
         };
+        if ins.mnemonic == "ld1"
+            && !mem.writeback
+            && !mem.post_index
+            && mem.index.is_none()
+            && mem.offset == 0
+            && let Some(list) = ins.operands.first().and_then(|v| v.strip_prefix('{'))
+            && let Some((dst, index)) = list.split_once("}[")
+            && let Some((r, kind, lane)) = vector_lane(dst, index)
+            && let Some(id) = s.written(r)
+            && s.read(r).is_some()
+        {
+            self.vector_defs.insert(id);
+            self.assign(
+                s,
+                r,
+                format!(
+                    "Native.LoadLane_{kind}({}, {}, {lane})",
+                    self.get(s, base),
+                    self.get(s, r)
+                ),
+                true,
+                c,
+            );
+            return true;
+        }
         let load = ins.op == Op::Load;
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
@@ -1032,6 +1107,18 @@ impl<'a> Writer<'a> {
         let ins = &s.ins;
         let op = ins.mnemonic.as_str();
         let dst = ins.operands.first()?;
+        if op == "ins" && ins.operands.len() == 2 {
+            let (name, index) = dst.split_once('[')?;
+            let (reg, kind, lane) = vector_lane(name, index)?;
+            if reg != r || s.read(r).is_none() {
+                return None;
+            }
+            return Some(format!(
+                "Native.InsertLane_{kind}({}, {lane}, {})",
+                self.get(s, r),
+                self.arg(s, 1)
+            ));
+        }
         if op == "dup"
             && !dst.starts_with('v')
             && ins.operands.get(1).is_some_and(|v| v.contains('['))
@@ -1045,6 +1132,14 @@ impl<'a> Writer<'a> {
             .unwrap_or_else(|| if dst.starts_with('d') { "1d" } else { "1s" });
         if !shape.chars().all(|x| x.is_ascii_alphanumeric()) {
             return None;
+        }
+        if matches!(op, "bic" | "orr") && ins.operands.get(1).is_some_and(|v| v.starts_with('#')) {
+            let mask = crate::arm64::VectorImmediate::from_word(ins.word)?;
+            return Some(format!(
+                "Native.Neon_{op}_imm_{shape}({}, 0x{:x}U)",
+                self.get(s, r),
+                mask.lane
+            ));
         }
         let source = self.arg(s, 1);
         if let Some(sh) = ins.simd_shift {
@@ -1063,15 +1158,16 @@ impl<'a> Writer<'a> {
         match op {
             "movi" | "mvni" if ins.operands.len() == 2 => args.push(source),
             "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu" | "dup" | "neg" | "not" | "mvn" | "abs"
-            | "addv" | "saddlv" | "uaddlv" | "cnt" | "fneg" | "fabs" | "rev64"
+            | "xtn" | "addv" | "saddlv" | "uaddlv" | "cnt" | "fneg" | "fabs" | "rev64"
                 if ins.operands.len() == 2 =>
             {
                 args.push(source)
             }
-            "and" | "orr" | "eor" | "bic" | "orn" | "cmhi" | "cmhs" | "cmgt" | "cmge" | "cmeq"
-            | "cmtst" | "add" | "sub" | "mul" | "addp" | "shl" | "sshr" | "ushr" | "fadd"
-            | "fsub" | "fmul" | "fdiv" | "fmax" | "fmin" | "smax" | "umax" | "smin" | "umin"
-            | "zip1" | "zip2" | "uzp1" | "uzp2" | "trn1" | "trn2"
+            "fcmeq" | "ushll" | "sshll" | "ushll2" | "sshll2" | "and" | "orr" | "eor" | "bic"
+            | "orn" | "cmhi" | "cmhs" | "cmgt" | "cmge" | "cmeq" | "cmtst" | "add" | "sub"
+            | "mul" | "addp" | "shl" | "sshr" | "ushr" | "fadd" | "fsub" | "fmul" | "fdiv"
+            | "fmax" | "fmin" | "smax" | "umax" | "smin" | "umin" | "zip1" | "zip2" | "uzp1"
+            | "uzp2" | "trn1" | "trn2"
                 if ins.operands.len() == 3 =>
             {
                 args.push(source);

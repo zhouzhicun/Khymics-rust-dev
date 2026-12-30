@@ -38,11 +38,42 @@ impl ArgRegs {
     }
 }
 
+/// Method definitions sharing an implementation, in declaration order.
+/// Most addresses have a single definition and need no separate allocation.
+#[derive(Debug, Clone)]
+pub enum AddressMethods {
+    Single(usize),
+    Shared(Vec<usize>),
+}
+
+impl AddressMethods {
+    fn push(&mut self, id: usize) {
+        match self {
+            Self::Single(first) => *self = Self::Shared(vec![*first, id]),
+            Self::Shared(ids) => ids.push(id),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Shared(ids) => ids,
+        }
+    }
+}
+
+impl std::ops::Deref for AddressMethods {
+    type Target = [usize];
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 pub struct Model<'a> {
     pub md: Metadata,
     pub native: Native<'a>,
     pub addresses: Vec<Option<u64>>,
-    pub address_map: HashMap<u64, Vec<usize>>,
+    pub address_map: HashMap<u64, AddressMethods>,
     pub image_of_type: Vec<usize>,
     boundaries: Vec<u64>,
     hfas: Vec<OnceLock<Option<Hfa>>>,
@@ -55,6 +86,7 @@ pub struct Model<'a> {
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
     pub disable_jump_tables: bool,
+    pub(crate) interface_count_offset: Option<i64>,
     pub(crate) class_init_offset: Option<i64>,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
 }
@@ -275,15 +307,13 @@ impl<'a> Model<'a> {
             }
         }
         let mut addresses = Vec::with_capacity(md.methods.len());
-        let mut address_map: HashMap<u64, Vec<usize>> = HashMap::new();
+
         for m in &md.methods {
             let image = *image_of_type
                 .get(m.declaring_type as usize)
                 .context("invalid method owner")?;
             let name = &images.get(image).context("type outside images")?;
-            let address = native
-                .method_address(name, m.token)
-                .filter(|&a| a != 0 && a & 3 == 0 && native.is_executable(a));
+            let address = native.method_address(name, m.token);
             addresses.push(address);
         }
         let mut specializations = HashMap::new();
@@ -293,12 +323,18 @@ impl<'a> Model<'a> {
                 *existing = usize::MAX
             }
         });
+        let mut address_map =
+            HashMap::<u64, AddressMethods>::with_capacity(addresses.iter().flatten().count());
         for (id, &address) in addresses.iter().enumerate() {
             if let Some(addr) = address {
-                address_map.entry(addr).or_default().push(id)
+                address_map
+                    .entry(addr)
+                    .and_modify(|ids| ids.push(id))
+                    .or_insert(AddressMethods::Single(id));
             }
         }
-        let mut boundaries: Vec<_> = address_map.keys().copied().collect();
+        let mut boundaries = Vec::with_capacity(address_map.len() + specializations.len());
+        boundaries.extend(address_map.keys().copied());
         boundaries.extend(specializations.keys().copied());
         boundaries.sort_unstable();
         boundaries.dedup();
@@ -306,6 +342,7 @@ impl<'a> Model<'a> {
         helpers.retain(|addr, _| {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
+        let interface_count_offset = crate::helpers::interface_count_offset(&native, &helpers);
         let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
@@ -328,6 +365,7 @@ impl<'a> Model<'a> {
             helpers,
             keep_fallthrough: false,
             disable_jump_tables: false,
+            interface_count_offset,
             class_init_offset,
         })
     }
@@ -344,7 +382,7 @@ impl<'a> Model<'a> {
     }
     pub fn unique(&self, addr: u64) -> Option<usize> {
         match (
-            self.address_map.get(&addr).map(Vec::as_slice),
+            self.address_map.get(&addr).map(AddressMethods::as_slice),
             self.specializations.get(&addr).copied(),
         ) {
             (None, Some(id)) if id != usize::MAX => Some(id),
@@ -377,7 +415,7 @@ impl<'a> Model<'a> {
         } else {
             self.address_map
                 .get(&number(selector)?)
-                .cloned()
+                .map(|ids| ids.to_vec())
                 .unwrap_or_default()
         };
         let filtered = candidates
@@ -765,6 +803,26 @@ impl<'a> Model<'a> {
 mod abi_tests {
     use super::*;
     use crate::metadata::{FieldDef, Parameter};
+
+    #[test]
+    fn inline_address_is_unique_until_an_alias_conflicts() {
+        let pair = input(4, 24);
+        let mut m = Model::load(&pair).unwrap();
+        let addr = 0x4010;
+        m.address_map.insert(addr, AddressMethods::Single(1));
+        assert_eq!(m.unique(addr), Some(1));
+        m.specializations.insert(addr, 1);
+        assert_eq!(m.unique(addr), Some(1));
+        m.specializations.insert(addr, 2);
+        assert_eq!(m.unique(addr), None);
+        m.specializations.remove(&addr);
+        let ids = m.address_map.get_mut(&addr).unwrap();
+        ids.push(3);
+        ids.push(7);
+        assert_eq!(ids.as_slice(), &[1, 3, 7]);
+        assert_eq!(m.unique(addr), None);
+        assert!(m.resolve("0x4010", None).is_err());
+    }
 
     fn input(stride: u32, boxed: u32) -> Inputs {
         let mut elf = crate::native::tests::example();

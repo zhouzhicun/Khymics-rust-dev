@@ -7,6 +7,7 @@ mod semantics;
 mod tests;
 
 pub use access::{Op, register_bits};
+pub(crate) use semantics::VectorImmediate;
 pub use semantics::{Bitfield, Condition, FieldKind, SimdShift};
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand, ShiftStyle, SizeCode};

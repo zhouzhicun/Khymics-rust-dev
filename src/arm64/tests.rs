@@ -248,3 +248,74 @@ fn system_register_source_keeps_high_bit_and_sysl_defines_destination() {
     assert_eq!(sysl.asm(), "sysl x30, #0x0, c0, c0, #0x0");
     assert_eq!(sysl.register_masks(), (0, 1 << 30));
 }
+
+#[test]
+fn modified_immediates_cover_each_byte_selector_and_vector_width() {
+    // Reference expansion by bytes, independent of the lane replication in
+    // the evaluator. A 64-bit write clears the high half even for ORR/BIC.
+    let prior = 0x4321fedcabcd1234_f00ff10a55667788u128;
+    for size in 0..2 {
+        for invert in 0..2 {
+            for mode in 0..16 {
+                for v in 0..256u32 {
+                    let word = 0x0f000400
+                        | size << 30
+                        | invert << 29
+                        | mode << 12
+                        | (v >> 5) << 16
+                        | (v & 31) << 5;
+                    let value = VectorImmediate::from_word(word);
+                    if mode == 15 {
+                        assert!(value.is_none());
+                        continue;
+                    }
+                    let value = value.unwrap();
+                    let logic = mode < 12 && mode % 2 == 1;
+                    let mut result = [0u8; 16];
+                    for i in 0..8 << size {
+                        let old = prior.to_le_bytes()[i];
+                        let x = v as u8;
+                        let mask = match mode {
+                            0..=7 => {
+                                if i % 4 == (mode / 2) as usize {
+                                    x
+                                } else {
+                                    0
+                                }
+                            }
+                            8..=11 => {
+                                if i % 2 == ((mode - 8) / 2) as usize {
+                                    x
+                                } else {
+                                    0
+                                }
+                            }
+                            12 => [255, x, 0, 0][i % 4],
+                            13 => [255, 255, x, 0][i % 4],
+                            _ if invert == 0 => x,
+                            _ => {
+                                if (x >> (i % 8)) & 1 == 0 {
+                                    0
+                                } else {
+                                    255
+                                }
+                            }
+                        };
+                        result[i] = match (logic, invert) {
+                            (true, 0) => old | mask,
+                            (true, _) => old & !mask,
+                            (false, 1) if mode != 14 => !mask,
+                            _ => mask,
+                        };
+                    }
+                    assert_eq!(
+                        value.eval(Some(prior)),
+                        Some(u128::from_le_bytes(result)),
+                        "{word:#x}"
+                    );
+                    assert_eq!(value.eval(None).is_none(), logic);
+                }
+            }
+        }
+    }
+}

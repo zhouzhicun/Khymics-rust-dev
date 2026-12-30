@@ -207,3 +207,72 @@ impl Bitfield {
         full & (u64::MAX >> (64 - self.bits))
     }
 }
+
+/// Integer AdvSIMD modified immediate (the floating-point forms are
+/// deliberately excluded). The logical forms merge with the *old* Rd.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VectorImmediate {
+    pub lane: u64,
+    lane_bits: u32,
+    wide: bool,
+    logical: bool,
+    clear: bool,
+}
+
+impl VectorImmediate {
+    pub fn from_word(word: u32) -> Option<Self> {
+        if word & 0x9ff8_0c00 != 0x0f00_0400 {
+            return None;
+        }
+        let mode = (word >> 12) & 15;
+        let op = word & (1 << 29) != 0;
+        let imm = u64::from(((word >> 16) & 7) << 5 | ((word >> 5) & 31));
+        let logical = mode < 12 && mode & 1 != 0;
+        let (mut lane, lane_bits) = match mode {
+            0..=7 => (imm << ((mode / 2) * 8), 32),
+            8..=11 => (imm << (((mode - 8) / 2) * 8), 16),
+            12 | 13 => {
+                let shift = 8 * (mode - 11);
+                (((imm + 1) << shift) - 1, 32)
+            }
+            14 if !op => (imm, 8),
+            14 => (
+                u64::from_le_bytes(std::array::from_fn(|i| {
+                    if imm & (1 << i) != 0 { 255 } else { 0 }
+                })),
+                64,
+            ),
+            _ => return None,
+        };
+        if op && !logical && mode < 14 {
+            lane ^= u64::MAX >> (64 - lane_bits);
+        }
+        Some(Self {
+            lane,
+            lane_bits,
+            wide: word & (1 << 30) != 0,
+            logical,
+            clear: logical && op,
+        })
+    }
+    pub fn eval(self, prior: Option<u128>) -> Option<u128> {
+        let mut repeated = u128::from(self.lane);
+        let mut bits = self.lane_bits;
+        while bits < 128 {
+            repeated |= repeated << bits;
+            bits *= 2;
+        }
+        let result = if self.clear {
+            prior? & !repeated
+        } else if self.logical {
+            prior? | repeated
+        } else {
+            repeated
+        };
+        Some(if self.wide {
+            result
+        } else {
+            result & u128::from(u64::MAX)
+        })
+    }
+}

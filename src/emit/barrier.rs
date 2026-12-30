@@ -121,7 +121,12 @@ impl Writer<'_> {
         let offset = if mem.post_index { 0 } else { mem.offset };
         // Use the same binding and materialization checks as memory(). A raw
         // store, unknown root, array element or value field is not proof.
-        let Some(Access::Member(_, field)) = self.analysis.access(self.model, store, 0, 8) else {
+        // Static fields use a runtime storage pointer. A matching class or
+        // field name alone cannot identify that pointer: same_slot below
+        // must still prove identity with the actual address passed in x0.
+        let Some(Access::Member(_, field) | Access::Static(_, field)) =
+            self.analysis.access(self.model, store, 0, 8)
+        else {
             return false;
         };
         if !self
@@ -149,11 +154,24 @@ mod tests {
         returns: false,
     };
     fn source(sequence: &[u32], helper: Option<Helper>, reference: bool, live: bool) -> String {
+        fixture(sequence, helper, reference, live, false)
+    }
+    fn fixture(
+        sequence: &[u32],
+        helper: Option<Helper>,
+        reference: bool,
+        live: bool,
+        static_field: bool,
+    ) -> String {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         // Three type slots for System.Object, this class and Int64.
         elf[0x698..0x6a0].copy_from_slice(&0x120000u64.to_le_bytes());
         elf[0x6a8..0x6b0].copy_from_slice(&0x0a0000u64.to_le_bytes());
+        if static_field {
+            elf[if reference { 0x688 } else { 0x6a8 }] |= 0x10; // FIELD_ATTRIBUTE_STATIC
+            elf[0x780..0x788].copy_from_slice(&0x2000_0003u64.to_le_bytes()); // TypeInfo #1
+        }
         let pair = Inputs {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
@@ -164,6 +182,13 @@ mod tests {
         model.md.methods[0].parameters[0].type_index = 0;
         model.md.methods[0].return_type = 2;
         let mut words = vec![0xaa1e03f3u32]; // save LR
+        if static_field {
+            words.extend([
+                0xd0ffffe8, // adrp x8, 0
+                0xf943c108, // ldr x8,[x8,#0x780]
+                0xf9405d00, // ldr x0,[x8,#184] (static storage)
+            ]);
+        }
         words.extend_from_slice(sequence);
         let target = 0x2400 + words.len() as u64 * 4;
         words.push(0x94000100); // bl .+0x400
@@ -185,6 +210,36 @@ mod tests {
 
     const STORE: u32 = 0xf9000801; // str x1,[x0,#16]
     const ADD: u32 = 0x91004000; // add x0,x0,#16
+    #[test]
+    fn static_reference_needs_the_same_storage_and_offset() {
+        let src = |seq: &[u32], reference, live| fixture(seq, Some(DIRTY), reference, live, true);
+        for seq in [
+            &[STORE, ADD][..],
+            &[ADD, 0xf9000001], // store through a computed address
+            &[0xf8010c01],      // str x1,[x0,#16]!
+        ] {
+            let text = src(seq, true, false);
+            assert!(
+                text.contains("Example.Field =") && !text.contains(DIRTY.name),
+                "{seq:x?} {text}"
+            );
+        }
+        for seq in [
+            &[STORE, 0x91006000][..],         // another offset
+            &[0xf9405d09, STORE, 0x91004120], // same class, separate storage load into x9
+            &[STORE, 0xf940000a, ADD],        // intervening read
+            &[0xf9000c01, 0x91006000],        // undeclared field
+        ] {
+            let text = src(seq, true, false);
+            assert!(text.contains(DIRTY.name), "{seq:x?} {text}");
+        }
+        let integer = src(&[STORE, ADD], false, false);
+        assert!(
+            integer.contains("Example.Field =") && integer.contains(DIRTY.name),
+            "{integer}"
+        );
+        assert!(src(&[STORE, ADD], true, true).contains(DIRTY.name));
+    }
     #[test]
     fn exact_member_slot_only() {
         for seq in [&[STORE, ADD][..], &[ADD, 0xf9000001], &[0xf900081f, ADD]] {

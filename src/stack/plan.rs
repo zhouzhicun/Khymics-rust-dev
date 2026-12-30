@@ -62,6 +62,20 @@ impl Site {
     fn reg(self, g: &Graph) -> Option<Reg> {
         reg(&g.steps[self.i].ins.operands[self.n])
     }
+    fn unread_link_save(self, g: &Graph) -> bool {
+        let store = &g.steps[self.i];
+        let block = &g.blocks[self.block];
+        // Graph only removes a direct call's fallthrough after proving it
+        // cannot return. A call at the end of a truncated range has an edge.
+        block.edges.is_empty()
+            && matches!(g.steps[block.ops.end - 1].ins.flow, Flow::Call(_))
+            && !self.load(g)
+            && self.reg(g) == Some(30)
+            && store.read(30) == Some(30)
+            && store.ins.operands[self.n] == "x30"
+            && store.ins.memory.as_ref().is_some_and(|m| m.base == "sp")
+    }
+
     fn load(self, g: &Graph) -> bool {
         g.steps[self.i].ins.mnemonic.starts_with("ld")
     }
@@ -83,6 +97,7 @@ struct Scan {
     invalid: bool,
     unbounded_call: bool,
     highest_escape: Option<i64>,
+    pointer_slots: Vec<(i64, i64)>,
     outgoing_end: Option<i64>,
     first_call: Option<usize>,
     pops: Vec<(Site, i64)>,
@@ -170,16 +185,33 @@ impl Scan {
             // An unresolved jump with a live frame may have unseen readers.
             self.invalid = true;
         }
-        // A stored pointer can be reloaded elsewhere or escape via another
-        // object. Do not assume a bound for stores through such an alias.
-        let data_base = ins.mnemonic.starts_with("st")
-            && ins
+        // A stack address copied to another local still makes application
+        // slots observable. Keep the actual store and restrict optimization
+        // to the disjoint ABI save area. Any reload or partial alias of this
+        // pointer invalidates even that proof (checked after the full walk).
+        let mut data_base = false;
+        if ins.mnemonic.starts_with("st") {
+            for (n, operand) in ins
                 .operands
                 .iter()
                 .take_while(|o| !o.starts_with('['))
-                .filter_map(|o| reg(o))
-                .any(derived);
-        self.invalid |= data_base;
+                .enumerate()
+            {
+                let Some(r) = reg(operand).filter(|&r| derived(r)) else {
+                    continue;
+                };
+                data_base = true;
+                let Some((dst, ptr)) = e.local.zip(state.offsets[r as usize]) else {
+                    self.invalid = true;
+                    return;
+                };
+                if !(sp..0).contains(&ptr) || !matches!(layout(ins), Some((8, _))) {
+                    self.invalid = true;
+                    return;
+                }
+                self.pointer_slots.push((dst + 8 * n as i64, ptr));
+            }
+        }
         if let Some(mem) = &ins.memory {
             self.invalid |= base.is_some_and(derived) && e.address.is_none()
                 || mem.index.as_deref().and_then(reg).is_some_and(derived)
@@ -203,6 +235,7 @@ impl Scan {
                 continue;
             }
             if !call
+                && !data_base
                 && !(base == Some(r) && e.address.is_some())
                 && !(ins.memory.is_none() && e.assignment.is_some())
             {
@@ -247,6 +280,31 @@ impl Scan {
         if self.invalid {
             return;
         }
+        // Mark *both* participants, including the smaller contained range.
+        let mut high = i64::MIN;
+        let mut slots = self.slots.iter_mut().peekable();
+        while let Some((&start, slot)) = slots.next() {
+            slot.blocked |= start < high
+                || slots.peek().is_some_and(|(next, _)| slot.end > **next)
+                || self.outgoing_end.is_some_and(|limit| start < limit);
+            high = high.max(slot.end);
+        }
+        // Even a call whose outgoing arguments fit in registers can return
+        // an alias of an input. An unbounded stack argument window could
+        // expose the copied pointer itself. Neither permits this rule.
+        if !self.pointer_slots.is_empty() && (self.unbounded_call || self.highest_escape.is_some())
+        {
+            return;
+        }
+        for (p, ptr) in &self.pointer_slots {
+            let Some(slot) = self.slots.get(p) else {
+                return;
+            };
+            self.highest_escape = Some((*ptr).max(self.highest_escape.unwrap_or(i64::MIN)));
+            if slot.blocked || slot.sites.iter().any(|s| s.load(g)) {
+                return;
+            }
+        }
         for b in &g.blocks {
             for phi in &b.phis {
                 self.live.extend(phi.args.iter().map(|&(_, id)| id));
@@ -262,21 +320,21 @@ impl Scan {
         }
         plan.silent
             .extend(self.addresses.keys().filter(|id| !self.live.contains(id)));
-        // Mark *both* participants, including the smaller contained range.
-        let mut high = i64::MIN;
-        let mut slots = self.slots.iter_mut().peekable();
-        while let Some((&start, slot)) = slots.next() {
-            slot.blocked |= start < high
-                || slots.peek().is_some_and(|(next, _)| slot.end > **next)
-                || self.outgoing_end.is_some_and(|limit| start < limit);
-            high = high.max(slot.end);
-        }
         let mut candidates = vec![];
         let mut boundary = 0;
         let mut saved = 0u128;
         let private_only = self.unbounded_call || self.highest_escape.is_some();
         for (&start, slot) in self.slots.iter().rev() {
-            if slot.blocked || slot.sites.len() < 2 {
+            if slot.blocked {
+                continue;
+            }
+            if let [site] = slot.sites[..] {
+                // A cold exception path may allocate its own frame immediately
+                // before a known non-returning call. No exit needs this LR.
+                if !private_only && site.unread_link_save(g) {
+                    plan.actions
+                        .insert((g.steps[site.i].ins.pc, site.n), Action::Drop);
+                }
                 continue;
             }
             let save = self.preserved(g, slot);

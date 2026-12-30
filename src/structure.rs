@@ -1,6 +1,12 @@
 //! Structure only single-entry regions. Keep edge-specific parallel copies
 //! on the original path, including branches that become breaks or continues.
-use crate::graph::Graph;
+use crate::graph::{Block, Graph};
+use std::collections::HashMap;
+
+struct View<'a> {
+    blocks: &'a [Block],
+    index: &'a HashMap<u64, usize>,
+}
 use std::fmt::Write;
 
 #[derive(Default)]
@@ -27,7 +33,14 @@ fn statements(dst: &mut String, depth: usize, code: &Code) {
     }
 }
 
-fn copies(dst: &mut String, depth: usize, from: usize, index: usize, g: &Graph, values: &[String]) {
+fn copies(
+    dst: &mut String,
+    depth: usize,
+    from: usize,
+    index: usize,
+    g: &View<'_>,
+    values: &[String],
+) {
     let mut lhs = vec![];
     let mut rhs = vec![];
     for phi in &g.blocks[index].phis {
@@ -86,7 +99,7 @@ impl Region {
 }
 
 struct Writer<'a> {
-    graph: &'a Graph,
+    graph: &'a View<'a>,
     codes: &'a [Code],
     values: &'a [String],
     loop_ends: Vec<usize>,
@@ -355,6 +368,69 @@ impl Writer<'_> {
 }
 
 pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &[String]) -> String {
+    render(
+        &View {
+            blocks: &graph.blocks,
+            index: &graph.index,
+        },
+        codes,
+        values,
+    )
+}
+
+/// Only the rendering view changes. Original instruction ranges, SSA, and
+/// branch addresses are retained for dumps and recovery metrics.
+pub(crate) fn projected(
+    g: &Graph,
+    codes: Vec<Code>,
+    values: &[String],
+    plan: &crate::infer::lookup::LookupPlan,
+) -> String {
+    if plan.redirect.is_empty() {
+        return structure(g, &codes, values);
+    }
+    let mut remap = vec![usize::MAX; g.blocks.len()];
+    let mut blocks = Vec::new();
+    let mut kept = Vec::new();
+    for (i, code) in codes.into_iter().enumerate() {
+        if !plan.skip[i] {
+            remap[i] = blocks.len();
+            blocks.push(g.blocks[i].clone());
+            kept.push(code);
+        }
+    }
+    for (&head, &join) in &plan.redirect {
+        blocks[remap[head]].edges = vec![g.blocks[join].start];
+        let target = &mut blocks[remap[join]];
+        target.preds = vec![head];
+        target.phis.clear();
+    }
+    let mut index = HashMap::with_capacity(blocks.len());
+    for (i, b) in blocks.iter_mut().enumerate() {
+        index.insert(b.start, i);
+        for p in &mut b.preds {
+            *p = remap[*p];
+            debug_assert_ne!(*p, usize::MAX);
+        }
+        for phi in &mut b.phis {
+            for (pred, _) in &mut phi.args {
+                if let Some(p) = pred {
+                    *p = remap[*p];
+                }
+            }
+        }
+    }
+    render(
+        &View {
+            blocks: &blocks,
+            index: &index,
+        },
+        &kept,
+        values,
+    )
+}
+
+fn render(graph: &View<'_>, codes: &[Code], values: &[String]) -> String {
     let n = graph.blocks.len();
     let mut loop_ends = vec![0; n];
     let mut inline = vec![false; n];

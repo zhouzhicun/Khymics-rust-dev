@@ -3,6 +3,7 @@
 mod delegate;
 mod generic;
 mod indirect;
+pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
 mod span;
 use crate::layout::{fields, width};

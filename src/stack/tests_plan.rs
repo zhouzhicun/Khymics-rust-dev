@@ -252,3 +252,84 @@ fn escaped_local_below_a_padded_save_is_still_observable_across_calls() {
     }
     assert_eq!(p.locals(), 0);
 }
+
+#[test]
+fn unobserved_pointer_copy_keeps_locals_but_not_the_separate_save_area() {
+    let start = [
+        ALLOC, 0xa9017bfd, // stp fp,lr,[sp,#16]
+        0x910003e9, // mov x9,sp
+        0xa90027ff, // stp xzr,x9,[sp]
+    ];
+    let end = [CALL, GET, 0xa9417bfd, FREE, RET];
+    let (g, p) = plan(&[&start[..], &end].concat(), Some(0));
+    assert_eq!(p.action(PC + 4, 0), Drop, "{}", g.dump());
+    assert_eq!(p.action(PC + 24, 1), Drop);
+    assert_eq!(p.action(PC + 12, 0), Keep);
+    assert_eq!(p.action(PC + 12, 1), Keep);
+    assert_eq!(p.action(PC + 20, 0), Keep);
+    assert!(!p.silent(g.steps[2].written(9).unwrap()));
+    for other in [
+        vec![0xf94007ea], // ldr x10,[sp,#8]
+        vec![0xb9400fea], // partial reload
+        vec![0xb9000fea], // overlapping store
+        vec![0xf9000009], // externally stored frame pointer
+    ] {
+        let (g, p) = plan(&[&start[..], &other, &end].concat(), Some(0));
+        assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+    }
+    let (_, p) = plan(&[&start[..], &end].concat(), None);
+    assert_eq!(p.action(PC + 4, 0), Keep); // unknown stack arguments
+    let alias_read = [0x910003e0, CALL, 0xf9400800, 0xa9417bfd, FREE, RET]; // returned pointer alias
+    let (_, p) = plan(&[&start[..], &alias_read].concat(), Some(0));
+    assert_eq!(p.action(PC + 4, 0), Keep);
+    let mut alias = start;
+    alias[2] = 0x910043e9; // pointer into the save area
+    let (_, p) = plan(&[&alias[..], &end].concat(), Some(0));
+    assert_eq!(p.action(PC + 4, 0), Keep);
+}
+
+#[test]
+fn a_proven_nonreturning_cold_path_can_have_a_private_lr_spill() {
+    let test = |middle: &[u32], stops: bool, outgoing| {
+        let mut words = vec![0xb4000040u32, RET, 0xf81f0ffe]; // cbz x0,cold; ret; str lr,[sp,#-16]!
+        words.extend(middle);
+        words.push(CALL);
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build_with_islands(PC, &bytes, |_| 0xff, 0, |_| stops, |_| None).unwrap();
+        Plan::new(&g, |_| outgoing).action(PC + 8, 0)
+    };
+    assert_eq!(test(&[], true, Some(0)), Drop);
+    assert_eq!(test(&[], false, Some(0)), Keep);
+    assert_eq!(test(&[], true, None), Keep);
+    assert_eq!(test(&[], true, Some(8)), Keep);
+    assert_eq!(test(&[0x910003e0], true, Some(0)), Keep);
+    assert_eq!(test(&[GET], true, Some(0)), Save(0)); // live read still observes the stored value
+}
+
+#[test]
+fn a_join_cannot_bound_the_extent_of_an_escaped_pointer() {
+    for other in [
+        0x910023e0, // add x0,sp,#8, a 16-byte read could reach fp
+        0x91003fe0, // add x0,sp,#15, even a halfword read overlaps fp
+        0xaa1f03e0, // non-stack alternative
+        0x910043e0, // add x0,sp,#16 points at saved fp
+    ] {
+        let words = [
+            ALLOC, 0xa9017bfd, 0xb4000061, // cbz x1,else
+            0x910003e0, // mov x0,sp
+            0x14000002, // b call
+            other, CALL, GET, 0xa9417bfd, FREE, RET,
+        ];
+        let (g, p) = plan(&words, None);
+        assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+        assert_eq!(p.action(PC + 28, 0), Keep);
+        let mut load = words;
+        load[6] = 0xf9400001; // ldr x1,[x0] still cannot be localized
+        let (_, p) = plan(&load, None);
+        assert_eq!(p.get(&(PC + 24)), None);
+        assert_eq!(p.action(PC + 4, 0), Keep);
+    }
+}

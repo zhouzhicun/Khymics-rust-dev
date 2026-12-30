@@ -8,6 +8,8 @@ mod interface;
 mod metadata;
 mod sites;
 
+pub(crate) use interface::interface_count_offset;
+
 use crate::native::Native;
 use gimli::{BaseAddresses, EhFrameHdr, LittleEndian};
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};

@@ -508,3 +508,40 @@ fn large_comparisons_do_not_emit_a_redundant_flags_statement() {
     .source;
     assert!(!text.contains("Native.") && text.contains("== 1"), "{text}");
 }
+
+#[test]
+fn vector_immediate_uses_prior_destination_and_a_lane_mask() {
+    for (word, op, mask) in [(0x2f07b7e0, "bic", "0xff00U"), (0x0f0717e0, "orr", "0xffU")] {
+        let out = run(&[word, 0x1e260000, 0xd65f03c0]);
+        assert!(
+            out.source.contains(&format!("Neon_{op}_imm_")),
+            "{}",
+            out.source
+        );
+        assert!(
+            out.source
+                .contains(&format!("Native.Input(\"v0\"), {mask}")),
+            "{}",
+            out.source
+        );
+        assert!(!out.source.contains("lsl #"));
+    }
+}
+
+#[test]
+fn simd_lane_updates_use_prior_values_and_preserve_load_order() {
+    let out = run(&[
+        0x4e0c1c20, 0x0d401920, 0x2f07b7e0, 0x2f10a400, 0x1e260000, 0xd65f03c0,
+    ]);
+    for item in [
+        "InsertLane_s(Native.Input(\"v0\"), 1, arg)",
+        "LoadLane_b(",
+        "Neon_bic_imm_4h(",
+        "Neon_ushll_4s(",
+    ] {
+        assert!(out.source.contains(item), "{}", out.source);
+    }
+    assert!(!out.source.contains("Native.After"), "{}", out.source);
+    let unknown = run(&[0x0ddf1920, 0x1e260000, 0xd65f03c0]);
+    assert!(!unknown.source.contains("LoadLane_b("));
+}

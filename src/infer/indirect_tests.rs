@@ -76,7 +76,7 @@ fn consumed(words: &[u32], prove: bool, refine: bool) -> usize {
     if refine {
         g.refine_arguments(1, |_| Some((1, 0)));
     }
-    a.consumed_dispatch(&g).len()
+    a.consumed_dispatch(&g, &Facts::default()).len()
 }
 
 #[test]
@@ -206,4 +206,25 @@ fn enum_abi_requires_one_integral_field_and_a_free_hidden_register() {
     m.md.types[0].field_count = 1;
     method.parameters = vec![param; 7];
     assert!(!register_call(&m, &method));
+}
+
+#[test]
+fn only_a_proven_scalar_literal_can_cross_the_pair() {
+    let words = [PAIR, 0xbd400120, CALL, RET]; // ldr s0,[x9]
+    let code = words
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(0x1000, &code, |_| 0, 0).unwrap();
+    let mut a = Analysis::default();
+    a.track(&g);
+    let call = &g.steps[2];
+    assert!(a.confirm_pair(call, a.loads[&op_id(call, 0).unwrap()], 1));
+    a.calls.insert(call.ins.pc, 42);
+    let mut facts = Facts::default();
+    assert!(a.consumed_dispatch(&g, &facts).is_empty());
+    facts
+        .derefs
+        .insert(g.steps[1].written(crate::graph::V0).unwrap(), "0.1F".into());
+    assert_eq!(a.consumed_dispatch(&g, &facts).len(), 2);
 }

@@ -1,6 +1,6 @@
 //! Evaluate exact bit patterns, indexed by SSA definition. Only declared
 //! inputs are queried. Missing operands, joins and call outputs stop folding.
-use crate::arm64::{FieldKind, register_bits};
+use crate::arm64::{FieldKind, VectorImmediate, register_bits};
 use crate::graph::{Id, Reg, Step, reg};
 use std::collections::HashMap;
 
@@ -35,7 +35,12 @@ impl Constants {
         Some(bits)
     }
     pub(crate) fn stored_float(&self, step: &Step, n: usize, bytes: i64) -> Option<String> {
-        let bits = self.stored_bits(step, n)?;
+        Self::float_literal(self.stored_bits(step, n)?, bytes)
+    }
+    pub(crate) fn scalar_float(&self, id: Id, width: u8) -> Option<String> {
+        Self::float_literal(*self.0.get(&id)?, i64::from(width) / 8)
+    }
+    fn float_literal(bits: u128, bytes: i64) -> Option<String> {
         match bytes {
             4 => {
                 let v = f32::from_bits(bits as u32);
@@ -67,6 +72,9 @@ impl Constants {
         };
         let name = args.first()?;
         let width = register_bits(name)?;
+        if let Some(value) = VectorImmediate::from_word(ins.word) {
+            return value.eval(read(dst));
+        }
         if let Some(shift) = ins.simd_shift {
             return Some(shift.eval(input(1)?, input(2)?));
         }
@@ -87,7 +95,6 @@ impl Constants {
         if name.starts_with('v') {
             return match (ins.mnemonic.as_str(), args.len()) {
                 ("dup", 2) if args[1].starts_with(['x', 'w']) => broadcast(name, input(1)?),
-                ("movi", 2) if name.ends_with(['b', 'h', 's']) => broadcast(name, input(1)?),
                 ("mov", 2) if name.ends_with(".16b") => input(1),
                 _ => None,
             };
@@ -142,7 +149,11 @@ impl Constants {
             }
             return None;
         }
-        if step.ins.simd_shift.is_some() {
+        if step.ins.simd_shift.is_some()
+            || (step.ins.operands[0].starts_with('v')
+                && VectorImmediate::from_word(step.ins.word).is_some()
+                && (step.ins.operands.len() > 2 || step.ins.mnemonic != "movi"))
+        {
             return Some(format!(
                 "Native.VectorBits(0x{:x}UL, 0x{:x}UL)",
                 value as u64,
@@ -204,4 +215,37 @@ mod tests {
         assert_eq!(eval(&[0x12800000, 0x11000400]).as_deref(), Some("0"));
         assert_eq!(eval(&[0x52800020, 0x94000001, 0x11000400]), None);
     }
+}
+
+#[test]
+fn simd_modified_immediate_propagates_to_the_next_ssa_read() {
+    use crate::graph::Graph;
+    // movi v0.16b,#255 ; bic v0.4h,#255,lsl #8
+    let code = [0x4f07e7e0u32, 0x2f07b7e0, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(0, &code, |_| 0, 0).unwrap();
+    let mut constants = Constants::default();
+    constants.fold(&g.steps[0], 32);
+    assert_eq!(
+        constants.fold(&g.steps[1], 32).as_deref(),
+        Some("Native.VectorBits(0xff00ff00ff00ffUL, 0x0UL)")
+    );
+}
+
+#[test]
+fn movi_splat_passes_a_scalar_in_the_low_bits_only() {
+    use crate::graph::{Graph, V0};
+    let code = [0x0f026440u32, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(0, &code, |_| 0, 0).unwrap();
+    let mut c = Constants::default();
+    let s = &g.steps[0];
+    c.fold(s, V0);
+    let id = s.written(V0).unwrap();
+    assert_eq!(c.scalar_float(id, 32).as_deref(), Some("32.0F"));
+    assert_ne!(c.scalar_float(id, 64).as_deref(), Some("32.0D"));
 }

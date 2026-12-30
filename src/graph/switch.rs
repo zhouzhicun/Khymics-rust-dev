@@ -4,6 +4,7 @@ use super::{Block, Id, Reg, Step, bit, reg};
 use crate::arm64::{Flow, Instruction};
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub struct Switch {
     pub load: usize,
     pub index: Reg,

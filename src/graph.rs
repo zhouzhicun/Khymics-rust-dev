@@ -72,6 +72,7 @@ impl Step {
         self.outputs.iter().find(|x| x.0 == r).map(|x| x.1)
     }
 }
+#[derive(Clone)]
 pub struct Block {
     pub switch: Option<Switch>,
     pub start: u64,
@@ -80,6 +81,7 @@ pub struct Block {
     pub preds: Vec<usize>,
     pub phis: Vec<Phi>,
 }
+#[derive(Clone)]
 pub struct Phi {
     pub reg: Reg,
     pub id: Id,
