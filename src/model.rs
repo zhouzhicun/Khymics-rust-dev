@@ -84,6 +84,7 @@ pub struct Model<'a> {
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
+    pub(crate) reference_owners: Vec<u8>,
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
@@ -352,8 +353,24 @@ impl<'a> Model<'a> {
         }
         let mut specializations = HashMap::new();
         let mut layout_ctors = HashMap::<u32, Vec<(u32, u64)>>::new();
-        native.link_generics(&mut addresses, &md.types, |addr, id, spec| {
+        // Keep the receiver layout specific to the selected entry point.
+        // Another body of the same definition may use a different ABI.
+        let mut reference_owners: Vec<_> = addresses
+            .iter()
+            .map(|a| if a.is_some() { 0 } else { u8::MAX })
+            .collect();
+        let mut receivers = Vec::new();
+        native.link_generics(&mut addresses, &md.types, |addr, id, spec, arity| {
             let method = &md.methods[id];
+            if method.flags & 16 == 0
+                && method.generic_container == -1
+                && md
+                    .types
+                    .get(method.declaring_type as usize)
+                    .is_some_and(|d| d.generic_container >= 0 && d.bitfield & 1 == 0)
+            {
+                receivers.push((addr, id as u32, arity));
+            }
             if method.parameters.len() == 2
                 && method.name == ".ctor"
                 && let Some(owner) = md.types.get(method.declaring_type as usize)
@@ -374,6 +391,17 @@ impl<'a> Model<'a> {
                 *existing = usize::MAX
             }
         });
+        for (addr, id, arity) in receivers {
+            let i = id as usize;
+            if addresses[i] == Some(addr) {
+                let n = &mut reference_owners[i];
+                if *n == u8::MAX {
+                    *n = arity;
+                } else if *n != arity {
+                    *n = 0;
+                }
+            }
+        }
         let mut address_map =
             HashMap::<u64, AddressMethods>::with_capacity(addresses.iter().flatten().count());
         for (id, &address) in addresses.iter().enumerate() {
@@ -418,6 +446,7 @@ impl<'a> Model<'a> {
             image_of_type,
             boundaries,
             layout_ctors,
+            reference_owners,
             specializations,
             helpers,
             keep_fallthrough: false,

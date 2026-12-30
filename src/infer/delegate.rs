@@ -1,10 +1,20 @@
 //! A delegate's native trampoline receives method_code in x0, not the
 //! managed delegate. Require the companion MethodInfo from the same object.
+mod buffer;
 use super::*;
 use crate::{graph::MEM, metadata::MethodDef, specialize};
+pub(crate) use buffer::Buffered;
 use std::collections::HashSet;
 
 pub(crate) fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::ops::Range<usize>)> {
+    invoke_for(m, ty, None)
+}
+
+fn invoke_for(
+    m: &Model<'_>,
+    ty: i32,
+    shared_object: Option<i32>,
+) -> Option<(usize, MethodDef, std::ops::Range<usize>)> {
     let t = m.info(ty as u32)?;
     if !reference(m, t) {
         return None;
@@ -36,7 +46,29 @@ pub(crate) fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::o
     }
     let mid = d.method_start as usize + offset;
     let sig = if t.kind == 0x15 {
-        specialize::class_signature(m, ty, mid)?
+        specialize::class_signature(m, ty, mid).or_else(|| {
+            // For a delegate on a proven shared receiver, an owner's
+            // direct variables occupy one reference register each. Use
+            // Object only for this ABI check. The receiver retains its
+            // declared type and no erased return type can escape.
+            let object = shared_object?;
+            if m.info(method.return_type as u32)?.kind != 1
+                || method
+                    .parameters
+                    .iter()
+                    .any(|p| m.info(p.type_index as u32).is_none_or(|t| t.by_ref))
+            {
+                return None;
+            }
+            let mut args = crate::layout::arguments(m, t, d)?;
+            for arg in &mut args {
+                let v = m.info(*arg as u32)?;
+                if !v.by_ref && v.kind == 0x13 {
+                    *arg = object;
+                }
+            }
+            specialize::class_call(m, ty, mid, &args)
+        })?
     } else if t.kind == 0x12
         && d.generic_container == -1
         && super::indirect::register_call(m, method)
@@ -150,6 +182,16 @@ impl Analysis {
         prior: &[Step],
         s: &Step,
     ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
+        self.delegate_form(m, prior, s, false)
+    }
+
+    fn delegate_form(
+        &self,
+        m: &Model<'_>,
+        prior: &[Step],
+        s: &Step,
+        buffered: bool,
+    ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
         let mem = s.read(MEM)?;
         let read = |id| self.delegate_read(m, prior, self.pointer_source(prior, id)?, mem);
         let (rx, target) = read(op_id(s, 0)?)?;
@@ -157,8 +199,37 @@ impl Analysis {
             return None;
         }
         let ty = self.ty(rx)?;
-        let (mid, sig, fields) = invoke(m, ty)?;
-        let ids = arguments(s, m.param_mask(&sig))?;
+        let shared_object = (|| {
+            if self.shared_fields.is_empty() {
+                return None;
+            }
+            let load = self.loads.get(&self.root(rx))?;
+            if load.root != 0
+                || load.index.is_some()
+                || !self
+                    .shared_fields
+                    .iter()
+                    .any(|f| f.ty == ty && f.offset == load.offset && f.width == 8)
+            {
+                return None;
+            }
+            let owner = m.info(self.ty(0)? as u32)?.definition?;
+            let parent = m.md.types.get(owner as usize)?.parent_type;
+            let info = m.info(parent as u32)?;
+            (info.kind == 0x1c && !info.by_ref).then_some(parent)
+        })();
+        let (mid, sig, fields) = invoke_for(m, ty, shared_object)?;
+        let mut mask = m.param_mask(&sig);
+        if buffered {
+            // A shared delegate trampoline can insert a result pointer
+            // immediately before the hidden method descriptor.
+            let n = sig.parameters.len() + 1;
+            if n >= 7 || mask != (1u128 << n) - 1 || !generic::private_target(s, n as u8 + 1) {
+                return None;
+            }
+            mask |= 1u128 << n;
+        }
+        let ids = arguments(s, mask)?;
         if !fields.contains(&target)
             || !companions(rx, ids, |id| {
                 let (obj, f) = read(id)?;
@@ -172,6 +243,7 @@ impl Analysis {
         Some((mid, sig, rx, ids))
     }
     pub(super) fn bind_delegates(&mut self, g: &Graph, m: &Model<'_>) {
+        let frames = std::cell::OnceCell::new();
         for block in &g.blocks {
             for i in block.ops.clone() {
                 let s = &g.steps[i];
@@ -180,7 +252,30 @@ impl Analysis {
                     continue;
                 }
                 let prior = &g.steps[block.ops.start.max(i.saturating_sub(32))..i];
-                if let Some((mid, sig, object, ids)) = self.delegate_at(m, prior, s) {
+                let site = self.delegate_at(m, prior, s).or_else(|| {
+                    let site = self.delegate_form(m, prior, s, true)?;
+                    for (i, p) in site.1.parameters.iter().enumerate() {
+                        if reference(m, m.info(p.type_index as u32)?) {
+                            let t = self.ty(s.read(i as u8 + 1)?)?;
+                            if !reference(m, m.info(t as u32)?) {
+                                return None;
+                            }
+                        }
+                    }
+                    let frame = *frames.get_or_init(|| stack::indirect_frames(g)).get(&pc)?;
+                    let buffer = Buffered::prove(
+                        g,
+                        m,
+                        prior,
+                        s,
+                        &g.steps[i + 1..block.ops.end],
+                        frame,
+                        (&m.md.methods[site.0], &site.1),
+                    )?;
+                    self.buffered_delegates.insert(pc, buffer);
+                    Some(site)
+                });
+                if let Some((mid, sig, object, ids)) = site {
                     self.calls.insert(pc, mid);
                     self.specialized.insert(pc, (sig, String::new()));
                     self.delegate_receivers.insert(pc, object);

@@ -1207,3 +1207,82 @@ fn whole_record_storage_requires_closed_arguments_and_an_exact_size() {
     m.md.types[0].flags = 16;
     assert!(!complete_value(&m, m.info(5).unwrap(), 8));
 }
+
+fn shared_class(input: &Inputs) -> Model<'_> {
+    let mut m = generic_class(input);
+    m.md.generic_parameters[0].constraint_count = 0;
+    let method = &mut m.md.methods[0];
+    method.flags = 6;
+    method.declaring_type = 0;
+    method.generic_container = -1;
+    m.addresses[0] = Some(0x1800);
+    m.reference_owners[0] = 1;
+    m
+}
+
+#[test]
+fn shared_class_requires_matching_body_and_owner() {
+    let input = ref_layout_fixture();
+    let mut m = shared_class(&input);
+    let found = shared_fields(&m, 0, 0x1800).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!((found[0].ty, found[0].offset, found[0].width), (1, 16, 8));
+    assert_eq!((found[1].ty, found[1].offset, found[1].width), (3, 24, 4));
+    assert!(fields(&m, 0).unwrap().is_empty());
+    assert!(generic_reference_field(&m, 0, 16).is_none());
+    assert!(shared_fields(&m, 0, 0x1810).is_none());
+    for invalid in [0, 2, 255] {
+        m.reference_owners[0] = invalid;
+        assert!(shared_fields(&m, 0, 0x1800).is_none());
+    }
+    m.reference_owners[0] = 1;
+    m.md.methods[0].flags |= 16;
+    assert!(shared_fields(&m, 0, 0x1800).is_none());
+    m.md.methods[0].flags = 6;
+    m.md.methods[0].generic_container = 0;
+    assert!(shared_fields(&m, 0, 0x1800).is_none());
+    m.md.methods[0].generic_container = -1;
+    m.md.generic_parameters[0].flags = 8;
+    assert!(shared_fields(&m, 0, 0x1800).is_none());
+    m.md.generic_parameters[0].flags = 0;
+    m.md.generic_parameters[0].owner = 1;
+    assert!(shared_fields(&m, 0, 0x1800).is_none());
+}
+
+#[test]
+fn shared_parent_uses_actual_extent_and_rechecks_argument_kind() {
+    for (arg, expected) in [(0x790u64, true), (0x7b0, false)] {
+        let mut input = ref_layout_fixture();
+        input.elf[0x820..0x828].copy_from_slice(&0x810u64.to_le_bytes());
+        input.elf[0x848..0x850].copy_from_slice(&arg.to_le_bytes());
+        let mut m = shared_class(&input);
+        // Derived<T> : Parent<T> or Parent<int>. Parent owns one
+        // four-byte scalar. A byte on Derived follows immediately.
+        m.md.types[0].parent_type = 5;
+        m.md.types[1].generic_container = 1;
+        m.md.types[1].field_start = 2;
+        m.md.types[1].field_count = 1;
+        m.md.generic_containers.push(GenericContainer {
+            owner: 1,
+            parameter_start: 1,
+            ..m.md.generic_containers[0].clone()
+        });
+        m.md.generic_parameters.push(GenericParameter {
+            owner: 1,
+            ..m.md.generic_parameters[0].clone()
+        });
+        m.md.fields[0].type_index = 2;
+        m.md.fields[1].type_index = 1;
+        m.md.fields.push(FieldDef {
+            name: "base".into(),
+            type_index: 3,
+            token: 0,
+        });
+        let result = shared_fields(&m, 0, 0x1800);
+        assert_eq!(result.is_some(), expected);
+        if let Some(fields) = result {
+            assert_eq!(fields.len(), 2);
+            assert_eq!((fields[0].offset, fields[1].offset), (20, 24));
+        }
+    }
+}

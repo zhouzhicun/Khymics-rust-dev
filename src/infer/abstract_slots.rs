@@ -673,6 +673,94 @@ mod tests {
     }
 
     #[test]
+    fn isinst_merge_requires_private_failure_and_true_null_input() {
+        let input = input();
+        // CBZ x0 -> join, TypeInfo -> x20, save receiver in x19, ISINST,
+        // CBZ x0 -> fail, RET. The join returns null or the tested value.
+        let words = [
+            0xb4000100u32,
+            0x90000008,
+            0xaa0003f3,
+            0xf9400108,
+            0xf9400114,
+            0xaa1403e1,
+            0x94000100,
+            0xb4000060,
+            0xaa1503fe, // restore LR before RET
+            0xd65f03c0,
+            0xaa1303e0,
+            0xaa1403e1,
+            0x94000200,
+        ];
+        let check = |seq: &[u32], fixed: bool, receiver: i32| {
+            let data = seq.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+            let mut m = hierarchy(&input);
+            let fail = 0x1800 + data.len() as u64 - 4;
+            m.helpers.insert(
+                0x1418,
+                crate::helpers::Helper::new("il2cpp_codegen_isinst", 2, true),
+            );
+            m.helpers.insert(
+                fail,
+                crate::helpers::Helper::new(
+                    "il2cpp_codegen_raise_invalid_cast_exception",
+                    2,
+                    false,
+                ),
+            );
+            let g = Graph::build_with_islands(0x1000, &data, |_| 3, 1, |pc| pc == fail, |_| None)
+                .unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            let mut facts = Facts::default();
+            let class = g.steps[4].written(20).unwrap();
+            a.tags[0] = Tag::Value(receiver);
+            a.tags[class as usize] = Tag::Class(0);
+            facts.classes.insert(class, 0);
+            facts.class_slots.insert(class, 0x2000);
+            if fixed {
+                facts
+                    .fixed_slot_addresses
+                    .insert(g.steps[3].written(8).unwrap());
+            }
+            a.track(&g);
+            let stack = stack::Plan::new(&g, |_| Some(0));
+            let mut plan = lookup::LookupPlan::default();
+            let casts = a.project_casts(&g, &m, &facts, &stack, &mut plan);
+            assert_eq!(casts.is_empty(), plan.redirect.is_empty());
+            casts.contains_key(&0)
+        };
+        assert!(check(&words, true, 2));
+        assert!(!check(&words, false, 2));
+        assert!(!check(&words, true, 3));
+        for (index, op) in [
+            (0, 0x34000100),  // low word only
+            (2, 0xaa0103f3),  // different receiver reported to raise
+            (5, 0xaa1503e1),  // different type passed to isinst
+            (6, 0x94000101),  // unknown helper
+            (7, 0xb5000060),  // reversed test
+            (10, 0xaa1403e0), // wrong exception object
+            (11, 0xaa1303e1), // wrong exception type
+        ] {
+            let mut bad = words;
+            bad[index] = op;
+            assert!(!check(&bad, true, 2), "{index}");
+        }
+        let mut split = words.to_vec();
+        split.splice(
+            7..9,
+            [
+                0xaa0003e1, 0xb5000060, 0x14000005, 0xaa1f03e1, 0xaa0103e0, 0xaa1503fe,
+            ],
+        );
+        split[0] = 0xb4000140;
+        assert!(check(&split, true, 2));
+        split[10] = 0xaa0203e1; // null edge actually contributes another variable
+        assert!(!check(&split, true, 2));
+    }
+    #[test]
     fn checked_return_requires_a_private_non_null_check_and_a_fixed_slot() {
         let input = input();
         let check = |ops: &[u32], sealed: bool, fixed: bool| {
@@ -721,7 +809,7 @@ mod tests {
                 return false;
             }
             let cast = &casts[&(ops.len() - 2)];
-            assert!(cast.at_return);
+            assert!(matches!(cast.destination, CastDestination::Return));
             assert_eq!(cast.value, 0);
             assert_eq!(cast.ty, 0);
             assert_eq!(plan.redirect.get(&0), g.index.get(&(fail - 4)));

@@ -205,6 +205,34 @@ pub(super) fn rounding(ins: &crate::arm64::Instruction, value: &str) -> Option<S
     })
 }
 
+// UBFX leaves precisely the extracted low bits. Arithmetic shift
+// followed by this mask has the same result as logical shift: every
+// bit introduced by the sign fill is outside the field. Keep the
+// operand signed in C# to avoid unintended unsigned promotions.
+fn unsigned_slice(field: crate::arm64::Bitfield, value: &str, kind: u8) -> Option<String> {
+    if field.kind != crate::arm64::FieldKind::Unsigned
+        || field.rotate > field.end
+        || field.end + 1 == field.bits
+    {
+        return None;
+    }
+    if !matches!(kind, 8..=11) || (field.end >= 32 && kind < 10) {
+        return None;
+    }
+    let width = field.end + 1 - field.rotate;
+    let mask = (1u64 << width) - 1;
+    let ty = if field.end < 31 { "int" } else { "long" };
+    let mut v = if matches!((kind, ty), (8, "int") | (10, "long")) {
+        value.to_owned()
+    } else {
+        format!("unchecked(({ty})({value}))")
+    };
+    if field.rotate != 0 {
+        v = format!("({v} >> {})", field.rotate);
+    }
+    Some(format!("({v} & {mask:#x})"))
+}
+
 pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
     let ty = if wide { "ulong" } else { "uint" };
     // C# masks shift counts by the width of the left operand. Variable
@@ -295,6 +323,16 @@ impl Writer<'_> {
         {
             self.integer_moves.insert(output, kind);
         }
+    }
+
+    pub(super) fn unsigned_extract(&self, s: &Step, value: &str) -> Option<String> {
+        let field = s.ins.bitfield?;
+        let source = s.read(reg(s.ins.operands.get(1)?)?)?;
+        let kind = self.entry_integer(source).or_else(|| {
+            let t = self.model.info(self.analysis.ty(source)? as u32)?;
+            (!t.by_ref).then_some(t.kind)
+        })?;
+        unsigned_slice(field, value, kind)
     }
 
     fn managed_bool(&self, id: Id) -> bool {
@@ -543,6 +581,40 @@ pub(super) fn long_product(op: &str, a: &str, b: &str, acc: impl FnOnce() -> Str
 mod tests {
     use super::*;
     use crate::input::Inputs;
+    #[test]
+    fn unsigned_slices_respect_the_source_width_and_the_signed_mask_limit() {
+        let extract = |word, kind| {
+            unsigned_slice(
+                crate::arm64::Bitfield::from_word(word).unwrap(),
+                "arg",
+                kind,
+            )
+        };
+        let byte = 0x53083c20; // ubfx w0,w1,#8,#8
+        assert_eq!(extract(byte, 8).as_deref(), Some("((arg >> 8) & 0xff)"));
+        assert_eq!(
+            extract(byte, 9).as_deref(),
+            Some("((unchecked((int)(arg)) >> 8) & 0xff)")
+        );
+        let high = 0xd368bc20; // ubfx x0,x1,#40,#8
+        assert_eq!(extract(high, 10).as_deref(), Some("((arg >> 40) & 0xff)"));
+        assert_eq!(
+            extract(high, 11).as_deref(),
+            Some("((unchecked((long)(arg)) >> 40) & 0xff)")
+        );
+        assert_eq!(
+            extract(0xd340f820, 10).as_deref(),
+            Some("(arg & 0x7fffffffffffffff)")
+        );
+        for kind in [2, 4, 7, 12, 0x11, 0x12] {
+            assert!(extract(byte, kind).is_none());
+        }
+        assert!(extract(high, 8).is_none());
+        for word in [0x13083c20, 0x53081820, 0x53087c20] {
+            assert!(extract(word, 8).is_none()); // signed, wrapped or full shift
+        }
+    }
+
     #[test]
     fn bound_argument_literals_respect_references_integers_and_byrefs() {
         let mut elf = crate::native::tests::example();

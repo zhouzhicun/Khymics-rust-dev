@@ -2,6 +2,7 @@
 //! a join kills the fact. No inference depends on emitted variable names.
 mod abstract_slots;
 mod checked_cast;
+pub(crate) use checked_cast::Destination as CastDestination;
 mod context;
 mod delegate;
 pub(crate) use delegate::invoke as delegate_invoke;
@@ -176,6 +177,7 @@ impl Origin {
 #[derive(Default)]
 pub(crate) struct Analysis {
     tags: Vec<Tag>,
+    shared_fields: Vec<Field>,
     static_joins: HashMap<Id, i32>,
     copies: HashMap<Id, Id>,
     addresses: HashMap<Id, Origin>,
@@ -186,6 +188,7 @@ pub(crate) struct Analysis {
     tail_restores: std::collections::HashSet<u64>,
     dispatch_reads: HashMap<u64, (Id, Id)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
+    pub buffered_delegates: HashMap<u64, delegate::Buffered>,
     pub delegate_receivers: HashMap<u64, Id>,
     pub checked_receivers: HashMap<u64, i32>,
     pub static_owners: HashMap<u64, i32>,
@@ -342,6 +345,15 @@ impl Analysis {
             _ => None,
         }
     }
+    pub(crate) fn shared_variable(&self, m: &Model<'_>, t: TypeInfo) -> bool {
+        t.kind == 0x13
+            && !t.by_ref
+            && self.shared_fields.iter().any(|f| {
+                m.info(f.ty as u32)
+                    .is_some_and(|i| i.kind == t.kind && i.data == t.data)
+            })
+    }
+
     fn classify(&self, m: &Model<'_>, a: Origin, bytes: i64, load: bool) -> Option<Access> {
         match self.tags[a.root as usize] {
             Tag::Statics(t) if a.index.is_none() => {
@@ -382,6 +394,15 @@ impl Analysis {
                         })
                     }) {
                         return Some(Access::Member(a.root, f));
+                    }
+                    if a.root == 0
+                        && let Some(&f) = self
+                            .shared_fields
+                            .iter()
+                            .find(|f| f.offset == a.offset && f.width == bytes)
+                        && (load || m.info(f.ty as u32)?.attributes & 0x20 == 0)
+                    {
+                        return Some(Access::Member(0, f));
                     }
                     nested::member(m, a.root, t, a.offset, bytes, load)
                 } else {
@@ -500,8 +521,12 @@ impl Analysis {
         facts: &Facts,
         guard: Option<&crate::guard::Guard>,
         caller: u32,
-    ) -> HashMap<Id, u32> {
-        let mut accounted = HashMap::new();
+        accounted: &mut HashMap<Id, u32>,
+    ) {
+        // Each edge records an address computation whose input can be
+        // retired only after all uses of the output have been accounted
+        // for. No phi edges or loops are traversed here.
+        let mut derived = Vec::new();
         for (i, s) in g.steps.iter().enumerate() {
             if guard.is_some() && g.blocks[1].ops.contains(&i) {
                 for &(_, id) in &s.inputs {
@@ -511,16 +536,29 @@ impl Analysis {
                 }
                 continue;
             }
-            let Some(mem) = &s.ins.memory else { continue };
+            let Some(mem) = &s.ins.memory else {
+                if !facts.classes.is_empty()
+                    && matches!(s.ins.mnemonic.as_str(), "mov" | "add" | "sub")
+                    && let [(_, dst)] = s.outputs[..]
+                    && let [(_, src)] = s.inputs[..]
+                    && g.uses[dst as usize] != 0
+                    && matches!(self.tags[self.origin(dst).root as usize], Tag::Statics(_))
+                    && (self.copies.contains_key(&dst) || self.addresses.contains_key(&dst))
+                {
+                    derived.push((src, dst));
+                }
+                continue;
+            };
             let Some(base) = reg(&mem.base) else { continue };
             let Some(id) = s.read(base) else { continue };
-            if mem.writeback || mem.index.is_some() {
+            if mem.index.is_some() {
                 continue;
             }
             let Some((bytes, count)) = stack::layout(&s.ins) else {
                 continue;
             };
-            if facts.slots.contains_key(&id)
+            if !mem.writeback
+                && facts.slots.contains_key(&id)
                 && s.ins.op == Op::Load
                 && count == 1
                 && let Some(dst) = s
@@ -532,7 +570,7 @@ impl Analysis {
                 && facts.derefs.contains_key(&dst)
             {
                 *accounted.entry(id).or_insert(0) += 1;
-            } else if let Tag::Statics(_) = self.tags[id as usize]
+            } else if let Tag::Statics(_) = self.tags[self.origin(id).root as usize]
                 && !(s.ins.op == Op::Store
                     && s.ins
                         .operands
@@ -544,10 +582,22 @@ impl Analysis {
                         || self.static_leaf(m, s, j, bytes, caller, facts).is_some()
                 })
             {
-                *accounted.entry(id).or_insert(0) += 1;
+                if mem.writeback {
+                    // The access uses the pre-update address. The updated
+                    // address may still escape or feed an unbound helper.
+                    if let Some((updated, _)) = self.writeback(s) {
+                        derived.push((id, updated));
+                    }
+                } else {
+                    *accounted.entry(id).or_insert(0) += 1;
+                }
             }
         }
-        accounted
+        for (src, dst) in derived.into_iter().rev() {
+            if g.uses[dst as usize] == 0 || accounted.get(&dst) == Some(&g.uses[dst as usize]) {
+                *accounted.entry(src).or_default() += 1;
+            }
+        }
     }
     fn loaded(&self, m: &Model<'_>, a: Origin, bytes: i64) -> Tag {
         use Tag::*;
@@ -658,6 +708,9 @@ impl Analysis {
                     } else {
                         self.calls.get(&s.ins.pc).copied()
                     };
+                    if self.buffered_delegates.contains_key(&s.ins.pc) {
+                        continue;
+                    }
                     if let Some(id) = target {
                         let ty = self
                             .specialized
@@ -821,6 +874,10 @@ impl Analysis {
             tags: vec![Tag::Unknown; g.uses.len()],
             ..Default::default()
         };
+        if let Some(first) = g.blocks.first() {
+            a.shared_fields =
+                crate::layout::shared_fields(m, method, first.start).unwrap_or_default();
+        }
         a.track(g);
         a.solve(g, m, method, facts);
         a.bind_calls(g, m, facts, method);

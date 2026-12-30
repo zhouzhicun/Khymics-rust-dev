@@ -1,9 +1,14 @@
 use super::*;
 
-/// An open type variable can only be counted as one pointer when every
-/// permitted instantiation must be a reference. An interface constraint
-/// alone still admits unboxed value types.
-fn variable_is_reference(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<bool> {
+// Reject an unrelated variable even if its ordinal is in range.
+fn possible_reference<'a>(
+    m: &'a Model<'_>,
+    d: &TypeDef,
+    t: TypeInfo,
+) -> Option<&'a crate::metadata::GenericParameter> {
+    if t.kind != 0x13 || t.by_ref {
+        return None;
+    }
     let owner = u32::try_from(d.generic_container).ok()?;
     let c = m.md.generic_containers.get(owner as usize)?;
     let index = u32::try_from(t.data).ok()?;
@@ -15,6 +20,14 @@ fn variable_is_reference(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<bool
     {
         return None;
     }
+    Some(p)
+}
+
+/// An open type variable can only be counted as one pointer when every
+/// permitted instantiation must be a reference. An interface constraint
+/// alone still admits unboxed value types.
+fn variable_is_reference(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<bool> {
+    let p = possible_reference(m, d, t)?;
     if p.flags & 4 != 0 {
         return Some(true);
     }
@@ -97,4 +110,136 @@ pub(crate) fn generic_reference_field(m: &Model<'_>, ty: i32, target: i64) -> Op
         }
     }
     None
+}
+
+/// These fields describe only the incoming receiver of the selected
+/// shared body. Keep the declared type variable rather than substituting
+/// Object or publishing this layout in the open type's global cache.
+pub(crate) fn shared_fields(m: &Model<'_>, method: usize, entry: u64) -> Option<Vec<Field>> {
+    let arity = *m.reference_owners.get(method)?;
+    if !(1..=32).contains(&arity) || m.addresses.get(method)? != &Some(entry) {
+        return None;
+    }
+    let sig = m.md.methods.get(method)?;
+    let d = m.md.types.get(sig.declaring_type as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    let info = m.info(d.byval_type as u32)?;
+    if sig.flags & 16 != 0
+        || sig.generic_container != -1
+        || info.kind != 0x12
+        || info.by_ref
+        || info.definition != Some(sig.declaring_type)
+        || c.parameter_count != u32::from(arity)
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    extent(m, sig.declaring_type, 0, &mut fields)?;
+    Some(fields)
+}
+
+// All generic arguments of this class are known references. Validate
+// that property again at each generic base. Its last field's actual
+// end, without tail padding, is where the derived layout begins.
+fn extent(m: &Model<'_>, class: u32, depth: u8, out: &mut Vec<Field>) -> Option<i64> {
+    let d = m.md.types.get(class as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    if depth >= 8
+        || d.flags & 0x30 != 0
+        || d.bitfield & 1 != 0
+        || c.owner != class
+        || c.is_method
+        || !(1..=32).contains(&c.parameter_count)
+        || d.field_count > 256
+    {
+        return None;
+    }
+    let parent = m.info(d.parent_type as u32)?;
+    if parent.by_ref {
+        return None;
+    }
+    let mut end = match parent.kind {
+        0x1c => HEADER,
+        0x15 => {
+            let base = parent.definition?;
+            let parent_def = m.md.types.get(base as usize)?;
+            let count =
+                m.md.generic_containers
+                    .get(parent_def.generic_container as usize)?
+                    .parameter_count;
+            if !(1..=32).contains(&count) {
+                return None;
+            }
+            for addr in m.native.class_arguments(parent, count)? {
+                let arg = m.native.type_at(addr)?;
+                if arg.kind == 0x13 && !arg.by_ref {
+                    possible_reference(m, d, arg)?;
+                } else if !reference(m, arg) || !closed_element(m, arg) {
+                    return None;
+                }
+            }
+            extent(m, base, depth + 1, out)?
+        }
+        _ => return None,
+    };
+    let pack = pack(d)?;
+    for i in 0..d.field_count {
+        let number = d.field_start.checked_add(i)? as usize;
+        let ty = m.md.fields.get(number)?.type_index;
+        let info = m.info(ty as u32)?;
+        if info.attributes & 0x50 != 0 {
+            continue;
+        }
+        if info.by_ref {
+            return None;
+        }
+        let storage = if info.kind == 0x13 {
+            // Owner and ordinal must be valid. An absent reference
+            // constraint is fine only under the MethodSpec proof above.
+            possible_reference(m, d, info)?;
+            Storage { bytes: 8, align: 8 }
+        } else {
+            scalar(m, info)?
+        };
+        let offset = align_up(end, storage.align.min(pack))?;
+        let stored = m.native.field_offset(class, i)?;
+        if stored != 0 && i64::from(stored) != offset {
+            return None;
+        }
+        end = offset.checked_add(storage.bytes)?;
+        if depth == 0 && stored == 0 && expressible(m, d, info).is_some() {
+            out.push(Field {
+                number,
+                ty,
+                offset,
+                width: storage.bytes,
+                is_static: false,
+            });
+        }
+    }
+    Some(end)
+}
+
+// A reference field such as T[] or Container<T> has a stable storage
+// width. Its open argument must still belong to the current class.
+fn expressible(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<()> {
+    if t.kind == 0x13 || closed_element(m, t) {
+        return Some(());
+    }
+    if !reference(m, t) || !matches!(t.kind, 0x15 | 0x1d) {
+        return None;
+    }
+    let args = expression(m, t)?;
+    if args.is_empty() || args.len() > 32 {
+        return None;
+    }
+    for arg in args {
+        let info = m.info(arg as u32)?;
+        if info.kind == 0x13 {
+            possible_reference(m, d, info)?;
+        } else if info.by_ref || !closed_element(m, info) {
+            return None;
+        }
+    }
+    Some(())
 }

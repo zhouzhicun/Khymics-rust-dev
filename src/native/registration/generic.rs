@@ -12,6 +12,16 @@ struct Arguments {
 }
 
 impl Arguments {
+    // A class-only MethodSpec with one pointer per class argument.
+    // Reject fully shared placeholders and method-specific instantiations.
+    fn reference_arity(self, method: Self) -> u8 {
+        if method.total == 0 && self.references == self.total && (1..=32).contains(&self.total) {
+            self.total as u8
+        } else {
+            0
+        }
+    }
+
     // Preserve the first equally good body in registration order. A body
     // specialized only for concrete value types has a different ABI.
     fn priority(self, method: Self) -> (u8, u32) {
@@ -46,14 +56,14 @@ impl Native<'_> {
     /// Fill absent slots, indexed by global MethodDefinition index, with
     /// the most widely shared registered implementation for that definition.
     pub fn bind_generic_methods(&self, addresses: &mut [Option<u64>], types: &[TypeDef]) {
-        self.link_generics(addresses, types, |_, _, _| {});
+        self.link_generics(addresses, types, |_, _, _, _| {});
     }
 
     pub(crate) fn link_generics(
         &self,
         addresses: &mut [Option<u64>],
         types: &[TypeDef],
-        mut visit: impl FnMut(u64, usize, u32),
+        mut visit: impl FnMut(u64, usize, u32, u8),
     ) {
         let Some(GenericTables {
             functions,
@@ -98,7 +108,12 @@ impl Native<'_> {
             if entry != 0 && entry % 4 == 0 && self.is_executable(entry) {
                 // A specialized implementation still has a managed call
                 // target even when another body best represents its definition.
-                visit(entry, definition, field(function, 0));
+                visit(
+                    entry,
+                    definition,
+                    field(function, 0),
+                    class.reference_arity(method),
+                );
                 if priority <= *best {
                     continue;
                 }
@@ -199,4 +214,21 @@ fn shared_body_preference_is_independent_of_argument_order() {
     assert!(reference.priority(erased) > reference.priority(concrete));
     assert_eq!(reference.priority(concrete), concrete.priority(reference));
     assert_eq!(concrete.priority(concrete), (0, 0));
+}
+
+#[test]
+fn class_storage_rejects_placeholders_mixed_arguments_and_method_specs() {
+    let none = Arguments::default();
+    let mut pair = Arguments {
+        references: 2,
+        total: 2,
+        ..none
+    };
+    assert_eq!(pair.reference_arity(none), 2);
+    assert_eq!(pair.reference_arity(pair), 0);
+    pair.references = 1;
+    assert_eq!(pair.reference_arity(none), 0);
+    pair.placeholders = 1;
+    assert_eq!(pair.reference_arity(none), 0);
+    assert_eq!(none.reference_arity(none), 0);
 }

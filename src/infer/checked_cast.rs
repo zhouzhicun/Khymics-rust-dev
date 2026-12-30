@@ -1,5 +1,6 @@
 //! A checked class cast narrows virtual receivers only on the success edge.
 //! A separate rendering pass replaces private checks with managed casts.
+mod instance;
 use super::*;
 use crate::graph::MEM;
 
@@ -280,15 +281,21 @@ impl Analysis {
 pub(crate) struct Checked {
     pub value: Id,
     pub ty: i32,
-    pub at_return: bool,
+    pub destination: Destination,
+}
+
+pub(crate) enum Destination {
+    Return,
+    Discard,
+    Merge(Id),
 }
 
 struct Projection {
     head: usize,
     step: usize,
-    value: Id,
+    checked: Checked,
     skip: Vec<usize>,
-    at_return: bool,
+    success: usize,
 }
 
 impl Analysis {
@@ -305,22 +312,22 @@ impl Analysis {
             return result;
         }
         for b in 1..g.blocks.len() {
-            let Some(cast) = self.checked_cast(g, m, b) else {
-                continue;
-            };
             let Some(Projection {
                 head,
                 step,
-                value,
+                checked,
                 skip,
-                at_return,
-            }) = self.private_cast(g, m, facts, stack, b, &cast)
+                success,
+            }) = self
+                .checked_cast(g, m, b)
+                .and_then(|cast| self.private_cast(g, m, facts, stack, b, &cast))
+                .or_else(|| self.instance_cast(g, m, facts, b))
             else {
                 continue;
             };
             let blocked =
                 |j: usize| plan.skip.get(j) == Some(&true) || plan.redirect.contains_key(&j);
-            if blocked(head) || blocked(cast.success) || skip.iter().any(|&j| blocked(j)) {
+            if blocked(head) || blocked(success) || skip.iter().any(|&j| blocked(j)) {
                 continue;
             }
             if plan.skip.is_empty() {
@@ -329,20 +336,13 @@ impl Analysis {
             for idx in skip {
                 plan.skip[idx] = true;
             }
-            plan.redirect.insert(head, cast.success);
-            if at_return {
+            plan.redirect.insert(head, success);
+            if !matches!(checked.destination, Destination::Discard) {
                 plan.silent.insert(g.blocks[head].ops.end - 1);
             } else {
                 plan.silent.extend(g.blocks[head].ops.clone());
             }
-            result.insert(
-                step,
-                Checked {
-                    value,
-                    ty: cast.ty,
-                    at_return,
-                },
-            );
+            result.insert(step, checked);
         }
         result
     }
@@ -457,9 +457,13 @@ impl Analysis {
             return Some(Projection {
                 head: before,
                 step: join.ops.end - 1,
-                value,
+                checked: Checked {
+                    value,
+                    ty: c.ty,
+                    destination: Destination::Return,
+                },
                 skip: skipped,
-                at_return: true,
+                success: c.success,
             });
         }
         if join.preds != [b] {
@@ -469,9 +473,13 @@ impl Analysis {
         Some(Projection {
             head: start,
             step: head.ops.end - 1,
-            value,
+            checked: Checked {
+                value,
+                ty: c.ty,
+                destination: Destination::Discard,
+            },
             skip: skipped,
-            at_return: false,
+            success: c.success,
         })
     }
 }

@@ -71,7 +71,11 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
     graph.refine_arguments(incoming, |s| {
         if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
             return Some((
-                model.param_mask(def),
+                model.param_mask(def)
+                    | analysis
+                        .buffered_delegates
+                        .get(&s.ins.pc)
+                        .map_or(0, |v| bit(v.result.reg)),
                 analysis.special_result(model, s.ins.pc, def),
             ));
         }
@@ -381,21 +385,22 @@ impl<'a> Writer<'a> {
         let base = initializer.as_ref().map(|(i, _)| *i);
         let mut initialized = false;
         let mut bytes = 0;
-        let mut addresses = self.analysis.address_use_counts(
+        let mut addresses = std::collections::HashMap::new();
+        let barriers = self.static_barriers(&mut addresses);
+        self.analysis.address_use_counts(
             self.g,
             self.model,
             &self.facts,
             guard.as_ref(),
             self.model.md.methods[self.id].declaring_type,
+            &mut addresses,
         );
-        let reloaded = self.reloaded_barriers(&mut addresses);
         let class_init = crate::guard::class::initializers(
             self.g,
             self.model,
             &self.facts,
             &self.analysis,
             addresses,
-            |b, i| self.paired_barrier(b, i),
         );
         for id in class_init.retired_phis {
             self.values[id as usize].clear();
@@ -435,6 +440,14 @@ impl<'a> Writer<'a> {
                 if !checked.is_empty()
                     && let Some(cast) = checked.get(&i)
                 {
+                    use crate::infer::CastDestination;
+                    let value = &self.values[cast.value as usize];
+                    if let CastDestination::Merge(phi) = cast.destination {
+                        let dst = &self.values[phi as usize];
+                        let ty = self.model.ty(cast.ty);
+                        c.body.push(format!("{dst} = ({ty})(object)({value});"));
+                        continue;
+                    }
                     let d = self.model.typedef(
                         self.model
                             .info(cast.ty as u32)
@@ -446,9 +459,8 @@ impl<'a> Writer<'a> {
                     } else {
                         format!("{}.", crate::model::namespace(&d.namespace))
                     };
-                    let value = &self.values[cast.value as usize];
                     let expr = format!("(global::{prefix}{})(object)({value})", bare(&d.name));
-                    if cast.at_return {
+                    if matches!(cast.destination, CastDestination::Return) {
                         c.exit = Some(format!("return {expr};"));
                     } else {
                         c.body.push(format!("_ = {expr};"));
@@ -524,6 +536,14 @@ impl<'a> Writer<'a> {
                     c.condition = Some(condition);
                     break;
                 }
+                if op.ins.word >> 24 == 0x8b
+                    && op.ins.mnemonic == "add"
+                    && self
+                        .indexed_address(op, &self.g.steps[i + 1..b.ops.end])
+                        .is_some()
+                {
+                    continue;
+                }
                 if matches!(op.ins.mnemonic.as_str(), "smaddl" | "umaddl")
                     && self
                         .scaled_array(op, &self.g.steps[i + 1..b.ops.end])
@@ -554,7 +574,7 @@ impl<'a> Writer<'a> {
                 if let Some(&entry) = class_init.guarded.get(&i) {
                     self.call(op, Some(entry), &mut c);
                 } else if !matches!(op.ins.flow, Flow::Call(_))
-                    || !(reloaded.contains(&i) || self.paired_barrier(b, i))
+                    || !(barriers.contains(&i) || self.paired_barrier(b, i))
                 {
                     self.step(op, &mut c);
                 }
@@ -573,7 +593,7 @@ impl<'a> Writer<'a> {
                     let last = b.ops.end - 1;
                     let tail = if matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
                         && ((initialized && base == Some(last))
-                            || reloaded.contains(&last)
+                            || barriers.contains(&last)
                             || self.paired_barrier(b, last))
                     {
                         "return;".to_owned()
@@ -880,6 +900,23 @@ impl<'a> Writer<'a> {
                 )
             } else if label == "this" {
                 self.get(s, r)
+            } else if let Some(&(slot, (input, source))) = self
+                .analysis
+                .buffered_delegates
+                .get(&s.ins.pc)
+                .and_then(|v| v.args.iter().find(|(slot, _)| slot.reg == r))
+            {
+                // Only duplicate a stable SSA temporary or literal. The
+                // original store remains observable in the physical frame.
+                let value = &self.values[source as usize];
+                let ty = self.model.ty(ty);
+                if *value == ident_of(input, source)
+                    || !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+                {
+                    format!("unchecked(({ty})({value}))")
+                } else {
+                    format!("Native.StackRead{}<{ty}>({})", slot.bytes, slot.offset)
+                }
             } else if let Some(slot) = self
                 .analysis
                 .indirect_values
@@ -1366,6 +1403,12 @@ impl<'a> Writer<'a> {
                 .indirect_values
                 .get(&s.ins.pc)
                 .filter(|a| a.reg == 8)
+                .or_else(|| {
+                    self.analysis
+                        .buffered_delegates
+                        .get(&s.ins.pc)
+                        .map(|v| &v.result)
+                })
             {
                 c.body.push(format!(
                     "Native.StackWrite{}<{}>({}, {text});",
@@ -1706,6 +1749,7 @@ impl<'a> Writer<'a> {
                     }
                     let literal = match (val.as_str(), info) {
                         ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",
+                        ("0", Some(t)) if self.analysis.shared_variable(self.model, t) => "default",
                         ("0", None) if bytes == 8 && self.reference_array_store(s, n) => "null",
                         ("0", Some(t)) if t.kind == 2 && !t.by_ref => "false",
                         ("1", Some(t)) if t.kind == 2 && !t.by_ref => "true",
@@ -1965,9 +2009,11 @@ impl<'a> Writer<'a> {
                         return;
                     }
                     if ins.operands[0].starts_with('x')
-                        && (t.is_some_and(|t| crate::infer::reference(self.model, t))
-                            || (!self.stack.reference_loads.is_empty()
-                                && self.stack.reference_loads.contains(&self.analysis.root(id))))
+                        && (t.is_some_and(|t| {
+                            crate::infer::reference(self.model, t)
+                                || self.analysis.shared_variable(self.model, t)
+                        }) || (!self.stack.reference_loads.is_empty()
+                            && self.stack.reference_loads.contains(&self.analysis.root(id))))
                     {
                         c.condition = Some(format!(
                             "{} is {}null",
@@ -2069,6 +2115,17 @@ impl<'a> Writer<'a> {
                 return;
             }
             let a = self.arg(s, 1);
+            if op == "ubfx"
+                && let Some(expr) = self.unsigned_extract(s, &a)
+                && let Some(id) = s.written(r)
+            {
+                self.raw_integers.insert(id);
+                if dest.starts_with('x') {
+                    self.wide_results.insert(id);
+                }
+                self.assign(s, r, expr, false, c);
+                return;
+            }
             let b = self.arg(s, 2);
             let third = || self.arg(s, 3);
 

@@ -24,7 +24,7 @@ fn requires_matching_helper_slot_class_and_branch() {
         let a = recognize(
             &g,
             &f,
-            Addresses::collect(&g, &f, HashMap::new(), None, |_, _| false),
+            Addresses::collect(&g, &f, HashMap::new(), None),
             Some(off),
             |_| helper,
             |_| Some(1),
@@ -47,7 +47,7 @@ fn plan(g: &Graph, loads: &[(usize, u8)], uses: HashMap<Id, u32>) -> Initializer
     recognize(
         g,
         &facts,
-        Addresses::collect(g, &facts, uses, Some(184), |_, _| false),
+        Addresses::collect(g, &facts, uses, Some(184)),
         Some(224),
         |_| true,
         |_| Some(7),
@@ -216,7 +216,7 @@ fn scheduled_field_access_requires_independent_storage() {
         let a = recognize(
             &g,
             &f,
-            Addresses::collect(&g, &f, HashMap::new(), None, |_, _| false),
+            Addresses::collect(&g, &f, HashMap::new(), None),
             Some(224),
             |_| true,
             |_| Some(7),

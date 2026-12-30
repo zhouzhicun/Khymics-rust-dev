@@ -3,7 +3,7 @@
 //! on both paths. Never move a user load across the initialization call.
 use crate::{
     arm64::Flow,
-    graph::{Block, Graph, Id, MEM, Step, reg},
+    graph::{Graph, Id, MEM, Step, reg},
     infer::Analysis,
     model::Model,
     usage::Facts,
@@ -24,7 +24,6 @@ pub(crate) fn initializers(
     facts: &Facts,
     analysis: &Analysis,
     addresses: HashMap<Id, u32>,
-    paired: impl Fn(&Block, usize) -> bool,
 ) -> Initializers {
     let known = |pc| {
         m.helpers
@@ -39,7 +38,6 @@ pub(crate) fn initializers(
             facts,
             addresses,
             crate::infer::statics_offset(m.md.version),
-            paired,
         ),
         m.class_init_offset,
         known,
@@ -180,13 +178,7 @@ pub(crate) fn pointer(s: &Step) -> Option<(Id, Id, i64)> {
 }
 
 impl Addresses {
-    fn collect(
-        g: &Graph,
-        f: &Facts,
-        addresses: HashMap<Id, u32>,
-        statics: Option<i64>,
-        paired: impl Fn(&Block, usize) -> bool,
-    ) -> Self {
+    fn collect(g: &Graph, f: &Facts, addresses: HashMap<Id, u32>, statics: Option<i64>) -> Self {
         let mut a = Self {
             covered: addresses,
             ..Self::default()
@@ -207,35 +199,6 @@ impl Addresses {
             }
             for i in b.ops.clone() {
                 let s = &g.steps[i];
-                // Count the barrier argument only for an adjacent, proven
-                // same-slot reference store. A pre-index update is a second
-                // SSA definition, which cannot escape this pair.
-                if matches!(s.ins.mnemonic.as_str(), "str" | "stur")
-                    && i + 1 < b.ops.end
-                    && let Some(mem) = &s.ins.memory
-                    && mem.base == "x0"
-                    && !mem.post_index
-                    && mem.index.is_none()
-                    && let Some(base) = s.read(0)
-                    && let Some(&owner) = a.storage.get(&base)
-                    && let Some(arg) = g.steps[i + 1].read(0)
-                    && (if mem.writeback {
-                        s.written(0) == Some(arg) && g.uses[arg as usize] == 1
-                    } else {
-                        mem.offset == 0 && base == arg
-                    })
-                    && paired(b, i + 1)
-                {
-                    // The field pass counts non-writeback stores already.
-                    // With writeback it counts neither the base nor the output.
-                    if mem.writeback {
-                        a.cover(base, 1);
-                    }
-                    a.cover(arg, 1);
-                    if a.retired(g, base) {
-                        a.cover(owner, 1);
-                    }
-                }
                 let Some((dst, base, offset)) = pointer(s) else {
                     continue;
                 };

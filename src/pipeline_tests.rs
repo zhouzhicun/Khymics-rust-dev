@@ -1644,3 +1644,41 @@ fn managed_consumers_require_the_exact_metadata_resolver_output() {
         assert!(s.contains(init), "{s}");
     }
 }
+
+#[test]
+fn eliminate_scaled_addresses_only_for_complete_array_uses() {
+    let run = |ops: &[u32]| {
+        let mut data = example(ops);
+        for (at, word) in [(0x7c8, 0x830u64), (0x830, 0x810), (0x838, 0x1d0000)] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        let mut index = f.parameters[0].clone();
+        index.name = "index".to_owned();
+        f.return_type = index.type_index;
+        f.parameters[0].type_index = 17;
+        f.parameters.push(index);
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    const ADDRESS: u32 = 0x8b21c80c; // add x12,x0,w1,sxtw #2
+    const LOAD: u32 = 0xb9402180;
+    const STORE: u32 = 0xb9002180;
+    const RET: u32 = 0xd65f03c0;
+    let clean = run(&[ADDRESS, LOAD, STORE, RET]);
+    assert_eq!(clean.matches("arg[(int)(index)]").count(), 2, "{clean}");
+    assert!(
+        !clean.contains("arg + ") && !clean.contains("Native."),
+        "{clean}"
+    );
+    for ops in [
+        &[ADDRESS, LOAD, STORE, 0xaa0c03e0, RET][..], // address escapes
+        &[ADDRESS, LOAD, 0x39008180, RET],            // partial overwrite
+        &[0x8b21c40c, LOAD, STORE, RET],              // wrong stride
+        &[ADDRESS, LOAD, 0xf900018c, RET],            // also stored as data
+    ] {
+        let raw = run(ops);
+        assert!(raw.contains("arg + "), "{ops:x?} {raw}");
+    }
+}

@@ -170,25 +170,27 @@ struct Hoisted {
     add: u64,
 }
 
-pub(super) struct Candidate {
+struct Guard {
     proof: u64,
-    guard: u64,
+    branch: u64,
     long_guard: bool,
     taken: bool,
     upper: Option<Reg>,
     spill: Option<u32>,
     hoisted: Option<Hoisted>,
+}
+
+pub(super) struct Candidate {
+    guard: Option<Guard>,
     start: u64,
     branch: u64,
     data: Switch,
 }
 impl Candidate {
     pub(super) fn cross_block(&self) -> bool {
-        self.long_guard
-            || self.taken
-            || self.upper.is_some()
-            || self.hoisted.is_some()
-            || self.spill.is_some()
+        self.guard.as_ref().is_some_and(|g| {
+            g.long_guard || g.taken || g.upper.is_some() || g.hoisted.is_some() || g.spill.is_some()
+        })
     }
 
     pub(super) fn targets(&self) -> impl Iterator<Item = u64> + '_ {
@@ -211,39 +213,45 @@ impl Candidate {
                 return None;
             }
         }
-        let &[pred] = b.preds.as_slice() else {
-            return None;
-        };
-        let prev = &blocks[pred];
-        if i == 0
-            || b.start != self.start
-            || steps.get(prev.ops.end.checked_sub(1)?)?.ins.pc != self.guard
-            || prev.start > self.proof
-            || self
-                .upper
-                .is_some_and(|r| !upper_half_zero(blocks, steps, pred, r))
-            || self.hoisted.is_some_and(|base| {
-                !all_definitions(blocks, steps, pred, |step, start| {
-                    step.written(base.reg)?;
-                    Some(step.ins.pc == base.add && start <= base.page)
-                })
-            })
-            || prev.edges.len() != 2
-            || prev.edges[0] == prev.edges[1]
-            || prev.edges[usize::from(!self.taken)] != b.start
-            || steps.get(b.ops.end.checked_sub(1)?)?.ins.pc != self.branch
-        {
+        // Even an in-block range proof can be invalidated by a newly
+        // discovered target between the selector and BR. Both must
+        // still be in the original block after adding every table edge.
+        if steps.get(b.ops.end.checked_sub(1)?)?.ins.pc != self.branch {
             return None;
         }
         let mut sw = self.data;
-        if let Some(store) = self.spill
-            && !exact_spill(blocks, steps, pred, store)
-        {
-            if !joined_spill(blocks, steps, pred, store) {
+        if let Some(guard) = self.guard {
+            let &[pred] = b.preds.as_slice() else {
+                return None;
+            };
+            let prev = &blocks[pred];
+            if i == 0
+                || steps.get(prev.ops.end.checked_sub(1)?)?.ins.pc != guard.branch
+                || prev.start > guard.proof
+                || guard
+                    .upper
+                    .is_some_and(|r| !upper_half_zero(blocks, steps, pred, r))
+                || guard.hoisted.is_some_and(|base| {
+                    !all_definitions(blocks, steps, pred, |step, start| {
+                        step.written(base.reg)?;
+                        Some(step.ins.pc == base.add && start <= base.page)
+                    })
+                })
+                || prev.edges.len() != 2
+                || prev.edges[0] == prev.edges[1]
+                || prev.edges[usize::from(!guard.taken)] != b.start
+            {
                 return None;
             }
-            sw.residual = true;
-            sw.suppressed = 0;
+            if let Some(store) = guard.spill
+                && !exact_spill(blocks, steps, pred, store)
+            {
+                if !joined_spill(blocks, steps, pred, store) {
+                    return None;
+                }
+                sw.residual = true;
+                sw.suppressed = 0;
+            }
         }
         let delta = sw.branch.checked_sub(sw.load)?;
         sw.branch = b.ops.end - 1;
@@ -383,19 +391,61 @@ impl Dispatch<'_> {
     }
 }
 
-pub(super) fn recognize<'a>(
-    ins: &[Option<Instruction>],
-    (guard, branch): (usize, usize),
-    entry: u64,
-    end: u64,
-    table: &impl Fn(u64, usize) -> Option<&'a [u8]>,
-    budget: &mut usize,
-    cross_block: bool,
-) -> Option<Candidate> {
-    let br = ins[branch].as_ref()?;
-    if br.word & 0xffff_fc1f != 0xd61f_0000 {
+// A low contiguous mask or a non-wrapping unsigned bitfield directly
+// bounds the actual index. Keep that instruction in SSA: switch labels
+// describe its result, not the unmasked or unshifted source register.
+fn selector_count(op: &Instruction) -> Option<usize> {
+    let w = op.word;
+    if rn(w) == 31 || w & 31 == 31 || op.mnemonic == ".word" {
         return None;
     }
+    let bits = if let Some(field) = op.bitfield {
+        if field.kind != crate::arm64::FieldKind::Unsigned || field.rotate > field.end {
+            return None;
+        }
+        field.end - field.rotate + 1
+    } else {
+        // AND W/X immediate, no rotation, one full-width element.
+        // Limiting imms to 0..11 also excludes repeated W masks.
+        if !matches!(w & 0xffff_0000, 0x1200_0000 | 0x9240_0000) {
+            return None;
+        }
+        ((w >> 10) & 63) as u8 + 1
+    };
+    (bits <= 12).then(|| 1usize << bits)
+}
+
+struct Bounds {
+    count: usize,
+    checked: Reg,
+    first: usize,
+    guard: Option<Guard>,
+}
+
+fn local_bounds(ins: &[Option<Instruction>], block: std::ops::Range<usize>) -> Option<Bounds> {
+    for i in (block.start.max(block.end.saturating_sub(32))..block.end).rev() {
+        let op = ins[i].as_ref()?;
+        if op.flow != Flow::Next {
+            break;
+        }
+        if let Some(count) = selector_count(op) {
+            return Some(Bounds {
+                count,
+                checked: (op.word & 31) as Reg,
+                first: i + 1,
+                guard: None,
+            });
+        }
+    }
+    None
+}
+
+fn guarded_bounds(
+    ins: &[Option<Instruction>],
+    guard: usize,
+    entry: u64,
+    cross_block: bool,
+) -> Option<Bounds> {
     let check = ins[guard].as_ref()?;
     let Flow::Conditional(target) = check.flow else {
         return None;
@@ -417,14 +467,47 @@ pub(super) fn recognize<'a>(
     } else {
         check.pc.checked_add(4)?
     };
-    let start = usize::try_from(start_pc.checked_sub(entry)? / 4).ok()?;
-    if branch.checked_sub(start)? >= u32::BITS as usize {
+    let first = usize::try_from(start_pc.checked_sub(entry)? / 4).ok()?;
+    Some(Bounds {
+        count,
+        checked: rn(test.word),
+        first,
+        guard: Some(Guard {
+            proof: test.pc,
+            branch: check.pc,
+            long_guard: guard - cmp > LOCAL_GUARD_WINDOW,
+            taken,
+            upper: None,
+            spill: None,
+            hoisted: None,
+        }),
+    })
+}
+
+pub(super) fn recognize<'a>(
+    ins: &[Option<Instruction>],
+    (guard, block): (Option<usize>, std::ops::Range<usize>),
+    entry: u64,
+    end: u64,
+    table: &impl Fn(u64, usize) -> Option<&'a [u8]>,
+    budget: &mut usize,
+    cross_block: bool,
+) -> Option<Candidate> {
+    let branch = block.end;
+    let br = ins[branch].as_ref()?;
+    if br.word & 0xffff_fc1f != 0xd61f_0000 {
         return None;
     }
-    if !(2..=4096).contains(&count) {
+    let begin = block.start;
+    let Bounds {
+        count,
+        checked,
+        first: start,
+        mut guard,
+    } = local_bounds(ins, block).or_else(|| guarded_bounds(ins, guard?, entry, cross_block))?;
+    if branch.checked_sub(start)? >= u32::BITS as usize || !(2..=4096).contains(&count) {
         return None;
     }
-    let checked = rn(test.word);
     let mut d = Dispatch {
         ins,
         start,
@@ -473,13 +556,13 @@ pub(super) fn recognize<'a>(
     let mut source = index;
     let mut before = load;
     let mut zero_extended = false;
-    let mut spill = None;
+
     while let Some(i) = definition(ins, d.start, before, source) {
         let copy = ins[i].as_ref()?.word;
         // Only the first dispatch instruction may reload a spilled selector.
         // Preserve the load and any MOVs in SSA and emit the actual index.
         if cross_block && i == d.start && copy & 0xffc0_03e0 == 0xb940_03e0 {
-            spill = Some(0xb900_03e0 | (copy & 0x003f_fc00) | u32::from(checked));
+            guard.as_mut()?.spill = Some(0xb900_03e0 | (copy & 0x003f_fc00) | u32::from(checked));
             source = checked;
             zero_extended = true;
             break;
@@ -495,28 +578,35 @@ pub(super) fn recognize<'a>(
         return None;
     }
     // A W comparison alone cannot constrain the upper half of an X offset.
-    let mut proof = test.pc;
-    let mut upper = None;
-    if test.word >> 31 == 0 && matches!(extend, 3 | 7) && !zero_extended {
-        if let Some(pos) = definition(ins, cmp.saturating_sub(16), cmp, checked) {
-            let op = ins[pos].as_ref()?;
-            let dst = op.operands.first()?;
-            if !dst.starts_with('w') || reg(dst) != Some(checked) {
+    if let Some(g) = &mut guard
+        && matches!(extend, 3 | 7)
+        && !zero_extended
+    {
+        let cmp = usize::try_from((g.proof - entry) / 4).ok()?;
+        if ins[cmp].as_ref()?.word >> 31 == 0 {
+            if let Some(pos) = definition(ins, cmp.saturating_sub(16), cmp, checked) {
+                let op = ins[pos].as_ref()?;
+                let dst = op.operands.first()?;
+                if !dst.starts_with('w') || reg(dst) != Some(checked) {
+                    return None;
+                }
+                g.proof = op.pc;
+            } else if cross_block {
+                g.upper = Some(checked);
+            } else {
                 return None;
             }
-            proof = op.pc;
-        } else if cross_block {
-            upper = Some(checked);
-        } else {
-            return None;
         }
     }
     let base_reg = rn(word);
-    let (base, hoisted) = if let Some(base) = d.address(load, base_reg) {
-        (base, None)
+    let base = if let Some(base) = d.address(load, base_reg) {
+        base
     } else if cross_block && definition(ins, d.start, load, base_reg).is_none() {
-        let (base, proof) = hoisted_base(ins, guard, base_reg)?;
-        (base, Some(proof))
+        let g = guard.as_mut()?;
+        let tail = usize::try_from((g.branch - entry) / 4).ok()?;
+        let (base, proof) = hoisted_base(ins, tail, base_reg)?;
+        g.hoisted = Some(proof);
+        base
     } else {
         return None;
     };
@@ -551,14 +641,10 @@ pub(super) fn recognize<'a>(
         return None;
     }
     Some(Candidate {
-        proof,
-        upper,
-        spill,
-        hoisted,
-        guard: check.pc,
-        long_guard: guard - cmp > LOCAL_GUARD_WINDOW,
-        taken,
-        start: start_pc,
+        start: ins[if guard.is_some() { start } else { begin }]
+            .as_ref()?
+            .pc,
+        guard,
         branch: br.pc,
         data: Switch {
             index,
@@ -619,6 +705,70 @@ mod tests {
             .unwrap();
         assert!(indirect.edges.is_empty());
     }
+    // Clang AArch64 -O2 lowers an exhaustive switch on a low mask
+    // or a zero-extended slice directly, with no CMP or B.cond.
+    #[test]
+    fn inline_selector_keeps_the_mask_and_uses_the_bounded_value() {
+        for op in [
+            0x12000401, // and w1,w0,#3
+            0x92400401, // and x1,x0,#3
+            0x53082401, // ubfx w1,w0,#8,#2
+            0xd34d3801, // ubfx x1,x0,#13,#2
+        ] {
+            let mut words = WORDS;
+            words[..3].copy_from_slice(&[0x94001000, 0xd503201f, op]);
+            let g = build(&words, &[0, 2, 2, 0]);
+            let sw = g.blocks[0].switch.as_ref().unwrap();
+            assert_eq!(sw.cases, [(0x4020, vec![0, 3]), (0x4028, vec![1, 2])]);
+            assert_eq!(g.steps[sw.load].read(sw.index), g.steps[2].written(1));
+            assert!(!sw.residual && !sw.skip(0) && !sw.skip(2));
+            assert!((3..8).all(|i| sw.skip(i)));
+            preserved(&build(&words, &[0, 2, 2])); // truncated
+        }
+    }
+
+    #[test]
+    fn a_mask_on_a_conditional_path_supplies_its_own_count() {
+        let mut words = WORDS;
+        words[0] = 0x71001c5f; // cmp w2,#7, unrelated to selector
+        words[1] = 0x54000128; // b.hi default
+        words[2] = 0x12000401; // and w1,w0,#3
+        let g = build(&words, &[0, 2, 2, 0]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4020, vec![0, 3]), (0x4028, vec![1, 2])]);
+        assert!(!sw.skip(2));
+    }
+
+    #[test]
+    fn inline_bounds_reject_non_dense_values_clobbers_and_side_entries() {
+        let mut words = WORDS;
+        words[..3].copy_from_slice(&[0xd503201f, 0x12000401, 0xd503201f]);
+        let table = [0, 2, 2, 0];
+        for op in [
+            0x12010401, // rotated low mask
+            0x12008401, // repeated 16-bit mask
+            0x92000401, // repeated 32-bit mask on X
+            0x92400402, // writes another register
+            0x120007e1, // constant source
+            0x13082401, // signed extraction
+            0x53080401, // inserts at a nonzero offset
+        ] {
+            let mut other = words;
+            other[1] = op;
+            preserved(&build(&other, &table));
+        }
+        for op in [0x2a0203e1, 0x94001000, 0xffffffff] {
+            let mut other = words;
+            other[2] = op;
+            preserved(&build(&other, &table));
+        }
+        words[0] = 0x34000060; // cbz w0, dispatch without mask
+        preserved(&build(&words, &table));
+        words[0] = 0xd503201f;
+        words[4] = 0x10ffffe9; // adr x9,dispatch
+        preserved(&build(&words, &table)); // newly discovered case bypasses mask
+    }
+
     #[test]
     fn guarded_widths_and_signed_relative_entries() {
         let g = build(&WORDS, &[0, 2, 2]);

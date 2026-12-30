@@ -158,6 +158,52 @@ impl Writer<'_> {
         None
     }
 
+    /// A scaled ADD may feed several managed array operations. Keeping
+    /// its raw expression would evaluate array + integer even though the
+    /// index is already explicit at every memory access.
+    pub(super) fn indexed_address(&self, op: &Step, rest: &[Step]) -> Option<()> {
+        let r = reg(op.ins.operands.first()?)?;
+        let id = op.written(r)?;
+        let mut remaining = self.g.uses[id as usize];
+        if !(1..=48).contains(&remaining) {
+            return None;
+        }
+        for s in rest.iter().take(48) {
+            if s.read(r) != Some(id) {
+                continue;
+            }
+            let mem = s.ins.memory.as_ref()?;
+            let (bytes, count) = crate::stack::layout(&s.ins)?;
+            if !matches!(s.ins.op, Op::Load | Op::Store)
+                || count != 1
+                || mem.index.is_some()
+                || mem.writeback
+                || mem.post_index
+                || reg(&mem.base) != Some(r)
+                || self.stack.get(&s.ins.pc).is_some()
+                || (s.ins.op == Op::Store && reg(s.ins.operands.first()?) == Some(r))
+            {
+                return None;
+            }
+            let access = self.analysis.access(self.model, s, 0, bytes)?;
+            if !matches!(
+                access,
+                crate::infer::Access::Index {
+                    subscript: Some(_),
+                    ..
+                }
+            ) {
+                return None;
+            }
+            self.render_access(access, bytes)?;
+            remaining -= 1;
+            if remaining == 0 {
+                return Some(());
+            }
+        }
+        None
+    }
+
     /// Fold a signed/unsigned 32-bit index times an exact element stride
     /// only if every use of the address can be rendered at its original PC.
     pub(super) fn scaled_array(&mut self, op: &Step, rest: &[Step]) -> Option<()> {

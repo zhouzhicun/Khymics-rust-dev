@@ -293,7 +293,8 @@ impl Graph {
                 }
                 continue;
             }
-            leaders[((pc - entry) / 4) as usize] = true;
+            let begin = ((pc - entry) / 4) as usize;
+            leaders[begin] = true;
             while local(pc) {
                 let i = ((pc - entry) / 4) as usize;
                 if decoded[i].is_some() {
@@ -308,11 +309,10 @@ impl Graph {
                     Flow::Next | Flow::Call(_) | Flow::CallIndirect => continue,
                     Flow::Jump(t) => todo.push((t, None)),
                     Flow::JumpIndirect => {
-                        if let Some(guard) = guard
-                            && !matches!(&scope, TableScope::Excluding(sites) if sites.contains(&(pc - 4)))
+                        if !matches!(&scope, TableScope::Excluding(sites) if sites.contains(&(pc - 4)))
                             && let Some(dispatch) = switch::recognize(
                                 &decoded,
-                                (guard, i),
+                                (guard, begin..i),
                                 entry,
                                 limit,
                                 &table,

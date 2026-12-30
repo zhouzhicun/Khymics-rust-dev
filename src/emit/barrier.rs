@@ -136,9 +136,8 @@ impl Writer<'_> {
     // again for the card mark. Require the same exact TypeInfo slot on both
     // sides. The managed static field cannot alias the metadata cell or the
     // class header. There must be no other write, call, or unaccounted load.
-    fn reload(&self, b: &Block, i: usize) -> Option<(Id, Id)> {
+    fn reload(&self, b: &Block, i: usize, slot: Id, tail: bool) -> Option<(Id, Id)> {
         use crate::guard::class::pointer;
-        let (slot, tail) = self.dirty(b, i)?;
         let mut ops = self.g.steps[b.ops.start..i]
             .iter()
             .rev()
@@ -208,23 +207,36 @@ impl Writer<'_> {
         Some((storage, slot))
     }
 
-    pub(super) fn reloaded_barriers(
+    // A static field already has a printable owner before rendering.
+    // Account for the helper argument using exactly the same proof that
+    // removes the call, including epilogue restores on a tail transfer.
+    pub(super) fn static_barriers(
         &self,
         covered: &mut std::collections::HashMap<Id, u32>,
     ) -> std::collections::HashSet<usize> {
         let mut folded = std::collections::HashSet::new();
-        if self.facts.class_slots.len() < 2 {
+        if self.facts.classes.is_empty() {
             return folded;
         }
         for b in &self.g.blocks {
             for i in b.ops.clone() {
-                if matches!(self.g.steps[i].ins.flow, Flow::Call(_) | Flow::Jump(_))
-                    && let Some((storage, slot)) = self.reload(b, i)
+                let Some((slot, tail)) = self.dirty(b, i) else {
+                    continue;
+                };
+                if self.facts.class_slots.len() >= 2
+                    && let Some((storage, arg)) = self.reload(b, i, slot, tail)
                 {
-                    // Both definitions have a single use. Let the class
-                    // guard pass account for any other uses of their owner.
+                    // Both definitions have one use, and can coincide.
                     covered.insert(storage, 1);
-                    covered.insert(slot, 1);
+                    covered.insert(arg, 1);
+                    folded.insert(i);
+                } else if let Some(store) = self.paired_store(b, i, slot, tail)
+                    && matches!(
+                        self.analysis.access(self.model, store, 0, 8),
+                        Some(Access::Static(..))
+                    )
+                {
+                    *covered.entry(slot).or_default() += 1;
                     folded.insert(i);
                 }
             }
@@ -233,20 +245,23 @@ impl Writer<'_> {
     }
 
     pub(super) fn paired_barrier(&self, block: &Block, index: usize) -> bool {
-        let Some((slot, tail)) = self.dirty(block, index) else {
-            return false;
-        };
+        self.dirty(block, index)
+            .is_some_and(|(slot, tail)| self.paired_store(block, index, slot, tail).is_some())
+    }
+
+    fn paired_store(&self, block: &Block, index: usize, slot: Id, tail: bool) -> Option<&Step> {
         let call = &self.g.steps[index];
         // No intervening observable access, call, or branch. Argument
         // preparation and the actual write are still emitted.
-        let Some(store) = self.g.steps[block.ops.start..index].iter().rev().find(|s| {
-            !(matches!(
-                s.ins.mnemonic.as_str(),
-                "mov" | "movz" | "movn" | "movk" | "add" | "sub" | "nop"
-            ) || tail && self.private_restore(s))
-        }) else {
-            return false;
-        };
+        let store = self.g.steps[block.ops.start..index]
+            .iter()
+            .rev()
+            .find(|s| {
+                !(matches!(
+                    s.ins.mnemonic.as_str(),
+                    "mov" | "movz" | "movn" | "movk" | "add" | "sub" | "nop"
+                ) || tail && self.private_restore(s))
+            })?;
         if !matches!(store.ins.mnemonic.as_str(), "str" | "stur")
             // An external B has no implicit MEM input. Its immediately
             // preceding store is the reaching definition because the
@@ -260,23 +275,17 @@ impl Writer<'_> {
                 .is_some_and(|r| r.starts_with('x'))
             || self.stack.get(&store.ins.pc).is_some()
         {
-            return false;
+            return None;
         }
-        let Some(mem) = store.ins.memory.as_ref() else {
-            return false;
-        };
-        let Some(r) = reg(&mem.base).filter(|&r| r < crate::graph::SP) else {
-            return false;
-        };
-        let Some(base) = store.read(r) else {
-            return false;
-        };
+        let mem = store.ins.memory.as_ref()?;
+        let r = reg(&mem.base).filter(|&r| r < crate::graph::SP)?;
+        let base = store.read(r)?;
         if mem.index.is_some()
             || (mem.post_index && !mem.writeback)
             || reg(&store.ins.operands[0]) == Some(r)
             || (mem.writeback && store.written(r).is_none())
         {
-            return false;
+            return None;
         }
         // Pre-index accesses the new address, post-index accesses the old
         // one. same_slot also walks the base writeback definition itself.
@@ -286,23 +295,24 @@ impl Writer<'_> {
         // Static fields use a runtime storage pointer. A matching class or
         // field name alone cannot identify that pointer: same_slot below
         // must still prove identity with the actual address passed in x0.
-        let Some((_, ty)) = self.managed_access(store, 0, 8) else {
-            return false;
-        };
+        let (_, ty) = self.managed_access(store, 0, 8)?;
         let reference = match self.analysis.access(self.model, store, 0, 8) {
-            Some(Access::Member(..) | Access::Static(..)) => self
-                .model
-                .info(ty as u32)
-                .is_some_and(|t| crate::infer::reference(self.model, t)),
+            Some(Access::Member(..) | Access::Static(..)) => {
+                self.model.info(ty as u32).is_some_and(|t| {
+                    crate::infer::reference(self.model, t)
+                        || self.analysis.shared_variable(self.model, t)
+                })
+            }
             Some(Access::Index { .. }) => self.reference_array_store(store, 0),
             _ => false,
         };
         if !reference {
-            return false;
+            return None;
         }
         same_slot(&self.g.steps[..index], (base, offset), (slot, 0), |id| {
             self.analysis.root(id)
         })
+        .then_some(store)
     }
 }
 
@@ -513,6 +523,15 @@ mod tests {
         }
     }
     fn transfer(seq: &[u32], array: Option<u64>, tail: bool, returns: bool) -> String {
+        sample_transfer(seq, array, tail, returns, false)
+    }
+    fn sample_transfer(
+        seq: &[u32],
+        array: Option<u64>,
+        tail: bool,
+        returns: bool,
+        storage: bool,
+    ) -> String {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         // object or array element, Example, void, SZARRAY of type 0
@@ -523,6 +542,10 @@ mod tests {
             (0x6b0, 0x680),
         ] {
             elf[addr..addr + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+        if storage {
+            elf[0x688] |= 0x10;
+            elf[0x780..0x788].copy_from_slice(&0x2000_0003u64.to_le_bytes());
         }
         let input = Inputs {
             elf,
@@ -560,6 +583,50 @@ mod tests {
             .0
     }
 
+    #[test]
+    fn static_barrier_counts_uses_across_epilogue_and_address_arithmetic() {
+        const PRE: u32 = 0xf8010c01;
+        const SAVE: u32 = 0xa9bf7bfd;
+        const POP: u32 = 0xa8c17bfd;
+        let run = |ops: &[u32], tail| {
+            let mut seq = vec![0xd0ffffe8, 0xf943c108, 0xf9405d00];
+            seq.extend_from_slice(ops);
+            sample_transfer(&seq, None, tail, false, true)
+        };
+        for seq in [
+            &[SAVE, PRE, POP][..],
+            &[STORE, ADD],
+            &[ADD, 0xf9000001],
+            &[PRE, 0xd503201f],
+            &[0xaa0003e9, 0xf8010d21, 0xaa0903e0], // updated x9 passed in x0
+        ] {
+            let text = run(seq, true);
+            assert!(
+                text.contains("Example.Field = arg;") && !text.contains("Native."),
+                "{seq:x?} {text}"
+            );
+        }
+        for seq in [
+            &[PRE, 0x91002000][..], // wrong barrier address
+            &[PRE, 0xf940000a],     // intervening read
+            &[PRE, 0xb900000a],     // partial overwrite
+            &[STORE, ADD, 0x91000400],
+        ] {
+            let text = run(seq, true);
+            assert!(
+                text.contains(DIRTY.name) && text.contains("Native.ldr8"),
+                "{seq:x?} {text}"
+            );
+        }
+        // Independent use of either the old or the updated pointer.
+        for seq in [&[0xf9000020, PRE][..], &[ADD, 0xf9000020, 0xf9000001]] {
+            let text = run(seq, true);
+            assert!(
+                text.contains("Native.ldr8") && !text.contains(DIRTY.name),
+                "{seq:x?} {text}"
+            );
+        }
+    }
     #[test]
     fn dirty_tail_requires_void_and_same_slot_through_proven_restores() {
         const PRE: u32 = 0xf8010c01;
