@@ -8,6 +8,7 @@ fn graph(edges: &[&[usize]]) -> (Graph, Vec<Code>, Vec<String>) {
         .iter()
         .enumerate()
         .map(|(i, targets)| Block {
+            switch: None,
             start: i as u64,
             ops: 0..0,
             edges: targets.iter().map(|&t| t as u64).collect(),

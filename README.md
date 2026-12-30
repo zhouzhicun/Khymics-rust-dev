@@ -48,6 +48,13 @@ bin=./target/release/khymics
 6. [生成器](src/emit.rs) 只合并同一块内可证明连续的对象分配和对应构造调用。确认[元数据初始化保护块](src/guard.rs)没有其他效果或逃逸值时，伪代码保留初始化注释。--ssa 仍保留原始初始化路径。
 7. [结构化](src/structure.rs) 在验证区域入口和出口后生成条件、循环、break 和 continue。沿原控制流边执行并行赋值。不能证明等价时保留 goto 和显式机器操作。
 
+### 绑定与布局的判定条件
+
+- [接口分派](src/infer/indirect.rs)核对接口偏移、槽位、方法地址和隐藏参数的 SSA 来源，覆盖直接命中与运行时查找汇合的情况。[委托调用](src/infer/delegate.rs)要求分派入口、目标参数和方法信息来自同一个委托，并校验 Invoke 的寄存器布局。若有其他消费者，保留查表读取。
+- [泛型布局](src/layout.rs)按实际类型参数替换字段类型，分别处理装箱偏移与内联大小，核对对齐、注册尺寸和嵌套实例。缓存按实例区分，遇到自引用、缺少类型或不支持的布局就停止推导。
+- [跨字段读写](src/emit/packed.rs)先确定[完整字节区间](src/infer/span.rs)。只对连续且无重叠的字段拆分常量写入。读取按小端顺序合并位模式，再按指令符号和目标寄存器宽度扩展。填充、显式重叠和不确定值保留原始访存。拆分的赋值描述各字段的结果，不保证并发访问的原子性。
+- [相对跳转表](src/graph/switch.rs)要求无符号范围检查、已验证的索引和步长、只读表数据及方法内的有效目标。通过验证的目标参与可达性分析、SSA 和结构化。越界路径保留原分支，相同目标只执行一组并行赋值。跳转表会引入原先未遍历的代码，比较指标时可用 `--no-jump-tables` 单独关闭这一步。
+
 ## 可复现检查
 
 回归输入可以是一个目录，也可以是若干包子目录。每个包内放置 libil2cpp.so、global-metadata.dat 和无表头的 targets.tsv。五列以制表符分隔，依次为方法索引、入口虚拟地址、token、程序集文件名、方法名。每条记录先核对这五项，任何不匹配都记入报告并使最终退出码非零。
@@ -57,6 +64,7 @@ bin=./target/release/khymics
 python3 tools/check-output.py out/regression
 python3 tools/compare-output.py out/previous out/regression --native
 "$bin" regress cases out/diagnostic -j 6 --keep-fallthrough
+"$bin" --no-jump-tables regress cases out/without-tables -j 6
 tools/xdec-check/run.sh /path/to/xdec-master out/xdec
 tools/zword-check/run.sh /path/to/zword
 ~~~

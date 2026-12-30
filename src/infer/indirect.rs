@@ -1,0 +1,478 @@
+//! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
+use super::*;
+
+#[cfg(test)]
+#[path = "indirect_tests.rs"]
+mod tests;
+
+#[derive(Clone, Copy)]
+struct Interface {
+    object: Id,
+    method: usize,
+    class: Id,
+    ty: i32,
+    indexed: bool,
+}
+
+impl Analysis {
+    fn virtual_method(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
+        let info = m.info(ty as u32)?;
+        let d = m.md.types.get(info.definition? as usize)?;
+        let mid = if d.flags & 0x20 != 0 {
+            // Interface slots are relative to the declaring interface, not
+            // indices in the concrete type's dispatch array.
+            let mut found = (d.method_start..d.method_start + d.method_count).filter(|&i| {
+                m.md.methods
+                    .get(i as usize)
+                    .is_some_and(|f| u32::from(f.slot) == slot && f.flags & 0x10 == 0)
+            });
+            let index = found.next()?;
+            if found.next().is_some() {
+                return None;
+            }
+            index as usize
+        } else {
+            if slot >= d.vtable_count {
+                return None;
+            }
+            let token = *m.md.vtable_methods.get((d.vtable_start + slot) as usize)?;
+            let index = (token & 0x1fff_ffff) >> u32::from(m.md.version > 24);
+            match token >> 29 {
+                3 => index as usize,
+                6 => m.native.method_spec(index)? as usize,
+                _ => return None,
+            }
+        };
+        let method = m.md.methods.get(mid)?;
+        (method.flags & 0x50 == 0x40 && u32::from(method.slot) == slot).then_some(mid)
+    }
+    /// Verify the inline form klass->vtable[entry.offset + slot].
+    /// The equality edge must compare entry.type with the same interface
+    /// used by the fallback helper, and the offset must be the adjacent
+    /// 32-bit field. A scaled index alone could refer to a different slot.
+    fn indexed_slot(
+        &self,
+        g: &Graph,
+        block: usize,
+        subscript: Id,
+        slot: u16,
+        interface: Id,
+        klass: Id,
+    ) -> Option<()> {
+        use crate::graph::{FLAGS, MEM};
+        let fast = &g.blocks[block];
+        let [pred] = fast.preds[..] else {
+            return None;
+        };
+        let search = &g.blocks[pred];
+        let branch = &g.steps[search.ops.end - 1];
+        let Flow::Conditional(target) = branch.ins.flow else {
+            return None;
+        };
+        let equal = match branch.ins.mnemonic.as_str() {
+            "b.eq" => target,
+            "b.ne" => branch.ins.pc.checked_add(4)?,
+            _ => return None,
+        };
+        if equal != fast.start {
+            return None;
+        }
+        let flags = branch.read(FLAGS)?;
+        let cmp = g.steps[search.ops.clone()]
+            .iter()
+            .rev()
+            .find(|s| s.written(FLAGS) == Some(flags))?;
+        if cmp.ins.mnemonic != "cmp"
+            || cmp.ins.operands.len() != 2
+            || !cmp.ins.operands.iter().all(|o| o.starts_with('x'))
+        {
+            return None;
+        }
+        let pair = [self.root(op_id(cmp, 0)?), self.root(op_id(cmp, 1)?)];
+        let class = if pair[0] == interface {
+            pair[1]
+        } else if pair[1] == interface {
+            pair[0]
+        } else {
+            return None;
+        };
+        let field = self.loads.get(&class)?;
+        // The cursor is seeded from this receiver's Il2CppClass.interfaceOffsets
+        // and advances by one Il2CppRuntimeInterfaceOffsetPair per iteration.
+        let cursor = search.phis.iter().find(|p| p.id == field.root)?;
+        let [(_, left), (_, right)] = cursor.args[..] else {
+            return None;
+        };
+        if field.index.is_some()
+            || ![(left, right), (right, left)].iter().any(|&(start, back)| {
+                let seed = self.origin(start);
+                let step = self.origin(back);
+                seed.index.is_none()
+                    && seed.offset.checked_add(field.offset) == Some(0)
+                    && step.root == cursor.id
+                    && step.offset == 16
+                    && step.index.is_none()
+                    && self
+                        .loads
+                        .get(&seed.root)
+                        .is_some_and(|a| a.root == klass && a.offset == 176 && a.index.is_none())
+            })
+        {
+            return None;
+        }
+
+        let read = g.steps[search.ops.clone()]
+            .iter()
+            .rev()
+            .find(|s| s.outputs.iter().any(|&(_, id)| id == class))?;
+        let find = |id| {
+            g.steps[fast.ops.clone()]
+                .iter()
+                .rev()
+                .find(|s| s.outputs.iter().any(|&(_, written)| written == id))
+        };
+        let add = find(subscript)?;
+        let ops = &add.ins.operands;
+        if add.ins.mnemonic != "add" || ops.len() != 3 || literal(&ops[2]) != Some(i64::from(slot))
+        {
+            return None;
+        }
+        let index = find(self.root(op_id(add, 1)?))?;
+        if !matches!(
+            index.ins.mnemonic.as_str(),
+            "ldr" | "ldur" | "ldrsw" | "ldursw"
+        ) || stack::layout(&index.ins) != Some((4, 1))
+            || index.read(MEM)? != read.read(MEM)?
+        {
+            return None;
+        }
+        let offset = self.memory(index, 0, 4)?;
+        (field.root == offset.root
+            && field.index == offset.index
+            && field.offset.checked_add(8) == Some(offset.offset))
+        .then_some(())
+    }
+
+    /// Il2Cpp's interface lookup can either return the pair directly or join
+    /// an inline search. In the latter case, also require the same receiver,
+    /// slot and pair stride on the fast side of the phi.
+    fn interfaces(&self, g: &Graph, m: &Model<'_>) -> HashMap<Id, Interface> {
+        let mut found = HashMap::new();
+        let Some(layout) = layout(m.md.version) else {
+            return found;
+        };
+        if !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
+            return found;
+        }
+        let mut constants = HashMap::new();
+
+        for s in &g.steps {
+            let ops = &s.ins.operands;
+            if matches!(s.ins.mnemonic.as_str(), "mov" | "movz")
+                && ops.len() == 2
+                && let Some(dst) = reg(&ops[0]).and_then(|r| s.written(r))
+                && let Some(value) = match ops[1].as_str() {
+                    "wzr" | "xzr" => Some(0),
+                    text => literal(text).and_then(|i| u16::try_from(i).ok()),
+                }
+            {
+                constants.insert(dst, u32::from(value));
+            }
+            if let Flow::Call(pc) = s.ins.flow
+                && m.helpers
+                    .get(&pc)
+                    .is_some_and(|h| h.name == "il2cpp_codegen_get_interface_invoke_data")
+                && let (Some(rx), Some(klass), Some(arg), Some(out)) =
+                    (s.read(0), s.read(1), s.read(2), s.written(0))
+                && let Some(t) = self.class(klass)
+                && let Some(d) = m
+                    .info(t as u32)
+                    .and_then(|v| v.definition)
+                    .and_then(|i| m.md.types.get(i as usize))
+                && d.flags & 0x20 != 0
+                && let Some(&slot) = constants.get(&self.root(arg))
+                && let Some(id) = Self::virtual_method(m, t, slot)
+            {
+                found.insert(
+                    out,
+                    Interface {
+                        object: self.root(rx),
+                        method: id,
+                        class: self.root(klass),
+                        ty: t,
+                        indexed: false,
+                    },
+                );
+            }
+        }
+        if found.is_empty() {
+            return found;
+        }
+        for phi in g.blocks.iter().flat_map(|b| &b.phis) {
+            let [(lp, left), (rp, right)] = phi.args[..] else {
+                continue;
+            };
+            for (slow, fast, from) in [(left, right, rp), (right, left, lp)] {
+                let Some(&lookup) = found.get(&self.root(slow)) else {
+                    continue;
+                };
+                let a = self.origin(fast);
+                let slot = m.md.methods[lookup.method].slot;
+                let Some((subscript, 4, _)) = a.index else {
+                    continue;
+                };
+                let indexed = a.offset != layout.vtable + 16 * i64::from(slot);
+                if let Some(object) = self.loads.get(&a.root)
+                    && object.offset == 0
+                    && object.index.is_none()
+                    && object.root == lookup.object
+                    && (!indexed
+                        || (a.offset == layout.vtable
+                            && from.is_some_and(|b| {
+                                self.indexed_slot(g, b, subscript, slot, lookup.class, a.root)
+                                    .is_some()
+                            })))
+                {
+                    found.insert(
+                        phi.id,
+                        Interface {
+                            indexed: lookup.indexed || indexed,
+                            ..lookup
+                        },
+                    );
+                    break;
+                }
+            }
+        }
+        found
+    }
+    fn dispatch(
+        &mut self,
+        m: &Model<'_>,
+        s: &Step,
+        facts: &Facts,
+        interfaces: &HashMap<Id, Interface>,
+    ) -> Option<usize> {
+        let target = self.root(op_id(s, 0)?);
+        let load = self.loads.get(&target)?;
+        if load.index.is_some() {
+            return None;
+        }
+        if load.offset == 0
+            && let Some(lookup) = interfaces.get(&load.root)
+            && self.root(s.read(0)?) == lookup.object
+        {
+            let mid = lookup.method;
+            let method = &m.md.methods[mid];
+            let specialized = if lookup.indexed && !crate::specialize::register_call(m, method) {
+                Some(crate::specialize::interface_signature(m, lookup.ty, mid)?)
+            } else {
+                None
+            };
+            let signature = specialized.as_ref().unwrap_or(method);
+            let hidden = (m.param_mask(signature) & 255).count_ones() as u8;
+            if !self.confirm_pair(s, *load, hidden) {
+                return None;
+            }
+            if let Some(signature) = specialized {
+                self.specialized
+                    .insert(s.ins.pc, (signature, String::new()));
+            }
+            return Some(mid);
+        }
+        if load.offset == 0
+            && !facts.specs.contains_key(&load.root)
+            && let Some(&method) = facts.methods.get(&load.root)
+        {
+            // MethodInfo.methodPointer at offset zero. The hidden argument
+            // must be the same MethodInfo, not just some code pointer.
+            if s.read(Self::hidden(m, method)?)
+                .is_some_and(|v| self.root(v) == load.root)
+            {
+                return Some(method);
+            }
+        }
+        let l = layout(m.md.version)?;
+        let base = self.loads.get(&load.root)?;
+        if base.offset != 0 || base.index.is_some() || base.root != self.root(s.read(0)?) {
+            return None;
+        }
+        let ty = self.ty(base.root)?;
+        if !reference(m, m.info(ty as u32)?) {
+            return None;
+        }
+        let off = load.offset.checked_sub(l.vtable)?;
+        if off < 0 || off % 16 != 0 {
+            return None;
+        }
+        let slot = u32::try_from(off / 16).ok()?;
+        let method = Self::virtual_method(m, ty, slot)?;
+        // Require the companion MethodInfo* from the very same slot.
+        if !self.confirm_pair(s, *load, Self::hidden(m, method)?) {
+            return None;
+        }
+        Some(method)
+    }
+    fn hidden(m: &Model<'_>, mid: usize) -> Option<u8> {
+        let n = (m.param_mask(m.md.methods.get(mid)?) & 255).count_ones() as u8;
+        (n < 8).then_some(n)
+    }
+    /// The trailing MethodInfo is a hidden ABI input. Remember the pair
+    /// here, before register refinement can remove that input from the call.
+    fn confirm_pair(&mut self, s: &Step, a: Origin, r: u8) -> bool {
+        if r >= 8 {
+            return false;
+        }
+        let (Some(target), Some(hidden)) = (op_id(s, 0), s.read(r)) else {
+            return false;
+        };
+        let Some(b) = self.loads.get(&self.root(hidden)) else {
+            return false;
+        };
+        if a.root != b.root || a.index != b.index || a.offset.checked_add(8) != Some(b.offset) {
+            return false;
+        }
+        // A call through an argument register can consume the pointer twice,
+        // while the register SSA read mask contains only one occurrence.
+        if s.ins.mnemonic == "blr"
+            && reg(&s.ins.operands[0]).is_some_and(|target_reg| target_reg > r)
+            && self.root(target) == target
+        {
+            self.dispatch_reads.insert(s.ins.pc, (target, hidden));
+        }
+        true
+    }
+
+    /// Retire only a complete, observed pair on the straight-line path to
+    /// a bound BLR. Other reads, writes, barriers and control transfers end
+    /// the window. The hidden input may already have been pruned by ABI
+    /// refinement. No stand-alone dead load is evidence for elimination.
+    pub(crate) fn consumed_dispatch(&self, g: &Graph) -> std::collections::HashSet<Id> {
+        let mut consumed = std::collections::HashSet::new();
+        if self.dispatch_reads.is_empty() {
+            return consumed;
+        }
+        for block in &g.blocks {
+            let mut single = None;
+            let mut pair = None;
+            let mut preceding = None;
+            let mut moved = None;
+            for s in &g.steps[block.ops.clone()] {
+                if s.ins.flow == Flow::CallIndirect
+                    && let Some(&(target, hidden)) = self.dispatch_reads.get(&s.ins.pc)
+                    && self.calls.contains_key(&s.ins.pc)
+                    && op_id(s, 0) == Some(target)
+                    && let Some((a, b)) = pair
+                    && let Some(other) = if a == target {
+                        Some(b)
+                    } else if b == target {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                    && g.uses[target as usize] == 1
+                    && (if hidden == other {
+                        g.uses[hidden as usize]
+                            == u32::from(s.inputs.iter().any(|&(_, v)| v == hidden))
+                    } else {
+                        moved == Some((other, hidden))
+                            && g.uses[other as usize] == 1
+                            && g.uses[hidden as usize] == 0
+                    })
+                {
+                    consumed.extend([target, other]);
+                    // Only a private paired vtable read can absorb the
+                    // preceding class pointer. The call still uses the object.
+                    if let Some(class) = preceding
+                        && g.uses[class as usize] == 1
+                        && let Some(slot) = self.loads.get(&target)
+                        && slot.root == class
+                        && slot.offset > 0
+                        && slot.index.is_none()
+                        && let Some(obj) = self.loads.get(&class)
+                        && obj.offset == 0
+                        && obj.index.is_none()
+                        && s.read(0).is_some_and(|r| self.root(r) == obj.root)
+                    {
+                        consumed.insert(class);
+                    }
+                }
+                let op = s.ins.mnemonic.as_str();
+                if op == "mov"
+                    && pair.is_some()
+                    && let Some(src) = op_id(s, 1)
+                    && pair.is_some_and(|(a, b)| src == a || src == b)
+                    && let Some(dst) = s
+                        .ins
+                        .operands
+                        .first()
+                        .filter(|r| r.starts_with('x'))
+                        .and_then(|r| reg(r))
+                        .and_then(|r| s.written(r))
+                    && self.copies.get(&dst) == Some(&src)
+                {
+                    moved = Some((src, dst));
+                }
+                if matches!(
+                    op,
+                    "mov"
+                        | "movz"
+                        | "movn"
+                        | "movk"
+                        | "fmov"
+                        | "movi"
+                        | "add"
+                        | "sub"
+                        | "adr"
+                        | "adrp"
+                        | "nop"
+                ) {
+                    continue;
+                }
+                pair = None;
+                preceding = None;
+                moved = None;
+                let dest = |n: usize| {
+                    s.ins
+                        .operands
+                        .get(n)
+                        .filter(|name| name.starts_with('x'))
+                        .and_then(|r| reg(r))
+                        .and_then(|r| s.written(r))
+                };
+                if s.ins
+                    .memory
+                    .as_ref()
+                    .is_some_and(|mem| !mem.writeback && mem.index.is_none())
+                {
+                    match op {
+                        "ldr" | "ldur" => {
+                            let current = dest(0);
+                            pair = single.zip(current);
+                            single = current;
+                            continue;
+                        }
+                        "ldp" => {
+                            preceding = single;
+                            pair = dest(0).zip(dest(1));
+                        }
+                        _ => {}
+                    }
+                }
+                single = None;
+            }
+        }
+        consumed
+    }
+    pub(super) fn bind_calls(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
+        let interfaces = self.interfaces(g, m);
+        for s in &g.steps {
+            if s.ins.flow == Flow::CallIndirect
+                && let Some(id) = self.dispatch(m, s, facts, &interfaces)
+            {
+                self.calls.insert(s.ins.pc, id);
+            }
+        }
+        self.generic_calls(g, m, facts);
+    }
+}

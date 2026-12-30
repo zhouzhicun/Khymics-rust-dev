@@ -1,5 +1,6 @@
 //! Recognize the entry-only fast path around IL2CPP metadata publication.
 //! Detection runs after call input refinement and does not change the graph.
+pub(crate) mod class;
 use crate::{
     arm64::Flow,
     graph::{Graph, Id, MEM, Step, reg},

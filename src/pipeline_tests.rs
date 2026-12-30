@@ -103,9 +103,13 @@ fn signed_comparison_includes_equal_boundary() {
     );
 }
 #[test]
-fn unrelated_partial_access_is_not_a_field_assignment() {
+fn partial_read_of_an_integer_extracts_only_the_accessed_byte() {
     let b = run(&[0x39404000, 0xd65f03c0]); // ldrb w0,[x0,#16] for a 32-bit field
-    assert!(!b.source.contains("this.Field"), "{}", b.source);
+    assert!(
+        b.source.contains("unchecked((byte)this.Field)"),
+        "{}",
+        b.source
+    );
 }
 
 #[test]
@@ -214,4 +218,122 @@ fn unsigned_halfword_read_of_signed_field_preserves_zero_extension() {
     let model = Model::load(&pair).unwrap();
     let text = recover(&model, 0, 128, false).unwrap().source;
     assert!(text.contains("unchecked((ushort)this.Field)"), "{text}");
+}
+
+// The object holds two adjacent integer fields unless the fixture deliberately
+// moves one of them. All tests go through the real decoder and SSA builder.
+fn paired_fields(words: &[u32], second: u32, attributes: u32) -> String {
+    let mut pair = example(words);
+    pair.elf[0x6f4..0x6f8].copy_from_slice(&second.to_le_bytes());
+    let mut m = Model::load(&pair).unwrap();
+    m.md.types[0].field_count = 2;
+    m.md.types[0].flags |= attributes;
+    let mut second = m.md.fields[0].clone();
+    second.name = "Right".into();
+    m.md.fields.push(second);
+    recover(&m, 0, 128, false).unwrap().source
+}
+
+#[test]
+fn packed_store_requires_unique_contiguous_fields() {
+    let clear = [0xf900081f, 0xd65f03c0];
+    let text = paired_fields(&clear, 20, 0);
+    assert!(
+        text.contains("(this.Field, this.Right) = (0, 0);"),
+        "{text}"
+    );
+    for (offset, flags) in [(16, 0), (18, 0), (21, 0), (20, 16)] {
+        let text = paired_fields(&clear, offset, flags);
+        assert!(text.contains("Native.str8"), "{text}");
+    }
+    // A short store to the low two bytes is not a complete field update.
+    let text = paired_fields(&[0x7900201f, 0xd65f03c0], 20, 0);
+    assert!(text.contains("Native.strh2"), "{text}");
+}
+
+#[test]
+fn packed_load_uses_byte_order_and_unsigned_low_part() {
+    let text = paired_fields(&[0xf9400800, 0xd65f03c0], 20, 0);
+    assert!(
+        text.contains("this.Field")
+            && text.contains("this.Right")
+            && text.contains("<< 32")
+            && text.contains("return unchecked((int)")
+            && !text.contains("Native.ldr8"),
+        "{text}"
+    );
+}
+
+#[test]
+fn vector_bank_integer_load_feeds_integer_conversion() {
+    let text = run(&[0xbd401000, 0x5e21d800, 0x1e260000, 0xd65f03c0]).source;
+    assert!(
+        text.contains("this.Field") && !text.contains("Native.ldr4"),
+        "{text}"
+    );
+}
+
+#[test]
+fn terminal_expressions_respect_scalar_return_type() {
+    let typed = |words: &[u32], kind: u64| {
+        let mut pair = example(words);
+        pair.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        pair.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut model = Model::load(&pair).unwrap();
+        model.md.methods[0].return_type = 17;
+        recover(&model, 0, 128, false).unwrap().source
+    };
+    // cmp w1,#0; cset w0,eq; ret
+    let cmp = [0x7100003f, 0x1a9f17e0, 0xd65f03c0];
+    let pred = typed(&cmp, 2);
+    assert!(pred.contains("return (arg == 0);"), "{pred}");
+    assert!(typed(&cmp, 8).contains("? 1 : 0"));
+    // lsr w0,w1,#31; ret
+    let high = typed(&[0x531f7c20, 0xd65f03c0], 2);
+    assert!(high.contains(">>> 31) != 0"), "{high}");
+    assert!(typed(&[0x1e2e1000, 0xd65f03c0], 12).contains("return 1.0F;"));
+}
+
+#[test]
+fn packed_signed_load_extends_after_joining_all_bytes() {
+    for (word, kind, width, cast) in [
+        (0xb9801000, 7, 2u32, "unchecked((long)(int)"), // ldrsw x0
+        (0x79802000, 5, 1, "unchecked((long)(short)"),  // ldrsh x0
+        (0x79c02000, 5, 1, "unchecked((uint)(short)"),  // ldrsh w0
+    ] {
+        let mut pair = example(&[word, 0xd65f03c0]);
+        pair.elf[0x818..0x820].copy_from_slice(&((kind as u64) << 16).to_le_bytes());
+        pair.elf[0x6f4..0x6f8].copy_from_slice(&(16 + width).to_le_bytes());
+        let mut m = Model::load(&pair).unwrap();
+        m.md.types[0].field_count = 2;
+        let mut right = m.md.fields[0].clone();
+        right.name = "Right".into();
+        m.md.fields.push(right);
+        let text = recover(&m, 0, 128, false).unwrap().source;
+        assert!(
+            text.contains(cast)
+                && text.contains("this.Right")
+                && text.contains(&format!("<< {}", width * 8)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn float_bits_in_w_and_x_registers_have_distinct_extensions() {
+    for (op, cast) in [(0xb9401000, "(uint)"), (0xb9801000, "(long)(int)")] {
+        let mut pair = example(&[op, 0xd65f03c0]);
+        pair.elf[0x818..0x820].copy_from_slice(&0xc0000u64.to_le_bytes());
+        pair.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        pair.elf[0x838..0x840].copy_from_slice(&0xa0000u64.to_le_bytes());
+        let mut model = Model::load(&pair).unwrap();
+        model.md.methods[0].return_type = 17;
+        let text = recover(&model, 0, 128, false).unwrap().source;
+        assert!(
+            text.contains("SingleToInt32Bits(this.Field)")
+                && text.contains(cast)
+                && text.contains("return unchecked((long)"),
+            "{text}"
+        );
+    }
 }

@@ -49,9 +49,13 @@ pub struct Model<'a> {
     info_cache: Vec<OnceLock<Option<TypeInfo>>>,
     pub(crate) type_ids: OnceLock<HashMap<u64, i32>>,
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
+    pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
+    pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
     specializations: HashMap<u64, usize>,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
+    pub disable_jump_tables: bool,
+    pub(crate) class_init_offset: Option<i64>,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
 }
 pub fn ident(text: &str) -> String {
@@ -302,13 +306,18 @@ impl<'a> Model<'a> {
         helpers.retain(|addr, _| {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
+        let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
             type_ids: OnceLock::new(),
+            constructed_types: OnceLock::new(),
             info_cache: (0..native.type_count().min(500_000))
                 .map(|_| OnceLock::new())
                 .collect(),
             fields: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
+            instantiated_fields: (0..native.type_count().min(500_000))
+                .map(|_| OnceLock::new())
+                .collect(),
             md,
             native,
             addresses,
@@ -318,6 +327,8 @@ impl<'a> Model<'a> {
             specializations,
             helpers,
             keep_fallthrough: false,
+            disable_jump_tables: false,
+            class_init_offset,
         })
     }
     pub(crate) fn info(&self, index: u32) -> Option<TypeInfo> {

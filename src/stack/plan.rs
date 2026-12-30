@@ -164,7 +164,7 @@ impl Scan {
             self.invalid |= sp != 0;
         } else if last
             && sp != 0
-            && (ins.flow == Flow::JumpIndirect
+            && (ins.flow == Flow::JumpIndirect && block.switch.is_none()
                 || block.edges.iter().any(|pc| !g.index.contains_key(pc)))
         {
             // An unresolved jump with a live frame may have unseen readers.

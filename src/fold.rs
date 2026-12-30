@@ -25,13 +25,17 @@ fn broadcast(layout: &str, value: u128) -> Option<u128> {
     Some((0..lanes).fold(0, |v, i| v | ((value & mask(bits)) << (bits * i))))
 }
 impl Constants {
-    pub(crate) fn stored_float(&self, step: &Step, n: usize, bytes: i64) -> Option<String> {
+    pub(crate) fn stored_bits(&self, step: &Step, n: usize) -> Option<u128> {
         let r = step.ins.operands.get(n)?;
         let bits = if matches!(r.as_str(), "xzr" | "wzr") {
             0
         } else {
             *self.0.get(&step.read(reg(r)?)?)?
         };
+        Some(bits)
+    }
+    pub(crate) fn stored_float(&self, step: &Step, n: usize, bytes: i64) -> Option<String> {
+        let bits = self.stored_bits(step, n)?;
         match bytes {
             4 => {
                 let v = f32::from_bits(bits as u32);
@@ -145,7 +149,10 @@ impl Constants {
                 value >> 64
             ));
         }
-        if r >= 32 || matches!(step.ins.mnemonic.as_str(), "mov" | "movz") {
+        if r >= 32
+            || step.ins.mnemonic == "mov"
+            || (step.ins.mnemonic == "movz" && step.ins.word & (3 << 21) == 0)
+        {
             return None;
         }
         Some(if value <= 100 {

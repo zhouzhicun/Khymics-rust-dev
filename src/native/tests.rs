@@ -218,3 +218,29 @@ fn readonly_blocks_partial_and_unresolved_loader_writes() {
             .is_none()
     );
 }
+
+#[test]
+fn reverse_type_map_matches_relocated_and_raw_pointers() {
+    let bytes = example();
+    let mut n = Native::parse(&bytes, &[]).unwrap();
+    // Null entry, unrelated fixups, alias of the first raw pointer and
+    // duplicate fixups must follow the same lookup policy as pointer().
+    n.relocations = vec![
+        (0x600, 1),
+        (0x626, 42),
+        (0x628, 0),
+        (0x630, 0x680),
+        (0x638, 0x700),
+        (0x638, 0x708),
+        (0x640, 2),
+    ];
+    let mut expected = std::collections::HashMap::new();
+    for i in 0..4 {
+        let p = n.pointer(0x620 + 8 * i).unwrap();
+        if p != 0 {
+            expected.entry(p).or_insert(i as i32);
+        }
+    }
+    assert_eq!(n.type_indices(), expected);
+    assert_eq!(expected[&0x680], 0);
+}

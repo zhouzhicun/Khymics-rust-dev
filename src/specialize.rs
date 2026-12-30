@@ -14,7 +14,10 @@ fn argument(
     parameters: &[GenericParameter],
     args: &[i32],
 ) -> Option<i32> {
-    if t.kind != 0x1e || t.by_ref || !c.is_method || args.len() != c.parameter_count as usize {
+    if t.kind != (if c.is_method { 0x1e } else { 0x13 })
+        || t.by_ref
+        || args.len() != c.parameter_count as usize
+    {
         return None;
     }
     let index = t.data as u32;
@@ -54,6 +57,81 @@ fn supported(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
 
 fn register_only(mask: u128, regs: impl Iterator<Item = u8>) -> bool {
     mask & bit(7) == 0 && regs.into_iter().all(|r| r < 8 || (V0..V0 + 8).contains(&r))
+}
+
+/// Interface calls may also use reference-type generic instances. Reject
+/// signatures requiring unmodelled composite returns, generic parameters,
+/// or a stack argument in place of the trailing MethodInfo pointer.
+pub(crate) fn register_call(m: &Model<'_>, method: &MethodDef) -> bool {
+    let known = |index: i32, result| {
+        m.info(index as u32)
+            .is_some_and(|t| crate::infer::reference(m, t) || supported(m, index, t, result))
+    };
+    method.generic_container == -1
+        && known(method.return_type, true)
+        && method.parameters.iter().all(|p| known(p.type_index, false))
+        && register_only(m.param_mask(method), m.params(method).iter().map(|p| p.0))
+}
+
+pub(crate) fn interface_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef> {
+    let owner = m.md.methods.get(id)?.declaring_type;
+    if m.md.types.get(owner as usize)?.flags & 0x20 == 0 {
+        return None;
+    }
+    class_signature(m, ty, id)
+}
+
+/// A closed class's VAR belongs to its type container, independently
+/// of a method's MVAR. The generic context must describe the exact declaring
+/// class. Reuse the registration's address-to-type index for substitutions.
+pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef> {
+    let method = m.md.methods.get(id)?;
+    let t = m.info(ty as u32)?;
+    if t.kind != 0x15
+        || t.by_ref
+        || t.definition != Some(method.declaring_type)
+        || method.generic_container != -1
+    {
+        return None;
+    }
+    let d = m.md.types.get(method.declaring_type as usize)?;
+    let owner = u32::try_from(d.generic_container).ok()?;
+    let c = m.md.generic_containers.get(owner as usize)?;
+    if c.is_method || c.owner != method.declaring_type || !(1..=32).contains(&c.parameter_count) {
+        return None;
+    }
+    let inst = m.native.pointer(t.data.checked_add(8)?)?;
+    if inst == 0 || m.native.bytes_at(inst, 4)? != c.parameter_count.to_le_bytes() {
+        return None;
+    }
+    let argv = m.native.pointer(inst.checked_add(8)?)?;
+    if argv == 0 {
+        return None;
+    }
+    let ids = m.type_ids.get_or_init(|| m.native.type_indices());
+    let mut args = Vec::with_capacity(c.parameter_count as usize);
+    for i in 0..c.parameter_count {
+        let address = m.native.pointer(argv.checked_add(u64::from(i) * 8)?)?;
+        let index = *ids.get(&address)?;
+        if !supported(m, index, m.info(index as u32)?, false) {
+            return None;
+        }
+        args.push(index);
+    }
+    let replace = |index: i32, result| {
+        let t = m.info(index as u32)?;
+        if t.kind == 0x13 {
+            argument(t, owner, c, &m.md.generic_parameters, &args)
+        } else {
+            supported(m, index, t, result).then_some(index)
+        }
+    };
+    let mut signature = method.clone();
+    for p in &mut signature.parameters {
+        p.type_index = replace(p.type_index, false)?;
+    }
+    signature.return_type = replace(signature.return_type, true)?;
+    register_call(m, &signature).then_some(signature)
 }
 
 pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, String)> {
@@ -140,6 +218,14 @@ mod tests {
         assert_eq!(lookup(TypeInfo { kind: 0x13, ..t }, 5), None);
         assert_eq!(lookup(TypeInfo { by_ref: true, ..t }, 5), None);
         assert_eq!(lookup(t, 6), None);
+        let ty = GenericContainer {
+            is_method: false,
+            ..c.clone()
+        };
+        let var = TypeInfo { kind: 0x13, ..t };
+        assert_eq!(argument(var, 5, &ty, &params, &[41, 59]), Some(59));
+        assert_eq!(argument(t, 5, &ty, &params, &[41, 59]), None);
+        assert_eq!(argument(var, 4, &ty, &params, &[41, 59]), None);
         assert_eq!(lookup(TypeInfo { data: 2, ..t }, 5), None);
         assert_eq!(argument(t, 5, &c, &params, &[41]), None);
     }

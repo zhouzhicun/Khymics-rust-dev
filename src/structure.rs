@@ -8,7 +8,9 @@ pub(crate) struct Code {
     /// Only for a proven entry guard with a private initialization block
     /// and no live non-memory values escaping that block.
     pub metadata_guard: bool,
+    pub class_guard: bool,
     pub body: Vec<String>,
+    pub switch: Option<String>,
     pub condition: Option<String>,
     pub exit: Option<String>,
     pub external: Vec<(u64, String)>,
@@ -261,7 +263,44 @@ impl Writer<'_> {
                 continue;
             }
             let next = r.next(i + 1);
-            if let (Some(cond), [taken, fall]) = (&code.condition, g.blocks[i].edges.as_slice()) {
+            if code.class_guard {
+                // Enter the verified idempotent init helper on either path.
+                self.edge(i, g.blocks[i].edges[1], d, next, r.enclosing);
+            } else if let Some(dispatch) = &g.blocks[i].switch {
+                let value = code.switch.as_deref().expect("missing jump table selector");
+                line(
+                    &mut self.out,
+                    d,
+                    &format!("switch (unchecked((uint)({value})))"),
+                );
+                line(&mut self.out, d, "{");
+                // The unsigned range check remains in the predecessor. Shared
+                // labels run exactly one set of copies per distinct edge.
+                for (pc, labels) in &dispatch.cases {
+                    for case in labels {
+                        line(&mut self.out, d + 1, &format!("case {case}:"));
+                    }
+                    // A break here exits the switch, never the enclosing loop.
+                    let enclosing = r.enclosing.map(|l| Loop { after: None, ..l });
+                    self.edge(i, *pc, d + 2, next, enclosing);
+                    if let Some(j) = next
+                        && g.blocks[j].start == *pc
+                        && !self.inline[j]
+                    {
+                        line(&mut self.out, d + 2, "break;");
+                    }
+                }
+                // The guard already handles out-of-range selectors. Make
+                // exhaustiveness explicit to C# even if every arm returns.
+                line(
+                    &mut self.out,
+                    d + 1,
+                    "default: throw new System.InvalidOperationException(); // unreachable after range check",
+                );
+                line(&mut self.out, d, "}");
+            } else if let (Some(cond), [taken, fall]) =
+                (&code.condition, g.blocks[i].edges.as_slice())
+            {
                 if let Some(end) = self.branch(i, cond, *taken, *fall, r) {
                     i = end;
                     continue;

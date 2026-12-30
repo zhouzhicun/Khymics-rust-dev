@@ -1,9 +1,11 @@
 //! Reachable ARM64 instructions, explicit external exits and register SSA.
 //! No recursive function discovery. Direct calls ask the metadata index for ABI facts.
+mod switch;
 use crate::arm64::{Flow, Instruction, decode};
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
+pub use switch::Switch;
 
 pub type Reg = u8;
 pub type Id = u32;
@@ -71,6 +73,7 @@ impl Step {
     }
 }
 pub struct Block {
+    pub switch: Option<Switch>,
     pub start: u64,
     pub ops: std::ops::Range<usize>,
     pub edges: Vec<u64>,
@@ -166,6 +169,18 @@ impl Graph {
         stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
     ) -> Result<Self> {
+        Self::build_with_tables(entry, bytes, args, returns, stops, code, |_, _| None)
+    }
+
+    pub(crate) fn build_with_tables<'a>(
+        entry: u64,
+        bytes: &[u8],
+        args: impl Fn(u64) -> u128,
+        returns: u128,
+        stops: impl Fn(u64) -> bool,
+        code: impl Fn(u64) -> Option<u32>,
+        table: impl Fn(u64, usize) -> Option<&'a [u8]>,
+    ) -> Result<Self> {
         ensure!(
             entry & 3 == 0 && !bytes.is_empty() && bytes.len().is_multiple_of(4),
             "invalid AArch64 method range"
@@ -175,6 +190,10 @@ impl Graph {
             .ok_or_else(|| anyhow::anyhow!("address overflow"))?;
         let local = |p: u64| p >= entry && p < limit && p.is_multiple_of(4);
         let count = bytes.len() / 4;
+        // Bound aggregate table expansion even when many sites reference
+        // the same large table. Exhausting the budget keeps ordinary BRs.
+        let mut case_budget = bytes.len().clamp(4096, 262144);
+        let mut tables = HashMap::new();
         let mut todo = vec![entry];
         let mut decoded: Vec<Option<Instruction>> =
             std::iter::repeat_with(|| None).take(count).collect();
@@ -231,6 +250,14 @@ impl Graph {
                     Flow::Call(t) if stops(t) => break,
                     Flow::Next | Flow::Call(_) | Flow::CallIndirect => continue,
                     Flow::Jump(t) => todo.push(t),
+                    Flow::JumpIndirect => {
+                        if let Some(dispatch) =
+                            switch::recognize(&decoded, i, entry, limit, &table, &mut case_budget)
+                        {
+                            todo.extend(dispatch.targets());
+                            tables.insert(pc - 4, dispatch);
+                        }
+                    }
                     Flow::Conditional(t) => {
                         todo.push(pc);
                         todo.push(t);
@@ -250,6 +277,7 @@ impl Graph {
             if leaders[i] {
                 index.insert(ins.pc, blocks.len());
                 blocks.push(Block {
+                    switch: None,
                     start: ins.pc,
                     ops: steps.len()..steps.len(),
                     edges: vec![],
@@ -280,7 +308,11 @@ impl Graph {
             let last = &steps[blocks[b].ops.end - 1].ins;
             let edges = match last.flow {
                 Flow::Call(t) if stops(t) => vec![],
-                Flow::Return | Flow::JumpIndirect | Flow::Trap => vec![],
+                Flow::JumpIndirect => tables
+                    .get(&last.pc)
+                    .map(|sw| sw.targets().collect())
+                    .unwrap_or_default(),
+                Flow::Return | Flow::Trap => vec![],
                 Flow::Jump(t) => vec![t],
                 Flow::Conditional(t) => vec![t, last.pc + 4],
                 _ => vec![last.pc + 4],
@@ -293,6 +325,15 @@ impl Graph {
                 }
             }
             blocks[b].edges = edges;
+        }
+        for dispatch in tables.into_values() {
+            let Some((i, sw)) = dispatch.bind(&blocks, &steps, &index) else {
+                // Newly reached alternatives invalidated the proof. Rebuild
+                // without speculative successors, restoring Native.Jump.
+                drop((blocks, steps, index, reads, writes));
+                return Self::build_with_islands(entry, bytes, args, returns, stops, code);
+            };
+            blocks[i].switch = Some(sw);
         }
         // Pruned SSA. Solve liveness by a backwards work queue, then rename in
         // forward order. A late predecessor gets a placeholder only for live-ins.
@@ -372,6 +413,11 @@ impl Graph {
             }
         }
         let uses = simplify(&mut blocks, &mut steps, next);
+        for block in &mut blocks {
+            if let Some(sw) = &mut block.switch {
+                sw.prune(&steps, &uses);
+            }
+        }
         Ok(Self {
             blocks,
             steps,

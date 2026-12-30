@@ -1,6 +1,10 @@
 //! Propagate types on SSA identities before rendering. A disagreement at
 //! a join kills the fact. No inference depends on emitted variable names.
+mod delegate;
 mod generic;
+mod indirect;
+mod span;
+use crate::layout::{fields, width};
 use crate::{
     arm64::{Flow, Op},
     graph::{Graph, Id, SP, Step, reg},
@@ -9,6 +13,7 @@ use crate::{
     stack,
     usage::Facts,
 };
+pub(crate) use span::Span;
 use std::collections::HashMap;
 
 // IL2CPP arm64 compiled_layouts in the Khymics Unity profiles. Only use
@@ -48,48 +53,7 @@ pub(crate) fn reference(m: &Model<'_>, t: TypeInfo) -> bool {
                     .and_then(|i| m.md.types.get(i as usize))
                     .is_some_and(|d| d.bitfield & 1 == 0))
 }
-fn width(m: &Model<'_>, t: TypeInfo) -> Option<i64> {
-    if reference(m, t) || t.by_ref {
-        return Some(8);
-    }
-    Some(match t.kind {
-        2 | 4 | 5 => 1,
-        3 | 6 | 7 => 2,
-        8 | 9 | 12 => 4,
-        10 | 11 | 13 | 0xf | 0x10 | 0x18 | 0x19 => 8,
-        0x11 | 0x15 => m.boxed_size(t.definition?)?.checked_sub(16)? as i64,
-        _ => return None,
-    })
-}
-
-fn fields<'a>(m: &'a Model<'_>, class: u32) -> Option<&'a [Field]> {
-    let d = m.md.types.get(class as usize)?;
-    Some(m.fields.get(class as usize)?.get_or_init(|| {
-        (0..d.field_count)
-            .filter_map(|i| {
-                let number = (d.field_start + i) as usize;
-                let ty = m.md.fields.get(number)?.type_index;
-                let info = m.info(ty as u32)?;
-                if info.attributes & 0x40 != 0 {
-                    return None;
-                }
-                let offset = i64::from(m.native.field_offset(class, i)?);
-                if offset < 0 {
-                    return None;
-                }
-                Some(Field {
-                    number,
-                    ty,
-                    offset,
-                    is_static: info.attributes & 0x10 != 0,
-                    width: width(m, info).unwrap_or(0),
-                })
-            })
-            .collect()
-    }))
-}
-
-fn field(m: &Model<'_>, ty: i32, mut offset: i64, bytes: i64, static_: bool) -> Option<Field> {
+fn field(m: &Model<'_>, mut ty: i32, mut offset: i64, bytes: i64, static_: bool) -> Option<Field> {
     let t = m.info(ty as u32)?;
     let mut class = t.definition?;
     if !static_ && m.md.types.get(class as usize)?.bitfield & 1 != 0 {
@@ -101,7 +65,7 @@ fn field(m: &Model<'_>, ty: i32, mut offset: i64, bytes: i64, static_: bool) -> 
         if d.flags & 0x10 != 0 {
             return None;
         }
-        let mut matches = fields(m, class)?
+        let mut matches = fields(m, ty)?
             .iter()
             .filter(|f| f.is_static == static_ && f.offset == offset);
         if let Some(f) = matches.next() {
@@ -110,7 +74,8 @@ fn field(m: &Model<'_>, ty: i32, mut offset: i64, bytes: i64, static_: bool) -> 
         if static_ || d.bitfield & 1 != 0 {
             return None;
         }
-        class = m.info(d.parent_type as u32)?.definition?;
+        ty = d.parent_type;
+        class = m.info(ty as u32)?.definition?;
     }
     None
 }
@@ -199,7 +164,11 @@ pub(crate) struct Analysis {
     copies: HashMap<Id, Id>,
     addresses: HashMap<Id, Origin>,
     loads: HashMap<Id, Origin>,
+    integer_conversions: HashMap<Id, (bool, i64)>,
     pub calls: HashMap<u64, usize>,
+    dispatch_reads: HashMap<u64, (Id, Id)>,
+    delegate_inputs: HashMap<u64, [Id; 3]>,
+    pub delegate_receivers: HashMap<u64, Id>,
     pub specialized: HashMap<u64, (crate::metadata::MethodDef, String)>,
 }
 fn op_id(s: &Step, n: usize) -> Option<Id> {
@@ -241,6 +210,20 @@ impl Analysis {
     fn track(&mut self, g: &Graph) {
         for s in &g.steps {
             let ops = &s.ins.operands;
+            if matches!(s.ins.mnemonic.as_str(), "scvtf" | "ucvtf")
+                && ops.len() == 2
+                && let Some(id) = op_id(s, 1)
+                && g.uses[id as usize] == 1
+                && ops[1].starts_with(['s', 'd'])
+            {
+                self.integer_conversions.insert(
+                    id,
+                    (
+                        s.ins.mnemonic == "scvtf",
+                        if ops[1].starts_with('s') { 4 } else { 8 },
+                    ),
+                );
+            }
             if s.ins.op == Op::Load
                 && let Some((8, count)) = stack::layout(&s.ins)
             {
@@ -367,6 +350,17 @@ impl Analysis {
         if fp != (!info.by_ref && matches!(info.kind, 12 | 13)) {
             // A GPR can initialize an FP field using its exact IEEE bits.
             // The emitter must do the conversion for those stores.
+            // A single SCVTF/UCVTF consumer reads the integer bits in
+            // the SIMD bank. Other consumers still require a bitcast.
+            if fp
+                && load
+                && let Some(id) = reg(operand).and_then(|r| s.written(r))
+                && let Some(&(signed, size)) = self.integer_conversions.get(&id)
+                && size == bytes
+                && matches!((signed, info.kind), (true, 8 | 10) | (false, 9 | 11))
+            {
+                return Some(access);
+            }
             if load || fp || matches!(access, Access::Index { .. }) {
                 return None;
             }
@@ -486,8 +480,13 @@ impl Analysis {
         for (r, label, t) in m.params(&m.md.methods[method]) {
             if r < SP
                 && (label == "this"
-                    || m.info(t as u32)
-                        .is_some_and(|i| reference(m, i) || i.kind == 2))
+                    || m.info(t as u32).is_some_and(|i| {
+                        reference(m, i) || i.kind == 2
+                            // AAPCS64 B.4 passes large non-HFA composites by
+                            // pointer to an unboxed copy. Small values use registers.
+                            || (!i.by_ref && matches!(i.kind,0x11|0x15)
+                                && width(m,i).is_some_and(|size|size>16) && m.hfa(t).is_none())
+                    }))
             {
                 self.tags[r as usize] = Value(t)
             }
@@ -648,172 +647,6 @@ impl Analysis {
             }
         }
     }
-    fn virtual_method(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
-        let info = m.info(ty as u32)?;
-        let d = m.md.types.get(info.definition? as usize)?;
-        let mid = if d.flags & 0x20 != 0 {
-            // Interface slots are relative to the declaring interface, not
-            // indices in the concrete type's dispatch array.
-            let mut found = (d.method_start..d.method_start + d.method_count).filter(|&i| {
-                m.md.methods
-                    .get(i as usize)
-                    .is_some_and(|f| u32::from(f.slot) == slot && f.flags & 0x10 == 0)
-            });
-            let index = found.next()?;
-            if found.next().is_some() {
-                return None;
-            }
-            index as usize
-        } else {
-            if slot >= d.vtable_count {
-                return None;
-            }
-            let token = *m.md.vtable_methods.get((d.vtable_start + slot) as usize)?;
-            let index = (token & 0x1fff_ffff) >> u32::from(m.md.version > 24);
-            match token >> 29 {
-                3 => index as usize,
-                6 => m.native.method_spec(index)? as usize,
-                _ => return None,
-            }
-        };
-        let method = m.md.methods.get(mid)?;
-        (method.flags & 0x50 == 0x40 && u32::from(method.slot) == slot).then_some(mid)
-    }
-    /// Il2Cpp's interface lookup can either return the pair directly or join
-    /// an inline search. In the latter case, also require the same receiver,
-    /// slot and pair stride on the fast side of the phi.
-    fn interfaces(&self, g: &Graph, m: &Model<'_>) -> HashMap<Id, (Id, usize)> {
-        let mut found = HashMap::new();
-        let Some(layout) = layout(m.md.version) else {
-            return found;
-        };
-        if !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
-            return found;
-        }
-        let mut constants = HashMap::new();
-        for s in &g.steps {
-            let ops = &s.ins.operands;
-            if matches!(s.ins.mnemonic.as_str(), "mov" | "movz")
-                && ops.len() == 2
-                && let Some(dst) = reg(&ops[0]).and_then(|r| s.written(r))
-                && let Some(value) = match ops[1].as_str() {
-                    "wzr" | "xzr" => Some(0),
-                    text => literal(text).and_then(|i| u16::try_from(i).ok()),
-                }
-            {
-                constants.insert(dst, u32::from(value));
-            }
-            if let Flow::Call(pc) = s.ins.flow
-                && m.helpers
-                    .get(&pc)
-                    .is_some_and(|h| h.name == "il2cpp_codegen_get_interface_invoke_data")
-                && let (Some(rx), Some(klass), Some(arg), Some(out)) =
-                    (s.read(0), s.read(1), s.read(2), s.written(0))
-                && let Some(t) = self.class(klass)
-                && let Some(d) = m
-                    .info(t as u32)
-                    .and_then(|v| v.definition)
-                    .and_then(|i| m.md.types.get(i as usize))
-                && d.flags & 0x20 != 0
-                && let Some(&slot) = constants.get(&self.root(arg))
-                && let Some(id) = Self::virtual_method(m, t, slot)
-            {
-                found.insert(out, (self.root(rx), id));
-            }
-        }
-        if found.is_empty() {
-            return found;
-        }
-        for phi in g.blocks.iter().flat_map(|b| &b.phis) {
-            let [(_, left), (_, right)] = phi.args[..] else {
-                continue;
-            };
-            for (slow, fast) in [(left, right), (right, left)] {
-                let Some(&(rx, mid)) = found.get(&self.root(slow)) else {
-                    continue;
-                };
-                let a = self.origin(fast);
-                if let Some((_, 4, _)) = a.index
-                    && a.offset == layout.vtable + 16 * i64::from(m.md.methods[mid].slot)
-                    && let Some(object) = self.loads.get(&a.root)
-                    && object.offset == 0
-                    && object.index.is_none()
-                    && object.root == rx
-                {
-                    found.insert(phi.id, (rx, mid));
-                    break;
-                }
-            }
-        }
-        found
-    }
-    fn dispatch(
-        &self,
-        m: &Model<'_>,
-        s: &Step,
-        facts: &Facts,
-        interfaces: &HashMap<Id, (Id, usize)>,
-    ) -> Option<usize> {
-        let target = self.root(op_id(s, 0)?);
-        let load = self.loads.get(&target)?;
-        if load.index.is_some() {
-            return None;
-        }
-        if load.offset == 0
-            && let Some(&(rx, mid)) = interfaces.get(&load.root)
-            && self.root(s.read(0)?) == rx
-            && self.has_companion(m, s, *load, mid)
-        {
-            return Some(mid);
-        }
-        if load.offset == 0
-            && !facts.specs.contains_key(&load.root)
-            && let Some(&method) = facts.methods.get(&load.root)
-        {
-            // MethodInfo.methodPointer at offset zero. The hidden argument
-            // must be the same MethodInfo, not just some code pointer.
-            if s.read(Self::hidden(m, method)?)
-                .is_some_and(|v| self.root(v) == load.root)
-            {
-                return Some(method);
-            }
-        }
-        let l = layout(m.md.version)?;
-        let base = self.loads.get(&load.root)?;
-        if base.offset != 0 || base.index.is_some() || base.root != self.root(s.read(0)?) {
-            return None;
-        }
-        let ty = self.ty(base.root)?;
-        if !reference(m, m.info(ty as u32)?) {
-            return None;
-        }
-        let off = load.offset.checked_sub(l.vtable)?;
-        if off < 0 || off % 16 != 0 {
-            return None;
-        }
-        let slot = u32::try_from(off / 16).ok()?;
-        let method = Self::virtual_method(m, ty, slot)?;
-        // Require the companion MethodInfo* from the very same slot.
-        if !self.has_companion(m, s, *load, method) {
-            return None;
-        }
-        Some(method)
-    }
-    fn hidden(m: &Model<'_>, mid: usize) -> Option<u8> {
-        let n = (m.param_mask(m.md.methods.get(mid)?) & 255).count_ones() as u8;
-        (n < 8).then_some(n)
-    }
-    fn has_companion(&self, m: &Model<'_>, s: &Step, a: Origin, mid: usize) -> bool {
-        Self::hidden(m, mid).is_some_and(|r| {
-            s.read(r)
-                .and_then(|v| self.loads.get(&self.root(v)))
-                .is_some_and(|b| {
-                    a.root == b.root
-                        && a.index == b.index
-                        && a.offset.checked_add(8) == Some(b.offset)
-                })
-        })
-    }
     pub fn new(g: &Graph, m: &Model<'_>, method: usize, facts: &Facts) -> Self {
         let mut a = Self {
             tags: vec![Tag::Unknown; g.uses.len()],
@@ -821,15 +654,8 @@ impl Analysis {
         };
         a.track(g);
         a.solve(g, m, method, facts);
-        let interfaces = a.interfaces(g, m);
-        for s in &g.steps {
-            if s.ins.flow == Flow::CallIndirect
-                && let Some(id) = a.dispatch(m, s, facts, &interfaces)
-            {
-                a.calls.insert(s.ins.pc, id);
-            }
-        }
-        a.generic_calls(g, m, facts);
+        a.bind_calls(g, m, facts);
+        a.bind_delegates(g, m);
         if !a.calls.is_empty() {
             a.solve(g, m, method, facts)
         }

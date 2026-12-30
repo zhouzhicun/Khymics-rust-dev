@@ -214,6 +214,7 @@ fn evaluate<'a>(
     gate: &Mutex<()>,
     limit: usize,
     keep_fallthrough: bool,
+    disable_jump_tables: bool,
 ) -> Report<'a> {
     let start = Instant::now();
     let mut seen = HashSet::new();
@@ -242,6 +243,7 @@ fn evaluate<'a>(
         )?;
         let mut model = Model::load(&pair)?;
         model.keep_fallthrough = keep_fallthrough;
+        model.disable_jump_tables = disable_jump_tables;
         Ok(replay(&model, &targets, folder, gate, limit))
     })()
     .unwrap_or_else(|err| {
@@ -266,6 +268,16 @@ pub fn regress_with_fallthrough(
     jobs: usize,
     limit: usize,
     keep_fallthrough: bool,
+) -> Result<()> {
+    regress_with_options(input, out, jobs, limit, keep_fallthrough, false)
+}
+pub fn regress_with_options(
+    input: &Path,
+    out: &Path,
+    jobs: usize,
+    limit: usize,
+    keep_fallthrough: bool,
+    disable_jump_tables: bool,
 ) -> Result<()> {
     let start = Instant::now();
     let dirs = packages(input)?;
@@ -309,9 +321,17 @@ pub fn regress_with_fallthrough(
         let reports: Vec<_> = pool.install(|| {
             jobs.par_iter()
                 .map(|(dir, name, raw)| match raw {
-                    Ok(src) if !src.trim().trim_start_matches('\u{feff}').trim().is_empty() => Ok(
-                        evaluate(dir, src, &out.join(name), &gate, limit, keep_fallthrough),
-                    ),
+                    Ok(src) if !src.trim().trim_start_matches('\u{feff}').trim().is_empty() => {
+                        Ok(evaluate(
+                            dir,
+                            src,
+                            &out.join(name),
+                            &gate,
+                            limit,
+                            keep_fallthrough,
+                            disable_jump_tables,
+                        ))
+                    }
                     Ok(_) => Err("empty targets.tsv".to_owned()),
                     Err(e) => Err(e.to_string()),
                 })

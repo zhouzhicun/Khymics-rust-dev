@@ -285,6 +285,27 @@ fn plausible_vm_exit(n: &Native<'_>, a: u64) -> bool {
         .is_some_and(|len| exit_body_matches(n, a, len))
 }
 
+/// Use the same displacement as the validated guarded adapter. The
+/// cctor field is not at the same offset in all builds of one version.
+pub(crate) fn class_init_offset(native: &Native<'_>, known: &HashMap<u64, Helper>) -> Option<i64> {
+    let mut found = None;
+    for (&pc, h) in known {
+        if h.name != "il2cpp_codegen_runtime_class_init_guarded" {
+            continue;
+        }
+        let load = word(native, sites::head(native, pc)?)?;
+        if load & 0xffc003ff != 0xb9400008 {
+            return None;
+        }
+        let offset = i64::from((load >> 10) & 4095) * 4;
+        if found.is_some_and(|old| old != offset) {
+            return None;
+        }
+        found = Some(offset);
+    }
+    found
+}
+
 pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> {
     let Ok(file) = object::File::parse(elf) else {
         return HashMap::new();

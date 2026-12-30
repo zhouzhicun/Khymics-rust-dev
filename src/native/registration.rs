@@ -323,6 +323,18 @@ impl Native<'_> {
         }
         let insts = self.table(self.metadata.as_ref()?.address.checked_add(0x10)?, 8)?;
         let inst = self.pointer(insts.slot(self.word(row + 8)?)?)?;
+        self.inst_arguments(inst, arity)
+    }
+
+    /// Il2CppGenericClass.context is (class_inst, method_inst) on ARM64.
+    pub(crate) fn class_arguments(&self, t: TypeInfo, arity: u32) -> Option<Vec<u64>> {
+        if t.kind != 0x15 || t.definition.is_none() || arity == 0 || arity > u32::from(u16::MAX) {
+            return None;
+        }
+        self.inst_arguments(self.pointer(t.data.checked_add(8)?)?, arity)
+    }
+
+    fn inst_arguments(&self, inst: u64, arity: u32) -> Option<Vec<u64>> {
         if inst == 0 {
             return None;
         }
@@ -336,14 +348,36 @@ impl Native<'_> {
     }
 
     pub(crate) fn type_indices(&self) -> HashMap<u64, i32> {
-        let mut result = HashMap::new();
-        if let Some(m) = &self.metadata {
-            for i in 0..m.types.count.min(i32::MAX as u32) {
-                if let Some(p) = m.types.slot(i).and_then(|s| self.pointer(s))
-                    && p != 0
-                {
-                    result.entry(p).or_insert(i as i32);
+        let Some(m) = &self.metadata else {
+            return HashMap::new();
+        };
+        let mut result = HashMap::with_capacity((m.types.count as usize).min(256 * 1024));
+        // The type table and relocations are both ordered by slot address.
+        // Walk them together instead of searching the entire image for every type.
+        let mut cursor = self.relocations.partition_point(|&(a, _)| a < m.types.base);
+        for i in 0..m.types.count.min(i32::MAX as u32) {
+            let Some(slot) = m.types.slot(i) else { break };
+            while self.relocations.get(cursor).is_some_and(|r| r.0 < slot) {
+                cursor += 1;
+            }
+            let pointer = match self.relocations.get(cursor) {
+                Some(&(a, p)) if a == slot => {
+                    if self
+                        .relocations
+                        .get(cursor + 1)
+                        .is_some_and(|r| r.0 == slot)
+                    {
+                        self.pointer(slot)
+                    } else {
+                        Some(p)
+                    }
                 }
+                _ => self.raw(slot),
+            };
+            if let Some(p) = pointer
+                && p != 0
+            {
+                result.entry(p).or_insert(i as i32);
             }
         }
         result

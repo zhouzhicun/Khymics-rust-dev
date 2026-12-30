@@ -1,4 +1,5 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
+mod packed;
 use crate::{
     arm64::{Flow, Op},
     graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, name, reg},
@@ -24,7 +25,7 @@ pub struct Recovered {
 pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result<Recovered> {
     ensure!(id < model.addresses.len(), "unknown method index {id}");
     let (start, bytes) = model.body(id, limit)?;
-    let mut graph = Graph::build_with_islands(
+    let mut graph = Graph::build_with_tables(
         start,
         bytes,
         |a| model.call_mask(a),
@@ -41,6 +42,13 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
             Some(u32::from_le_bytes(
                 model.native.bytes_at(pc, 4)?.try_into().ok()?,
             ))
+        },
+        |va, len| {
+            if model.disable_jump_tables {
+                None
+            } else {
+                model.native.readonly(va, len)
+            }
         },
     )?;
     ensure!(
@@ -148,6 +156,8 @@ struct Writer<'a> {
     comparisons: std::collections::HashMap<Id, (String, String, bool)>,
     fp_comparisons: std::collections::HashMap<Id, (String, String)>,
     vector_defs: std::collections::HashSet<Id>,
+    bool_outputs: std::collections::HashSet<Id>,
+    raw_loads: std::collections::HashSet<Id>,
     live_in: Vec<bool>,
     stack: crate::stack::Plan,
     facts: crate::usage::Facts,
@@ -185,6 +195,24 @@ impl<'a> Writer<'a> {
                 values[r as usize] = label;
 
                 live_in[r as usize] = true
+            }
+        }
+        // Only change the type of a predicate whose sole consumer is a
+        // boolean return. Other consumers may need the integer 0 or 1.
+        let mut bool_outputs = std::collections::HashSet::new();
+        if model
+            .info(model.md.methods[id].return_type as u32)
+            .is_some_and(|t| t.kind == 2 && !t.by_ref)
+        {
+            for block in &g.blocks {
+                if let Some(i) = block.ops.clone().next_back()
+                    && let step = &g.steps[i]
+                    && matches!(step.ins.flow, Flow::Return)
+                    && let Some(v) = step.read(0)
+                    && g.uses[v as usize] == 1
+                {
+                    bool_outputs.insert(v);
+                }
             }
         }
         let mut decls = String::new();
@@ -226,6 +254,8 @@ impl<'a> Writer<'a> {
             comparisons: Default::default(),
             fp_comparisons: Default::default(),
             vector_defs: Default::default(),
+            bool_outputs,
+            raw_loads: Default::default(),
             live_in,
             stack,
             facts,
@@ -240,6 +270,12 @@ impl<'a> Writer<'a> {
         self.consumed =
             self.analysis
                 .consumed_addresses(self.g, self.model, &self.facts, guard.as_ref());
+        let class_init = crate::guard::class::initializers(self.g, self.model, &self.facts);
+        self.consumed.extend(class_init.consumed);
+        self.consumed
+            .extend(self.analysis.consumed_dispatch(self.g));
+        self.consumed
+            .extend(self.analysis.consumed_delegate(self.g));
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
@@ -247,6 +283,7 @@ impl<'a> Writer<'a> {
                 codes.push(c);
                 continue;
             }
+            let class_head = class_init.heads.contains(&index);
             for i in b.ops.clone() {
                 if index == 0
                     && let Some(guard) = &guard
@@ -263,7 +300,30 @@ impl<'a> Writer<'a> {
                         continue;
                     }
                 }
+                if class_head {
+                    if i + 1 == b.ops.end {
+                        c.class_guard = true;
+                        continue;
+                    }
+                    if class_init.loads.contains(&i) {
+                        continue;
+                    }
+                }
+                if let Some(sw) = &b.switch {
+                    if i == sw.load {
+                        c.switch = Some(self.get(&self.g.steps[i], sw.index));
+                    }
+                    if sw.skip(i) {
+                        continue;
+                    }
+                }
                 let op = &self.g.steps[i];
+                if op.ins.op == Op::Load
+                    && let Some(ret) = self.aggregate_return(b, i)
+                {
+                    c.exit = Some(ret);
+                    break;
+                }
                 self.step(op, &mut c);
                 for &(r, id) in &op.outputs {
                     if self.values[id as usize].is_empty()
@@ -428,7 +488,22 @@ impl<'a> Writer<'a> {
                 .collect::<Vec<_>>();
             return format!("Native.Hfa<{}>({})", self.model.ty(ty), parts.join(", "));
         }
-        self.get(s, first)
+        let value = self.get(s, first);
+        // A register containing a raw byte slice may be wider than the
+        // managed return value or call parameter. Apply the ABI narrowing
+        // at this use, without changing the value for other consumers.
+        if first < V0
+            && !self.raw_loads.is_empty()
+            && s.read(first).is_some_and(|v| self.raw_loads.contains(&v))
+            && let Some(info) = self.model.info(ty as u32).filter(|v| !v.by_ref)
+        {
+            match info.kind {
+                2 => return format!("(unchecked((byte){value}) != 0)"),
+                3..=11 => return format!("unchecked(({}){value})", self.model.ty(ty)),
+                _ => {}
+            }
+        }
+        value
     }
     fn arguments(&mut self, s: &Step, id: usize) -> (String, Vec<String>) {
         let m = self
@@ -446,7 +521,11 @@ impl<'a> Writer<'a> {
                 "Native.StackArg()".into()
             };
             if label == "this" {
-                receiver = guarded(&val)
+                receiver = self
+                    .analysis
+                    .delegate_receivers
+                    .get(&s.ins.pc)
+                    .map_or_else(|| guarded(&val), |&id| guarded(&self.values[id as usize]))
             } else {
                 args.push(val)
             }
@@ -518,7 +597,10 @@ impl<'a> Writer<'a> {
         let klass = s.read(0).and_then(|v| self.analysis.class(v));
         if let Some(t) = klass {
             let ty = self.model.ty(t);
-            if helper.name == "il2cpp_runtime_class_init" {
+            if matches!(
+                helper.name,
+                "il2cpp_runtime_class_init" | "il2cpp_codegen_runtime_class_init_guarded"
+            ) {
                 return Some((
                     format!(
                         "System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({ty}).TypeHandle)"
@@ -771,6 +853,11 @@ impl<'a> Writer<'a> {
                 && let Some(r) = target
                 && let Some(id) = s.written(r)
             {
+                // The real managed call/access is emitted at its use site.
+                // No unresolved operation is attributed to these proven reads.
+                if self.consumed.contains(&id) {
+                    continue;
+                }
                 if let Some(value) = self.facts.derefs.get(&id) {
                     self.assign(s, r, value.clone(), false, c);
                     continue;
@@ -848,6 +935,9 @@ impl<'a> Writer<'a> {
                     c.body.push(format!("{text} = {literal};"))
                 }
             } else {
+                if self.packed(s, n, bytes, c).is_some() {
+                    continue;
+                }
                 let mut address = baseval.clone();
                 if let Some(index) = mem.index.as_ref().and_then(|v| reg(v)) {
                     let index = self.get(s, index);
@@ -980,9 +1070,8 @@ impl<'a> Writer<'a> {
                     let mut val = self.pack(s, r, self.model.md.methods[self.id].return_type);
                     if self
                         .model
-                        .native
-                        .type_info(self.model.md.methods[self.id].return_type as u32)
-                        .is_some_and(|t| t.kind == 2)
+                        .info(self.model.md.methods[self.id].return_type as u32)
+                        .is_some_and(|t| t.kind == 2 && !t.by_ref)
                     {
                         val = match val.as_str() {
                             "1" => "true".into(),
@@ -1108,6 +1197,10 @@ impl<'a> Writer<'a> {
             let b = self.arg(s, 2);
             let third = || self.arg(s, 3);
 
+            let returns_bool = || {
+                s.written(r)
+                    .is_some_and(|id| self.bool_outputs.contains(&id))
+            };
             let val = if matches!(ins.op, Op::Vector | Op::VectorShift)
                 || matches!(op, "addv" | "saddlv" | "uaddlv" | "movi" | "mvni")
             {
@@ -1127,7 +1220,12 @@ impl<'a> Writer<'a> {
                     _ => "",
                 };
                 if !sign.is_empty() {
-                    Some(format!("({a} {sign} {})", self.shifted(s, 2)))
+                    let expr = format!("({a} {sign} {})", self.shifted(s, 2));
+                    Some(if op == "lsr" && returns_bool() {
+                        format!("({expr} != 0)")
+                    } else {
+                        expr
+                    })
                 } else {
                     match op {
                         "scvtf" | "ucvtf" | "fcvt" if ins.operands.len() == 2 => {
@@ -1161,6 +1259,13 @@ impl<'a> Writer<'a> {
                         }
                         "dup" if ins.operands.get(1).is_some_and(|name| name.contains('[')) => {
                             Some(a)
+                        }
+                        "fmov"
+                            if dest.starts_with('s')
+                                && ins.operands.get(1).is_some_and(|src| src.starts_with('#'))
+                                && a.parse::<f32>().is_ok() =>
+                        {
+                            Some(format!("{a}F"))
                         }
                         "mov" | "fmov" => {
                             if op == "fmov"
@@ -1226,6 +1331,7 @@ impl<'a> Writer<'a> {
                                 _ => "uint",
                             }
                         )),
+                        "cset" if returns_bool() => Some(format!("({})", self.branch(s, cc))),
                         "cset" | "csetm" => Some(format!(
                             "({} ? {} : 0)",
                             self.branch(s, cc),

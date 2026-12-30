@@ -1,0 +1,75 @@
+//! Describe an ordinary access as a byte range relative to a single
+//! object. A range must be contained in a field or partition exactly into
+//! complete, disjoint fields. Unknown widths and explicit unions stay raw.
+use super::*;
+
+pub(crate) struct Span {
+    pub root: Id,
+    pub fields: Vec<Field>,
+    pub delta: i64,
+}
+
+fn coverage(fields: &[Field], start: i64, len: i64) -> Option<(Vec<Field>, i64)> {
+    let end = start.checked_add(len)?;
+    if len <= 0 || len > 16 {
+        return None;
+    }
+    let mut hit = Vec::new();
+    for &f in fields {
+        if f.is_static || f.offset >= end {
+            continue;
+        }
+        if f.width <= 0 {
+            return None;
+        }
+        if f.offset.checked_add(f.width)? > start {
+            hit.push(f);
+            if hit.len() > 16 {
+                return None;
+            }
+        }
+    }
+    hit.sort_unstable_by_key(|f| f.offset);
+    let first = hit.first()?;
+    if hit.len() == 1 && first.offset <= start && first.offset + first.width >= end {
+        let delta = start - first.offset;
+        return Some((hit, delta));
+    }
+    let mut next = start;
+    for f in &hit {
+        if f.offset != next {
+            return None;
+        }
+        next = next.checked_add(f.width)?;
+    }
+    (next == end).then_some((hit, 0))
+}
+impl Analysis {
+    pub fn span(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Span> {
+        let a = self.memory(s, n, bytes)?;
+        let ty = self.ty(a.root)?;
+        let info = m.info(ty as u32)?;
+        let d = m.md.types.get(info.definition? as usize)?;
+        if info.by_ref
+            || a.index.is_some()
+            || d.flags & 0x10 != 0
+            || !matches!(info.kind, 0x11 | 0x12 | 0x15)
+        {
+            return None;
+        }
+        let start = if d.bitfield & 1 != 0 {
+            a.offset.checked_add(16)?
+        } else {
+            a.offset
+        };
+        if start < 16 {
+            return None;
+        }
+        let (fields, delta) = coverage(fields(m, ty)?, start, bytes)?;
+        Some(Span {
+            root: a.root,
+            fields,
+            delta,
+        })
+    }
+}

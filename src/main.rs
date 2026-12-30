@@ -22,6 +22,9 @@ struct Cli {
     /// Diagnostic only. Also decode the fallthrough after non-returning calls.
     #[arg(long, global = true)]
     keep_fallthrough: bool,
+    /// Compare against the graph before resolving jump tables.
+    #[arg(long, global = true)]
+    no_jump_tables: bool,
     #[command(subcommand)]
     action: Command,
 }
@@ -83,6 +86,7 @@ fn main() -> Result<()> {
         max_instructions: limit,
         jobs,
         keep_fallthrough,
+        no_jump_tables,
         action,
     } = Cli::parse();
     ensure!(
@@ -120,6 +124,7 @@ fn main() -> Result<()> {
             );
             let mut model = Model::load(&pair)?;
             model.keep_fallthrough = keep_fallthrough;
+            model.disable_jump_tables = no_jump_tables;
             let id = model.resolve(&args[0], args.get(2).map(String::as_str))?;
             let method = &model.md.methods[id];
             let address = model.addresses[id].context("no registered implementation")?;
@@ -164,6 +169,7 @@ fn main() -> Result<()> {
             }
             let mut model = Model::load(&pair)?;
             model.keep_fallthrough = keep_fallthrough;
+            model.disable_jump_tables = no_jump_tables;
             export(
                 &model,
                 Path::new(&args[0]),
@@ -174,12 +180,13 @@ fn main() -> Result<()> {
                 strict,
             )?;
         }
-        Command::Regress { input, output } => khymics::regress::regress_with_fallthrough(
+        Command::Regress { input, output } => khymics::regress::regress_with_options(
             &input,
             &output,
             jobs,
             limit,
             keep_fallthrough,
+            no_jump_tables,
         )?,
     }
     eprintln!("wall_ms={}", started.elapsed().as_millis());
