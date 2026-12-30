@@ -49,12 +49,12 @@ impl Switch {
 // Follow reaching definitions only after all switch targets have contributed
 // their edges. A loop with no write preserves the incoming fact. The function
 // entry itself has unconstrained registers, including on a back edge.
+// None continues the search, Some(ok) decides the current path.
 fn all_definitions(
     blocks: &[Block],
     steps: &[Step],
     guard: usize,
-    r: Reg,
-    accepts: impl Fn(&Instruction, u64) -> bool,
+    check: impl Fn(&Step, u64) -> Option<bool>,
 ) -> bool {
     let mut pending = vec![guard];
     let mut visited = std::collections::HashSet::new();
@@ -70,9 +70,8 @@ fn all_definitions(
                 return false;
             }
             budget -= 1;
-            // Step outputs also cover call clobbers and unknown opcodes.
-            if step.written(r).is_some() {
-                if !accepts(&step.ins, b.start) {
+            if let Some(ok) = check(step, b.start) {
+                if !ok {
                     return false;
                 }
                 found = true;
@@ -88,14 +87,34 @@ fn all_definitions(
 }
 
 fn upper_half_zero(blocks: &[Block], steps: &[Step], guard: usize, r: Reg) -> bool {
-    all_definitions(blocks, steps, guard, r, |op, _| {
-        matches!(
-            op.mnemonic.as_str(),
-            "mov" | "add" | "sub" | "ldr" | "ldrb" | "ldrh"
-        ) && op
-            .operands
-            .first()
-            .is_some_and(|dst| dst.starts_with('w') && reg(dst) == Some(r))
+    all_definitions(blocks, steps, guard, |step, _| {
+        // Step outputs also cover call clobbers and unknown opcodes.
+        step.written(r)?;
+        let op = &step.ins;
+        Some(
+            matches!(
+                op.mnemonic.as_str(),
+                "mov" | "add" | "sub" | "ldr" | "ldrb" | "ldrh"
+            ) && op
+                .operands
+                .first()
+                .is_some_and(|dst| dst.starts_with('w') && reg(dst) == Some(r)),
+        )
+    })
+}
+
+// A spill is usable only if every path from the reload first reaches the
+// exact STR Wn,[SP,#offset] for the compared register. Permit only operations
+// that cannot change SP, the register or any byte of the slot.
+fn exact_spill(blocks: &[Block], steps: &[Step], guard: usize, store: u32) -> bool {
+    all_definitions(blocks, steps, guard, |step, _| {
+        let op = &step.ins;
+        if matches!(op.flow, Flow::Jump(_) | Flow::Conditional(_))
+            || matches!(op.mnemonic.as_str(), "cmp" | "nop")
+        {
+            return None;
+        }
+        Some(op.word == store)
     })
 }
 
@@ -108,8 +127,10 @@ struct Hoisted {
 pub(super) struct Candidate {
     proof: u64,
     guard: u64,
+    long_guard: bool,
     taken: bool,
     upper: Option<Reg>,
+    spill: Option<u32>,
     hoisted: Option<Hoisted>,
     start: u64,
     branch: u64,
@@ -117,7 +138,11 @@ pub(super) struct Candidate {
 }
 impl Candidate {
     pub(super) fn cross_block(&self) -> bool {
-        self.taken || self.upper.is_some() || self.hoisted.is_some()
+        self.long_guard
+            || self.taken
+            || self.upper.is_some()
+            || self.hoisted.is_some()
+            || self.spill.is_some()
     }
 
     pub(super) fn targets(&self) -> impl Iterator<Item = u64> + '_ {
@@ -151,9 +176,13 @@ impl Candidate {
             || self
                 .upper
                 .is_some_and(|r| !upper_half_zero(blocks, steps, pred, r))
+            || self
+                .spill
+                .is_some_and(|store| !exact_spill(blocks, steps, pred, store))
             || self.hoisted.is_some_and(|base| {
-                !all_definitions(blocks, steps, pred, base.reg, |op, start| {
-                    op.pc == base.add && start <= base.page
+                !all_definitions(blocks, steps, pred, |step, start| {
+                    step.written(base.reg)?;
+                    Some(step.ins.pc == base.add && start <= base.page)
                 })
             })
             || prev.edges.len() != 2
@@ -216,12 +245,18 @@ fn interleaved(op: &Instruction) -> bool {
     }
 }
 
+// A failed speculative proof retries the original shorter search.
+const LOCAL_GUARD_WINDOW: usize = 16;
+
 // Prove the bounds branch reads this CMP's flags, and the selector
 // arriving at the branch is still the value compared. Candidate::bind
 // rejects any newly discovered edge bypassing the comparison.
-fn bounds_cmp(ins: &[Option<Instruction>], guard: usize) -> Option<usize> {
+fn bounds_cmp(ins: &[Option<Instruction>], guard: usize, cross_block: bool) -> Option<usize> {
     let mut changed = 0;
-    for i in (guard.saturating_sub(16)..guard).rev() {
+    // Stack initialization may schedule a long run of stores here. This
+    // scan is independent of the suppression mask for the dispatch below.
+    let window = if cross_block { 32 } else { LOCAL_GUARD_WINDOW };
+    for i in (guard.saturating_sub(window)..guard).rev() {
         let op = ins[i].as_ref()?;
         if op.word & 0x7fc0_001f == 0x7100_001f {
             return (changed & (bit(FLAGS) | bit(rn(op.word))) == 0).then_some(i);
@@ -313,7 +348,7 @@ pub(super) fn recognize<'a>(
     let Flow::Conditional(target) = check.flow else {
         return None;
     };
-    let cmp = bounds_cmp(ins, guard)?;
+    let cmp = bounds_cmp(ins, guard, cross_block)?;
     let test = ins[cmp].as_ref()?;
     let limit = ((test.word >> 10) & 0xfff) as usize;
     // Unsigned HI/HS put the bounded path on fallthrough. LS/LO put
@@ -379,15 +414,24 @@ pub(super) fn recognize<'a>(
             return None;
         }
     }
-    // Trace only exact MOV aliases of ORR Wd,WZR,Wm or ORR Xd,XZR,Xm.
+    // Trace exact MOV aliases of ORR Wd,WZR,Wm or ORR Xd,XZR,Xm.
     // A W copy zero-extends even if the physical register is unchanged.
     // Keep the actual load operand as the switch selector. A later write
     // to the original register must not change the selected case.
     let mut source = index;
     let mut before = load;
     let mut zero_extended = false;
+    let mut spill = None;
     while let Some(i) = definition(ins, d.start, before, source) {
         let copy = ins[i].as_ref()?.word;
+        // Only the first dispatch instruction may reload a spilled selector.
+        // Preserve the load and any MOVs in SSA and emit the actual index.
+        if cross_block && i == d.start && copy & 0xffc0_03e0 == 0xb940_03e0 {
+            spill = Some(0xb900_03e0 | (copy & 0x003f_fc00) | u32::from(checked));
+            source = checked;
+            zero_extended = true;
+            break;
+        }
         if copy & 0x7fe0_ffe0 != 0x2a00_03e0 || rm(copy) == 31 {
             return None;
         }
@@ -457,8 +501,10 @@ pub(super) fn recognize<'a>(
     Some(Candidate {
         proof,
         upper,
+        spill,
         hoisted,
         guard: check.pc,
+        long_guard: guard - cmp > LOCAL_GUARD_WINDOW,
         taken,
         start: start_pc,
         branch: br.pc,
@@ -562,6 +608,75 @@ mod tests {
         v.extend(tail);
         v.extend(&WORDS[7..]);
         v
+    }
+
+    #[test]
+    fn long_guard_gap_preserves_stores_and_rejects_early_clobbers() {
+        let mut gap = [0xf90017ff; 31]; // str xzr,[sp,#40]
+        let g = build(&scheduled(&gap, &[], &[]), &[0, 2, 2]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x409c, vec![0]), (0x40a4, vec![1, 2])]);
+        assert_eq!(g.steps[33].read(FLAGS), g.steps[1].written(FLAGS));
+        for (i, step) in g.steps.iter().enumerate().take(33).skip(2) {
+            assert!(step.written(MEM).is_some());
+            assert!(!sw.skip(i));
+        }
+        for clobber in [0x3100044a, 0x52800021, 0xf8008c29, 0xffffffff] {
+            gap[0] = clobber; // changes NZCV, index, writeback or unknown
+            preserved(&build(&scheduled(&gap, &[], &[]), &[0, 2, 2]));
+        }
+        preserved(&build(&scheduled(&[0xf90017ff; 32], &[], &[]), &[0, 2, 2]));
+    }
+
+    #[test]
+    fn dispatch_reload_needs_an_exact_spill_on_every_path() {
+        let mut words = WORDS.to_vec();
+        words.splice(
+            1..1,
+            [
+                0xb9001fe1, // str w1,[sp,#28]
+                0xd503201f, // nop
+                0x14000001, // b compare
+            ],
+        );
+        words.splice(
+            6..6,
+            [
+                0xb9401fe3, // ldr w3,[sp,#28]
+                0x2a0303e3, // mov w3,w3
+            ],
+        );
+        words[5] += 2 * 32;
+        words[8] -= 5 * 32;
+        words[10] = 0x3863690a; // ldrb w10,[x8,x3]
+        let g = build(&words, &[0, 2, 2]);
+        let sw = g.blocks[g.index[&0x4018]].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4034, vec![0]), (0x403c, vec![1, 2])]);
+        assert_eq!(sw.index, 3);
+        assert_eq!(g.steps[6].read(MEM), g.steps[1].written(MEM));
+        assert_eq!(g.steps[sw.load].read(3), g.steps[7].written(3));
+        assert!(!sw.skip(1) && !sw.skip(6) && !sw.skip(7));
+        for (i, bad) in [
+            (1, 0xb9001be1),  // adjacent slot
+            (1, 0xb9001fe0),  // unrelated value
+            (1, 0xf9000fe1),  // partially overlapping wide store
+            (2, 0x52800021),  // changed selector
+            (2, 0xd10043ff),  // sub sp,sp,#16
+            (2, 0x94001000),  // unknown call effects
+            (2, 0x390077ff),  // strb wzr,[sp,#29]
+            (2, 0xf9000120),  // possible alias through x9
+            (2, 0xffffffff),  // unknown effects
+            (6, 0xb9401d23),  // different base x9
+            (6, 0xb9401be3),  // adjacent slot
+            (6, 0xf9400fe3),  // wrong width
+            (13, 0x17fffff7), // new edge bypasses spill
+        ] {
+            let mut altered = words.clone();
+            altered[i] = bad;
+            let rejected = build(&altered, &[0, 2, 2]);
+            preserved(&rejected);
+            assert!(!rejected.index.contains_key(&0x4034));
+        }
     }
 
     #[test]

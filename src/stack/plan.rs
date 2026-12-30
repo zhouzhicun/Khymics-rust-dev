@@ -58,7 +58,14 @@ impl Plan {
             if let Some(slot) = e.local {
                 plan.slots.insert(g.steps[i].ins.pc, slot);
             }
-            scan.observe(g, Site { block, i, n: 0 }, state, e, &outgoing);
+            scan.observe(
+                g,
+                Site { block, i, n: 0 },
+                state,
+                e,
+                &outgoing,
+                managed.map(|(m, _)| m),
+            );
         });
         scan.finish(g, &mut plan, managed);
         plan
@@ -133,6 +140,18 @@ fn terminal(g: &Graph, b: usize) -> bool {
     }
 }
 
+// X8 may carry an indirect aggregate result even when absent from the
+// ordinary argument mask. Only exclude it for a proven scalar or void
+// result, or a known non-returning runtime helper.
+fn direct_result(m: &Model<'_>, target: u64) -> bool {
+    if let Some(helper) = m.helpers.get(&target) {
+        return helper.noreturn();
+    }
+    m.unique(target)
+        .and_then(|id| m.info(m.md.methods[id].return_type as u32))
+        .is_some_and(|t| !t.by_ref && matches!(t.kind, 1..=14 | 0x18 | 0x19 | 0x1c))
+}
+
 impl Scan {
     fn observe(
         &mut self,
@@ -141,6 +160,7 @@ impl Scan {
         state: &State,
         e: &Effect,
         outgoing: &impl Fn(u64) -> Option<u64>,
+        model: Option<&Model<'_>>,
     ) {
         let s = &g.steps[site.i];
         let ins = &s.ins;
@@ -176,10 +196,17 @@ impl Scan {
                     )
                 }
             }
-            // Include the hidden aggregate-return pointer even if a call's
-            // register read mask was narrowed using a managed signature.
+            // Do not let a dead scratch value in X8 poison the whole
+            // frame when unrelated predecessors merge at a scalar call.
             for r in 0..=8 {
                 if derived(r) {
+                    if r == 8
+                        && s.read(r).is_none()
+                        && let Flow::Call(target) = ins.flow
+                        && model.is_some_and(|m| direct_result(m, target))
+                    {
+                        continue;
+                    }
                     if let Some(offset) = state.offsets[r as usize] {
                         self.arguments.push((
                             Site {
@@ -242,7 +269,8 @@ impl Scan {
                 || e.address.is_some_and(|a| a < 0) && e.local.is_none();
         }
         let pure = e.assignment.is_some()
-            && (e.local.is_some() || matches!(ins.mnemonic.as_str(), "add" | "sub" | "mov"));
+            && (e.local.is_some()
+                || matches!(ins.mnemonic.as_str(), "add" | "sub" | "mov" | "orr"));
         let source = if pure {
             base.or_else(|| ins.operands.get(1).and_then(|o| reg(o)))
         } else {
@@ -312,6 +340,19 @@ impl Scan {
                 || slots.peek().is_some_and(|(next, _)| slot.end > **next)
                 || self.outgoing_end.is_some_and(|limit| start < limit);
             high = high.max(slot.end);
+        }
+        // Resolve complete register signatures before treating the whole
+        // outgoing argument window as a possible reader of the frame.
+        if !self.unbounded.is_empty()
+            && self.highest_escape.is_none()
+            && !self.slots.is_empty()
+            && let Some((m, a)) = managed
+            && self
+                .unbounded
+                .iter()
+                .all(|&i| borrow::register_only(&g.steps[i], m, a))
+        {
+            self.unbounded.clear();
         }
         // Even a call whose outgoing arguments fit in registers can return
         // an alias of an input. An unbounded stack argument window could

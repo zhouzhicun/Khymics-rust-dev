@@ -1,0 +1,536 @@
+//! A shared generic implementation address identifies the method definition,
+//! not its type arguments. A local load of the corresponding MethodInfo in
+//! the trailing integer register can supply that missing evidence.
+use super::*;
+use crate::{graph::bit, metadata::MethodDef};
+
+struct PairSignature {
+    extra: Option<(u8, Id)>,
+    signature: MethodDef,
+    suffix: String,
+}
+
+impl Analysis {
+    fn local_method_spec(&self, steps: &[Step], hidden: u8, facts: &Facts) -> Option<u32> {
+        let id = Self::local_definition(steps, hidden)?;
+        facts.specs.get(&self.root(id)).copied()
+    }
+
+    fn local_definition(steps: &[Step], reg: u8) -> Option<Id> {
+        if reg >= 8 {
+            return None;
+        }
+        // The managed call mask omits MethodInfo. Use only an actual local
+        // definition. No scan past a call, unknown instruction or block edge.
+        for prior in steps.iter().rev().take(24) {
+            if prior.ins.flow != Flow::Next || prior.ins.op == Op::Opaque {
+                return None;
+            }
+            if let Some(id) = prior.written(reg) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn class_result(
+        &self,
+        m: &Model<'_>,
+        call: &Step,
+        spec: u32,
+        mid: usize,
+        wrappers: bool,
+    ) -> Option<MethodDef> {
+        let f = m.md.methods.get(mid)?;
+        let ty = self.ty(call.read(0)?)?;
+        let receiver = m.info(ty as u32)?;
+        let d = m.md.types.get(f.declaring_type as usize)?;
+        let c = m.md.generic_containers.get(d.generic_container as usize)?;
+        if f.flags & 16 != 0
+            || receiver.definition != Some(f.declaring_type)
+            || !reference(m, receiver)
+            || !(1..=32).contains(&c.parameter_count)
+            || m.native.class_arguments(receiver, c.parameter_count)?
+                != m.native.owner_arguments(spec, c.parameter_count)?
+        {
+            return None;
+        }
+        let args = crate::layout::arguments(m, receiver, d)?;
+        crate::specialize::class_call_with(m, ty, mid, &args, wrappers)
+    }
+
+    // Seeing two words is insufficient: x1 can be the undefined clobber
+    // of a call with a scalar result. Accept full-width copies only from
+    // one known incoming aggregate or one proven earlier return.
+    fn forwarded(
+        &self,
+        m: &Model<'_>,
+        caller: usize,
+        prior: &[Step],
+        lo: Id,
+        hi: Id,
+    ) -> Option<i32> {
+        let (lo, hi) = (self.root(lo), self.root(hi));
+        if lo < 7 && hi == lo + 1 {
+            return m
+                .params(&m.md.methods[caller])
+                .into_iter()
+                .find_map(|(r, name, ty)| (Id::from(r) == lo && name != "this").then_some(ty));
+        }
+        let src = prior.iter().rev().take(128).find(|s| {
+            matches!(s.ins.flow, Flow::Call(_) | Flow::CallIndirect)
+                && s.written(0) == Some(lo)
+                && s.written(1) == Some(hi)
+        })?;
+        if let Some((sig, _)) = self.specialized.get(&src.ins.pc) {
+            return Some(sig.return_type);
+        }
+        let id = match src.ins.flow {
+            Flow::Call(pc) if !m.helpers.contains_key(&pc) => m.unique(pc)?,
+            Flow::CallIndirect => *self.calls.get(&src.ins.pc)?,
+            _ => return None,
+        };
+        Some(m.md.methods[id].return_type)
+    }
+
+    fn direct_pair(
+        &self,
+        m: &Model<'_>,
+        caller: usize,
+        earlier: &[Step],
+        local_start: usize,
+        step: &Step,
+        facts: &Facts,
+    ) -> Option<PairSignature> {
+        let target = match step.ins.flow {
+            Flow::Call(pc) | Flow::Jump(pc) => pc,
+            _ => return None,
+        };
+        let mid = m.unique(target)?;
+        let f = &m.md.methods[mid];
+        let open = |ty: i32| {
+            m.info(ty as u32).is_some_and(|t| {
+                !t.by_ref
+                    && (matches!(t.kind, 0x13 | 0x1e)
+                        || t.kind == 0x15 && !crate::layout::closed_element(m, t))
+            })
+        };
+        let last = f.parameters.last().is_some_and(|p| open(p.type_index));
+        let result = open(f.return_type);
+        if (!last && !result) || m.helpers.contains_key(&target) {
+            return None;
+        }
+        let prior = &earlier[local_start..];
+        let mask = m.param_mask(f);
+        let high = (mask & 255).count_ones() as u8;
+        let same = |a: i32, b: i32| {
+            m.info(a as u32)
+                .zip(m.info(b as u32))
+                .is_some_and(|(a, b)| {
+                    !a.by_ref && !b.by_ref && a.kind == b.kind && a.data == b.data
+                })
+        };
+        let resolve = |hidden| {
+            let spec = self.local_method_spec(prior, hidden, facts)?;
+            if m.native.method_spec(spec)? as usize != mid {
+                return None;
+            }
+            let (signature, suffix) = if f.generic_container >= 0 {
+                let (_, closed, names) = crate::specialize::resolve_with(m, spec, true)?;
+                (closed, names)
+            } else {
+                (self.class_result(m, step, spec, mid, true)?, String::new())
+            };
+            if !crate::specialize::register_call(m, &signature)
+                || !m
+                    .params(f)
+                    .iter()
+                    .zip(m.params(&signature))
+                    .all(|(a, b)| a.0 == b.0)
+                || (matches!(step.ins.flow, Flow::Jump(_))
+                    && !same(m.md.methods[caller].return_type, signature.return_type))
+            {
+                return None;
+            }
+            Some((signature, suffix))
+        };
+        // A closed result may occupy both words even when every input
+        // remains unchanged. Keep the original argument vector in that case.
+        if result
+            && let Some((signature, suffix)) = resolve(high)
+            && m.result_mask(&signature) == 3
+            && m.param_mask(&signature) == mask
+        {
+            return Some(PairSignature {
+                extra: None,
+                signature,
+                suffix,
+            });
+        }
+        if !last || !(1..7).contains(&high) || step.read(high).is_some() {
+            return None;
+        }
+        let (signature, suffix) = resolve(high + 1)?;
+        if m.param_mask(&signature) != mask | bit(high)
+            || m.params(&signature).last()?.0 != high - 1
+        {
+            return None;
+        }
+        // The preceding call can itself define the pair. Never scan past
+        // it or accept a clobber from a different or untyped result.
+        let id = prior.iter().rev().take(24).find(|s| {
+            s.ins.flow != Flow::Next || s.ins.op == Op::Opaque || s.written(high).is_some()
+        })?;
+        if id.ins.op == Op::Opaque {
+            return None;
+        }
+        let id = id.written(high)?;
+        let source = self.forwarded(m, caller, earlier, step.read(high - 1)?, id)?;
+        m.pair_size(source)?;
+        if !same(source, signature.parameters.last()?.type_index) {
+            return None;
+        }
+        Some(PairSignature {
+            extra: Some((high, id)),
+            signature,
+            suffix,
+        })
+    }
+    // An open last argument can be one register in the definition but two
+    // in its instantiation. The extra register is absent from initial SSA.
+    // Extend only the proven call edge, keeping all other calls unchanged.
+    pub(crate) fn direct_pairs(
+        &mut self,
+        g: &mut Graph,
+        m: &Model<'_>,
+        caller: usize,
+        facts: &Facts,
+    ) {
+        if facts.specs.is_empty() {
+            return;
+        }
+        for block in &g.blocks {
+            for i in block.ops.clone() {
+                let (earlier, rest) = g.steps.split_at_mut(i);
+                let step = &mut rest[0];
+                if matches!(step.ins.flow, Flow::Jump(pc) if g.index.contains_key(&pc)) {
+                    continue;
+                }
+                let Some(PairSignature {
+                    extra,
+                    signature,
+                    suffix,
+                }) = self.direct_pair(m, caller, earlier, block.ops.start, step, facts)
+                else {
+                    continue;
+                };
+                if let Some((high, id)) = extra {
+                    step.inputs.push((high, id));
+                    g.uses[id as usize] += 1;
+                }
+                self.specialized.insert(step.ins.pc, (signature, suffix));
+            }
+        }
+    }
+
+    pub(super) fn direct_results(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
+        if facts.specs.is_empty() || !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
+            return;
+        }
+        for block in &g.blocks {
+            let steps = &g.steps[block.ops.clone()];
+            for (i, step) in steps.iter().enumerate() {
+                let Flow::Call(pc) = step.ins.flow else {
+                    continue;
+                };
+                let Some(mid) = m.unique(pc) else { continue };
+                let method = &m.md.methods[mid];
+                let Some(ret) = m.info(method.return_type as u32) else {
+                    continue;
+                };
+                if !matches!(ret.kind, 0x13 | 0x1e)
+                    || ret.by_ref
+                    || !step.written(0).is_some_and(|out| g.uses[out as usize] > 0)
+                {
+                    continue;
+                }
+                let mask = m.param_mask(method);
+                let hidden = (mask & 255).count_ones() as u8;
+                let Some(index) = self.local_method_spec(&steps[..i], hidden, facts) else {
+                    continue;
+                };
+                if m.native.method_spec(index).map(|n| n as usize) != Some(mid) {
+                    continue;
+                }
+                let (signature, suffix) = if ret.kind == 0x1e {
+                    let Some((_, signature, suffix)) = crate::specialize::resolve(m, index) else {
+                        continue;
+                    };
+                    (signature, suffix)
+                } else {
+                    let Some(signature) = self.class_result(m, step, index, mid, false) else {
+                        continue;
+                    };
+                    (signature, String::new())
+                };
+                if m.param_mask(&signature) == mask
+                    && m.result_mask(&signature) == 1
+                    && m.info(signature.return_type as u32)
+                        .is_some_and(|t| reference(m, t))
+                {
+                    self.specialized.insert(step.ins.pc, (signature, suffix));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input::Inputs,
+        metadata::{GenericContainer, GenericParameter},
+    };
+
+    fn fixture(method: bool, actual: u64) -> Inputs {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put = |p: usize, v: u64| elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x640, if method { 0xffff_ffff_0000_0000 } else { 0 });
+        put(0x648, if method { 0 } else { 0xffff_ffff });
+        put(0x670, actual);
+        put(0x680, 0);
+        put(0x688, 0x120000);
+        put(0x690, 0x700);
+        put(0x698, 0x150000);
+        put(0x6a0, 0);
+        put(0x6a8, if method { 0x1e0000 } else { 0x130000 });
+        put(0x6b0, 0);
+        put(0x6b8, 0x1c0000);
+        put(0x700, 0x680);
+        put(0x708, 0x720);
+        put(0x720, 1);
+        put(0x728, 0x730);
+        put(0x730, 0x6b0);
+        Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    }
+
+    fn resolve(
+        method: bool,
+        actual: u64,
+        between: u32,
+        spec: u32,
+        receiver: i32,
+    ) -> Option<(i32, String)> {
+        let input = fixture(method, actual);
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.byval_type = 0;
+        d.generic_container = if method { -1 } else { 0 };
+        d.bitfield = 0;
+        let f = &mut m.md.methods[0];
+        f.generic_container = if method { 0 } else { -1 };
+        f.parameters.clear();
+        f.flags = 0;
+        f.return_type = 2;
+        m.md.generic_containers = vec![GenericContainer {
+            owner: 0,
+            is_method: method,
+            parameter_start: 0,
+            parameter_count: 1,
+        }];
+        m.md.generic_parameters = vec![GenericParameter {
+            owner: 0,
+            number: 0,
+            name: "T".into(),
+            constraint_start: 0,
+            constraint_count: 0,
+            flags: 0,
+        }];
+        // ldr x1,[x2] ; ... ; bl 0x4100 ; ldr x9,[x0] ; blr x9 ; ret
+        let bytes = [
+            0xf9400041u32,
+            between,
+            0x9400003e,
+            0xf9400009,
+            0xd63f0120,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let g = Graph::build(0x4000, &bytes, |_| 1, 0).unwrap();
+        let mut facts = Facts::default();
+        facts.specs.insert(g.steps[0].written(1)?, spec);
+        let mut a = Analysis {
+            tags: vec![Tag::Unknown; g.uses.len()],
+            ..Default::default()
+        };
+        a.track(&g);
+        a.tags[0] = Tag::Value(receiver);
+        a.direct_results(&g, &m, &facts);
+        a.specialized
+            .remove(&0x4008)
+            .map(|(f, s)| (f.return_type, s))
+    }
+
+    #[test]
+    fn direct_method_spec_needs_the_local_hidden_argument() {
+        let check = |between| resolve(true, 0x6b0, between, 0, 0);
+        assert_eq!(check(0xd503201f), Some((3, "<object>".into())));
+        assert_eq!(check(0xaa1f03e1), None); // mov x1,xzr
+        assert_eq!(check(0x94000020), None); // another call
+        assert_eq!(check(0x14000001), None); // next block
+        assert_eq!(resolve(true, 0x6b0, 0xd503201f, 1, 0), None); // unknown spec
+        assert_eq!(resolve(true, 0x6a0, 0xd503201f, 0, 0), None); // unresolved MVAR
+    }
+
+    #[test]
+    fn direct_class_instance_must_agree_with_the_method_spec() {
+        assert_eq!(
+            resolve(false, 0x6b0, 0xd503201f, 0, 1),
+            Some((3, String::new()))
+        );
+        assert_eq!(resolve(false, 0x680, 0xd503201f, 0, 1), None);
+        assert_eq!(resolve(false, 0x6b0, 0xd503201f, 0, 0), None);
+    }
+
+    // Marker<U> { long tag; U payload; } and Map<T>(Marker<T>).
+    // The only registered closed instance is Marker<long>.
+    fn pair_fixture() -> Inputs {
+        let mut input = fixture(true, 0x6b0);
+        let mut put = |p: usize, v: u64| input.elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x530, 6);
+        put(0x6f0, 0);
+        put(0x538, 0x800);
+        for (i, offset) in [0x680, 0x690, 0x6a0, 0x6b0, 0x740, 0x750]
+            .into_iter()
+            .enumerate()
+        {
+            put(0x800 + 8 * i, offset);
+        }
+        put(0x688, 0x80110000);
+        put(0x698, 0x80150000);
+        put(0x6b8, 0x0a0000);
+        put(0x740, 0x760);
+        put(0x748, 0x80150000);
+        put(0x750, 1);
+        put(0x758, 0x130000);
+        put(0x760, 0x680);
+        put(0x768, 0x780);
+        put(0x780, 1);
+        put(0x788, 0x790);
+        put(0x790, 0x6a0);
+        input
+    }
+
+    #[test]
+    fn forwarded_pair_needs_exact_hidden_spec_and_both_words() {
+        let input = pair_fixture();
+        let mut m = Model::load(&input).unwrap();
+        m.md.types.push(m.md.types[0].clone());
+        m.md.types[1].generic_container = -1;
+        let d = &mut m.md.types[0];
+        d.bitfield = 1;
+        d.flags = 8;
+        d.generic_container = 1;
+        d.field_count = 2;
+        d.byval_type = 0;
+        m.md.fields = [3, 5]
+            .map(|type_index| crate::metadata::FieldDef {
+                name: "item".into(),
+                type_index,
+                token: 0,
+            })
+            .to_vec();
+        m.md.generic_containers = [0, 1]
+            .map(|i| GenericContainer {
+                owner: 0,
+                is_method: i == 0,
+                parameter_start: i,
+                parameter_count: 1,
+            })
+            .to_vec();
+        m.md.generic_parameters = [0, 1]
+            .map(|owner| GenericParameter {
+                owner,
+                name: "T".into(),
+                constraint_start: 0,
+                constraint_count: 0,
+                number: 0,
+                flags: 0,
+            })
+            .to_vec();
+        let f = &mut m.md.methods[0];
+        f.declaring_type = 1;
+        f.generic_container = 0;
+        f.flags = 16;
+        f.parameters[0].type_index = 4;
+        f.return_type = 4;
+        let mut caller = f.clone();
+        caller.generic_container = -1;
+        caller.parameters[0].type_index = 1;
+        caller.return_type = 1;
+        m.md.methods.push(caller);
+        assert_eq!(m.pair_size(1), Some(16));
+        assert_eq!(m.call_mask(0x4100), 1);
+        let check = |m: &Model<'_>, transfer, branch, spec| {
+            // mov x1,x1 ; ldr x2,[x3] ; bl/b 0x4100 ; ret
+            let bytes = [transfer, 0xf9400062u32, branch, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x4000, &bytes, |a| m.call_mask(a), 3).unwrap();
+            let hi = g.steps[0].written(1).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(g.steps[1].written(2).unwrap(), spec);
+            let mut a = Analysis::default();
+            a.track(&g);
+            a.direct_pairs(&mut g, m, 1, &facts);
+            let Some((sig, _)) = a.specialized.get(&0x4008) else {
+                assert_eq!(g.steps[2].read(1), None);
+                assert_eq!(g.uses[hi as usize], 0);
+                return false;
+            };
+            assert_eq!(sig.return_type, 1);
+            assert_eq!(sig.parameters[0].type_index, 1);
+            g.refine_arguments(3, |_| Some((m.param_mask(sig), m.result_mask(sig))));
+            assert_eq!(g.steps[2].read(1), Some(hi));
+            assert_eq!(g.uses[hi as usize], 1);
+            true
+        };
+        for branch in [0x9400003e, 0x1400003e] {
+            assert!(check(&m, 0xaa0103e1, branch, 0));
+            assert!(!check(&m, 0xaa0303e1, branch, 0)); // unrelated x3
+            assert!(!check(&m, 0xaa0103e1, branch, 1)); // unknown spec
+        }
+        m.md.methods[1].return_type = 3;
+        assert!(!check(&m, 0xaa0103e1, 0x1400003e, 0)); // wrong tail return
+
+        // Resolve just the return of Map<T>(long), keeping the sole
+        // argument and the original hidden-register position intact.
+        m.md.methods[0].parameters[0].type_index = 3;
+        m.md.methods[1].return_type = 1;
+        for (info, valid) in [(0xf9400061u32, true), (0xf9400062, false)] {
+            let bytes = [info, 0x1400003f]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x4000, &bytes, |a| m.call_mask(a), 3).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(g.steps[0].outputs[0].1, 0);
+            let mut a = Analysis::default();
+            a.track(&g);
+            let inputs = g.steps[1].inputs.clone();
+            a.direct_pairs(&mut g, &m, 1, &facts);
+            assert_eq!(a.specialized.contains_key(&0x4004), valid);
+            assert_eq!(g.steps[1].inputs, inputs);
+        }
+        m.md.generic_parameters[0].owner = 1;
+        assert!(!check(&m, 0xaa0103e1, 0x9400003e, 0)); // wrong MVAR owner
+    }
+}

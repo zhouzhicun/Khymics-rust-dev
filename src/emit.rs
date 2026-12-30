@@ -2,6 +2,7 @@
 mod barrier;
 mod cursors;
 mod packed;
+mod pair;
 mod receiver;
 mod scalar;
 use crate::{
@@ -60,7 +61,8 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
         "outlined blocks exceed method limit"
     );
     let facts = crate::usage::analyze(&graph, model);
-    let analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
+    let mut analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
+    analysis.direct_pairs(&mut graph, model, id, &facts);
     let incoming = model.param_mask(&model.md.methods[id]);
     graph.refine_arguments(incoming, |s| {
         if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
@@ -194,6 +196,7 @@ struct Writer<'a> {
     model: &'a Model<'a>,
     g: &'a Graph,
     id: usize,
+    at: usize,
     values: Vec<String>,
     aggregates: std::collections::HashMap<Id, (i32, String)>,
     parts: std::collections::HashMap<Id, (Id, u8)>,
@@ -249,6 +252,13 @@ impl<'a> Writer<'a> {
                     let slot = usize::from(r + n);
                     values[slot] = hfa_part(&label, n, members.as_deref());
                     live_in[slot] = true;
+                }
+                aggregates.insert(Id::from(r), (t, label));
+            } else if r < 7 && label != "this" && model.pair_size(t).is_some() {
+                for n in 0..2 {
+                    parts.insert(Id::from(r + n), (Id::from(r), n));
+                    values[(r + n) as usize] = pair::word(model, id, t, &label, n);
+                    live_in[(r + n) as usize] = true;
                 }
                 aggregates.insert(Id::from(r), (t, label));
             } else if r < 64 {
@@ -314,6 +324,7 @@ impl<'a> Writer<'a> {
             model,
             g,
             id,
+            at: 0,
             values,
             aggregates,
             parts,
@@ -399,6 +410,7 @@ impl<'a> Writer<'a> {
                         continue;
                     }
                 }
+                self.at = i;
                 let op = &self.g.steps[i];
                 if !scan
                     && !class_head
@@ -415,6 +427,14 @@ impl<'a> Writer<'a> {
                 {
                     c.exit = Some(ret);
                     break;
+                }
+                if op.ins.op == Op::Load
+                    && i + 1 < b.ops.end
+                    && self
+                        .load_pair(op, &self.g.steps[i + 1..b.ops.end], &mut c)
+                        .is_some()
+                {
+                    continue;
                 }
                 if !matches!(op.ins.flow, Flow::Call(_)) || !self.paired_barrier(b, i) {
                     self.step(op, &mut c);
@@ -450,8 +470,10 @@ impl<'a> Writer<'a> {
             body.trim_end()
         );
         // Explicit native inputs and effects are not evidence of exact C# recovery.
-        let unresolved =
-            source.matches("Native.Input(").count() + source.matches("Native.After(").count();
+        let unresolved = source.matches("Native.Input(").count()
+            + source.matches("Native.After(").count()
+            + source.matches("Native.StructWord(").count()
+            + source.matches("Native.FromWords<").count();
         Ok((source, self.opaque + unresolved, self.calls))
     }
     fn get(&self, s: &Step, r: Reg) -> String {
@@ -468,6 +490,16 @@ impl<'a> Writer<'a> {
             return "0".into();
         }
         if let Some(r) = reg(a) {
+            if a.starts_with('w')
+                && !self.parts.is_empty()
+                && let Some(&(group, n)) = s.read(r).and_then(|id| self.parts.get(&id))
+                && let Some((ty, value)) = self.aggregates.get(&group)
+                && self.model.pair_size(*ty).is_some()
+                && let Some(bits) =
+                    pair::slice(self.model, self.id, *ty, value, 16 + 8 * i64::from(n), 4)
+            {
+                return format!("unchecked((int)({bits}))");
+            }
             let v = self.get(s, r);
             if a.starts_with('w')
                 && !self.wide_results.is_empty()
@@ -589,20 +621,8 @@ impl<'a> Writer<'a> {
         {
             // Reconstruct an aggregate only from the same input/result,
             // in order and with matching types. Spills and phis stop the proof.
-            if let Some(&(group, 0)) = s.read(first).and_then(|id| self.parts.get(&id))
-                && let Some((from, value)) = self.aggregates.get(&group)
-                && self
-                    .model
-                    .info(*from as u32)
-                    .zip(self.model.info(ty as u32))
-                    .is_some_and(|(a, b)| {
-                        a.kind == b.kind && a.data == b.data && a.by_ref == b.by_ref
-                    })
-                && (1..count).all(|n| {
-                    s.read(first + n).and_then(|id| self.parts.get(&id)) == Some(&(group, n))
-                })
-            {
-                return value.clone();
+            if let Some(value) = self.whole(s, first, count, ty) {
+                return value.to_owned();
             }
             let parts = (0..count)
                 .map(|n| self.scalar_arg(s, first + n, width))
@@ -615,6 +635,15 @@ impl<'a> Writer<'a> {
             && matches!(info.kind, 0xc | 0xd)
         {
             return self.scalar_arg(s, first, if info.kind == 0xc { 32 } else { 64 });
+        }
+        if first < 7 && self.model.pair_size(ty).is_some() {
+            return self.pack_pair(s, first, ty);
+        }
+        if first < 8
+            && !self.parts.is_empty()
+            && let Some(value) = self.direct_field(s, first, ty)
+        {
+            return value;
         }
         let value = self.get(s, first);
         // A register containing a raw byte slice may be wider than the
@@ -659,6 +688,8 @@ impl<'a> Writer<'a> {
                     guarded(&self.values[base as usize]),
                     self.values[index as usize]
                 )
+            } else if label == "this" {
+                self.get(s, r)
             } else if r < 64 {
                 self.pack(s, r, ty)
             } else {
@@ -851,6 +882,27 @@ impl<'a> Writer<'a> {
             -1,
         ))
     }
+    fn tail_result(&self, s: &Step, id: usize) -> bool {
+        let callee = self
+            .analysis
+            .specialized
+            .get(&s.ins.pc)
+            .map_or(&self.model.md.methods[id], |s| &s.0);
+        let actual = self.model.result_mask(callee);
+        let caller = &self.model.md.methods[self.id];
+        let expected = self.model.result_mask(caller);
+        if actual == 3 || expected == 3 {
+            return actual == expected
+                && self
+                    .model
+                    .info(callee.return_type as u32)
+                    .zip(self.model.info(caller.return_type as u32))
+                    .is_some_and(|(a, b)| {
+                        a.kind == b.kind && a.data == b.data && a.by_ref == b.by_ref
+                    });
+        }
+        expected.trailing_zeros() == actual.trailing_zeros()
+    }
     fn tail(&mut self, s: &Step, edge: u64) -> String {
         let ret = self.model.return_reg(self.id);
         if let Some(ex) = self.model.helpers.get(&edge).and_then(|h| h.exception()) {
@@ -859,7 +911,7 @@ impl<'a> Writer<'a> {
         if let Flow::Jump(t) | Flow::Conditional(t) = s.ins.flow
             && t == edge
             && let Some(id) = self.model.unique(t)
-            && (ret.is_none() || self.model.return_reg(id) == ret)
+            && (ret.is_none() || self.tail_result(s, id))
         {
             let inv = self.invocation(s, id);
             return if ret.is_some() {
@@ -870,7 +922,7 @@ impl<'a> Writer<'a> {
         }
         if matches!(s.ins.flow,Flow::Jump(t)|Flow::Conditional(t) if t==edge)
             && let Some((inv, result, _)) = self.helper(s, edge)
-            && (ret.is_none() || result)
+            && (ret.is_none() || (result && self.model.return_mask(self.id) != 3))
         {
             return if ret.is_some() {
                 format!("return {inv};")
@@ -949,7 +1001,9 @@ impl<'a> Writer<'a> {
             let text = self.invocation(s, id);
             let m = self.analysis.specialized.get(&s.ins.pc).map_or(m, |v| &v.0);
             let mask = self.model.result_mask(m);
-            if let Some((_, count)) = self.model.hfa(m.return_type) {
+            if mask == 3 {
+                self.pair_result(s, m.return_type, text, c);
+            } else if let Some((_, count)) = self.model.hfa(m.return_type) {
                 let result = format!("__result_{:X}", s.ins.pc);
                 if (0..count).any(|n| {
                     s.written(V0 + n)
@@ -1102,6 +1156,9 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if !load && bytes == 8 && count == 2 && self.store_pair(s, c).is_some() {
+            return true;
+        }
         let baseval = self.get(s, base);
         for n in 0..count {
             let off = if mem.post_index { 0 } else { mem.offset } + bytes * n as i64;
@@ -1396,6 +1453,18 @@ impl<'a> Writer<'a> {
                 return;
             }
             Flow::Conditional(_) => {
+                if matches!(op, "tbz" | "tbnz")
+                    && !self.parts.is_empty()
+                    && ins.operands.get(1).and_then(|v| imm(v)) == Some(0)
+                    && let Some(field) = self.boolean_member(s)
+                {
+                    c.condition = Some(if op == "tbz" {
+                        format!("!({field})")
+                    } else {
+                        field
+                    });
+                    return;
+                }
                 // Managed boolean returns are already C# bool expressions.
                 // Do not give the same treatment to an arbitrary byte read.
                 if matches!(op, "tbz" | "tbnz")
@@ -1503,6 +1572,21 @@ impl<'a> Writer<'a> {
         if let Some(r) = reg(dest)
             && s.written(r).is_some()
         {
+            if r < crate::graph::SP && matches!(op, "mov" | "and") && self.copy_word(s, r).is_some()
+            {
+                return;
+            }
+            if !self.parts.is_empty()
+                && matches!(op, "lsr" | "and" | "mov")
+                && r < crate::graph::SP
+                && let Some(field) = self.extract_field(s)
+            {
+                if let Some(id) = s.written(r) {
+                    self.raw_integers.insert(id);
+                }
+                self.assign(s, r, field, false, c);
+                return;
+            }
             // A full register move changes no bits. A scalar field, HFA
             // part or argument carried through it remains a scalar value.
             if dest.starts_with('v')

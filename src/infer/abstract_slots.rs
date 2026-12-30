@@ -3,15 +3,19 @@
 use super::*;
 use crate::graph::MEM;
 
-fn declaration(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
-    let t = m.info(ty as u32)?;
-    let class = t.definition?;
+// The native type record for OBJECT and STRING uses a primitive kind.
+// Its data word is usable as a TypeDef only after round-tripping through
+// the definition's own by-value registration.
+fn intrinsic(m: &Model<'_>, t: TypeInfo, slot: u32) -> Option<usize> {
+    let class = u32::try_from(t.data).ok()?;
     let d = m.md.types.get(class as usize)?;
-    if t.kind != 0x12
-        || t.by_ref
+    let own = m.info(d.byval_type as u32)?;
+    if own.kind != t.kind
+        || own.data != t.data
+        || own.by_ref
+        || d.bitfield & 1 != 0
         || d.generic_container != -1
         || d.flags & 0x20 != 0
-        || d.bitfield & 1 != 0
         || slot >= d.vtable_count
     {
         return None;
@@ -20,31 +24,95 @@ fn declaration(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
         .md
         .vtable_methods
         .get(d.vtable_start.checked_add(slot)? as usize)?;
-    // In marked usage words 1 encodes Invalid, payload zero. Never reinterpret
-    // a malformed MethodDef, a MethodSpec or an unknown tag as a declaration.
-    let mid = if token == 1 && matches!(m.md.version, 27 | 29 | 31 | 39) && d.flags & 0x180 == 0x80
-    {
-        let start = d.method_start as usize;
-        let end = start.checked_add(d.method_count as usize)?;
-        let mut possible =
-            m.md.methods
-                .get(start..end)?
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| u32::from(f.slot) == slot);
-        let (ordinal, f) = possible.next()?;
-        // Exactly one abstract virtual declaration, neither final nor static.
-        if possible.next().is_some() || f.flags & 0x470 != 0x440 {
+    if token >> 29 != 3 || (m.md.version > 24 && token & 1 == 0) {
+        return None;
+    }
+    let mid = ((token & 0x1fff_ffff) >> u32::from(m.md.version > 24)) as usize;
+    let f = m.md.methods.get(mid)?;
+    (f.declaring_type == class
+        && u32::from(f.slot) == slot
+        && f.flags & 0x457 == 0x46
+        && indirect::register_call(m, f))
+    .then_some(mid)
+}
+
+fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize> {
+    if slot >= u32::from(u16::MAX) {
+        return None;
+    }
+    let mut inherited = None;
+    for depth in 0..16 {
+        let t = m.info(ty as u32)?;
+        if depth == 0 && !t.by_ref && matches!(t.kind, 0xe | 0x1c) {
+            return intrinsic(m, t, slot);
+        }
+        let class = t.definition?;
+        let d = m.md.types.get(class as usize)?;
+        if t.kind != 0x12
+            || t.by_ref
+            || d.generic_container != -1
+            || d.flags & 0x20 != 0
+            || d.bitfield & 1 != 0
+            || slot >= d.vtable_count
+        {
             return None;
         }
-        start + ordinal
-    } else if token >> 29 == 3 && (m.md.version == 24 || token & 1 != 0) {
-        Analysis::virtual_method(m, ty, slot)?
-    } else {
-        return None;
-    };
-    let f = m.md.methods.get(mid)?;
-    (f.declaring_type == class && indirect::register_call(m, f)).then_some(mid)
+        let token = *m
+            .md
+            .vtable_methods
+            .get(d.vtable_start.checked_add(slot)? as usize)?;
+        if inherited.is_some_and(|word| word != token) {
+            return None;
+        }
+        // Follow an inherited abstract slot only through abstract classes
+        // carrying the same marked Invalid token. A local declaration or a
+        // different entry ends the search, even if its signature is unusable.
+        let mid =
+            if token == 1 && matches!(m.md.version, 27 | 29 | 31 | 39) && d.flags & 0x180 == 0x80 {
+                let start = d.method_start as usize;
+                let end = start.checked_add(d.method_count as usize)?;
+                let mut possible =
+                    m.md.methods
+                        .get(start..end)?
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| u32::from(f.slot) == slot);
+                let Some((ordinal, f)) = possible.next() else {
+                    inherited = Some(token);
+                    ty = d.parent_type;
+                    continue;
+                };
+                if possible.next().is_some() || f.flags & 0x470 != 0x440 {
+                    return None;
+                }
+                start + ordinal
+            } else if token >> 29 == 3 && (m.md.version == 24 || token & 1 != 0) {
+                let mid = Analysis::virtual_method(m, ty, slot)?;
+                if m.md.methods.get(mid)?.declaring_type != class {
+                    // Require a matching entry at each ancestor. A different
+                    // token or a conflicting local override stops the proof.
+                    let start = d.method_start as usize;
+                    let end = start.checked_add(d.method_count as usize)?;
+                    if m.md
+                        .methods
+                        .get(start..end)?
+                        .iter()
+                        .any(|f| u32::from(f.slot) == slot)
+                    {
+                        return None;
+                    }
+                    inherited = Some(token);
+                    ty = d.parent_type;
+                    continue;
+                }
+                mid
+            } else {
+                return None;
+            };
+        let f = m.md.methods.get(mid)?;
+        return (f.declaring_type == class && indirect::register_call(m, f)).then_some(mid);
+    }
+    None
 }
 
 impl Analysis {
@@ -108,6 +176,13 @@ impl Analysis {
                 let Some(mid) = declaration(m, ty, slot) else {
                     return false;
                 };
+                // A live X0 result contradicts a void managed declaration.
+                // Do not invent a value for its normal or phi consumers.
+                if m.return_mask(mid) == 0
+                    && s.written(0).is_some_and(|out| g.uses[out as usize] != 0)
+                {
+                    return false;
+                }
                 let mask = m.param_mask(&m.md.methods[mid]);
                 let hidden = (mask & 255).count_ones() as u8;
                 let Some(info) = s.read(hidden) else {
@@ -148,5 +223,166 @@ impl Analysis {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Inputs;
+
+    fn input() -> Inputs {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put =
+            |off: usize, value: u64| elf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        put(0x550, 2);
+        put(0x558, 0x700);
+        put(0x560, 2);
+        put(0x568, 0x710);
+        put(0x700, 0x8a0);
+        put(0x708, 0x8c0);
+        put(0x710, 0x8e0);
+        put(0x718, 0x8f0);
+        put(0x680, 0);
+        put(0x688, 0x120000);
+        put(0x690, 1);
+        put(0x698, 0x120000);
+        put(0x6a0, 0);
+        put(0x6a8, 0x1c0000);
+        put(0x6b0, 0);
+        put(0x6b8, 0x80000);
+        Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    }
+
+    fn hierarchy(input: &Inputs) -> Model<'_> {
+        let mut m = Model::load(input).unwrap();
+        let base = &mut m.md.types[0];
+        base.byval_type = 0;
+        base.flags = 0x80;
+        base.bitfield = 0;
+        base.generic_container = -1;
+        base.parent_type = -1;
+        base.method_start = 0;
+        base.method_count = 1;
+        base.vtable_start = 0;
+        base.vtable_count = 1;
+        let mut derived = base.clone();
+        derived.byval_type = 1;
+        derived.parent_type = 0;
+        derived.method_count = 0;
+        derived.vtable_start = 1;
+        m.md.types.push(derived);
+        let f = &mut m.md.methods[0];
+        f.slot = 0;
+        f.flags = 0x440;
+        f.declaring_type = 0;
+        f.generic_container = -1;
+        f.return_type = 3;
+        f.parameters.clear();
+        m.md.vtable_methods = vec![1, 1];
+        m
+    }
+
+    #[test]
+    fn inherited_abstract_slot_requires_an_unbroken_missing_entry_chain() {
+        let input = input();
+        let mut m = hierarchy(&input);
+        assert_eq!(declaration(&m, 0, 0), Some(0));
+        assert_eq!(declaration(&m, 1, 0), Some(0));
+        assert_eq!(declaration(&m, 1, 1), None);
+        for word in [0, 2, 0xc0000001, 0x60000000] {
+            m.md.vtable_methods[1] = word;
+            assert_eq!(declaration(&m, 1, 0), None);
+        }
+        m.md.vtable_methods[1] = 1;
+        m.md.types[1].parent_type = 1;
+        assert_eq!(declaration(&m, 1, 0), None);
+        m.md.types[1].parent_type = 0;
+        m.md.types[0].generic_container = 0;
+        assert_eq!(declaration(&m, 1, 0), None);
+        m.md.types[0].generic_container = -1;
+        m.md.types[0].flags |= 0x20;
+        assert_eq!(declaration(&m, 1, 0), None);
+        m.md.types[0].flags = 0x80;
+        m.md.methods[0].flags = 0x40;
+        assert_eq!(declaration(&m, 1, 0), None);
+    }
+
+    #[test]
+    fn a_local_slot_blocks_inherited_lookup_even_when_unusable() {
+        let input = input();
+        let mut m = hierarchy(&input);
+        let mut local = m.md.methods[0].clone();
+        local.declaring_type = 1;
+        local.flags = 0x40;
+        m.md.types[1].method_start = 1;
+        m.md.types[1].method_count = 1;
+        m.md.methods.push(local);
+        assert_eq!(declaration(&m, 1, 0), None);
+        m.md.methods[1].flags = 0x440;
+        assert_eq!(declaration(&m, 1, 0), Some(1));
+        m.md.methods.push(m.md.methods[1].clone());
+        m.md.types[1].method_count = 2;
+        assert_eq!(declaration(&m, 1, 0), None);
+    }
+
+    #[test]
+    fn inherited_slot_still_requires_a_same_receiver_pair_and_memory_version() {
+        let input = input();
+        let m = hierarchy(&input);
+        let bind = |base: u32, pair: u32, between: u32| {
+            let bytes = [base, pair, between, 0xd63f0100, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.tags[0] = Tag::Value(1);
+            a.track(&g);
+            a.rebind_virtuals(&g, &m, 0, &Facts::default());
+            a.calls.get(&0x100c).copied()
+        };
+        // ldr x9,[x0] ; ldp x8,x1,[x9,#312] ; nop ; blr x8
+        assert_eq!(bind(0xf9400009, 0xa9538528, 0xd503201f), Some(0));
+        assert_eq!(bind(0xf9400049, 0xa9538528, 0xd503201f), None);
+        assert_eq!(bind(0xf9400009, 0xa9538928, 0xd503201f), None);
+        assert_eq!(bind(0xf9400009, 0xa9538528, 0xf900013f), None);
+    }
+
+    #[test]
+    fn inherited_concrete_entry_must_match_all_the_way_to_its_owner() {
+        let input = input();
+        let mut m = hierarchy(&input);
+        m.md.types[0].flags = 0;
+        m.md.types[1].flags = 0;
+        m.md.methods[0].flags = 0x46;
+        m.md.vtable_methods = vec![0x6000_0001; 2];
+        assert_eq!(declaration(&m, 1, 0), Some(0));
+        m.md.vtable_methods[0] = 1;
+        assert_eq!(declaration(&m, 1, 0), None);
+        m.md.vtable_methods[0] = 0x6000_0001;
+        m.md.types[1].method_count = 1;
+        assert_eq!(declaration(&m, 1, 0), None);
+    }
+
+    #[test]
+    fn an_intrinsic_reference_requires_the_matching_byval_registration() {
+        let input = input();
+        let mut m = hierarchy(&input);
+        m.md.types[0].flags = 0;
+        m.md.methods[0].flags = 0x46;
+        m.md.vtable_methods[0] = 0x60000001;
+        assert_eq!(declaration(&m, 2, 0), None);
+        m.md.types[0].byval_type = 2;
+        assert_eq!(declaration(&m, 2, 0), Some(0));
+        m.md.vtable_methods[0] = 0x60000003;
+        assert_eq!(declaration(&m, 2, 0), None);
     }
 }

@@ -3,6 +3,7 @@
 mod abstract_slots;
 mod context;
 mod delegate;
+mod direct_results;
 mod generic;
 mod indirect;
 pub(crate) mod lookup;
@@ -538,6 +539,25 @@ impl Analysis {
             Alloc(Id),
             As(Id),
         }
+        // Only a whole pointer field is a receiver. Never propagate the
+        // aggregate type itself (or a packed scalar) as an object address.
+        let reference_words = |ty| {
+            let mut words = [None; 2];
+            if m.pair_size(ty).is_some()
+                && let Some(members) = fields(m, ty)
+            {
+                for f in members {
+                    if !f.is_static
+                        && f.width == 8
+                        && matches!(f.offset, 16 | 24)
+                        && m.info(f.ty as u32).is_some_and(|t| reference(m, t))
+                    {
+                        words[(f.offset as usize - 16) / 8] = Some(f.ty);
+                    }
+                }
+            }
+            words
+        };
         self.tags.fill(Unknown);
         for (r, label, t) in m.params(&m.md.methods[method]) {
             if r < SP
@@ -559,6 +579,12 @@ impl Analysis {
                     }))
             {
                 self.tags[r as usize] = Value(t)
+            } else if r < 7 {
+                for (i, ty) in reference_words(t).into_iter().enumerate() {
+                    if let Some(ty) = ty {
+                        self.tags[r as usize + i] = Value(ty);
+                    }
+                }
             }
         }
         let mut rules = vec![];
@@ -585,6 +611,12 @@ impl Analysis {
                             .is_some_and(|i| reference(m, i) || i.kind == 2)
                         {
                             self.tags[out as usize] = Value(ty)
+                        } else {
+                            for (i, ty) in reference_words(ty).into_iter().enumerate() {
+                                if let (Some(ty), Some(id)) = (ty, s.written(i as u8)) {
+                                    self.tags[id as usize] = Value(ty);
+                                }
+                            }
                         }
                     } else if let Flow::Call(t) = s.ins.flow
                         && let Some(h) = m.helpers.get(&t)
@@ -726,7 +758,8 @@ impl Analysis {
         a.solve(g, m, method, facts);
         a.bind_calls(g, m, facts);
         a.bind_delegates(g, m);
-        if !a.calls.is_empty() {
+        a.direct_results(g, m, facts);
+        if !a.calls.is_empty() || !a.specialized.is_empty() {
             a.solve(g, m, method, facts)
         }
         a.rebind_virtuals(g, m, method, facts);

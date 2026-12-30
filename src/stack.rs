@@ -65,6 +65,13 @@ impl State {
         let dest = gpr64(args.first()?)?;
         let value = match ins.mnemonic.as_str() {
             "mov" if args.len() == 2 => self.get(&args[1])?,
+            // Entry SP is 16-byte aligned. ORR by a mask confined to
+            // these bits preserves the same aligned base. This is bitwise,
+            // not addition: a set bit at the source stays set.
+            "orr" if args.len() == 3 && dest != SP => {
+                let bits = u8::from_str_radix(args[2].strip_prefix("#0x")?, 16).ok()?;
+                (bits < 16).then_some(self.get(&args[1])? | i64::from(bits))?
+            }
             // ADD/SUB (immediate), including the optional 12-bit shift.
             // Register forms and W-register truncation lose base provenance.
             "add" | "adds" | "sub" | "subs" if ins.word & 0x9f80_0000 == 0x9100_0000 => {

@@ -22,6 +22,26 @@ fn signature<'a>(
     crate::specialize::register_call(m, sig).then_some((original, sig))
 }
 
+/// A resolved indirect call can still be wholly register-based. Only
+/// accept one-register arguments here; leave value aggregates, generic
+/// variables and any spill window to the conservative path.
+pub(super) fn register_only(s: &Step, m: &Model<'_>, a: &Analysis) -> bool {
+    signature(s, m, a).is_some_and(|(_, sig)| {
+        let scalar = |idx: i32, result: bool| {
+            m.info(idx as u32).is_some_and(|t| {
+                if t.by_ref {
+                    return !result;
+                }
+                if matches!(t.kind, 1..=14 | 0x18 | 0x19 | 0x1c) {
+                    return true;
+                }
+                crate::infer::reference(m, t) && crate::layout::closed_element(m, t)
+            })
+        };
+        scalar(sig.return_type, true) && sig.parameters.iter().all(|p| scalar(p.type_index, false))
+    })
+}
+
 fn element(s: &Step, r: Reg, m: &Model<'_>, a: &Analysis) -> Option<i32> {
     let (original, sig) = signature(s, m, a)?;
     // A returned pointer might access the slot outside a proven borrow.

@@ -35,8 +35,32 @@ fn substitute(
     owner: u32,
     container: &GenericContainer,
     args: &[i32],
+    wrappers: bool,
 ) -> Option<i32> {
     let t = m.info(u32::try_from(index).ok()?)?;
+    // A signature can wrap a variable in a registered type (e.g.
+    // Nullable<T>). Bind only direct variables from this exact container,
+    // then require the complete closed instance and its supported ABI.
+    if wrappers && t.kind == 0x15 && !t.by_ref && !crate::layout::closed_element(m, t) {
+        let d = m.md.types.get(t.definition? as usize)?;
+        let mut parts = crate::layout::arguments(m, t, d)?;
+        if !(1..=32).contains(&parts.len()) {
+            return None;
+        }
+        for part in &mut parts {
+            let arg = m.info(*part as u32)?;
+            if matches!(arg.kind, 0x13 | 0x1e) {
+                *part = argument(arg, owner, container, &m.md.generic_parameters, args)?;
+            } else if arg.by_ref || !crate::layout::closed_element(m, arg) {
+                return None;
+            }
+        }
+        let closed = *m
+            .constructed_types
+            .get_or_init(|| crate::layout::constructed(m))
+            .get(&(t.definition, parts))?;
+        return supported(m, closed, m.info(closed as u32)?, result).then_some(closed);
+    }
     if !matches!(t.kind, 0x13 | 0x1e) {
         return ((!result && borrowed(m, t)) || supported(m, index, t, result)).then_some(index);
     }
@@ -69,6 +93,7 @@ fn supported(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
     // A packed return can be consumed by individual shifts and compares.
     // Until those uses are modelled, accept only single-field wrappers.
     scalar_or_hfa(m, index, t, result)
+        || m.pair_size(index).is_some()
         || crate::layout::single_gpr_fields(m, t).is_some_and(|n| !result || n == 1)
 }
 
@@ -162,6 +187,16 @@ pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<Metho
 }
 
 pub(crate) fn class_call(m: &Model<'_>, ty: i32, id: usize, args: &[i32]) -> Option<MethodDef> {
+    class_call_with(m, ty, id, args, false)
+}
+
+pub(crate) fn class_call_with(
+    m: &Model<'_>,
+    ty: i32,
+    id: usize,
+    args: &[i32],
+    wrappers: bool,
+) -> Option<MethodDef> {
     let method = m.md.methods.get(id)?;
     let t = m.info(ty as u32)?;
     if t.kind != 0x15
@@ -185,7 +220,7 @@ pub(crate) fn class_call(m: &Model<'_>, ty: i32, id: usize, args: &[i32]) -> Opt
             return None;
         }
     }
-    let replace = |index, result| substitute(m, index, result, owner, c, args);
+    let replace = |index, result| substitute(m, index, result, owner, c, args, wrappers);
     let mut signature = method.clone();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;
@@ -195,6 +230,14 @@ pub(crate) fn class_call(m: &Model<'_>, ty: i32, id: usize, args: &[i32]) -> Opt
 }
 
 pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, String)> {
+    resolve_with(m, spec, false)
+}
+
+pub(crate) fn resolve_with(
+    m: &Model<'_>,
+    spec: u32,
+    wrappers: bool,
+) -> Option<(usize, MethodDef, String)> {
     let id = m.native.method_spec(spec)?;
     let original = m.md.methods.get(id as usize)?;
     let owner = u32::try_from(original.generic_container).ok()?;
@@ -219,7 +262,7 @@ pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, Str
         }
         args.push(index);
     }
-    let replace = |index, result| substitute(m, index, result, owner, c, &args);
+    let replace = |index, result| substitute(m, index, result, owner, c, &args, wrappers);
     let mut signature = original.clone();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;

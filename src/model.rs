@@ -21,9 +21,9 @@ struct ArgRegs {
 impl ArgRegs {
     // AAPCS64 C.1-C.3: an HFA must fit in full or pass on the stack,
     // consuming the remaining vector slots. Integer slots are independent.
-    fn assign(&mut self, vector_lanes: u8) -> Reg {
+    fn assign(&mut self, vector_lanes: u8, pair: bool) -> Reg {
         let (next, base, n) = if vector_lanes == 0 {
-            (&mut self.general, 0, 1)
+            (&mut self.general, 0, if pair { 2 } else { 1 })
         } else {
             (&mut self.vector, V0, vector_lanes)
         };
@@ -77,6 +77,7 @@ pub struct Model<'a> {
     pub image_of_type: Vec<usize>,
     boundaries: Vec<u64>,
     hfas: Vec<OnceLock<Option<Hfa>>>,
+    pair_sizes: Vec<OnceLock<Option<u8>>>,
     info_cache: Vec<OnceLock<Option<TypeInfo>>>,
     byref_types: OnceLock<HashMap<(u8, u64), i32>>,
     pub(crate) type_ids: OnceLock<HashMap<u64, i32>>,
@@ -368,6 +369,9 @@ impl<'a> Model<'a> {
         let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
+            pair_sizes: (0..native.type_count().min(500_000))
+                .map(|_| OnceLock::new())
+                .collect(),
             type_ids: OnceLock::new(),
             byref_types: OnceLock::new(),
             constructed_types: OnceLock::new(),
@@ -747,18 +751,34 @@ impl<'a> Model<'a> {
         }
     }
 
+    // Use the full runtime type index. Two closed instances of one
+    // definition can differ in size, HFA classification and dispatch ABI.
+    pub(crate) fn pair_size(&self, index: i32) -> Option<u8> {
+        let t = self.info(index as u32)?;
+        if t.by_ref || !matches!(t.kind, 0x11 | 0x15) {
+            return None;
+        }
+        let measure = || crate::layout::pair_size(self, t);
+        self.pair_sizes
+            .get(index as usize)
+            .map_or_else(measure, |slot| *slot.get_or_init(measure))
+    }
+
     // Both the emitter and liveness analysis must see the same register
     // allocation. Mask-only queries avoid constructing parameter names.
     fn layout(&self, method: &MethodDef, mut visit: impl FnMut(usize, Reg)) -> u128 {
         let mut slots = ArgRegs::default();
         if method.flags & 16 == 0 {
-            slots.assign(0);
+            slots.assign(0, false);
         } // this is always a pointer
         for (n, p) in method.parameters.iter().enumerate() {
             let lanes = self
                 .info(p.type_index as u32)
                 .map_or(0, |info| self.vector_lanes(info));
-            visit(n, slots.assign(lanes));
+            visit(
+                n,
+                slots.assign(lanes, lanes == 0 && self.pair_size(p.type_index).is_some()),
+            );
         }
         slots.mask
     }
@@ -800,7 +820,11 @@ impl<'a> Model<'a> {
         }
         let lanes = info.map_or(0, |t| self.vector_lanes(t));
         if lanes == 0 {
-            bit(0)
+            if self.pair_size(m.return_type).is_some() {
+                bit(0) | bit(1)
+            } else {
+                bit(0)
+            }
         } else {
             (bit(lanes) - 1) << V0
         }
@@ -823,6 +847,7 @@ impl<'a> Model<'a> {
             if !t.by_ref
                 && matches!(t.kind, 0x11 | 0x13 | 0x15 | 0x1e)
                 && self.hfa_info(t).is_none()
+                && self.pair_size(p.type_index).is_none()
             {
                 return None;
             }
@@ -1121,5 +1146,115 @@ mod abi_tests {
         assert_eq!(model.return_mask(0), 0xf << V0);
         assert_eq!(model.param_mask(m), 3 | (0x1f << V0));
         assert_eq!(model.call_mask(0x4100), model.param_mask(m));
+    }
+    fn pair_render(model: &Model<'_>, method: usize, words: &[u32]) -> String {
+        let code = words
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(
+            0x5100,
+            &code,
+            |pc| model.call_mask(pc),
+            model.return_mask(method),
+        )
+        .unwrap();
+        let facts = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, model, method, &facts);
+        crate::emit::render(model, &g, method, facts, a).unwrap().0
+    }
+
+    #[test]
+    fn private_reference_projection_needs_the_exact_unboxed_leaf_getter() {
+        for (load, ret, expected) in [
+            (0xf9400000u32, 0xd65f03c0u32, true),
+            (0xf9400400, 0xd65f03c0, false), // different offset
+            (0xb9400000, 0xd65f03c0, false), // narrower read
+            (0xf9400000, 0xd503201f, false), // further effects possible
+        ] {
+            let mut data = input(8, 32);
+            data.elf[0x100..0x104].copy_from_slice(&load.to_le_bytes());
+            data.elf[0x104..0x108].copy_from_slice(&ret.to_le_bytes());
+            data.elf[0x868..0x870].copy_from_slice(&0x000e0001u64.to_le_bytes());
+            let mut m = aggregate(&data, &[6, 6]);
+            m.md.types[0].generic_container = -1;
+            m.md.types[0].method_start = 0;
+            m.md.types[0].method_count = 1;
+            m.md.fields[0].name = "k".into();
+            m.md.fields[1].name = "v".into();
+            m.boundaries = vec![0x4100, 0x4108];
+            let f = &mut m.md.methods[0];
+            f.name = "get_First".into();
+            f.parameters.clear();
+            f.return_type = 6;
+            f.flags = 6;
+            f.generic_container = -1;
+            let mut caller = f.clone();
+            caller.name = "Select".into();
+            caller.declaring_type = 1;
+            caller.flags = 16;
+            caller.parameters = vec![Parameter {
+                type_index: 0,
+                name: "entry".into(),
+                token: 0,
+            }];
+            let index = m.md.methods.len();
+            m.md.methods.push(caller);
+            assert_eq!(m.pair_size(0), Some(16));
+            let text = pair_render(&m, index, &[0xd65f03c0]);
+            assert_eq!(
+                text.contains("return entry.get_First();"),
+                expected,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("Native.StructWord(entry, 0)"),
+                !expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_record_reassembly_distinguishes_word_sources_from_word_destinations() {
+        let mut data = input(4, 28);
+        data.elf[0x818..0x820].copy_from_slice(&0x00090006u64.to_le_bytes());
+        let mut m = aggregate(&data, &[1, 1, 1]);
+        m.md.types[0].generic_container = -1;
+        m.md.types[0].flags = 8;
+        m.md.types[0].method_count = 0;
+        m.md.types[0].method_start = 0;
+        for (field, name) in m.md.fields.iter_mut().zip(["a", "b", "c"]) {
+            field.name = name.into();
+        }
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.name = "Triple".into();
+        f.return_type = 0;
+        f.parameters = ["p", "q", "r"]
+            .map(|name| Parameter {
+                name: name.into(),
+                type_index: 1,
+                token: 0,
+            })
+            .to_vec();
+        // mov w0,w0; orr x0,x0,x1,lsl #32; mov w1,w2; ret.
+        let mut words = [0x2a0003e0, 0xaa018000, 0x2a0203e1, 0xd65f03c0];
+        let text = pair_render(&m, 0, &words);
+        assert!(
+            text.contains("return new Example { a =")
+                && text.contains(", b =")
+                && text.contains(", c ="),
+            "{text}"
+        );
+        // smull x0,w0,w1 writes a full 64 bits even though the first
+        // operand read aliases its destination and is only 32 bits.
+        words[0] = 0x9b217c00;
+        let text = pair_render(&m, 0, &words);
+        assert!(text.contains("Native.FromWords<Example>"), "{text}");
+        m.md.methods[0].parameters[0].type_index = 0;
+        let text = pair_render(&m, 0, &[0xd37ff800, 0xd65f03c0]); // lsl x0,x0,#1
+        assert!(text.contains("Native.FromWords<Example>"), "{text}");
     }
 }

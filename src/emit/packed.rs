@@ -41,7 +41,7 @@ fn unsigned(width: i64) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn integer_bits(kind: u8, member: &str, width: i64) -> Option<String> {
+pub(super) fn integer_bits(kind: u8, member: &str, width: i64) -> Option<String> {
     Some(match kind {
         2 => format!("({member} ? 1U : 0U)"),
         3..=11 => format!("unchecked(({}){member})", unsigned(width)?),

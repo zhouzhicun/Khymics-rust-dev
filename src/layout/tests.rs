@@ -334,7 +334,11 @@ fn one_word_generic_requires_non_float_evidence_and_closed_ownership() {
     assert!(accepts(&m, 5)); // bool + int (eight bytes including padding)
     assert!(accepts(&m, 6)); // bool + bool
     assert!(!accepts(&m, 0)); // open
-    assert!(!accepts(&m, 7)); // twelve bytes
+    // Twelve bytes are no longer forced through one register. The
+    // recursive instantiation below still has no provable layout.
+    assert!(single_gpr_fields(&m, m.info(7).unwrap()).is_none());
+    assert_eq!(m.pair_size(7), Some(12));
+    assert!(accepts(&m, 7));
     assert!(!accepts(&m, 8)); // recursive
     let mut invalid = build(&input);
     invalid.md.generic_parameters[0].owner = 1;
@@ -374,7 +378,9 @@ fn narrow_wrapper_cannot_certify_a_second_open_argument_or_wide_value() {
         let mut m = model(&data, &vec![1; n]);
         m.md.types[0].flags = 8;
         assert_eq!(width(&m, m.info(5).unwrap()), Some((n * 8) as i64));
-        assert!(!crate::specialize::register_call(&m, &f));
+        assert_eq!(m.pair_size(5), (n == 2).then_some(16));
+        assert_eq!(crate::specialize::register_call(&m, &f), n == 2);
+        assert_eq!(m.result_mask(&f), if n == 2 { 3 } else { 1 });
         assert!(single_gpr_fields(&m, m.info(5).unwrap()).is_none());
     }
 }
@@ -562,4 +568,202 @@ fn context_recovers_argument_identity_without_fabricating_an_interface_index() {
     m.md.generic_parameters[0].owner = 0;
     m.md.types[0].flags = 0;
     assert!(context_type(&m, 0, 0).is_none());
+}
+
+#[test]
+fn pair_argument_bounds_keep_hidden_method_info_and_derived_words_visible() {
+    use crate::{
+        graph::Graph,
+        infer::Analysis,
+        model::AddressMethods,
+        stack::{Action, Plan},
+    };
+    let input = fixture();
+    let mut m = model(&input, &[2, 1]);
+    m.md.types[0].flags = 8;
+    assert_eq!(m.pair_size(7), Some(12));
+    let callee = 0x1028;
+    m.address_map.insert(callee, AddressMethods::Single(0));
+    let run = |m: &Model<'_>, call: u32, ptr: u32| {
+        let mut a = Analysis::default();
+        a.calls.insert(0x1008, 0);
+        let words = [
+            0xd10083ff, 0xf90003e0, call, 0xf94003e1, 0x910083ff, 0xd65f03c0,
+        ];
+        let mut bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        if ptr != 0 {
+            bytes.splice(4..4, ptr.to_le_bytes());
+            a.calls.insert(0x100c, 0);
+        }
+        let g = Graph::build(0x1000, &bytes, |t| m.call_mask(t), 0).unwrap();
+        Plan::build(&g, |t| m.outgoing_stack(t), Some((m, &a)))
+            .action(if ptr == 0 { 0x100c } else { 0x1010 }, 0)
+    };
+    for receiver in [false, true] {
+        for prefix in 0..=8 {
+            let f = &mut m.md.methods[0];
+            f.flags = if receiver { 0 } else { 16 };
+            f.generic_container = -1;
+            f.return_type = 3;
+            f.parameters[0].type_index = 3;
+            f.parameters = vec![f.parameters[0].clone(); prefix + 1];
+            f.parameters[prefix].type_index = 7;
+            let expected = prefix + usize::from(receiver) + 2 < 8;
+            assert_eq!(m.outgoing_stack(callee), expected.then_some(0));
+            assert_eq!(
+                crate::specialize::register_call(&m, &m.md.methods[0]),
+                expected
+            );
+            assert_eq!(
+                run(&m, 0x94000008, 0),
+                if expected {
+                    Action::Load(0)
+                } else {
+                    Action::Keep
+                }
+            );
+            // An indirect pair call is outside the scalar-only refinement.
+            assert_eq!(run(&m, 0xd63f0120, 0), Action::Keep);
+        }
+    }
+    let f = &mut m.md.methods[0];
+    f.flags = 16;
+    f.parameters.truncate(1);
+    f.parameters[0].type_index = 7;
+    // A derived second word is still an escape even without a separate
+    // formal at X1. The shifted BL keeps the same target address.
+    assert_eq!(run(&m, 0x94000007, 0x910003e1), Action::Keep);
+    m.md.methods[0].return_type = 7;
+    assert_eq!(run(&m, 0x94000007, 0x910003e8), Action::Keep);
+}
+
+fn pair_model(data: &Inputs) -> Model<'_> {
+    let mut m = model(data, &[2, 1]);
+    m.md.types[0].flags = 8;
+    let f = &mut m.md.methods[0];
+    f.name = "Relay".into();
+    f.flags = 16;
+    f.generic_container = -1;
+    f.parameters[0].type_index = 7;
+    f.parameters[0].name = "arg".into();
+    f.return_type = 7;
+    m.address_map
+        .insert(0x1100, crate::model::AddressMethods::Single(0));
+    m
+}
+
+fn pair_source(m: &Model<'_>, words: &[u32]) -> String {
+    let bytes = words
+        .iter()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = crate::graph::Graph::build(0x1000, &bytes, |addr| m.call_mask(addr), m.return_mask(0))
+        .unwrap();
+    let facts = crate::usage::Facts::default();
+    let a = crate::infer::Analysis::new(&g, m, 0, &facts);
+    crate::emit::render(m, &g, 0, facts, a).unwrap().0
+}
+
+#[test]
+fn dual_word_forwarding_requires_identity_order_and_all_meaningful_bytes() {
+    let data = fixture();
+    let m = pair_model(&data);
+    assert_eq!(m.param_mask(&m.md.methods[0]), 3);
+    assert_eq!(m.return_mask(0), 3);
+    for (ops, whole) in [
+        (&[0xd503201f][..], true),
+        (&[0xaa0103e9, 0xaa0903e1], true), // preserve high via x9
+        (&[0x2a0103e1], true),             // a 12-byte record may clear bits 96..127
+        (&[0x2a0003e0], false),            // low half truncated
+        (&[0x92403c21], false),            // and x1,x1,#0xffff
+        (&[0xaa0003e1], false),            // duplicate low half
+        (&[0xaa0003e9, 0xaa0103e0, 0xaa0903e1], false), // reversed
+    ] {
+        let mut words = ops.to_vec();
+        words.push(0xd65f03c0);
+        let text = pair_source(&m, &words);
+        assert_eq!(text.contains("return arg;"), whole, "{text}");
+        assert_eq!(text.contains("Native.FromWords<"), !whole, "{text}");
+    }
+}
+
+#[test]
+fn a_pair_result_is_evaluated_once_and_a_different_call_cannot_supply_its_high_word() {
+    let data = fixture();
+    let m = pair_model(&data);
+    let text = pair_source(&m, &[0x94000040, 0xd65f03c0]);
+    assert!(text.contains("return __result_1000;"), "{text}");
+    assert_eq!(text.matches(".Relay(arg)").count(), 1, "{text}");
+    assert!(!text.contains("Native."), "{text}");
+    let text = pair_source(
+        &m,
+        &[0x94000040, 0xaa0103f3, 0x9400003e, 0xaa1303e1, 0xd65f03c0],
+    );
+    assert!(
+        text.contains("Native.FromWords<")
+            && text.contains("Native.StructWord(__result_1000, 1)")
+            && text.contains("Native.StructWord(__result_1008, 0)"),
+        "{text}"
+    );
+    assert!(!text.contains("Native.After("), "{text}");
+}
+
+#[test]
+fn a_value_type_receiver_is_one_pointer_even_for_a_two_register_record() {
+    let data = fixture();
+    let mut m = pair_model(&data);
+    let f = &mut m.md.methods[0];
+    f.flags = 0;
+    m.md.types[0].byval_type = 7;
+    assert_eq!(m.param_mask(&m.md.methods[0]), 7);
+    let text = pair_source(&m, &[0x94000040, 0xd65f03c0]);
+    assert!(
+        text.contains("this.Relay(arg)") && text.contains("return __result_1000;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn whole_pair_stack_access_requires_both_halves_in_order_and_no_other_use() {
+    let mut data = fixture();
+    data.elf[0x7b8..0x7c0].copy_from_slice(&0x000b_0000u64.to_le_bytes());
+    let mut m = pair_model(&data);
+    m.md.methods[0].parameters[0].type_index = 5;
+    m.md.methods[0].return_type = 5;
+    assert_eq!(m.pair_size(5), Some(16));
+    let text = pair_source(&m, &[0xd10043ff, 0xa90007e0, 0x910043ff, 0xd65f03c0]);
+    assert!(text.contains("Native.StackWrite16(-16, arg)"), "{text}");
+    let text = pair_source(&m, &[0xd10043ff, 0xa90003e1, 0x910043ff, 0xd65f03c0]);
+    assert!(!text.contains("StackWrite16"), "{text}");
+    let text = pair_source(
+        &m,
+        &[0xd10043ff, 0xa94007e0, 0x9400003e, 0x910043ff, 0xd65f03c0],
+    );
+    assert_eq!(text.matches("Native.StackRead16<").count(), 1, "{text}");
+    let text = pair_source(
+        &m,
+        &[0xd10043ff, 0xa94007e0, 0x2a0103e1, 0x910043ff, 0xd65f03c0],
+    );
+    assert!(
+        text.contains("Native.FromWords<") && !text.contains("StackRead16"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_scalar_tail_cannot_supply_both_halves_of_a_record() {
+    let data = fixture();
+    let mut m = pair_model(&data);
+    let mut target = m.md.methods[0].clone();
+    target.return_type = 3;
+    let id = m.md.methods.len();
+    m.md.methods.push(target);
+    m.address_map
+        .insert(0x1100, crate::model::AddressMethods::Single(id));
+    let text = pair_source(&m, &[0x14000040]);
+    assert!(text.contains("return Native.Tail("), "{text}");
 }

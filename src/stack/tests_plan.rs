@@ -333,3 +333,132 @@ fn a_join_cannot_bound_the_extent_of_an_escaped_pointer() {
         assert_eq!(p.action(PC + 4, 0), Keep);
     }
 }
+
+#[test]
+fn aligned_low_mask_orr_preserves_the_frame_origin() {
+    let read = |base, mask| {
+        let words = [
+            ALLOC, base, mask, 0xf90007e0, // str x0,[sp,#8]
+            0xf9400121, // ldr x1,[x9]
+            FREE, RET,
+        ];
+        plan(&words, None).1
+    };
+    for base in [0x910003f3, 0x910023f3] {
+        // sp or sp + 8
+        let p = read(base, 0xb27d0269); // orr x9,x19,#8
+        assert_eq!(p.get(&(PC + 16)), Some(&-24));
+        assert_eq!(p.action(PC + 12, 0), Save(0));
+        assert_eq!(p.action(PC + 16, 0), Load(0));
+    }
+    for mask in [0xb27c0269, 0x321d0269, 0xaa010269] {
+        // bit 4, W register, register mask
+        let p = read(0x910003f3, mask);
+        assert_eq!(p.get(&(PC + 16)), None);
+        assert_eq!(p.action(PC + 12, 0), Keep);
+    }
+}
+
+fn managed_input() -> crate::input::Inputs {
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    let mut put =
+        |addr: usize, value: u64| elf[addr..addr + 8].copy_from_slice(&value.to_le_bytes());
+    put(0x530, 4);
+    put(0x538, 0x700);
+    for (i, bits) in [0x80110000, 0x00020000, 0x00180000, 0x00130000]
+        .into_iter()
+        .enumerate()
+    {
+        put(0x700 + i * 8, 0x780 + i as u64 * 16);
+        put(0x788 + i * 16, bits);
+    }
+    crate::input::Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    }
+}
+
+#[test]
+fn scratch_x8_is_dead_only_for_a_direct_proven_result() {
+    use crate::model::{AddressMethods, Model};
+    let input = managed_input();
+    let mut m = Model::load(&input).unwrap();
+    m.md.types[0].bitfield = 1;
+    let (g, _) = plan(
+        &[
+            ALLOC, PUT, 0xb4000040, // cbz x0,call
+            0x910003e8, // mov x8,sp only on one incoming path
+            CALL, GET, FREE, RET,
+        ],
+        None,
+    );
+    let action = |m: &Model<'_>| {
+        Plan::build(&g, |_| Some(0), Some((m, &Default::default()))).action(PC + 20, 0)
+    };
+    assert_eq!(action(&m), Keep);
+    m.address_map.insert(PC + 48, AddressMethods::Single(0));
+    for (ty, expected) in [(1, Load(0)), (0, Keep), (3, Keep)] {
+        m.md.methods[0].return_type = ty;
+        assert_eq!(action(&m), expected, "{}", g.dump());
+    }
+}
+
+#[test]
+fn a_lower_pointer_copy_does_not_bound_the_storage_behind_a_receiver() {
+    use crate::model::{AddressMethods, Model};
+    let input = managed_input();
+    let mut m = Model::load(&input).unwrap();
+    m.md.types[0].bitfield = 1;
+    let f = &mut m.md.methods[0];
+    f.flags = 0;
+    f.parameters.clear();
+    m.address_map.insert(PC + 52, AddressMethods::Single(0));
+    // Only eight bytes separate the receiver/result from saved FP.
+    // The copy below it proves nothing about the upper bound.
+    for (reg, result) in [(0, 1), (8, 0)] {
+        let (g, _) = plan(
+            &[
+                ALLOC,
+                0xa9017bfd,
+                0x910023e9,
+                0xf90003e9,       // add x9,sp,#8; str x9,[sp]
+                0x910023e0 | reg, // address in x0 or x8
+                CALL,
+                0xf94007e1,
+                0xa9417bfd,
+                FREE,
+                RET,
+            ],
+            None,
+        );
+        m.md.methods[0].return_type = result;
+        let p = Plan::build(&g, |_| Some(0), Some((&m, &Default::default())));
+        for offset in [4, 12, 24, 28] {
+            assert_eq!(p.action(PC + offset, 0), Keep);
+        }
+    }
+}
+
+#[test]
+fn only_a_complete_register_signature_bounds_an_indirect_call() {
+    use crate::{infer::Analysis, model::Model};
+    let input = managed_input();
+    let mut m = Model::load(&input).unwrap();
+    let (g, _) = plan(&[ALLOC, PUT, 0xd63f0120, GET, FREE, RET], None);
+    let action =
+        |m: &Model<'_>, a: &Analysis| Plan::build(&g, |_| None, Some((m, a))).action(PC + 12, 0);
+    let mut a = Analysis::default();
+    assert_eq!(action(&m, &a), Keep);
+    a.calls.insert(PC + 8, 0);
+    let method = &mut m.md.methods[0];
+    method.return_type = 1;
+    method.parameters[0].type_index = 1;
+    assert_eq!(action(&m, &a), Load(0));
+    m.md.methods[0].parameters[0].type_index = 0;
+    assert_eq!(action(&m, &a), Keep);
+    let args = &mut m.md.methods[0].parameters;
+    args[0].type_index = 1;
+    args.resize(7, args[0].clone()); // receiver + 7 args spills MethodInfo*
+    assert_eq!(action(&m, &a), Keep);
+}

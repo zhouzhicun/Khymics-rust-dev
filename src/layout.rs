@@ -259,7 +259,7 @@ pub(crate) fn closed_element(m: &Model<'_>, t: TypeInfo) -> bool {
     check(m, t, 0, &mut 128).is_some()
 }
 
-fn constructed(m: &Model<'_>) -> Constructed {
+pub(crate) fn constructed(m: &Model<'_>) -> Constructed {
     let mut result = Constructed::new();
     for i in 0..m.native.type_count().min(i32::MAX as u32) {
         if let Some(t) = m.info(i)
@@ -432,6 +432,16 @@ impl<'m, 'a> Walker<'m, 'a> {
 /// layout. Return the number of fields so a consumer can distinguish a
 /// scalar wrapper from several packed components.
 pub(crate) fn single_gpr_fields(m: &Model<'_>, t: TypeInfo) -> Option<usize> {
+    gpr_layout(m, t, false).map(|(_, count)| count)
+}
+
+/// A closed, measured non-HFA occupying two consecutive integer
+/// registers. Include ABI tail padding, but never a third partial word.
+pub(crate) fn pair_size(m: &Model<'_>, t: TypeInfo) -> Option<u8> {
+    gpr_layout(m, t, true).map(|(bytes, _)| bytes)
+}
+
+fn gpr_layout(m: &Model<'_>, t: TypeInfo, pair: bool) -> Option<(u8, usize)> {
     let owner = t.definition?;
     let d = m.md.types.get(owner as usize)?;
     if t.by_ref
@@ -447,18 +457,20 @@ pub(crate) fn single_gpr_fields(m: &Model<'_>, t: TypeInfo) -> Option<usize> {
         return None;
     }
     // Reject oversized non-generic values before walking their fields.
-    if (t.kind == 0x11 && registered_size(m, owner)? > 8) || (t.kind == 0x15 && d.flags & 0x18 != 8)
+    let sizes = if pair { 9..=16 } else { 1..=8 };
+    if (t.kind == 0x11 && !sizes.contains(&registered_size(m, owner)?))
+        || (t.kind == 0x15 && d.flags & 0x18 != 8)
     {
         return None;
     }
     let mut members = Vec::new();
-    let size = Walker::new(m).measure(t, Some(&mut members))?.bytes;
-    if !(1..=8).contains(&size) {
+    let Storage { bytes, align } = Walker::new(m).measure(t, Some(&mut members))?;
+    if !sizes.contains(&bytes) || align > 8 {
         return None;
     }
     let mut general = false;
     let count = members.len();
-    let mut members = members.iter();
+    let mut members = members.iter().peekable();
     for i in 0..d.field_count {
         let number = d.field_start.checked_add(i)? as usize;
         if m.info(m.md.fields.get(number)?.type_index as u32)?
@@ -466,6 +478,12 @@ pub(crate) fn single_gpr_fields(m: &Model<'_>, t: TypeInfo) -> Option<usize> {
             & 0x50
             != 0
         {
+            continue;
+        }
+        // A nested constructed field without a registration has no
+        // exposed type. Walker has still measured its complete storage.
+        // Another, resolved field must prove an integer-register ABI.
+        if pair && t.kind == 0x15 && members.peek().is_none_or(|f| f.number != number) {
             continue;
         }
         let field = members.next()?;
@@ -481,10 +499,13 @@ pub(crate) fn single_gpr_fields(m: &Model<'_>, t: TypeInfo) -> Option<usize> {
             12 | 13 => {}
             0x11 if crate::infer::enum_storage(m, field.ty).is_some() => general = true,
             _ if reference(m, value) && closed_element(m, value) => general = true,
+            // Nested records were measured recursively. They may be HFAs
+            // themselves, so require positive non-FP evidence elsewhere.
+            0x11 | 0x15 if pair && !reference(m, value) && closed_element(m, value) => {}
             _ => return None,
         }
     }
-    general.then_some(count)
+    general.then_some((bytes as u8, count))
 }
 
 #[cfg(test)]
