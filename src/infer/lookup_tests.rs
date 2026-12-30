@@ -63,6 +63,7 @@ fn custom(
             facts: &facts,
             vtable: 312,
             count_offset,
+            generic: &|_, _, _, _| false,
             accepts: &|t, ty, slot, pc| t == pc - 32 + 0x200 && ty == 12 && slot == 2,
         },
     )
@@ -142,4 +143,120 @@ fn preserve_an_escaping_count_even_after_the_dispatch() {
         302,
     );
     assert!(p.redirect.is_empty());
+}
+
+fn dynamic_plan(change: impl FnOnce(&mut [u32]), matched: bool) -> LookupPlan {
+    let mut words = [
+        0xaa1e03f3u32,
+        0xaa0003f4, // save LR and receiver
+        0xf9400288,
+        0xf94002f5, // klass, closed MethodInfo
+        0x79425d09,
+        0xf94012a1,
+        0x7940a2a2,
+        0xb4000129, // count, interface, slot, cbz
+        0xf940590a,
+        0x9100214a, // seed
+        0xf85f814b,
+        0xeb01017f,
+        0x540000e0, // probe
+        0xf1000529,
+        0x9100414a,
+        0x54ffff61, // next
+        0xaa1403e0,
+        0x94000080,
+        0x14000005, // slow path
+        0xb9400149,
+        0x0b020129,
+        0x8b29d108,
+        0x9104e100, // offset + matched slot
+        0xf9400400,
+        0xaa1503e1,
+        0x940000a0, // pair.method, spec, resolver
+        0xaa0003e1,
+        0xf9400428,
+        0xaa1403e0,
+        0xd63f0100, // hidden arg, pointer, object, BLR
+        0xaa1303fe,
+        0xd65f03c0,
+    ];
+    change(&mut words);
+    let bytes = words
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let mut g = Graph::build(0x1000, &bytes, |a| if a == 0x1244 { 7 } else { 3 }, bit(0)).unwrap();
+    let mut a = Analysis::default();
+    a.track(&g);
+    let mut facts = Facts::default();
+    facts.specs.insert(g.steps[3].written(21).unwrap(), 15);
+    if matched {
+        a.calls.insert(g.steps[29].ins.pc, 2);
+    }
+    g.refine_arguments(3, |s| {
+        Some((
+            match s.ins.flow {
+                Flow::CallIndirect => 1,
+                Flow::Call(0x1244) => 7,
+                _ => 3,
+            },
+            1,
+        ))
+    });
+    a.lookup_plan(
+        &g,
+        &Evidence {
+            reads: &HashSet::new(),
+            facts: &facts,
+            vtable: 312,
+            count_offset: 302,
+            accepts: &|_, _, _, _| false,
+            generic: &|lookup, resolver, spec, call| {
+                let pc = call.ins.pc;
+                crate::infer::generic::private_target(call, 1)
+                    && (lookup, resolver, spec, pc) == (0x1244, 0x12e4, 15, 0x1074)
+            },
+        },
+    )
+}
+
+#[test]
+fn generic_lookup_needs_private_resolver_and_same_dynamic_slot() {
+    let p = dynamic_plan(|_| {}, true);
+    assert_eq!(p.redirect.get(&0), Some(&6));
+    assert_eq!(p.skip.iter().filter(|&&v| v).count(), 5);
+    assert!(p.silent.contains(&2) && p.silent.contains(&4));
+    assert!(dynamic_plan(|_| {}, false).redirect.is_empty());
+    let alias = dynamic_plan(
+        |words| {
+            words[27] = 0xf9400421; // ldr x1, [x1,#8]
+            words[29] = 0xd63f0020; // blr x1
+        },
+        true,
+    );
+    assert!(alias.redirect.is_empty());
+    for (i, w) in [
+        (5, 0xf94016a1),  // adjacent class field
+        (6, 0x7940a2c2),  // slot of a different MethodInfo
+        (17, 0x94000081), // different fallback
+        (20, 0x0b030129), // other fast path slot
+        (20, 0x0b020069), // same slot, wrong offset
+        (23, 0xf9400000), // method pointer, not MethodInfo
+        (24, 0xaa1603e1), // another generic argument list
+        (25, 0x940000a1), // different helper
+        (26, 0xf9000280), // observable write
+        (27, 0xf9400028), // nonvirtual method pointer
+        (28, 0xaa1503e0), // wrong receiver
+        (30, 0xf9000295), // outside metadata user (must keep the load)
+    ] {
+        let changed = dynamic_plan(|words| words[i] = w, true);
+        if i == 30 {
+            assert!(changed.retired.len() < p.retired.len());
+        } else {
+            assert!(
+                changed.redirect.is_empty(),
+                "unexpected fold after patch at {i}"
+            );
+        }
+    }
 }

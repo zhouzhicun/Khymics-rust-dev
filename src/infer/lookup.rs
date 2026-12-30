@@ -1,8 +1,10 @@
 //! Project a private IL2CPP interface search onto its already bound call.
 //! The machine graph and memory SSA remain intact. No part of an unproved
 //! lookup is removed merely because it resembles an interface loop.
+mod generic;
 use super::*;
 use crate::graph::{Block, FLAGS, MEM};
+use generic::Dynamic;
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -19,6 +21,7 @@ struct Evidence<'a> {
     vtable: i64,
     count_offset: i64,
     accepts: &'a dyn Fn(u64, i32, u16, u64) -> bool,
+    generic: &'a dyn Fn(u64, u64, u32, &Step) -> bool,
 }
 
 struct Region {
@@ -28,6 +31,7 @@ struct Region {
     class: Option<usize>,
     pair: Id,
     interface: Option<Id>,
+    extra: Vec<Id>,
 }
 
 fn dst(s: &Step) -> Option<Id> {
@@ -82,6 +86,42 @@ impl Analysis {
                 facts,
                 vtable: l.vtable,
                 count_offset,
+                generic: &|helper, resolver, idx, call| {
+                    let pc = call.ins.pc;
+                    let Some(&mid) = self.calls.get(&pc) else {
+                        return false;
+                    };
+                    let Some((signature, suffix)) = self.specialized.get(&pc) else {
+                        return false;
+                    };
+                    let Some(owner) = m.md.types.get(signature.declaring_type as usize) else {
+                        return false;
+                    };
+                    // The binder has already checked the hidden argument before
+                    // register refinement. A named specialization is required.
+                    matches!(m.md.version, 29 | 31 | 39)
+                        && super::generic::private_target(
+                            call,
+                            (m.param_mask(signature) & 255).count_ones() as u8,
+                        )
+                        && !suffix.is_empty()
+                        && owner.flags & 0x20 != 0
+                        && m.native.method_spec(idx).map(|n| n as usize) == Some(mid)
+                        && signature.slot != u16::MAX
+                        && Self::virtual_method(m, owner.byval_type, u32::from(signature.slot))
+                            == Some(mid)
+                        && indirect::register_call(m, signature)
+                        && m.helpers.get(&helper).is_some_and(|h| {
+                            h.name == "il2cpp_codegen_get_interface_invoke_data"
+                                && h.args == 3
+                                && h.returns
+                        })
+                        && m.helpers.get(&resolver).is_some_and(|h| {
+                            h.name == "il2cpp_codegen_get_generic_virtual_method"
+                                && h.args == 2
+                                && h.returns
+                        })
+                },
                 accepts: &|helper, ty, slot, pc| {
                     let Some(&mid) = self.calls.get(&pc) else {
                         return false;
@@ -107,7 +147,9 @@ impl Analysis {
     }
     fn lookup_plan(&self, g: &Graph, proof: &Evidence<'_>) -> LookupPlan {
         let mut plan = LookupPlan::default();
-        if self.dispatch_reads.is_empty() || proof.reads.is_empty() {
+        if (self.dispatch_reads.is_empty() || proof.reads.is_empty())
+            && (proof.facts.specs.is_empty() || self.calls.is_empty())
+        {
             return plan;
         }
         for (h, block) in g.blocks.iter().enumerate() {
@@ -135,6 +177,7 @@ impl Analysis {
             plan.silent.extend(region.class);
             plan.retired.insert(region.pair);
             plan.retired.extend(region.interface);
+            plan.retired.extend(region.extra);
             for k in region.inner {
                 plan.skip[k] = true;
                 plan.retired.extend(g.blocks[k].phis.iter().map(|p| p.id));
@@ -150,6 +193,7 @@ impl Analysis {
             vtable,
             count_offset,
             accepts,
+            ..
         } = *proof;
         let block = |i: usize| &g.blocks[i];
         let ops = |i: usize| &g.steps[block(i).ops.clone()];
@@ -254,12 +298,6 @@ impl Analysis {
             (a, b, c) if b == c => a,
             _ => return None,
         };
-        // A runtime klass inferred from an interface-typed object is not
-        // proof that the metadata denotes the declaring interface.
-        let &ty = facts.classes.get(&self.root(interface))?;
-        if ty != self.class(interface)? {
-            return None;
-        }
         let strip = |i| {
             let seq = ops(i);
             if seq
@@ -286,14 +324,12 @@ impl Analysis {
             return None;
         }
         let slot_value = helper.read(2)?;
-        let slot_load = prep.iter().find(|s| dst(s) == Some(slot_value))?;
-        let slot = match slot_load.ins.operands.get(1)?.as_str() {
-            "wzr" | "xzr" => 0,
-            v => literal(v)?,
+        let mem = load.read(MEM)?;
+        let dynamic = if facts.specs.is_empty() {
+            None
+        } else {
+            Dynamic::identify(g, facts, find, interface, slot_value, mem)
         };
-        if !(0..=65535).contains(&slot) || slot_load.ins.operands.len() != 2 {
-            return None;
-        }
         let mut phis = block(join).phis.iter().filter(|p| p.reg != MEM);
         let p = phis.next()?;
         if phis.next().is_some() || arg(p, slow)? != helper.written(0)? {
@@ -316,15 +352,9 @@ impl Analysis {
         let extended = matches!(offset.ins.mnemonic.as_str(), "ldrsw" | "ldursw");
         if !(ext == Some(true) || (ext.is_none() && extended && index == dst(offset)?))
             || pair.root != klass
-            || !((pair.offset == vtable + slot * 16 && index == dst(offset)?)
-                || (pair.offset == vtable
-                    && fast_ops.iter().any(|s| {
-                        dst(s) == Some(index) && dst(offset).is_some_and(|v| add(s, v, slot))
-                    })))
         {
             return None;
         }
-        let mem = load.read(MEM)?;
         if [table, entry, offset, helper, &g.steps[class_pos]]
             .iter()
             .any(|s| s.read(MEM) != Some(mem))
@@ -332,40 +362,78 @@ impl Analysis {
             return None;
         }
 
-        // The pair can only feed an already bound call on the join's straight
-        // line. A throwing read or an unrelated effect cannot cross lookup.
-        let mut pair_uses = 0;
-        let mut call = None;
-        for s in ops(join).iter().take(16) {
-            if s.ins.flow == Flow::CallIndirect {
-                call = Some(s);
-                break;
-            }
-            if s.ins.op == Op::Load
-                && stack::layout(&s.ins) == Some((8, s.outputs.len()))
-                && matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur" | "ldp")
-                && s.read(p.reg) == Some(p.id)
-                && s.outputs.iter().all(|(_, v)| reads.contains(v))
+        let mut removed = Vec::new();
+        let mut branch_target = None;
+        if let Some(path) = &dynamic {
+            if pair.offset != vtable
+                || ext != Some(true)
+                || !Dynamic::fast(fast_ops, dst(offset)?, slot_value, index)
             {
-                pair_uses += 1;
-            } else if !indirect::argument_step(s, facts) {
+                return None;
+            }
+            let (join_ops, target) = path.consume(self, ops(join), p.id, object, t, proof)?;
+            if g.uses[p.id as usize] != 1 {
+                return None;
+            }
+            removed.extend(path.header());
+            removed.extend(join_ops.into_iter().map(|i| block(join).ops.start + i));
+            branch_target = Some(target);
+        } else {
+            // A runtime klass inferred from an interface-typed object is not
+            // evidence that the metadata denotes the declaring interface.
+            let &ty = facts.classes.get(&self.root(interface))?;
+            if ty != self.class(interface)? {
+                return None;
+            }
+            let slot_load = prep.iter().find(|s| dst(s) == Some(slot_value))?;
+            let slot = match slot_load.ins.operands.get(1)?.as_str() {
+                "wzr" | "xzr" => 0,
+                v => literal(v)?,
+            };
+            if !(0..=65535).contains(&slot)
+                || slot_load.ins.operands.len() != 2
+                || !((pair.offset == vtable + slot * 16 && index == dst(offset)?)
+                    || (pair.offset == vtable
+                        && fast_ops.iter().any(|s| {
+                            dst(s) == Some(index) && dst(offset).is_some_and(|v| add(s, v, slot))
+                        })))
+            {
+                return None;
+            }
+            // The pair can only feed an already bound call on the join's straight
+            // line. A throwing read or an unrelated effect cannot cross lookup.
+            let mut pair_uses = 0;
+            let mut call = None;
+            for s in ops(join).iter().take(16) {
+                if s.ins.flow == Flow::CallIndirect {
+                    call = Some(s);
+                    break;
+                }
+                if s.ins.op == Op::Load
+                    && stack::layout(&s.ins) == Some((8, s.outputs.len()))
+                    && matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur" | "ldp")
+                    && s.read(p.reg) == Some(p.id)
+                    && s.outputs.iter().all(|(_, v)| reads.contains(v))
+                {
+                    pair_uses += 1;
+                } else if !indirect::argument_step(s, facts) {
+                    return None;
+                }
+            }
+            let call = call?;
+            let target = op_id(call, 0)?;
+            if !accepts(t, ty, slot as u16, call.ins.pc)
+                || self.dispatch_reads.get(&call.ins.pc)?.0 != target
+                || !self.calls.contains_key(&call.ins.pc)
+                || !reads.contains(&target)
+                || self.loads.get(&target)?.root != p.id
+                || self.root(call.read(0)?) != object
+                || pair_uses == 0
+                || g.uses[p.id as usize] != pair_uses
+            {
                 return None;
             }
         }
-        let call = call?;
-        let target = op_id(call, 0)?;
-        if !accepts(t, ty, slot as u16, call.ins.pc)
-            || self.dispatch_reads.get(&call.ins.pc)?.0 != target
-            || !self.calls.contains_key(&call.ins.pc)
-            || !reads.contains(&target)
-            || self.loads.get(&target)?.root != p.id
-            || self.root(call.read(0)?) != object
-            || pair_uses == 0
-            || g.uses[p.id as usize] != pair_uses
-        {
-            return None;
-        }
-
         // Count all private uses, including loop-carried values and clobbers
         // of the slow helper. Any additional observable result rejects the fold.
         let mut uses = HashMap::new();
@@ -386,6 +454,14 @@ impl Analysis {
         for &(_, v) in &p.args {
             add_use(v)
         }
+        for &i in &removed {
+            for &(_, v) in &g.steps[i].inputs {
+                add_use(v);
+            }
+        }
+        if let Some(v) = branch_target {
+            add_use(v);
+        }
         let local = |v| g.uses[v as usize] == uses.get(&v).copied().unwrap_or(0);
         if !local(count_id)
             || inner.iter().any(|&b| {
@@ -397,14 +473,38 @@ impl Analysis {
         {
             return None;
         }
+        let mut extra = Vec::new();
+        for &i in &removed {
+            for &(r, v) in &g.steps[i].outputs {
+                if r == MEM {
+                    continue;
+                }
+                if !local(v) {
+                    return None;
+                }
+                if g.uses[v as usize] > 0 {
+                    extra.push(v);
+                }
+            }
+        }
+        if let Some(path) = dynamic {
+            let meta = path.metadata();
+            if local(meta) && find(meta).is_some() {
+                extra.push(meta);
+            }
+        }
         // Memory SSA orders stores but cannot order independent reads that
         // might throw. Preserve the receiver check before such a read.
         let safe = (class_pos + 1..block(h).ops.end - 1).all(|i| {
             let s = &g.steps[i];
             i == count
+                || removed.contains(&i)
                 || indirect::argument_step(s, facts)
-                || dst(s)
-                    .is_some_and(|v| facts.classes.contains_key(&v) || facts.slots.contains_key(&v))
+                || dst(s).is_some_and(|v| {
+                    facts.classes.contains_key(&v)
+                        || facts.slots.contains_key(&v)
+                        || (extra.contains(&v) && facts.specs.contains_key(&v))
+                })
         });
         let class = (safe && g.uses[klass as usize] == uses.get(&klass).copied().unwrap_or(0) + 1)
             .then_some(class_pos);
@@ -414,6 +514,7 @@ impl Analysis {
             count,
             class,
             pair: p.id,
+            extra,
             interface: (local(interface) && find(interface).is_some()).then_some(interface),
         })
     }

@@ -67,6 +67,10 @@ fn supported(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
     match t.kind {
         1 => result,
         2..=14 | 0x18 | 0x19 | 0x1c => true,
+        // Retain managed identities while proving register placement.
+        // An array or a constructed reference takes one X register only
+        // after the entire type expression has been resolved.
+        0x14 | 0x15 | 0x1d => crate::infer::reference(m, t) && crate::layout::closed_element(m, t),
         0x11 | 0x12 => t
             .definition
             .and_then(|i| m.md.types.get(i as usize))
@@ -77,12 +81,12 @@ fn supported(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
                         "__Il2CppFullySharedGenericType" | "__Il2CppFullySharedGenericStructType"
                     )
                     && if t.kind == 0x11 {
-                        m.hfa(index).is_some()
+                        m.hfa(index).is_some() || crate::infer::enum_storage(m, index).is_some()
                     } else {
                         d.bitfield & 1 == 0
                     }
             }),
-        // Includes open VAR, nested GENERICINST and arrays of open types.
+        // Open variables and unsupported ABI forms cannot establish the call.
         _ => false,
     }
 }
@@ -215,6 +219,83 @@ pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn method_spec_input(arg: u64, element: u64) -> crate::input::Inputs {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put =
+            |off: usize, value: u64| elf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        put(0x640, 0xffff_ffff_0000_0000); // MethodDef 0, no class arguments
+        put(0x670, arg);
+        put(0x688, 0x80110000); // 0: value type
+        put(0x698, element); // 1: value__ or array element
+        put(0x6a0, 0);
+        put(0x6a8, 0x1e0000); // 2: method variable 0
+        put(0x6b0, 0x690); // 3: SZARRAY of 1
+        crate::input::Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    }
+
+    fn generic_model(input: &crate::input::Inputs) -> Model<'_> {
+        let mut m = Model::load(input).unwrap();
+        let d = &mut m.md.types[0];
+        d.name = "Mode".into();
+        d.bitfield = 3;
+        d.field_start = 0;
+        d.field_count = 1;
+        d.generic_container = -1;
+        d.byval_type = 0;
+        m.md.fields[0].name = "value__".into();
+        m.md.fields[0].type_index = 1;
+        let method = &mut m.md.methods[0];
+        method.name = "Map".into();
+        method.return_type = 2;
+        method.parameters[0].type_index = 2;
+        method.generic_container = 0;
+        m.md.generic_containers = vec![GenericContainer {
+            owner: 0,
+            is_method: true,
+            parameter_start: 0,
+            parameter_count: 1,
+        }];
+        m.md.generic_parameters = vec![GenericParameter {
+            owner: 0,
+            name: "T".into(),
+            constraint_start: 0,
+            constraint_count: 0,
+            number: 0,
+            flags: 0,
+        }];
+        m
+    }
+
+    #[test]
+    fn method_spec_uses_verified_enum_or_closed_array_without_erasing_identity() {
+        for (address, idx, suffix) in [(0x680, 0, "<Mode>"), (0x6b0, 3, "<int[]>")] {
+            let input = method_spec_input(address, 0x80000);
+            let mut m = generic_model(&input);
+            let (mid, f, text) = resolve(&m, 0).unwrap();
+            assert_eq!(mid, 0);
+            assert_eq!(f.return_type, idx);
+            assert_eq!(f.parameters[0].type_index, idx);
+            assert_eq!(text, suffix);
+            assert_eq!(m.param_mask(&f), bit(0) | bit(1));
+            assert_eq!(m.result_mask(&f), bit(0));
+            m.md.generic_parameters[0].owner = 1;
+            assert!(resolve(&m, 0).is_none());
+        }
+        for (address, element) in [
+            (0x680, 0xc0000),    // enum storage cannot be float
+            (0x680, 0x80010),    // static underlying field
+            (0x6b0, 0x1e0000),   // array of an open variable
+            (0x6b0, 0x20080000), // array of managed references to storage
+        ] {
+            let input = method_spec_input(address, element);
+            assert!(resolve(&generic_model(&input), 0).is_none());
+        }
+    }
+
     #[test]
     fn substitution_is_scoped_to_method_and_parameter_number() {
         let c = GenericContainer {

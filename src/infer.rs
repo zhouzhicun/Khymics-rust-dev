@@ -368,14 +368,24 @@ impl Analysis {
     pub fn reference_access(&self, m: &Model<'_>, id: Id, mut element: TypeInfo) -> Option<Access> {
         element.by_ref = false;
         let address = self.origin(id);
-        let access = self.classify(m, address, width(m, element)?, false)?;
+        let bytes = width(m, element)?;
+        let access = self.classify(m, address, bytes, false).or_else(|| {
+            if address.index.is_some() {
+                return None;
+            }
+            let field =
+                crate::layout::generic_reference_field(m, self.ty(address.root)?, address.offset)?;
+            (field.width == bytes).then_some(Access::Member(address.root, field))
+        })?;
         let actual = match access {
             Access::Member(_, f) | Access::Static(_, f) => {
-                let field_type = m.info(f.ty as u32)?;
-                if field_type.attributes & 0x20 != 0 {
+                // Readonly belongs to the field declaration, not to the
+                // type argument substituted for an open field.
+                let declared = m.md.fields.get(f.number)?.type_index;
+                if m.info(declared as u32)?.attributes & 0x20 != 0 {
                     return None;
                 }
-                field_type
+                m.info(f.ty as u32)?
             }
             Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
             Access::Length(_) => return None,

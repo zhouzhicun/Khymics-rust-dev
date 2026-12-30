@@ -740,3 +740,172 @@ fn scheduled_switch_uses_original_value_and_keeps_memory_order() {
     }
     assert_eq!(text.matches("this.Field").count(), 4, "{text}");
 }
+
+#[test]
+fn ref_array_cursor_requires_lockstep_updates_and_dominating_bounds() {
+    use crate::model::AddressMethods;
+    let code = [
+        0xaa0103f4, // mov x20,x1
+        0xaa1f03f5, // mov x21,xzr
+        0x91008296, // add x22,x20,#32
+        0xb9401a88, // ldr w8,[x20,#24]
+        0xeb0802bf, // cmp x21,x8
+        0x54000122, // b.hs return
+        0xaa1603e0, // mov x0,x22
+        0xd503201f, 0xd503201f, 0x94000028, // bl Touch
+        0x910006b5, // add x21,x21,#1
+        0x910012d6, // add x22,x22,#4
+        0xf10012bf, // cmp x21,#4
+        0x54fffec1, // b.ne loop
+        0xd65f03c0, // ret
+    ];
+    let run = |words: &[u32], element: u64| {
+        let mut data = example(words);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x7d0, 0x840),
+            (0x7d8, 0x850),
+            (0x830, 0x810),
+            (0x838, 0x001d0000),
+            (0x848, 0x20000000 | (element << 16)),
+            (0x858, 0x00010000),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        let method = &mut m.md.methods[0];
+        method.parameters[0].type_index = 17;
+        method.return_type = 19;
+        let mut sink = method.clone();
+        sink.name = "Touch".into();
+        sink.flags |= 0x10;
+        sink.parameters[0].type_index = 18;
+        m.md.methods.push(sink);
+        m.address_map
+            .insert(0x41c4, AddressMethods::Single(m.md.methods.len() - 1));
+        recover(&m, 0, 128, true).unwrap()
+    };
+    let ok = run(&code, 8);
+    assert!(
+        ok.source.contains("Touch(ref ((int[])arg)[(long)__x21_"),
+        "{}",
+        ok.source
+    );
+    assert!(ok.source.contains("arg.Length"));
+    assert!(!ok.source.contains("__x22_"));
+    assert!(ok.ssa.contains("x22.") && ok.ssa.contains("phi"));
+    assert!(run(&code, 12).source.contains("Native.ByRef<float>"));
+    for (pos, word) in [
+        (1, 0xd2800035),  // nonzero index
+        (2, 0x91009296),  // different starting offset
+        (3, 0xb9401a68),  // unrelated array
+        (5, 0x54000128),  // b.hi would permit one past the end
+        (7, 0xf9000276),  // pointer escapes
+        (7, 0xf9000260),  // argument escape
+        (10, 0x91000ab5), // index stride two
+        (11, 0x910022d6), // mismatched byte stride
+    ] {
+        let mut bad = code;
+        bad[pos] = word;
+        let source = run(&bad, 8).source;
+        assert!(source.contains("Native.ByRef<int>"), "{pos}: {source}");
+    }
+}
+
+/// Four contiguous managed fields. The test data segment is a separate
+/// file-backed PF_R page at 0x2000, outside the executable and metadata.
+fn packed_literal(code: &[u32], kind: u64, words: [u32; 4], writable: bool) -> String {
+    let mut pair = example(code);
+    let layout = crate::native::tests::readonly_example();
+    // The fourth program header would overlap the synthetic function.
+    pair.elf.resize(0x980, 0);
+    pair.elf[32..40].copy_from_slice(&0x980u64.to_le_bytes());
+    pair.elf[56] = layout[56];
+    pair.elf.extend_from_slice(&layout[64..288]);
+    if writable {
+        pair.elf[0x980 + 3 * 56 + 4] = 6;
+    }
+    pair.elf[0x818..0x820].copy_from_slice(&(kind << 16).to_le_bytes());
+    // Separate the offsets table from the type-size table.
+    pair.elf[0x650..0x658].copy_from_slice(&0x880u64.to_le_bytes());
+    for (n, word) in words.into_iter().enumerate() {
+        let addr = 0x900 + 4 * n;
+        pair.elf[addr..addr + 4].copy_from_slice(&word.to_le_bytes());
+        let off = 0x880 + 4 * n;
+        pair.elf[off..off + 4].copy_from_slice(&(16 + n as u32 * 4).to_le_bytes());
+    }
+    let mut m = Model::load(&pair).unwrap();
+    m.md.types[0].field_count = 4;
+    m.md.methods[0].return_type = 16;
+    for name in ["Right", "Next", "Last"] {
+        let mut f = m.md.fields[0].clone();
+        f.name = name.into();
+        m.md.fields.push(f);
+    }
+    recover(&m, 0, 128, false).unwrap().source
+}
+
+#[test]
+fn readonly_literals_split_using_exact_bytes_and_definition() {
+    let lanes = [
+        (-0.0f32).to_bits(),
+        1.25f32.to_bits(),
+        (-2.0f32).to_bits(),
+        1,
+    ];
+    // adrp x8,0x2000 ; ldr q0,[x8] ; str q0,[x0,#16] ; ret
+    let code = [0xd0ffffe8, 0x3dc00100, 0x3d800400, 0xd65f03c0];
+    let text = packed_literal(&code, 12, lanes, false);
+    assert!(
+        text.contains(
+            "(this.Field, this.Right, this.Next, this.Last) = (-0.0F, 1.25F, -2.0F, 1e-45F);"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Native."), "{text}");
+    let writable = packed_literal(&code, 12, lanes, true);
+    assert!(writable.contains("Native.str16"), "{writable}");
+    // The second LDR replaces the definition with an ordinary load.
+    let overwritten = packed_literal(
+        &[code[0], code[1], 0x3dc00120, code[2], code[3]],
+        12,
+        lanes,
+        false,
+    );
+    assert!(overwritten.contains("Native.str16"), "{overwritten}");
+    // A D register may look non-finite as a double while both fields are ints.
+    let text = packed_literal(
+        &[code[0], 0xfd400100, 0xfd000800, code[3]],
+        8,
+        [0xffffffff, 0x7ff00000, 0, 0],
+        false,
+    );
+    assert!(
+        text.contains("(this.Field, this.Right) = (-1, 2146435072);"),
+        "{text}"
+    );
+}
+
+#[test]
+fn fmov_vector_initializes_all_managed_fields() {
+    let text = packed_literal(&[0x4f03f600, 0x3d800400, 0xd65f03c0], 12, [0; 4], false);
+    assert!(
+        text.contains("(this.Field, this.Right, this.Next, this.Last) = (1.0F, 1.0F, 1.0F, 1.0F);"),
+        "{text}"
+    );
+    assert!(!text.contains("Native."), "{text}");
+}
+
+#[test]
+fn repeated_simd_operands_share_the_same_expression() {
+    for ops in [
+        // fmov v0.4s,#1 ; stp q0,q0,[x0,#64]
+        vec![0x4f03f600, 0xad020000, 0xd65f03c0],
+        // fmov v0.4s,#1 ; fmul v1.4s,v0.4s,v0.4s ; str q1,[x0,#64]
+        vec![0x4f03f600, 0x6e20dc01, 0x3d801001, 0xd65f03c0],
+    ] {
+        let text = packed_literal(&ops, 12, [0; 4], false);
+        assert_eq!(text.matches("Native.VectorBits(").count(), 1, "{text}");
+        assert!(!text.contains("Native.After("), "{text}");
+    }
+}

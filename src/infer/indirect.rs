@@ -5,6 +5,11 @@ use super::*;
 #[path = "indirect_tests.rs"]
 mod tests;
 
+pub(super) enum Slot {
+    Constant(u16),
+    Loaded(Id),
+}
+
 #[derive(Clone, Copy)]
 struct Interface {
     object: Id,
@@ -38,25 +43,7 @@ pub(crate) fn enum_storage(m: &Model<'_>, index: i32) -> Option<i32> {
     .then_some(value.type_index)
 }
 
-pub(super) fn register_call(m: &Model<'_>, method: &crate::metadata::MethodDef) -> bool {
-    if crate::specialize::register_call(m, method) {
-        return true;
-    }
-    let mut lowered = method.clone();
-    let mut changed = false;
-    for t in std::iter::once(&mut lowered.return_type)
-        .chain(lowered.parameters.iter_mut().map(|p| &mut p.type_index))
-    {
-        if let Some(storage) = enum_storage(m, *t) {
-            *t = storage;
-            changed = true;
-        }
-    }
-    changed
-        && crate::specialize::register_call(m, &lowered)
-        && m.param_mask(&lowered) == m.param_mask(method)
-        && m.result_mask(&lowered) == m.result_mask(method)
-}
+pub(super) use crate::specialize::register_call;
 
 /// The literal fact comes from a fixed address in a read-only segment.
 /// Unlike a general LDR, it cannot alias the receiver or dispatch data.
@@ -123,12 +110,12 @@ impl Analysis {
     /// The equality edge must compare entry.type with the same interface
     /// used by the fallback helper, and the offset must be the adjacent
     /// 32-bit field. A scaled index alone could refer to a different slot.
-    fn indexed_slot(
+    pub(super) fn indexed_slot(
         &self,
         g: &Graph,
         block: usize,
         subscript: Id,
-        slot: u16,
+        slot: Slot,
         interface: Id,
         klass: Id,
     ) -> Option<()> {
@@ -206,11 +193,24 @@ impl Analysis {
         };
         let add = find(subscript)?;
         let ops = &add.ins.operands;
-        if add.ins.mnemonic != "add" || ops.len() != 3 || literal(&ops[2]) != Some(i64::from(slot))
-        {
+        if add.ins.mnemonic != "add" || ops.len() != 3 {
             return None;
         }
-        let index = find(self.root(op_id(add, 1)?))?;
+        let offset_id = match slot {
+            Slot::Constant(k) if literal(&ops[2]) == Some(i64::from(k)) => op_id(add, 1)?,
+            Slot::Loaded(id) if ops.iter().all(|r| r.starts_with('w')) => {
+                let (x, y) = (op_id(add, 1)?, op_id(add, 2)?);
+                if x == id {
+                    y
+                } else if y == id {
+                    x
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let index = find(self.root(offset_id))?;
         if !matches!(
             index.ins.mnemonic.as_str(),
             "ldr" | "ldur" | "ldrsw" | "ldursw"
@@ -302,8 +302,15 @@ impl Analysis {
                     && (!indexed
                         || (a.offset == layout.vtable
                             && from.is_some_and(|b| {
-                                self.indexed_slot(g, b, subscript, slot, lookup.class, a.root)
-                                    .is_some()
+                                self.indexed_slot(
+                                    g,
+                                    b,
+                                    subscript,
+                                    Slot::Constant(slot),
+                                    lookup.class,
+                                    a.root,
+                                )
+                                .is_some()
                             })))
                 {
                     found.insert(

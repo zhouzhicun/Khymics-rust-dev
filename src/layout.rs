@@ -8,6 +8,11 @@ use crate::{
     native::TypeInfo,
 };
 
+mod closed;
+mod invariant;
+use closed::Resolved;
+pub(crate) use invariant::generic_reference_field;
+
 const HEADER: i64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +81,7 @@ pub(crate) fn fields<'a>(m: &'a Model<'_>, ty: i32) -> Option<&'a [Field]> {
             })
             .as_deref();
     }
-    Some(m.fields.get(id as usize)?.get_or_init(|| {
+    let registered = m.fields.get(id as usize)?.get_or_init(|| {
         (0..d.field_count)
             .filter_map(|i| {
                 let number = d.field_start.checked_add(i)? as usize;
@@ -99,7 +104,17 @@ pub(crate) fn fields<'a>(m: &'a Model<'_>, ty: i32) -> Option<&'a [Field]> {
                 })
             })
             .collect()
-    }))
+    });
+    if t.kind == 0x15 && !t.by_ref && d.bitfield & 1 == 0 {
+        return Some(
+            m.instantiated_fields
+                .get(ty as usize)?
+                .get_or_init(|| closed::class_fields(m, t, registered))
+                .as_deref()
+                .unwrap_or(registered),
+        );
+    }
+    Some(registered)
 }
 
 fn align_up(value: i64, alignment: i64) -> Option<i64> {
@@ -240,48 +255,16 @@ impl<'m, 'a> Walker<'m, 'a> {
         }
     }
 
-    fn substitute(&mut self, d: &TypeDef, args: &[i32], ty: i32, depth: u8) -> Option<i32> {
-        let m = self.m;
-        let t = m.info(ty as u32)?;
-        match t.kind {
-            0x13 if !t.by_ref => {
-                let owner = u32::try_from(d.generic_container).ok()?;
-                let c = m.md.generic_containers.get(owner as usize)?;
-                let index = u32::try_from(t.data).ok()?;
-                let p = m.md.generic_parameters.get(index as usize)?;
-                if p.owner != owner || c.parameter_start.checked_add(p.number.into())? != index {
-                    return None;
-                }
-                let actual = *args.get(p.number as usize)?;
-                let info = m.info(actual as u32)?;
-                (!info.by_ref && !matches!(info.kind, 0x13 | 0x1e)).then_some(actual)
-            }
-            0x13 | 0x1e => None,
-            0x15 | 0x1d if !args.is_empty() => {
-                if depth >= 16 || t.by_ref {
-                    return None;
-                }
-                let mut parts = expression(m, t)?;
-                self.remaining = self.remaining.checked_sub(parts.len() as u32)?;
-                let mut changed = false;
-                for p in &mut parts {
-                    let closed = self.substitute(d, args, *p, depth + 1)?;
-                    changed |= *p != closed;
-                    *p = closed;
-                }
-                if !changed {
-                    return Some(ty);
-                }
-                m.constructed_types
-                    .get_or_init(|| constructed(m))
-                    .get(&(t.definition, parts))
-                    .copied()
-            }
-            _ => Some(ty),
-        }
+    fn measure(&mut self, t: TypeInfo, out: Option<&mut Vec<Field>>) -> Option<Storage> {
+        self.measure_with(t, None, out)
     }
 
-    fn measure(&mut self, t: TypeInfo, out: Option<&mut Vec<Field>>) -> Option<Storage> {
+    fn measure_with(
+        &mut self,
+        t: TypeInfo,
+        bound: Option<&[i32]>,
+        out: Option<&mut Vec<Field>>,
+    ) -> Option<Storage> {
         if !matches!(t.kind, 0x11 | 0x15) || t.by_ref {
             return None;
         }
@@ -290,25 +273,37 @@ impl<'m, 'a> Walker<'m, 'a> {
             return None;
         }
         self.path.push(key);
-        let result = self.record(t, out);
+        let result = self.record(t, bound, out);
         self.path.pop();
         result
     }
 
-    fn record(&mut self, t: TypeInfo, mut out: Option<&mut Vec<Field>>) -> Option<Storage> {
+    fn record(
+        &mut self,
+        t: TypeInfo,
+        bound: Option<&[i32]>,
+        mut out: Option<&mut Vec<Field>>,
+    ) -> Option<Storage> {
         let m = self.m;
         let id = t.definition?;
         let d = m.md.types.get(id as usize)?;
         // Explicit offsets or unknown base-class layouts cannot be inferred
         // from declaration order. Known non-generic offsets are handled above.
-        if d.flags & 0x10 != 0 || d.bitfield & 1 == 0 {
+        let class = d.bitfield & 1 == 0;
+        if d.flags & 0x10 != 0 || (class && (out.is_none() || t.kind != 0x15)) {
             return None;
         }
         self.remaining = self.remaining.checked_sub(d.field_count)?;
-        let args = arguments(m, t, d)?;
+        let declared;
+        let args = if let Some(bound) = bound {
+            bound
+        } else {
+            declared = arguments(m, t, d)?;
+            declared.as_slice()
+        };
         let pack = pack(d)?;
         let mut end = HEADER;
-        let mut align = 1;
+        let mut align = if class { 8 } else { 1 };
         let mut count = 0;
         for i in 0..d.field_count {
             let number = d.field_start.checked_add(i)? as usize;
@@ -317,19 +312,28 @@ impl<'m, 'a> Walker<'m, 'a> {
             if raw.attributes & 0x50 != 0 {
                 continue; // literal and static fields never consume instance space
             }
-            // A stripped nested type can lack a registered closed TypeIndex
-            // yet have invariant storage (e.g. T[] or a wrapper around T*).
-            // Its size can still be proved, but do not publish the open field.
-            let ty = match self.substitute(d, &args, index, 0) {
-                Some(ty) => ty,
-                None if out.is_none() && matches!(raw.kind, 0x15 | 0x1d) => index,
-                None => return None,
+            // An enclosing struct only needs this field's size. Even an
+            // open reference (e.g. Task<T> in a generic builder) occupies
+            // one pointer. Never expose it as a closed field identity.
+            let resolved = if out.is_none() && reference(m, raw) {
+                Resolved::Anonymous(scalar(m, raw)?)
+            } else {
+                self.substitute(d, args, index, 0)?
             };
-            let info = m.info(ty as u32)?;
-            if d.bitfield & 2 != 0 && (info.by_ref || !matches!(info.kind, 4..=11)) {
-                return None;
-            }
-            let s = scalar(m, info).or_else(|| self.measure(info, None))?;
+            let (ty, s) = match resolved {
+                Resolved::Type(ty) => {
+                    let info = m.info(ty as u32)?;
+                    if d.bitfield & 2 != 0 && (info.by_ref || !matches!(info.kind, 4..=11)) {
+                        return None;
+                    }
+                    (
+                        Some(ty),
+                        scalar(m, info).or_else(|| self.measure(info, None))?,
+                    )
+                }
+                Resolved::Anonymous(s) if d.bitfield & 2 == 0 => (None, s),
+                Resolved::Anonymous(_) => return None,
+            };
             let alignment = s.align.min(pack);
             let offset = align_up(end, alignment)?;
             if let Some(registered) = m.native.field_offset(id, i)
@@ -341,7 +345,9 @@ impl<'m, 'a> Walker<'m, 'a> {
             end = offset.checked_add(s.bytes)?;
             align = align.max(alignment);
             count += 1;
-            if let Some(fields) = &mut out {
+            if let Some(fields) = &mut out
+                && let Some(ty) = ty
+            {
                 fields.push(Field {
                     number,
                     ty,

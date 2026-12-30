@@ -8,6 +8,15 @@ struct Lookup {
     object: Id,
     spec: Id,
     slot: Id,
+    interface: Id,
+}
+
+// A target reused as a managed argument must remain visible. SSA input
+// edges are unique by register and cannot distinguish these two uses.
+pub(super) fn private_target(s: &Step, hidden: u8) -> bool {
+    s.ins.mnemonic == "blr"
+        && s.ins.operands.len() == 1
+        && reg(&s.ins.operands[0]).is_some_and(|r| r > hidden)
 }
 
 impl Analysis {
@@ -19,7 +28,6 @@ impl Analysis {
             return lookups;
         }
         let mut slots = HashMap::new();
-        let mut indexed = HashMap::new();
         for s in &g.steps {
             let ops = &s.ins.operands;
             if matches!(s.ins.mnemonic.as_str(), "ldrh" | "ldurh")
@@ -30,19 +38,6 @@ impl Analysis {
                 && let Some(id) = ops.first().and_then(|r| reg(r)).and_then(|r| s.written(r))
             {
                 slots.insert(id, a.root);
-            }
-            if s.ins.mnemonic == "add"
-                && ops.len() == 3
-                && ops[0].starts_with('w')
-                && let Some(dst) = reg(&ops[0]).and_then(|r| s.written(r))
-            {
-                for i in 1..=2 {
-                    if let Some(id) = op_id(s, i)
-                        && slots.contains_key(&id)
-                    {
-                        indexed.insert(dst, id);
-                    }
-                }
             }
             if let Flow::Call(pc) = s.ins.flow
                 && m.helpers
@@ -67,6 +62,7 @@ impl Analysis {
                         object: self.root(rx),
                         spec,
                         slot,
+                        interface: self.root(klass),
                     },
                 );
             }
@@ -75,21 +71,31 @@ impl Analysis {
             return HashMap::new();
         };
         for phi in g.blocks.iter().flat_map(|b| &b.phis) {
-            let [(_, a), (_, b)] = phi.args[..] else {
+            let [(lp, a), (rp, b)] = phi.args[..] else {
                 continue;
             };
-            for (slow, fast) in [(a, b), (b, a)] {
+            for (slow, fast, from) in [(a, b, rp), (b, a, lp)] {
                 let Some(&p) = lookups.get(&self.root(slow)) else {
                     continue;
                 };
                 let addr = self.origin(fast);
                 if let Some((subscript, 4, Some(true))) = addr.index
-                    && indexed.get(&subscript) == Some(&p.slot)
                     && addr.offset == layout.vtable
                     && let Some(base) = self.loads.get(&addr.root)
                     && base.offset == 0
                     && base.index.is_none()
                     && base.root == p.object
+                    && from.is_some_and(|b| {
+                        self.indexed_slot(
+                            g,
+                            b,
+                            subscript,
+                            indirect::Slot::Loaded(p.slot),
+                            p.interface,
+                            addr.root,
+                        )
+                        .is_some()
+                    })
                 {
                     lookups.insert(phi.id, p);
                     break;
@@ -143,7 +149,10 @@ impl Analysis {
                 continue;
             };
             let hidden = (m.param_mask(&signature) & 255).count_ones() as u8;
-            if hidden >= 8 || s.read(hidden).map(|v| self.root(v)) != Some(a.root) {
+            if hidden >= 8
+                || !private_target(s, hidden)
+                || s.read(hidden).map(|v| self.root(v)) != Some(a.root)
+            {
                 continue;
             }
             self.calls.insert(s.ins.pc, mid);

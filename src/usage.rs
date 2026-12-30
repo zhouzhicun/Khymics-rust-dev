@@ -76,6 +76,9 @@ pub(crate) struct Facts {
     // labels consumed by the emitter, keyed by the exact definition
     pub slots: HashMap<Id, String>,
     pub derefs: HashMap<Id, String>,
+    // Uninterpreted register bits for coalesced stores. A single D load
+    // can contain two floats, or even a non-finite double hiding two ints.
+    pub literals: crate::fold::Constants,
     pub classes: HashMap<Id, i32>,
     pub methods: HashMap<Id, usize>,
     pub specs: HashMap<Id, u32>,
@@ -137,20 +140,22 @@ fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option
     Some((r, v))
 }
 
-// Debug formatting uses the shortest round-tripping decimal and preserves
-// both the fractional part of whole values and the sign of negative zero.
-fn float_literal(native: &crate::native::Native<'_>, va: u64, dst: &str) -> Option<String> {
-    match dst.as_bytes().first()? {
-        b's' => {
-            let v = f32::from_le_bytes(native.readonly(va, 4)?.try_into().ok()?);
-            v.is_finite().then(|| format!("{v:?}F"))
-        }
-        b'd' => {
-            let v = f64::from_le_bytes(native.readonly(va, 8)?.try_into().ok()?);
-            v.is_finite().then(|| format!("{v:?}D"))
-        }
-        _ => None,
-    }
+fn literal_bits(native: &crate::native::Native<'_>, va: u64, dst: &str) -> Option<u128> {
+    let count = match dst.as_bytes().first()? {
+        b's' => 4,
+        b'd' => 8,
+        b'q' => 16,
+        _ => return None,
+    };
+    let mut bytes = [0; 16];
+    bytes[..count].copy_from_slice(native.readonly(va, count)?);
+    Some(u128::from_le_bytes(bytes))
+}
+
+// Scalar presentation is separate from the exact register contents.
+fn float_literal(bits: u128, dst: &str) -> Option<String> {
+    let width = crate::arm64::register_bits(dst)?;
+    crate::fold::Constants::float_literal(bits, i64::from(width) / 8)
 }
 
 pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
@@ -192,9 +197,12 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
         {
             if !target.starts_with('x') {
                 if addr.fixed
-                    && let Some(value) = float_literal(&model.native, va, target)
+                    && let Some(bits) = literal_bits(&model.native, va, target)
                 {
-                    f.derefs.insert(dst, value);
+                    f.literals.literal(dst, bits);
+                    if let Some(value) = float_literal(bits, target) {
+                        f.derefs.insert(dst, value);
+                    }
                 }
                 continue;
             }
@@ -264,7 +272,7 @@ mod tests {
             b[0x900..0x904].copy_from_slice(&s.to_le_bytes());
             b[0x908..0x910].copy_from_slice(&d.to_le_bytes());
             let n = crate::native::Native::parse(&b, &[]).unwrap();
-            let literal = float_literal(&n, 0x2000, "s0").unwrap();
+            let literal = float_literal(literal_bits(&n, 0x2000, "s0").unwrap(), "s0").unwrap();
             assert_eq!(
                 literal
                     .strip_suffix('F')
@@ -274,7 +282,7 @@ mod tests {
                     .to_bits(),
                 s.to_bits()
             );
-            let literal = float_literal(&n, 0x2008, "d1").unwrap();
+            let literal = float_literal(literal_bits(&n, 0x2008, "d1").unwrap(), "d1").unwrap();
             assert_eq!(
                 literal
                     .strip_suffix('D')
@@ -288,8 +296,8 @@ mod tests {
         b[0x900..0x904].copy_from_slice(&f32::NAN.to_le_bytes());
         b[0x908..0x910].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
         let n = crate::native::Native::parse(&b, &[]).unwrap();
-        assert!(float_literal(&n, 0x2000, "s0").is_none());
-        assert!(float_literal(&n, 0x2008, "d1").is_none());
+        assert!(float_literal(literal_bits(&n, 0x2000, "s0").unwrap(), "s0").is_none());
+        assert!(float_literal(literal_bits(&n, 0x2008, "d1").unwrap(), "d1").is_none());
     }
 
     #[test]
@@ -315,6 +323,13 @@ mod tests {
             let g = Graph::build(0x4000, &bytes, |_| 0, 0).unwrap();
             assert!(g.steps[1].ins.memory.is_some(), "{}", g.dump());
             let facts = analyze(&g, &model);
+            let dst = g.steps[1]
+                .written(crate::graph::V0 + (load & 31) as u8)
+                .unwrap();
+            assert_eq!(
+                facts.literals.vector_bits(dst).is_some(),
+                expected.is_some() || load == 0x3dc00100
+            );
             assert_eq!(
                 facts.derefs.values().next().map(String::as_str),
                 expected,

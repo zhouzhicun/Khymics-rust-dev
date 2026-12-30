@@ -1,6 +1,6 @@
 use super::*;
 
-fn check(replace: Option<(usize, u32)>, class: Id, iface: Id, slot: u16) -> bool {
+fn check(replace: Option<(usize, u32)>, class: Id, iface: Id, slot: Slot) -> bool {
     let mut words = [
         0xf940590a_u32, // ldr x10,[x8,#176]
         0x9100214a,     // add x10,x10,#8
@@ -33,10 +33,16 @@ fn check(replace: Option<(usize, u32)>, class: Id, iface: Id, slot: u16) -> bool
 
 #[test]
 fn inline_lookup_needs_matching_slot_table_and_equality_edge() {
-    assert!(check(None, 8, 1, 2));
-    assert!(!check(None, 8, 1, 3)); // wrong slot
-    assert!(!check(None, 7, 1, 2)); // wrong class table
-    assert!(!check(None, 8, 2, 2)); // wrong interface
+    use Slot::Constant;
+    assert!(check(None, 8, 1, Constant(2)));
+    assert!(!check(None, 8, 1, Constant(3))); // wrong slot
+    assert!(!check(None, 7, 1, Constant(2))); // wrong class table
+    assert!(!check(None, 8, 2, Constant(2))); // wrong interface
+    assert!(check(Some((9, 0x0b020129)), 8, 1, Slot::Loaded(2)));
+    assert!(check(Some((9, 0x0b090049)), 8, 1, Slot::Loaded(2)));
+    // The correct slot plus an unrelated register is not a table offset.
+    assert!(!check(Some((9, 0x0b020069)), 8, 1, Slot::Loaded(2)));
+    assert!(!check(Some((9, 0x0b030129)), 8, 1, Slot::Loaded(2)));
     for change in [
         (0, 0xf9405d0a), // static fields instead of interface offsets
         (3, 0x6b01017f), // cmp w11,w1 truncates pointers
@@ -45,7 +51,7 @@ fn inline_lookup_needs_matching_slot_table_and_equality_edge() {
         (8, 0xb9400549), // adjacent field mismatch
         (9, 0x11000d29), // different slot
     ] {
-        assert!(!check(Some(change), 8, 1, 2));
+        assert!(!check(Some(change), 8, 1, Constant(2)));
     }
 }
 

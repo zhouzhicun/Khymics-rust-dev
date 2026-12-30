@@ -36,7 +36,9 @@ for r in rows:
         issues.append([key, "temp declarations"])
     if any(code.count(a) != code.count(b) for a, b in [('(', ')'), ('{', '}'), ('[', ']')]):
         issues.append([key, "unbalanced delimiter counts"])
-    if re.search(r'Native\.Missing\(\)|=\s*;|,\s*[,)]', code):
+    # C# rectangular array ranks such as T[,,] contain no argument list.
+    expressions = re.sub(r'\[(?:\s*,){2,}\s*\]', '[]', code) if ',' in code else code
+    if re.search(r'Native\.Missing\(\)|=\s*;|,\s*[,)]', expressions):
         issues.append([key, "empty argument or expression"])
     counts['bytes'] += len(text.encode('utf-8'))
     for k in ['instructions', 'blocks', 'edges', 'phis', 'invalid', 'skipped_words',

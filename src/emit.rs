@@ -1,5 +1,6 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 mod barrier;
+mod cursors;
 mod packed;
 mod receiver;
 mod scalar;
@@ -164,6 +165,31 @@ fn vector_lane(dst: &str, index: &str) -> Option<(Reg, &'static str, u8)> {
     let lane = index.strip_suffix(']')?.parse::<u8>().ok()?;
     (lane < limit).then_some((r, kind, lane))
 }
+// SSA counts consumers, but one instruction can use the same value
+// twice (e.g. STP Qn, Qn or FMUL Vn, Vn.S[i]). Count such uses only
+// for expression sharing. Liveness and the private-use proofs must
+// continue to operate on SSA edges.
+fn repeated_inputs(g: &Graph) -> std::collections::HashSet<Id> {
+    let mut repeated = std::collections::HashSet::new();
+    for s in &g.steps {
+        let start = match s.ins.op {
+            Op::Store if s.ins.operands.len() > 2 => 0,
+            Op::Vector | Op::VectorShift | Op::Float => 1,
+            _ => continue,
+        };
+        let mut seen = 0;
+        for r in s.ins.operands.iter().skip(start).filter_map(|a| reg(a)) {
+            if seen & bit(r) != 0
+                && let Some(id) = s.read(r)
+            {
+                repeated.insert(id);
+            }
+            seen |= bit(r);
+        }
+    }
+    repeated
+}
+
 struct Writer<'a> {
     model: &'a Model<'a>,
     g: &'a Graph,
@@ -173,12 +199,14 @@ struct Writer<'a> {
     parts: std::collections::HashMap<Id, (Id, u8)>,
     consumed: std::collections::HashSet<Id>,
     lookup: crate::infer::lookup::LookupPlan,
+    cursors: cursors::Cursors,
     allocation: Option<(Id, i32, usize)>,
     decls: String,
     opaque: usize,
     calls: usize,
     comparisons: std::collections::HashMap<Id, (String, String, bool)>,
     fp_comparisons: std::collections::HashMap<Id, (String, String)>,
+    repeated: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
     bool_outputs: std::collections::HashSet<Id>,
     managed_bools: std::collections::HashSet<Id>,
@@ -196,7 +224,7 @@ impl<'a> Writer<'a> {
         model: &'a Model<'a>,
         g: &'a Graph,
         id: usize,
-        facts: crate::usage::Facts,
+        mut facts: crate::usage::Facts,
         analysis: crate::infer::Analysis,
     ) -> Self {
         let mut values = vec![String::new(); g.uses.len()];
@@ -249,17 +277,12 @@ impl<'a> Writer<'a> {
         }
         let mut consumed = analysis.consumed_dispatch(g, &facts);
         let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
-        consumed.extend(
-            lookup
-                .retired
-                .iter()
-                .copied()
-                .filter(|v| facts.classes.contains_key(v)),
-        );
+        consumed.extend(lookup.retired.iter().copied());
+        let cursors = cursors::plan(g, model, &analysis, &mut consumed);
         let mut decls = String::new();
         for b in &g.blocks {
             for p in &b.phis {
-                if p.reg == MEM || lookup.retired.contains(&p.id) {
+                if p.reg == MEM || lookup.retired.contains(&p.id) || cursors.contains_key(&p.id) {
                     continue;
                 }
                 let label = ident_of(p.reg, p.id);
@@ -289,12 +312,14 @@ impl<'a> Writer<'a> {
             parts,
             consumed,
             lookup,
+            cursors,
             allocation: None,
             decls,
             opaque: 0,
             calls: 0,
             comparisons: Default::default(),
             fp_comparisons: Default::default(),
+            repeated: repeated_inputs(g),
             vector_defs: Default::default(),
             bool_outputs,
             managed_bools: Default::default(),
@@ -303,9 +328,9 @@ impl<'a> Writer<'a> {
             live_in,
             argument_types,
             stack,
+            constants: std::mem::take(&mut facts.literals),
             facts,
             analysis,
-            constants: Default::default(),
         }
     }
     fn render(mut self) -> Result<(String, usize, usize)> {
@@ -475,7 +500,8 @@ impl<'a> Writer<'a> {
         // dead Native.Flags call as soon as the operands become long.
         if effect
             || (r != FLAGS || self.g.uses[i] != 1)
-                && (expr.len() > 128 || (self.g.uses[i] > 1 && expr.len() > 26))
+                && (expr.len() > 128
+                    || (expr.len() > 26 && (self.g.uses[i] > 1 || self.repeated.contains(&id))))
         {
             let symbol = ident_of(r, id);
             let _ = writeln!(self.decls, "    dynamic {symbol};");
@@ -601,7 +627,22 @@ impl<'a> Writer<'a> {
         let mut receiver = bare(&self.model.typedef(m.declaring_type).name);
         let mut original = self.model.md.methods[id].parameters.iter();
         for (r, label, ty) in self.model.params(m) {
-            let val = if r < 64 {
+            let cursor = if self.cursors.is_empty() {
+                None
+            } else {
+                s.read(r)
+                    .and_then(|v| self.cursors.get(&self.analysis.root(v)))
+            };
+            let val = if let Some(&(base, index)) = cursor {
+                // A dynamic index or base would route a ref argument through
+                // the runtime binder instead of addressing the array directly.
+                let array = self.model.ty(self.analysis.ty(base).expect("typed cursor"));
+                format!(
+                    "(({array}){})[(long){}]",
+                    guarded(&self.values[base as usize]),
+                    self.values[index as usize]
+                )
+            } else if r < 64 {
                 self.pack(s, r, ty)
             } else {
                 self.opaque += 1;
@@ -632,6 +673,9 @@ impl<'a> Writer<'a> {
                     "ref"
                 };
                 let forwarded = s.read(r).and_then(|id| {
+                    if cursor.is_some() {
+                        return Some(&val);
+                    }
                     let root = self.analysis.root(id) as usize;
                     let declared = (*self.argument_types.get(root)?)?;
                     let v = self.model.info(declared as u32)?;
@@ -1051,6 +1095,12 @@ impl<'a> Writer<'a> {
                 // The real managed call/access is emitted at its use site.
                 // No unresolved operation is attributed to these proven reads.
                 if self.consumed.contains(&id) {
+                    continue;
+                }
+                if bytes == 16
+                    && let Some(value) = self.constants.vector_bits(id)
+                {
+                    self.assign(s, r, value, false, c);
                     continue;
                 }
                 if let Some(value) = self.facts.derefs.get(&id) {

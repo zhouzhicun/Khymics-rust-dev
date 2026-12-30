@@ -24,7 +24,34 @@ fn broadcast(layout: &str, value: u128) -> Option<u128> {
     }
     Some((0..lanes).fold(0, |v, i| v | ((value & mask(bits)) << (bits * i))))
 }
+// AArch64 AdvSIMD FMOV immediate. The exponent is encoded as a biased
+// three-bit number with its high bit inverted. Reject the reserved 1D form.
+fn vector_float(word: u32, layout: &str) -> Option<u128> {
+    if word & 0x9ff8_fc00 != 0x0f00_f400 {
+        return None;
+    }
+    let (width, fraction, bias) = match ((word >> 29) & 3, layout.split_once('.')?.1) {
+        (0, "2s") | (2, "4s") => (32, 23, 127),
+        (3, "2d") => (64, 52, 1023),
+        _ => return None,
+    };
+    let imm = u128::from(((word >> 16) & 7) << 5 | ((word >> 5) & 31));
+    let sign = (imm >> 7) << (width - 1);
+    let exponent = (bias - 3 + (((imm >> 4) & 7) ^ 4)) << fraction;
+    broadcast(layout, sign | exponent | ((imm & 15) << (fraction - 4)))
+}
 impl Constants {
+    pub(crate) fn literal(&mut self, id: Id, bits: u128) {
+        self.0.insert(id, bits);
+    }
+    pub(crate) fn vector_bits(&self, id: Id) -> Option<String> {
+        let value = *self.0.get(&id)?;
+        Some(format!(
+            "Native.VectorBits(0x{:x}UL, 0x{:x}UL)",
+            value as u64,
+            value >> 64
+        ))
+    }
     pub(crate) fn stored_bits(&self, step: &Step, n: usize) -> Option<u128> {
         let r = step.ins.operands.get(n)?;
         let bits = if matches!(r.as_str(), "xzr" | "wzr") {
@@ -40,7 +67,7 @@ impl Constants {
     pub(crate) fn scalar_float(&self, id: Id, width: u8) -> Option<String> {
         Self::float_literal(*self.0.get(&id)?, i64::from(width) / 8)
     }
-    fn float_literal(bits: u128, bytes: i64) -> Option<String> {
+    pub(crate) fn float_literal(bits: u128, bytes: i64) -> Option<String> {
         match bytes {
             4 => {
                 let v = f32::from_bits(bits as u32);
@@ -94,6 +121,7 @@ impl Constants {
         }
         if name.starts_with('v') {
             return match (ins.mnemonic.as_str(), args.len()) {
+                ("fmov", 2) => vector_float(ins.word, name),
                 ("dup", 2) if args[1].starts_with(['x', 'w']) => broadcast(name, input(1)?),
                 ("mov", 2) if name.ends_with(".16b") => input(1),
                 _ => None,
@@ -133,6 +161,9 @@ impl Constants {
         let id = step.written(r)?;
         let value = self.evaluate(step, r)?;
         self.0.insert(id, value);
+        if step.ins.mnemonic == "fmov" && step.ins.operands[0].starts_with('v') {
+            return self.vector_bits(id);
+        }
         if step.ins.mnemonic == "fmov" {
             let single = step.ins.operands[0].starts_with('s');
             let number = if single {
@@ -154,11 +185,7 @@ impl Constants {
                 && VectorImmediate::from_word(step.ins.word).is_some()
                 && (step.ins.operands.len() > 2 || step.ins.mnemonic != "movi"))
         {
-            return Some(format!(
-                "Native.VectorBits(0x{:x}UL, 0x{:x}UL)",
-                value as u64,
-                value >> 64
-            ));
+            return self.vector_bits(id);
         }
         if r >= 32
             || step.ins.mnemonic == "mov"
@@ -200,6 +227,25 @@ mod tests {
                 .and_then(|r| c.fold(&s, r))
         }
         result
+    }
+    #[test]
+    fn advsimd_float_immediate_matches_all_encoded_lanes() {
+        for imm in 0..=255u32 {
+            let op = 0x0f00_f400 | ((imm >> 5) << 16) | ((imm & 31) << 5);
+            // Independent arithmetic reference for the 8-bit FP encoding.
+            let sign = if imm & 128 == 0 { 1.0 } else { -1.0 };
+            let power = [1, 2, 3, 4, -3, -2, -1, 0][((imm >> 4) & 7) as usize];
+            let value = sign * (1.0 + f64::from(imm & 15) / 16.0) * 2.0f64.powi(power);
+            let s = u128::from((value as f32).to_bits());
+            let d = u128::from(value.to_bits());
+            let pair = s | s << 32;
+            assert_eq!(vector_float(op, "v0.2s"), Some(pair));
+            assert_eq!(vector_float(op | 1 << 30, "v0.4s"), Some(pair | pair << 64));
+            assert_eq!(vector_float(op | 3 << 29, "v0.2d"), Some(d | d << 64));
+            assert_eq!(vector_float(op | 1 << 29, "v0.1d"), None);
+            assert_eq!(vector_float(op, "v0.2d"), None);
+            assert_eq!(vector_float(op | 1 << 11, "v0.2s"), None);
+        }
     }
     #[test]
     fn vector_shift_uses_original_control() {
