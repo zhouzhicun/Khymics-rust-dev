@@ -110,3 +110,38 @@ fn unwind_can_validate_disjoint_integer_saves_when_the_lower_region_is_exposed()
     let (_, p) = check(&middle, None, |a| a[12] = Some(-32));
     assert_eq!(p.action(PC + 4, 0), Keep);
 }
+
+#[test]
+fn unwind_checks_reachable_byte_reads_of_reused_pointer_storage() {
+    const WIDE: u32 = 0x3dc003e0; // ldr q0,[sp] covers sp+8..sp+15
+    const LAST: u32 = 0x39403fe3; // ldrb w3,[sp,#15]
+    const OUTSIDE: u32 = 0x394043e3; // ldrb w3,[sp,#16]
+    for middle in [
+        vec![WIDE, PTR, COPY, OUTSIDE, CALL],
+        vec![0xf94007e1, PTR, COPY, CALL], // previous lifetime, same width
+        // The wide read has a larger PC but is on the other arm.
+        vec![0xb4000080, PTR, COPY, 0x14000002, WIDE, CALL],
+    ] {
+        let (g, p) = check(&middle, None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Drop, "{}", g.dump());
+        assert_eq!(p.action(PC + 8, 1), Drop);
+        for i in 0..middle.len() {
+            assert_eq!(p.action(PC + (4 + i as u64) * 4, 0), Keep);
+        }
+        assert_eq!(p.locals(), 0);
+    }
+    for middle in [
+        vec![PTR, COPY, WIDE, CALL],
+        vec![PTR, COPY, CALL, LAST],
+        vec![PTR, COPY, 0xa9400be1, CALL], // second LDP element
+        vec![WIDE, PTR, COPY, 0xb5ffffa0, CALL], // loop to WIDE
+        vec![PTR, COPY, 0xb4000040, LAST, CALL], // one successor reads
+        vec![PTR, COPY, LAST, PTR, COPY, CALL], // two lifetimes
+        vec![WIDE, PTR, COPY, 0x910023e0, CALL], // borrowed copy
+    ] {
+        let (g, p) = check(&middle, None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+    }
+    let (_, p) = check(&[WIDE, PTR, COPY, CALL], Some(16), |_| {});
+    assert_eq!(p.action(PC + 4, 0), Keep);
+}

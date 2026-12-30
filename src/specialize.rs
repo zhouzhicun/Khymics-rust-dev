@@ -317,6 +317,64 @@ pub(crate) fn resolve_with(
     Some((id as usize, signature, format!("<{}>", names.join(", "))))
 }
 
+// A single direct method variable may be passed or returned by value
+// through an indirect ABI slot. Do not broaden resolve() for any other
+// caller. In particular an open nested wrapper or a byref is not T.
+pub(crate) fn indirect(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, String, u8, u8)> {
+    let mid = m.native.method_spec(spec)?;
+    let mut sig = m.md.methods.get(mid as usize)?.clone();
+    let owner = u32::try_from(sig.generic_container).ok()?;
+    let c = m.md.generic_containers.get(owner as usize)?;
+    if !c.is_method
+        || c.owner != mid
+        || c.parameter_count != 1
+        || sig.flags & 0x50 != 0x40
+        || m.typedef(sig.declaring_type).generic_container != -1
+        || sig.parameters.len() > 6
+    {
+        return None;
+    }
+    let [ptr] = m.native.method_arguments(spec, 1)?[..] else {
+        return None;
+    };
+    let ty = *m
+        .type_ids
+        .get_or_init(|| m.native.type_indices())
+        .get(&ptr)?;
+    let bytes = crate::layout::indirect_size(m, m.info(ty as u32)?)?;
+    let mut slot = None;
+    let mut close = |index: &mut i32, reg: u8| -> Option<()> {
+        let t = m.info(*index as u32)?;
+        if t.kind == 0x1e {
+            if slot.replace(reg).is_some() {
+                return None;
+            }
+            *index = argument(t, owner, c, &m.md.generic_parameters, &[ty])?;
+        } else if t.by_ref
+            || !(if reg == 8 {
+                t.kind == 1
+            } else {
+                matches!(t.kind, 2..=11 | 14 | 0x18 | 0x19 | 0x1c)
+            })
+        {
+            return None;
+        }
+        Some(())
+    };
+    close(&mut sig.return_type, 8)?;
+    for (n, p) in sig.parameters.iter_mut().enumerate() {
+        close(&mut p.type_index, n as u8 + 1)?;
+    }
+    sig.generic_container = -1;
+    (m.param_mask(&sig) == (1u128 << (sig.parameters.len() + 1)) - 1).then_some((
+        mid as usize,
+        sig,
+        format!("<{}>", m.ty(ty)),
+        slot?,
+        bytes,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +511,32 @@ mod tests {
         assert!(register_only(0x7f, [0, 1, V0, V0 + 7].into_iter()));
         assert!(!register_only(0xff, [0, 1, V0].into_iter()));
         assert!(!register_only(3, [0, 1, u8::MAX].into_iter()));
+    }
+
+    #[test]
+    fn indirect_spec_needs_one_owned_variable_and_a_proven_non_hfa_layout() {
+        for (element, ok) in [(0x000a_0000, true), (0x000d_0000, false)] {
+            let mut input = method_spec_input(0x680, element);
+            input.elf[0x6e0] = 48;
+            for n in 0..4 {
+                let off = 0x6f0 + 4 * n;
+                input.elf[off..off + 4].copy_from_slice(&(16 + 8 * n as u32).to_le_bytes());
+            }
+            let mut m = generic_model(&input);
+            m.md.types[0].bitfield = 1;
+            m.md.types[0].field_count = 4;
+            m.md.fields = vec![m.md.fields[0].clone(); 4];
+            m.md.methods[0].flags = 0x46;
+            assert!(indirect(&m, 0).is_none()); // input and output together
+            m.md.methods[0].parameters.clear();
+            assert_eq!(resolve(&m, 0).is_none(), ok); // Four doubles still use the HFA path.
+            assert_eq!(
+                indirect(&m, 0).map(|(_, sig, _, r, n)| (sig.return_type, r, n)),
+                ok.then_some((0, 8, 32))
+            );
+            m.md.generic_parameters[0].owner = 2;
+            assert!(indirect(&m, 0).is_none());
+        }
     }
 
     #[test]

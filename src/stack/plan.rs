@@ -126,7 +126,7 @@ struct Scan {
     unbounded: Vec<usize>,
     arguments: Vec<(Site, i64)>,
     highest_escape: Option<i64>,
-    pointer_slots: Vec<(i64, i64)>,
+    pointer_slots: Vec<(i64, i64, Site)>,
     outgoing_end: Option<i64>,
     first_call: Option<usize>,
     call_sp: Option<i64>,
@@ -271,7 +271,8 @@ impl Scan {
                     self.invalid = true;
                     return;
                 }
-                self.pointer_slots.push((dst + 8 * n as i64, ptr));
+                self.pointer_slots
+                    .push((dst + 8 * n as i64, ptr, Site { n, ..site }));
             }
         }
         if let Some(mem) = &ins.memory {
@@ -385,7 +386,7 @@ impl Scan {
             }
             return;
         }
-        for (p, ptr) in &self.pointer_slots {
+        for (p, ptr, _) in &self.pointer_slots {
             let Some(slot) = self.slots.get(p) else {
                 return;
             };

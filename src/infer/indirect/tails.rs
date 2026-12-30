@@ -111,7 +111,7 @@ impl Analysis {
                 Flow::Call(_) | Flow::CallIndirect => {
                     let pc = step.ins.pc;
                     if let Some((method, _)) = self.specialized.get(&pc) {
-                        m.result_mask(method)
+                        self.special_result(m, pc, method)
                     } else if let Some(&method) = self.calls.get(&pc) {
                         m.return_mask(method)
                     } else if let Flow::Call(addr) = step.ins.flow {

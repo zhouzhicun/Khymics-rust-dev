@@ -75,11 +75,16 @@ fn usage(model: &Model<'_>, va: u64) -> Option<String> {
 pub(crate) struct Facts {
     // labels consumed by the emitter, keyed by the exact definition
     pub slots: HashMap<Id, String>,
+    // A slot address fetched via a fixed, read-only relocation. The
+    // metadata *in* the slot remains mutable and is never implied here.
+    pub fixed_slot_addresses: HashSet<Id>,
     pub derefs: HashMap<Id, String>,
     // Uninterpreted register bits for coalesced stores. A single D load
     // can contain two floats, or even a non-finite double hiding two ints.
     pub literals: crate::fold::Constants,
     pub classes: HashMap<Id, i32>,
+    // The address of the TypeInfo slot is fixed, not its runtime contents.
+    pub class_slots: HashMap<Id, u64>,
     // A resolver has a call effect in addition to its typed result.
     // Keep these separate from removable TypeInfo loads.
     pub resolved_classes: HashMap<Id, i32>,
@@ -313,6 +318,9 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
         {
             values.insert(id, v);
             if let Some(text) = usage(model, v.va) {
+                if v.via_relro && matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur") {
+                    f.fixed_slot_addresses.insert(id);
+                }
                 f.slots.insert(id, text);
             }
         }
@@ -341,19 +349,18 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             let Some(label) = usage(model, va) else {
                 continue;
             };
-            if let Some((1, ty)) = model
-                .native
-                .pointer(va)
-                .and_then(|word| unpack(word, model.md.version))
-            {
-                f.classes.insert(dst, ty as i32);
-            }
             if let Some((kind, idx)) = model
                 .native
                 .pointer(va)
                 .and_then(|word| unpack(word, model.md.version))
             {
                 match kind {
+                    1 => {
+                        f.classes.insert(dst, idx as i32);
+                        if addr.fixed || addr.via_relro {
+                            f.class_slots.insert(dst, va);
+                        }
+                    }
                     3 => {
                         f.methods.insert(dst, idx as usize);
                         if addr.fixed || addr.via_relro {

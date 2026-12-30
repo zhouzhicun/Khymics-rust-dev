@@ -428,6 +428,9 @@ impl Analysis {
                 {
                     pair_uses += 1;
                 } else if !indirect::argument_step(s, facts)
+                    && !indirect::integer_argument(s)
+                    && !(s.ins.op == Op::Load
+                        && dst(s).is_some_and(|v| facts.fixed_slot_addresses.contains(&v)))
                     && !self.tail_restores.contains(&s.ins.pc)
                 {
                     return None;

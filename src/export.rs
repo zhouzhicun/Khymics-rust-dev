@@ -15,6 +15,50 @@ use std::{
 };
 
 const LARGE_METHOD: usize = 16_384;
+// File bodies stream to disk. Bound the pending manifest by row count
+// as well as type count, while permitting one indivisible oversized type.
+fn windows<'a>(
+    mut types: &'a [usize],
+    threads: usize,
+    rows: impl Fn(usize) -> usize + 'a,
+) -> impl Iterator<Item = &'a [usize]> {
+    let max_types = threads.saturating_mul(128).clamp(128, 2048);
+    let max_rows = threads.saturating_mul(1024).clamp(1024, 16384);
+    std::iter::from_fn(move || {
+        if types.is_empty() {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut n = 0;
+        for &ty in types.iter().take(max_types) {
+            count = count.saturating_add(rows(ty));
+            if n > 0 && count > max_rows {
+                break;
+            }
+            n += 1;
+        }
+        let (chunk, rest) = types.split_at(n);
+        types = rest;
+        Some(chunk)
+    })
+}
+
+// A long method near the end of a window can stall all workers. Start
+// expensive types first, without changing file or diagnostic ordering.
+fn estimated_work(model: &Model<'_>, tid: usize, limit: usize) -> usize {
+    let ty = &model.md.types[tid];
+    (ty.method_start..ty.method_start + ty.method_count)
+        .map(|id| {
+            let id = id as usize;
+            if model.addresses[id].is_some() {
+                model.body(id, limit).map_or(0, |(_, b)| b.len() / 4)
+            } else {
+                0
+            }
+        })
+        .fold(ty.field_count as usize, usize::saturating_add)
+}
+
 const MANIFEST: [&str; 22] = [
     "image",
     "type_index",
@@ -642,14 +686,27 @@ pub fn export(
         fs::create_dir(output.join(&directory))?;
         let mut image_counts = Counts::default();
         writeln!(log, "start image={:?} types={}", im.name, types.len())?;
-        for chunk in types.chunks((threads * 4).clamp(8, 256)) {
-            let results: Vec<_> = pool.install(|| {
-                chunk
-                    .par_iter()
-                    .map(|&tid| batch.write_type(&directory, tid))
+        for chunk in windows(&types, threads, |tid| {
+            model.md.types[tid].method_count as usize
+        }) {
+            let mut order: Vec<_> = (0..chunk.len()).collect();
+            if threads > 1 && chunk.len() > threads {
+                order.sort_by_cached_key(|&i| {
+                    std::cmp::Reverse(estimated_work(model, chunk[i], limit))
+                });
+            }
+            // Dynamic work distribution across the entire window. Each
+            // file has one writer. The manifest still follows metadata.
+            let mut results: Vec<_> = pool.install(|| {
+                order
+                    .into_iter()
+                    .par_bridge()
+                    .map(|i| (i, batch.write_type(&directory, chunk[i])))
                     .collect()
             });
-            for (&tid, result) in chunk.iter().zip(results) {
+            results.sort_unstable_by_key(|item| item.0);
+            for (i, result) in results {
+                let tid = chunk[i];
                 let (source, rows) = match result {
                     Ok(value) => value,
                     Err(e) => {
@@ -747,6 +804,23 @@ pub fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_windows_bound_rows_and_always_advance() {
+        let types = [0, 1, 2, 3, 4, 5, 6];
+        let rows = [1, 1023, 1, 1025, 0, 0, 1024];
+        let chunks = windows(&types, 1, |i| rows[i]).collect::<Vec<_>>();
+        assert_eq!(
+            chunks,
+            vec![&types[..2], &types[2..3], &types[3..4], &types[4..]]
+        );
+        let empty = [0; 1025];
+        let sizes = windows(&empty, 2, |_| 0)
+            .map(|w| w.len())
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [256, 256, 256, 256, 1]);
+        assert!(windows(&[], 6, |_| 0).next().is_none());
+    }
 
     #[test]
     fn safe_paths_distinguish_metadata_indices() {

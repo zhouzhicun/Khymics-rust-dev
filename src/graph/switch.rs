@@ -106,18 +106,35 @@ fn upper_half_zero(blocks: &[Block], steps: &[Step], guard: usize, r: Reg) -> bo
     })
 }
 
-// A spill is usable only if every path from the reload first reaches the
-// exact STR Wn,[SP,#offset] for the compared register. Permit only operations
-// that cannot change SP, the register or any byte of the slot.
+// Establish equality of the low 32 bits on every incoming path, either
+// from STR Wn,[SP,#offset] or the matching LDR into the checked register.
+// A second access to the same stack frame is harmless only if every byte
+// written lies outside the four-byte selector. Never skip an alias or call.
 fn exact_spill(blocks: &[Block], steps: &[Step], guard: usize, store: u32) -> bool {
+    let checked = (store & 31) as Reg;
+    let offset = i64::from((store >> 10) & 4095) * 4;
     all_definitions(blocks, steps, guard, |step, _| {
         let op = &step.ins;
-        if matches!(op.flow, Flow::Jump(_) | Flow::Conditional(_))
-            || matches!(op.mnemonic.as_str(), "cmp" | "nop")
-        {
+        if op.word == store || op.word == (store | 0x0040_0000) {
+            return Some(true);
+        }
+        if matches!(op.flow, Flow::Jump(_) | Flow::Conditional(_)) || op.mnemonic == "cmp" {
             return None;
         }
-        Some(op.word == store)
+        if !interleaved(op) || step.written(checked).is_some() || step.written(super::SP).is_some()
+        {
+            return Some(false);
+        }
+        if step.written(super::MEM).is_some() {
+            let (Some(m), Some((width, count))) = (&op.memory, crate::stack::layout(op)) else {
+                return Some(false);
+            };
+            if m.base != "sp" || (m.offset < offset + 4 && m.offset + width * count as i64 > offset)
+            {
+                return Some(false);
+            }
+        }
+        None
     })
 }
 
@@ -681,6 +698,26 @@ mod tests {
             0x3863690a, // table[w3]
         ];
         words.extend_from_slice(&WORDS[6..]);
+        // With no intervening alias, both reaching definitions agree
+        // with the actual first load of the dispatch. Keep the independent
+        // memory effects and remove only private table arithmetic.
+        for op in [0xd503201f, 0xb9001bff, 0xa9027fff, 0x52800014] {
+            let mut clean = words.clone();
+            clean[4] = op; // nop / store at 24 / pair at 32 / unrelated mov
+            let g = build(&clean, &[0, 2, 2]);
+            let sw = g.blocks[g.index[&0x401c]].switch.as_ref().unwrap();
+            assert!(!sw.residual && sw.skip(sw.load), "{op:x}");
+            assert!(!sw.skip(4) && !sw.skip(7));
+        }
+        for op in [0x390077ff, 0xa9017fff, 0xf9000120] {
+            let mut aliased = words.clone();
+            aliased[4] = op; // one byte, second half of a pair, unknown base
+            let g = build(&aliased, &[0, 2, 2]);
+            assert!(
+                g.blocks[g.index[&0x401c]].switch.as_ref().unwrap().residual,
+                "{op:x}"
+            );
+        }
         let g = build(&words, &[0, 2, 2]);
         let block = &g.blocks[g.index[&0x401c]];
         let sw = block.switch.as_ref().unwrap();

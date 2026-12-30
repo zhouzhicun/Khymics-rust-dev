@@ -49,6 +49,44 @@ pub(crate) fn enum_storage(m: &Model<'_>, index: i32) -> Option<i32> {
 
 pub(super) use crate::specialize::register_call;
 
+/// Integer argument preparation can be scheduled after the pair load.
+/// These instructions neither trap nor access memory. They stay in the
+/// emitted program, and the normal private-use checks still cover both
+/// loaded values (including the hidden argument).
+pub(super) fn integer_argument(s: &Step) -> bool {
+    matches!(
+        s.ins.mnemonic.as_str(),
+        "and"
+            | "orr"
+            | "eor"
+            | "bic"
+            | "uxtb"
+            | "uxth"
+            | "sxtb"
+            | "sxth"
+            | "sxtw"
+            | "lsl"
+            | "lsr"
+            | "asr"
+            | "ubfx"
+            | "sbfx"
+            | "cmp"
+            | "cmn"
+            | "tst"
+            | "cset"
+            | "csetm"
+            | "csel"
+            | "cinc"
+            | "madd"
+            | "msub"
+            | "bfi"
+    ) && s.ins.memory.is_none()
+        && s.inputs
+            .iter()
+            .chain(&s.outputs)
+            .all(|&(r, _)| r < SP || r == crate::graph::FLAGS)
+}
+
 /// The literal fact comes from a fixed address in a read-only segment.
 /// Unlike a general LDR, it cannot alias the receiver or dispatch data.
 pub(super) fn argument_step(s: &Step, facts: &Facts) -> bool {
@@ -570,6 +608,14 @@ impl Analysis {
                     moved = Some((src, dst));
                 }
                 if argument_step(s, facts)
+                    || (integer_argument(s)
+                        && pair.is_some_and(|(a, _)| {
+                            self.loads.get(&a).is_some_and(|load| {
+                                load.index.is_none()
+                                    && matches!(load.offset, 0 | 8)
+                                    && block.phis.iter().any(|p| p.id == load.root)
+                            })
+                        }))
                     || self.tail_restores.contains(&s.ins.pc)
                     || matches!(
                         s.ins.mnemonic.as_str(),

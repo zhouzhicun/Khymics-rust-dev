@@ -5,9 +5,7 @@ pub(crate) use plan::{Action, Plan};
 
 use crate::arm64::{Instruction, Memory, register_bits};
 use crate::graph::{Graph, Reg, SP, Step, reg};
-#[cfg(test)]
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// (element width in bytes, element count) for ordinary loads and stores.
 /// Exclusive, ordered and atomic accesses must retain their native semantics.
@@ -204,6 +202,21 @@ fn walk(g: &Graph, mut visit: impl FnMut(usize, usize, &State, &Effect)) {
             visit(b, index, &before, &effect);
         }
     }
+}
+
+// Final incoming facts only. An indirect call can have an ABI result
+// pointer in X8 even when its ordinary method arguments occupy X0..X7.
+pub(crate) fn indirect_frames(g: &Graph) -> HashMap<u64, (i64, [Option<i64>; 9])> {
+    let mut result = HashMap::new();
+    walk(g, |_, i, state, _| {
+        let s = &g.steps[i];
+        if s.ins.flow == crate::arm64::Flow::CallIndirect
+            && let Some(sp) = state.offsets[SP as usize]
+        {
+            result.insert(s.ins.pc, (sp, std::array::from_fn(|r| state.offsets[r])));
+        }
+    });
+    result
 }
 
 #[cfg(test)]

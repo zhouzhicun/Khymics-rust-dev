@@ -19,6 +19,16 @@ fn with_join(
     count_offset: i64,
     joined: Option<i32>,
 ) -> LookupPlan {
+    with_facts(change, bound, class_fact, count_offset, joined, |_, _| {})
+}
+fn with_facts(
+    change: impl FnOnce(&mut Vec<u32>),
+    bound: bool,
+    class_fact: bool,
+    count_offset: i64,
+    joined: Option<i32>,
+    mark: impl FnOnce(&Graph, &mut Facts),
+) -> LookupPlan {
     let mut words = vec![
         0xaa1e03f3, 0xaa0003f4, // save LR and object
         0xf9400288, 0x79425d09, 0xb4000129, // klass, count, cbz slow
@@ -67,6 +77,7 @@ fn with_join(
     if let Some(ty) = joined {
         facts.joined_classes.insert(1, ty);
     }
+    mark(&g, &mut facts);
     let reads = a.consumed_dispatch(&g, &facts);
     a.lookup_plan(
         &g,
@@ -165,6 +176,66 @@ fn preserve_an_escaping_count_even_after_the_dispatch() {
         302,
     );
     assert!(p.redirect.is_empty());
+}
+
+#[test]
+fn private_pair_survives_integer_argument_scheduling_only() {
+    let run = |ops: &[u32]| {
+        custom(
+            |w| {
+                // Keep the synthetic helper address relative to the BLR.
+                w[15] += ops.len() as u32;
+                w.splice(22..22, ops.iter().copied());
+            },
+            true,
+            true,
+            302,
+        )
+    };
+    for ops in [
+        &[0x12001e82][..],         // and w2,w20,#255
+        &[0x7100029f, 0x1a9f07e2], // cmp w20,#0; cset w2,ne
+    ] {
+        let p = run(ops);
+        assert_eq!(p.redirect.get(&0), Some(&6));
+        assert!(p.silent.iter().all(|&i| i < 22));
+    }
+    for op in [
+        0x12001c22, // and w2,w1,#255 exposes hidden MethodInfo
+        0x12001d02, // and w2,w8,#255 exposes the target
+        0xf9400282, // ldr x2,[x20] may throw
+        0xf9000282, // str x2,[x20]
+        0xd5033bbf, // dmb ish
+    ] {
+        assert!(run(&[op]).redirect.is_empty(), "{op:x}");
+    }
+}
+
+#[test]
+fn only_an_immutable_slot_address_can_cross_the_lookup() {
+    let run = |fixed: bool| {
+        with_facts(
+            |w| {
+                w[15] += 1;
+                w.insert(21, 0xf94002a2); // ldr x2,[x21]
+            },
+            true,
+            true,
+            302,
+            None,
+            |g, facts| {
+                let id = dst(&g.steps[21]).unwrap();
+                facts.slots.insert(id, "marker".into());
+                if fixed {
+                    facts.fixed_slot_addresses.insert(id);
+                }
+            },
+        )
+    };
+    assert!(run(false).redirect.is_empty());
+    let p = run(true);
+    assert_eq!(p.redirect.get(&0), Some(&6));
+    assert!(!p.silent.contains(&21));
 }
 
 fn dynamic_plan(change: impl FnOnce(&mut [u32]), matched: bool) -> LookupPlan {

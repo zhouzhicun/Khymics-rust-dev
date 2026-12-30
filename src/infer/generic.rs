@@ -3,6 +3,15 @@
 //! corroborating the receiver, the lookup and the final hidden argument.
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Indirect {
+    pub reg: u8,
+    pub offset: i64,
+    pub bytes: u8,
+}
+
+mod aggregate;
+
 #[derive(Clone, Copy)]
 struct Lookup {
     object: Id,
@@ -32,12 +41,19 @@ impl Analysis {
     // argument have different shapes: LDR [result,#8] and result itself.
     // Verify both sides of that resolver in this block, at the original
     // memory versions. Do not accept a stale pointer after a write or call.
-    fn local_resolution(&self, prior: &[Step], exit: &Step, result: Id, interface: bool) -> bool {
+    fn local_resolution(
+        &self,
+        prior: &[Step],
+        exit: &Step,
+        result: Id,
+        interface: bool,
+        memory: Option<Id>,
+    ) -> bool {
         use crate::graph::MEM;
         let Some(target) = op_id(exit, 0) else {
             return false;
         };
-        let Some(mem) = exit.read(MEM) else {
+        let Some(mem) = memory else {
             return false;
         };
         let Some(i) = prior.iter().rposition(|s| s.written(0) == Some(result)) else {
@@ -252,6 +268,7 @@ impl Analysis {
         }
         let lookups = self.generic_lookups(g, m, f);
         let mut resolved = HashMap::new();
+        let frames = std::sync::OnceLock::new();
         for block in &g.blocks {
             for i in block.ops.clone() {
                 let s = &g.steps[i];
@@ -315,6 +332,36 @@ impl Analysis {
                     }
                     crate::specialize::resolve_with(m, idx, true)
                 }) else {
+                    if a.offset == 8
+                        && !class
+                        && s.ins.flow == Flow::CallIndirect
+                        // Both forms return no value in X0. A live
+                        // scalar result contradicts this binding.
+                        && s.written(0).is_some_and(|v|g.uses[v as usize]==0)
+                        && let Some((mid, sig, suffix, reg, bytes)) =
+                            crate::specialize::indirect(m, idx)
+                        && f.methods.get(&spec) == Some(&mid)
+                        && Self::virtual_method(
+                            m,
+                            m.typedef(sig.declaring_type).byval_type,
+                            u32::from(sig.slot),
+                        ) == Some(mid)
+                        && let Some(&frame) = frames
+                            .get_or_init(|| stack::indirect_frames(g))
+                            .get(&s.ins.pc)
+                        && let Some(value) = self.aggregate(
+                            &g.steps[block.ops.start.max(i.saturating_sub(32))..i],
+                            s,
+                            a.root,
+                            sig.parameters.len() as u8 + 1,
+                            frame,
+                            (reg, bytes),
+                        )
+                    {
+                        self.calls.insert(s.ins.pc, mid);
+                        self.specialized.insert(s.ins.pc, (sig, suffix));
+                        self.indirect_values.insert(s.ins.pc, value);
+                    }
                     continue;
                 };
                 let hidden = (m.param_mask(&signature) & 255).count_ones() as u8;
@@ -330,7 +377,7 @@ impl Analysis {
                     // A wider parameter needs independent provenance for all
                     // aggregate lanes. Do not promote an unverified register bank.
                     let owner = m.typedef(signature.declaring_type);
-                    if !self.local_resolution(prior, s, a.root, !class)
+                    if !self.local_resolution(prior, s, a.root, !class, s.read(crate::graph::MEM))
                         || (!class
                             && Self::virtual_method(m, owner.byval_type, u32::from(signature.slot))
                                 != Some(mid))

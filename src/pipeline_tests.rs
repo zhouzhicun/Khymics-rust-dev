@@ -1449,3 +1449,45 @@ fn typed_boolean_consumers_preserve_the_low_bit() {
         assert_eq!(text.matches("this.Do(").count(), 1);
     }
 }
+
+#[test]
+fn single_scalar_consumer_narrows_movi_through_phi_only_at_known_width() {
+    let recover_fp = |code: &[u32], kind: u64| {
+        let mut data = example(code);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].return_type = 17;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    // cbz x0,zero ; ldr s0,[x0,#16] ; b done ; zero: movi d0,#0 ; done: ret
+    let mut code = vec![0xb4000060, 0xbd401000, 0x14000002, 0x2f00e400, 0xd65f03c0];
+    for (kind, load, expected) in [(12, 0xbd401000, "0.0F"), (13, 0xfd400800, "0.0D")] {
+        code[1] = load;
+        let src = recover_fp(&code, kind);
+        assert!(
+            src.contains(expected) && !src.contains("Neon_movi"),
+            "{src}"
+        );
+    }
+    // Both the phi result and the original vector have other uses.
+    for before_join in [true, false] {
+        let mut wide = code.clone();
+        if before_join {
+            wide[2] = 0x14000003;
+        }
+        wide.insert(4, 0x3d800400); // str q0,[x0,#16]
+        let src = recover_fp(&wide, 13);
+        assert!(src.contains("Neon_movi"), "{src}");
+    }
+    // A full-vector arithmetic operation is not a scalar consumer.
+    let src = recover_fp(&[0x2f00e400, 0x4e20d400, 0xd65f03c0], 12);
+    assert!(src.contains("Neon_movi"), "{src}");
+    // MOVI D0, #0xffffffffffffffff is NaN at both scalar widths.
+    for kind in [12, 13] {
+        let src = recover_fp(&[0x2f07e7e0, 0xd65f03c0], kind);
+        assert!(src.contains("Neon_movi"), "{src}");
+    }
+    let src = recover_fp(&[0x0f026440, 0xd65f03c0], 12);
+    assert!(src.contains("return 32.0F;"), "{src}");
+}

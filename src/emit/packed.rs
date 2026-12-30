@@ -51,6 +51,23 @@ pub(super) fn integer_bits(kind: u8, member: &str, width: i64) -> Option<String>
         _ => return None,
     })
 }
+// The managed type of an enum must survive a packed store. Only use
+// the underlying integral representation after corroborating its width.
+fn storage(m: &Model<'_>, f: &Field, kind: u8) -> Option<u8> {
+    if kind != 0x11 {
+        return Some(kind);
+    }
+    let inner = m.info(crate::infer::enum_storage(m, f.ty)? as u32)?;
+    (crate::layout::width(m, inner) == Some(f.width)).then_some(inner.kind)
+}
+fn member_literal(m: &Model<'_>, f: &Field, kind: u8, bits: u128) -> Option<String> {
+    let value = literal(storage(m, f, kind)?, bits)?;
+    Some(if kind == 0x11 {
+        format!("unchecked(({})({value}))", m.ty(f.ty))
+    } else {
+        value
+    })
+}
 impl Writer<'_> {
     fn pieces(&self, span: &Span) -> Option<Vec<(String, u8)>> {
         let object = self.values.get(span.root as usize)?;
@@ -133,7 +150,7 @@ impl Writer<'_> {
                 let cast = if bytes == 8 { "ulong" } else { "uint" };
                 let mut rhs = Vec::new();
                 for ((member, kind), f) in pieces.iter().zip(&span.fields) {
-                    let raw = integer_bits(*kind, member, f.width)?;
+                    let raw = integer_bits(storage(self.model, f, *kind)?, member, f.width)?;
                     let shift = (f.offset - span.fields[0].offset) * 8;
                     rhs.push(format!("(({cast}){raw} << {shift})"));
                 }
@@ -170,7 +187,7 @@ impl Writer<'_> {
                 let shift = (f.offset - span.fields[0].offset) * 8;
                 let value = (bits >> shift) & ((1u128 << (8 * f.width)) - 1);
                 names.push(member);
-                values.push(literal(kind, value)?);
+                values.push(member_literal(self.model, f, kind, value)?);
             }
             // Do not commit a prefix if a later piece is unknown.
             c.body
@@ -236,6 +253,54 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enum_pieces_keep_the_declared_type_and_exact_backing_width() {
+        for (kind, expected) in [
+            (8u64, Some("unchecked((Mode)(-1))")),
+            (9, Some("unchecked((Mode)(4294967295U))")),
+            (12, None), // a float is not an enum backing type
+            (6, None),  // field and registration say four bytes
+        ] {
+            let mut elf = crate::native::tests::example();
+            elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+            elf[0x688..0x690].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+            elf[0x698..0x6a0].copy_from_slice(&(kind << 16).to_le_bytes());
+            elf[0x6e0] = 20;
+            let input = crate::input::Inputs {
+                elf,
+                metadata: crate::metadata::tests::fixture(31, 4),
+            };
+            let mut m = Model::load(&input).unwrap();
+            let d = &mut m.md.types[0];
+            d.name = "Mode".into();
+            d.bitfield = 3;
+            d.generic_container = -1;
+            d.byval_type = 0;
+            d.field_start = 0;
+            d.field_count = 1;
+            m.md.fields[0].type_index = 1;
+            m.md.fields[0].name = "value__".into();
+            let mut f = Field {
+                number: 1,
+                ty: 0,
+                width: 4,
+                offset: 16,
+                is_static: false,
+            };
+            assert_eq!(
+                member_literal(&m, &f, 0x11, 0xffff_ffff).as_deref(),
+                expected
+            );
+            f.width = 8;
+            assert_eq!(storage(&m, &f, 0x11), None);
+            f.width = 4;
+            m.md.fields[0].name = "Other".into();
+            assert_eq!(storage(&m, &f, 0x11), None);
+            m.md.fields[0].name = "value__".into();
+            m.md.types[0].bitfield = 1;
+            assert_eq!(storage(&m, &f, 0x11), None);
+        }
+    }
     #[test]
     fn split_signed_and_float_bits_without_normalizing_invalid_values() {
         assert_eq!(literal(8, 0xffff_ffff).as_deref(), Some("-1"));

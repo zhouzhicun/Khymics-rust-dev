@@ -8,6 +8,7 @@ mod direct_results;
 mod elements;
 pub(crate) use elements::ScalarPath;
 mod generic;
+pub(crate) use generic::Indirect;
 mod indirect;
 pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
@@ -186,6 +187,7 @@ pub(crate) struct Analysis {
     delegate_inputs: HashMap<u64, [Id; 3]>,
     pub delegate_receivers: HashMap<u64, Id>,
     pub static_owners: HashMap<u64, i32>,
+    pub indirect_values: HashMap<u64, Indirect>,
     pub specialized: HashMap<u64, (crate::metadata::MethodDef, String)>,
 }
 fn op_id(s: &Step, n: usize) -> Option<Id> {

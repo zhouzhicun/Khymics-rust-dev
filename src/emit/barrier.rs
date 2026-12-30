@@ -1,5 +1,5 @@
 //! Elide only the card mark already implied by a managed reference
-//! assignment. Never consume the instructions producing its address or value.
+//! assignment. Keep independent uses of the address and value.
 use super::*;
 use crate::{graph::Block, infer::Access};
 
@@ -106,7 +106,7 @@ impl Writer<'_> {
         })
     }
 
-    pub(super) fn paired_barrier(&self, block: &Block, index: usize) -> bool {
+    fn dirty(&self, block: &Block, index: usize) -> Option<(Id, bool)> {
         let call = &self.g.steps[index];
         let (target, tail) = match call.ins.flow {
             Flow::Call(t) => (t, false),
@@ -118,7 +118,7 @@ impl Writer<'_> {
             {
                 (t, true)
             }
-            _ => return false,
+            _ => return None,
         };
         if !self.model.helpers.get(&target).is_some_and(|h| {
             h.name == "il2cpp_codegen_write_barrier_dirty" && h.args == 1 && !h.returns
@@ -127,11 +127,116 @@ impl Writer<'_> {
             .iter()
             .any(|&(r, id)| r != MEM && self.g.uses[id as usize] != 0)
         {
-            return false;
+            return None;
         }
-        let Some(slot) = call.read(0) else {
+        Some((call.read(0)?, tail))
+    }
+
+    // After a managed reference store IL2CPP may fetch the storage pointer
+    // again for the card mark. Require the same exact TypeInfo slot on both
+    // sides. The managed static field cannot alias the metadata cell or the
+    // class header. There must be no other write, call, or unaccounted load.
+    fn reload(&self, b: &Block, i: usize) -> Option<(Id, Id)> {
+        use crate::guard::class::pointer;
+        let (slot, tail) = self.dirty(b, i)?;
+        let mut ops = self.g.steps[b.ops.start..i]
+            .iter()
+            .rev()
+            .take(16)
+            .filter(|s| !(s.ins.mnemonic == "nop" || tail && self.private_restore(s)));
+        let last = ops.next()?;
+        let (load, expected, delta) =
+            if last.ins.word & 0xffc0_0000 == 0x9100_0000 && last.written(0) == Some(slot) {
+                let base = last.read(((last.ins.word >> 5) & 31) as Reg)?;
+                (ops.next()?, base, i64::from((last.ins.word >> 10) & 4095))
+            } else {
+                (last, slot, 0)
+            };
+        let (storage, klass, offset) = pointer(load)?;
+        if storage != expected
+            || offset != crate::infer::statics_offset(self.model.md.version)?
+            || self.g.uses[storage as usize] != 1
+            || self.g.uses[slot as usize] != 1
+        {
+            return None;
+        }
+        let after = ops.next()?;
+        let (k, _, _) = pointer(after)?;
+        if klass != k {
+            return None;
+        }
+        let va = self.facts.class_slots.get(&klass)?;
+        let store = ops.next()?;
+        let mem = store.ins.memory.as_ref()?;
+        let r = reg(&mem.base)?;
+        let write = store.written(MEM)?;
+        if !matches!(store.ins.mnemonic.as_str(), "str" | "stur")
+            || !store.ins.operands.first()?.starts_with('x')
+            || reg(&store.ins.operands[0]) == Some(r)
+            || mem.index.is_some()
+            || mem.writeback
+            || mem.post_index
+            || mem.offset != delta
+            || self.stack.get(&store.ins.pc).is_some()
+            || after.read(MEM)? != write
+            || load.read(MEM)? != write
+            || (!tail && self.g.steps[i].read(MEM)? != write)
+        {
+            return None;
+        }
+        let Access::Static(_, field) = self.analysis.access(self.model, store, 0, 8)? else {
+            return None;
+        };
+        if !crate::infer::reference(self.model, self.model.info(field.ty as u32)?) {
+            return None;
+        }
+        let mut before =
+            ops.filter(|s| !matches!(s.ins.mnemonic.as_str(), "mov" | "movz" | "movn" | "movk"));
+        let prior = before.next()?;
+        let (base, class, off) = pointer(prior)?;
+        let old = before.next()?;
+        let input = store.read(MEM)?;
+        if base != store.read(r)?
+            || off != offset
+            || pointer(old)?.0 != class
+            || self.facts.class_slots.get(&class)? != va
+            || prior.read(MEM)? != input
+            || old.read(MEM)? != input
+        {
+            return None;
+        }
+        Some((storage, slot))
+    }
+
+    pub(super) fn reloaded_barriers(
+        &self,
+        covered: &mut std::collections::HashMap<Id, u32>,
+    ) -> std::collections::HashSet<usize> {
+        let mut folded = std::collections::HashSet::new();
+        if self.facts.class_slots.len() < 2 {
+            return folded;
+        }
+        for b in &self.g.blocks {
+            for i in b.ops.clone() {
+                if matches!(self.g.steps[i].ins.flow, Flow::Call(_) | Flow::Jump(_))
+                    && let Some((storage, slot)) = self.reload(b, i)
+                {
+                    // Both definitions have a single use. Let the class
+                    // guard pass account for any other uses of their owner.
+                    covered.insert(storage, 1);
+                    covered.insert(slot, 1);
+                    folded.insert(i);
+                }
+            }
+        }
+        folded
+    }
+
+    pub(super) fn paired_barrier(&self, block: &Block, index: usize) -> bool {
+        let Some((slot, tail)) = self.dirty(block, index) else {
             return false;
         };
+        let call = &self.g.steps[index];
         // No intervening observable access, call, or branch. Argument
         // preparation and the actual write are still emitted.
         let Some(store) = self.g.steps[block.ops.start..index].iter().rev().find(|s| {
@@ -304,6 +409,37 @@ mod tests {
         );
         assert!(src(&[STORE, ADD], true, true).contains(DIRTY.name));
     }
+    #[test]
+    fn reload_requires_exact_static_cell_and_adjacent_memory_versions() {
+        // The new ADRP supplies both reloads of the TypeInfo slot.
+        let run = |middle: &[u32], reference, live| {
+            // x8 already holds the first class. Use the same fixed address
+            // in both chains, with different registers for their results.
+            let mut seq = vec![0xd0ffffe9, 0xf943c128, 0xf9405d00, STORE];
+            seq.extend_from_slice(middle);
+            fixture(&seq, Some(DIRTY), reference, live, true)
+        };
+        let matched = [0xf943c128, 0xf9405d00, ADD];
+        let src = run(&matched, true, false);
+        assert!(
+            src.contains("Example.Field =") && !src.contains(DIRTY.name),
+            "{src}"
+        );
+        for seq in [
+            &[0xf943c528, 0xf9405d00, ADD][..],         // other slot
+            &[0xf943c128, 0xf9406100, ADD],             // different class member
+            &[0xf943c128, 0xf9405d00, 0x91006000],      // another field
+            &[0xf900001f, 0xf943c128, 0xf9405d00, ADD], // intervening store
+            &[0xf940000a, 0xf943c128, 0xf9405d00, ADD], // unaccounted read
+            &[0x14000001, 0xf943c128, 0xf9405d00, ADD], // another block
+            &[0xf943c128, 0xf9405d00, 0x11004000],      // truncated address
+        ] {
+            assert!(run(seq, true, false).contains(DIRTY.name), "{seq:x?}");
+        }
+        assert!(run(&matched, false, false).contains(DIRTY.name));
+        assert!(run(&matched, true, true).contains(DIRTY.name));
+    }
+
     #[test]
     fn exact_member_slot_only() {
         for seq in [&[STORE, ADD][..], &[ADD, 0xf9000001], &[0xf900081f, ADD]] {

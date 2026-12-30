@@ -70,7 +70,10 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
     let incoming = model.param_mask(&model.md.methods[id]);
     graph.refine_arguments(incoming, |s| {
         if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
-            return Some((model.param_mask(def), model.result_mask(def)));
+            return Some((
+                model.param_mask(def),
+                analysis.special_result(model, s.ins.pc, def),
+            ));
         }
         if let Some(&mid) = analysis.calls.get(&s.ins.pc) {
             return Some((
@@ -221,6 +224,7 @@ struct Writer<'a> {
     comparisons: std::collections::HashMap<Id, condition::Source>,
     repeated: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
+    scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
     bool_outputs: std::collections::HashSet<Id>,
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
@@ -249,8 +253,12 @@ impl<'a> Writer<'a> {
         let mut parts = std::collections::HashMap::new();
         let mut live_in = vec![false; 66];
         let mut argument_types = [None; 8];
-        for r in 0..66u8 {
-            values[r as usize] = format!("Native.Input(\"{}\")", name(r));
+        // Explicit inputs and live phi edges are accounted for by the
+        // final use counts. Most methods read very few entry registers.
+        for r in 0..=MEM {
+            if g.uses[r as usize] != 0 {
+                values[r as usize] = format!("Native.Input(\"{}\")", name(r));
+            }
         }
         for (r, label, t) in model.params(&model.md.methods[id]) {
             if let Some(slot) = argument_types.get_mut(r as usize) {
@@ -348,6 +356,7 @@ impl<'a> Writer<'a> {
             comparisons: Default::default(),
             repeated: repeated_inputs(g),
             vector_defs: Default::default(),
+            scalar_views: Default::default(),
             bool_outputs,
             managed_bools: Default::default(),
             raw_integers: Default::default(),
@@ -370,13 +379,14 @@ impl<'a> Writer<'a> {
         let mut initialized = false;
         let mut bytes = 0;
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
-        let addresses = self.analysis.address_use_counts(
+        let mut addresses = self.analysis.address_use_counts(
             self.g,
             self.model,
             &self.facts,
             guard.as_ref(),
             self.model.md.methods[self.id].declaring_type,
         );
+        let reloaded = self.reloaded_barriers(&mut addresses);
         let class_init = crate::guard::class::initializers(
             self.g,
             self.model,
@@ -490,7 +500,9 @@ impl<'a> Writer<'a> {
                 {
                     continue;
                 }
-                if !matches!(op.ins.flow, Flow::Call(_)) || !self.paired_barrier(b, i) {
+                if !matches!(op.ins.flow, Flow::Call(_))
+                    || !(reloaded.contains(&i) || self.paired_barrier(b, i))
+                {
                     self.step(op, &mut c);
                 }
                 for &(r, id) in &op.outputs {
@@ -507,7 +519,9 @@ impl<'a> Writer<'a> {
                 if !self.g.index.contains_key(&edge) {
                     let last = b.ops.end - 1;
                     let tail = if matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
-                        && ((initialized && base == Some(last)) || self.paired_barrier(b, last))
+                        && ((initialized && base == Some(last))
+                            || reloaded.contains(&last)
+                            || self.paired_barrier(b, last))
                     {
                         "return;".to_owned()
                     } else {
@@ -795,6 +809,18 @@ impl<'a> Writer<'a> {
                 )
             } else if label == "this" {
                 self.get(s, r)
+            } else if let Some(slot) = self
+                .analysis
+                .indirect_values
+                .get(&s.ins.pc)
+                .filter(|a| a.reg == r)
+            {
+                format!(
+                    "Native.StackRead{}<{}>({})",
+                    slot.bytes,
+                    self.model.ty(ty),
+                    slot.offset
+                )
             } else if r < 64 {
                 self.pack(s, r, ty)
             } else {
@@ -1241,6 +1267,20 @@ impl<'a> Writer<'a> {
             }
             let text = self.invocation(s, id);
             let m = self.analysis.specialized.get(&s.ins.pc).map_or(m, |v| &v.0);
+            if let Some(slot) = self
+                .analysis
+                .indirect_values
+                .get(&s.ins.pc)
+                .filter(|a| a.reg == 8)
+            {
+                c.body.push(format!(
+                    "Native.StackWrite{}<{}>({}, {text});",
+                    slot.bytes,
+                    self.model.ty(m.return_type),
+                    slot.offset
+                ));
+                return;
+            }
             let mask = self.model.result_mask(m);
             if mask == 3 {
                 self.pair_result(s, m.return_type, text, c);
@@ -1883,7 +1923,21 @@ impl<'a> Writer<'a> {
             {
                 self.vector_defs.insert(id);
             }
-            if let Some(value) = self.constants.fold(s, r) {
+            let folded = self.constants.fold(s, r);
+            if op == "movi"
+                && let Some(id) = s.written(r)
+                && self.g.uses[id as usize] == 1
+                && let Some(&width) = self
+                    .scalar_views
+                    .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
+                    .get(&id)
+                && let Some(literal) = self.constants.scalar_float(id, width)
+            {
+                self.vector_defs.remove(&id);
+                self.assign(s, r, literal, false, c);
+                return;
+            }
+            if let Some(value) = folded {
                 self.assign(s, r, value, false, c);
                 return;
             }

@@ -2,6 +2,88 @@
 //! C# type. In particular, dynamic operators are not ordinary integer casts.
 use super::*;
 
+/// A MOVI constant describes bits. Trace a scalar observation backwards
+/// through single-use SIMD phis. A second reader may need the whole vector
+/// or a different width, in which case the definition must stay intact.
+pub(super) fn scalar_views(
+    g: &Graph,
+    m: &Model<'_>,
+    method: usize,
+) -> std::collections::HashMap<Id, u8> {
+    use std::collections::HashMap;
+    let ret = m
+        .info(m.md.methods[method].return_type as u32)
+        .filter(|t| !t.by_ref)
+        .and_then(|t| match t.kind {
+            12 => Some(32),
+            13 => Some(64),
+            _ => None,
+        });
+    let mut pending = Vec::new();
+    for step in &g.steps {
+        let (r, width) = if step.ins.flow == Flow::Return {
+            let Some(bits) = ret else { continue };
+            (Some(V0), bits)
+        } else if matches!(
+            step.ins.mnemonic.as_str(),
+            "fadd"
+                | "fsub"
+                | "fmul"
+                | "fdiv"
+                | "fneg"
+                | "fabs"
+                | "fsqrt"
+                | "fcsel"
+                | "fmin"
+                | "fmax"
+                | "fminnm"
+                | "fmaxnm"
+        ) {
+            let Some(dst) = step.ins.operands.first() else {
+                continue;
+            };
+            let bits = match dst.as_bytes().first() {
+                Some(b's') => 32,
+                Some(b'd') => 64,
+                _ => continue,
+            };
+            (None, bits)
+        } else {
+            continue;
+        };
+        for &(src, v) in &step.inputs {
+            if (V0..V0 + 32).contains(&src) && r.is_none_or(|r| src == r) && g.uses[v as usize] == 1
+            {
+                pending.push((v, width));
+            }
+        }
+    }
+    let mut widths = HashMap::new();
+    if pending.is_empty() {
+        return widths;
+    }
+    let joins: HashMap<_, _> = g
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .filter(|p| (V0..V0 + 32).contains(&p.reg))
+        .map(|p| (p.id, p))
+        .collect();
+    while let Some((id, width)) = pending.pop() {
+        if widths.insert(id, width).is_some() {
+            continue;
+        }
+        if let Some(phi) = joins.get(&id) {
+            for &(_, input) in &phi.args {
+                if g.uses[input as usize] == 1 {
+                    pending.push((input, width));
+                }
+            }
+        }
+    }
+    widths
+}
+
 /// Use the scalar operation at the physical operand width. Number forms
 /// select the numeric operand for a quiet NaN, unlike ordinary Min/Max.
 /// The pseudocode models numeric results, not FPCR or exception flags.

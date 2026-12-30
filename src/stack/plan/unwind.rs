@@ -53,6 +53,59 @@ impl Scan {
         }
     }
 
+    // A temporary can reuse storage that was previously read as an
+    // overlapping aggregate. Keep every application operation. Only the
+    // unwind-backed save area may be elided, and only if no later path
+    // can recover even a single byte of this pointer from the frame.
+    fn isolated_copy(&self, g: &Graph, p: i64, store: Site) -> Option<()> {
+        if self.pointer_slots.len() > 32 || self.outgoing_end.is_some_and(|end| end > p) {
+            return None;
+        }
+        // layout() has at most 16 bytes per component. Both components
+        // of a pair have their own start in the map. Check the actual
+        // transfer width, not the union of a slot's overlapping views.
+        let mut readers = HashSet::new();
+        for (&start, slot) in self.slots.range(p.saturating_sub(15)..p + 8) {
+            if slot.end <= p {
+                continue;
+            }
+            for &read in &slot.sites {
+                if !read.load(g) {
+                    continue;
+                }
+                let (width, _) = layout(&g.steps[read.i].ins)?;
+                if start + width <= p {
+                    continue;
+                }
+                if read.block == store.block && read.i > store.i {
+                    return None;
+                }
+                readers.insert(read.block);
+            }
+        }
+        if readers.is_empty() {
+            return Some(());
+        }
+        // Start from the successors so that an earlier read in the same
+        // block is rejected precisely when a backedge can reach it.
+        let mut seen = vec![false; g.blocks.len()];
+        let mut pending = vec![store.block];
+        while let Some(b) = pending.pop() {
+            for pc in &g.blocks[b].edges {
+                let Some(&next) = g.index.get(pc) else {
+                    continue;
+                };
+                if readers.contains(&next) {
+                    return None;
+                }
+                if !std::mem::replace(&mut seen[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+        Some(())
+    }
+
     fn try_area(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>]) -> Option<()> {
         // An AAPCS caller reserves its live save area across each call.
         // The unwind row must agree with every entry save and terminal
@@ -69,22 +122,20 @@ impl Scan {
             return None;
         }
         let mut copied = HashSet::new();
-        for &(p, ptr) in &self.pointer_slots {
+        for &(p, ptr, store) in &self.pointer_slots {
             let slot = self.slots.get(&p)?;
-            if ptr >= base
-                || slot.end > base
-                || slot.blocked
-                || slot.sites.iter().any(|s| s.load(g))
-                || p % 8 != 0
-            {
+            if ptr >= base || slot.end > base || p % 8 != 0 {
                 return None;
+            }
+            if slot.blocked || slot.sites.iter().any(|s| s.load(g)) {
+                self.isolated_copy(g, p, store)?;
             }
             copied.insert(p);
         }
         if self
             .pointer_slots
             .iter()
-            .any(|&(_, a)| copied.contains(&(a & !7)))
+            .any(|&(_, a, _)| copied.contains(&(a & !7)))
         {
             return None;
         }

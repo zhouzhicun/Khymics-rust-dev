@@ -64,7 +64,7 @@ struct Addresses {
     covered: HashMap<Id, u32>,
 }
 
-fn pointer(s: &Step) -> Option<(Id, Id, i64)> {
+pub(crate) fn pointer(s: &Step) -> Option<(Id, Id, i64)> {
     let m = s.ins.memory.as_ref()?;
     let dst = s.ins.operands.first()?;
     if !matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")

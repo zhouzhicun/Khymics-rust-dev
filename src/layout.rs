@@ -454,16 +454,26 @@ impl<'m, 'a> Walker<'m, 'a> {
 /// layout. Return the number of fields so a consumer can distinguish a
 /// scalar wrapper from several packed components.
 pub(crate) fn single_gpr_fields(m: &Model<'_>, t: TypeInfo) -> Option<usize> {
-    gpr_layout(m, t, false).map(|(_, count)| count)
+    gpr_layout(m, t, 1..=8).map(|(_, count)| count)
 }
 
 /// A closed, measured non-HFA occupying two consecutive integer
 /// registers. Include ABI tail padding, but never a third partial word.
 pub(crate) fn pair_size(m: &Model<'_>, t: TypeInfo) -> Option<u8> {
-    gpr_layout(m, t, true).map(|(bytes, _)| bytes)
+    gpr_layout(m, t, 9..=16).map(|(bytes, _)| bytes)
 }
 
-fn gpr_layout(m: &Model<'_>, t: TypeInfo, pair: bool) -> Option<(u8, usize)> {
+/// For a by-value non-HFA larger than two words the ABI passes a copy
+/// indirectly. Keep positive non-floating evidence and the layout checks.
+pub(crate) fn indirect_size(m: &Model<'_>, t: TypeInfo) -> Option<u8> {
+    gpr_layout(m, t, 17..=255).map(|(n, _)| n)
+}
+
+fn gpr_layout(
+    m: &Model<'_>,
+    t: TypeInfo,
+    sizes: std::ops::RangeInclusive<i64>,
+) -> Option<(u8, usize)> {
     let owner = t.definition?;
     let d = m.md.types.get(owner as usize)?;
     if t.by_ref
@@ -479,7 +489,7 @@ fn gpr_layout(m: &Model<'_>, t: TypeInfo, pair: bool) -> Option<(u8, usize)> {
         return None;
     }
     // Reject oversized non-generic values before walking their fields.
-    let sizes = if pair { 9..=16 } else { 1..=8 };
+    let pair = *sizes.start() > 8;
     if (t.kind == 0x11 && !sizes.contains(&registered_size(m, owner)?))
         || (t.kind == 0x15 && d.flags & 0x18 != 8)
     {
@@ -527,7 +537,10 @@ fn gpr_layout(m: &Model<'_>, t: TypeInfo, pair: bool) -> Option<(u8, usize)> {
             _ => return None,
         }
     }
-    general.then_some((bytes as u8, count))
+    // More than four measured, registered instance fields rule out a
+    // homogeneous aggregate, even for a record made entirely of floats.
+    let too_many_lanes = bytes > 16 && t.kind == 0x11 && count > 4;
+    (general || too_many_lanes).then_some((bytes as u8, count))
 }
 
 #[cfg(test)]

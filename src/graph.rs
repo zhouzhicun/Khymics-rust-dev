@@ -60,6 +60,14 @@ fn regs(mut set: u128) -> impl Iterator<Item = Reg> {
         }
     })
 }
+// The architectural mask fixes the exact fan-out, including all clobbered
+// registers. Avoid repeated growth of the call output vector.
+fn slots(mask: u128) -> Vec<(Reg, Id)> {
+    let mut result = Vec::with_capacity(mask.count_ones() as usize);
+    result.extend(regs(mask).map(|r| (r, NONE)));
+    result
+}
+
 pub struct Step {
     pub ins: Instruction,
     pub inputs: Vec<(Reg, Id)>,
@@ -347,8 +355,8 @@ impl Graph {
             writes[b] |= w;
             steps.push(Step {
                 ins,
-                inputs: regs(r).map(|r| (r, NONE)).collect(),
-                outputs: regs(w).map(|r| (r, NONE)).collect(),
+                inputs: slots(r),
+                outputs: slots(w),
             });
             blocks[b].ops.end = steps.len();
         }
@@ -594,6 +602,9 @@ impl Graph {
 // The three states are bottom (not reached yet), a single definition,
 // and top (conflicting definitions, keep this phi). No recursive walks.
 fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
+    if blocks.iter().all(|b| b.phis.is_empty()) {
+        return retain_live(blocks, steps, next as usize);
+    }
     let mut rep: Vec<Id> = (0..next).collect();
     let mut watchers: HashMap<Id, Vec<(usize, usize)>> = HashMap::new();
     let mut q = VecDeque::new();
@@ -658,29 +669,32 @@ fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
 
 fn retain_live(blocks: &mut [Block], steps: &[Step], len: usize) -> Vec<u32> {
     let mut uses = vec![0u32; len];
-    let mut work = Vec::new();
+    // Count ordinary inputs directly. Only phis can introduce additional
+    // uses. Seed the worklist with directly referenced phis and keep a
+    // sparse index of those that can only be reached via other phis.
     for step in steps {
-        for (_, id) in &step.inputs {
-            uses[*id as usize] += 1;
-            if uses[*id as usize] == 1 {
-                work.push(*id)
-            }
+        for &(_, id) in &step.inputs {
+            uses[id as usize] += 1;
         }
     }
-    let mut loc = HashMap::new();
-    for (b, block) in blocks.iter_mut().enumerate() {
-        for (i, phi) in block.phis.iter_mut().enumerate() {
-            loc.insert(phi.id, (b, i));
+    let mut work = Vec::new();
+    let mut pending = HashMap::new();
+    for p in blocks.iter().flat_map(|b| &b.phis) {
+        if uses[p.id as usize] != 0 {
+            work.push(p);
+        } else {
+            pending.insert(p.id, p);
         }
     }
-    while let Some(id) = work.pop() {
-        if let Some(&(b, i)) = loc.get(&id) {
-            for &(_, arg) in &blocks[b].phis[i].args {
-                uses[arg as usize] += 1;
-                if uses[arg as usize] == 1 {
-                    work.push(arg)
-                }
+    while let Some(phi) = work.pop() {
+        for &(_, arg) in &phi.args {
+            let n = &mut uses[arg as usize];
+            if *n == 0
+                && let Some(&p) = pending.get(&arg)
+            {
+                work.push(p);
             }
+            *n += 1;
         }
     }
     for block in blocks {
@@ -704,6 +718,37 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn phi_liveness_counts_edges_but_only_expands_each_live_join_once() {
+        let mut g = graph(&[0xd65f03c0]);
+        let phi = |id: Id, a, b| Phi {
+            reg: 0,
+            id,
+            args: vec![(Some(0), a), (Some(0), b)],
+        };
+        // Cycle with a second root, a duplicated use and a dead cycle.
+        g.blocks[0].phis = vec![
+            phi(66, 67, 68),
+            phi(67, 66, 68),
+            phi(68, 1, 1),
+            phi(69, 70, 1),
+            phi(70, 69, 2),
+        ];
+        g.steps[0].inputs = vec![(0, 66), (1, 67), (2, 66)];
+        let counts = retain_live(&mut g.blocks, &g.steps, 71);
+        assert_eq!(&counts[66..], &[3, 2, 2, 0, 0]);
+        assert_eq!((counts[1], counts[2]), (2, 0));
+        assert_eq!(g.blocks[0].phis.len(), 3);
+        g.steps[0].inputs.truncate(1);
+        assert_eq!(
+            &retain_live(&mut g.blocks, &g.steps, 71)[66..],
+            &[2, 1, 2, 0, 0]
+        );
+        g.steps[0].inputs.clear();
+        assert_eq!(retain_live(&mut g.blocks, &g.steps, 71), vec![0; 71]);
+        assert!(g.blocks[0].phis.is_empty());
+    }
+
     #[test]
     fn diamond() {
         let g = graph(&[0x34000061, 0x52800020, 0x14000002, 0x52800040, 0xd65f03c0]);
