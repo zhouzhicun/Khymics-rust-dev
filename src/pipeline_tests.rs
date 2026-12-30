@@ -1036,3 +1036,99 @@ fn managed_frame_reference_preserves_the_place_across_calls_and_joins() {
     let source = check(&code, 0x20080002, 1);
     assert!(source.contains("Native.ByRef<int>"), "{source}");
 }
+
+#[test]
+fn flags_keep_unordered_float_and_truncated_bit_test_semantics() {
+    // tst w1,#1; cset w0,eq; ret
+    let t = run(&[0x7200003f, 0x1a9f17e0, 0xd65f03c0]);
+    assert!(
+        !t.source.contains("Native.") && t.source.contains("& 1") && t.source.contains("== 0"),
+        "{}",
+        t.source
+    );
+    for (cc, cond) in [
+        (13, "!(arg >"),
+        (11, "!(arg >="),
+        (8, "!(arg <="),
+        (5, "!(arg <"),
+        (6, "IsNaN(arg)"),
+    ] {
+        let mut data = example(&[0x1e202008, 0x1a9f07e0 | ((cc ^ 1) << 12), 0xd65f03c0]);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&0xc0000u64.to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].return_type = 0;
+        m.md.methods[0].parameters[0].type_index = 17;
+        let t = recover(&m, 0, 128, true).unwrap();
+        assert!(
+            t.source.contains(cond) && !t.source.contains("Native."),
+            "{} {}",
+            t.ssa,
+            t.source
+        );
+    }
+}
+#[test]
+fn test_flags_are_bound_to_their_ssa_definition_and_stop_at_calls() {
+    // tst w1,#1; mov w1,#0; cset w0,ne; ret
+    let t = run(&[0x7200003f, 0x52800001, 0x1a9f07e0, 0xd65f03c0]);
+    assert!(
+        t.source.contains("arg") && t.source.contains("!= 0") && !t.source.contains("Native.Test"),
+        "{}",
+        t.source
+    );
+    let t = run(&[0x7200003f, 0x9400002f, 0x1a9f07e0, 0xd65f03c0]);
+    assert!(
+        t.source.contains("Native.Test") && !t.source.contains("& 1"),
+        "{}",
+        t.source
+    );
+    // Two different flag producers reach this CSET. Do not use either one unconditionally.
+    let t = run(&[
+        0x34000061, 0x7200003f, 0x14000002, 0x7100043f, 0x1a9f07e0, 0xd65f03c0,
+    ]);
+    assert!(
+        t.source.contains("Native.Test(__nzcv_") && t.source.contains("Native.Flags("),
+        "{} {}",
+        t.ssa,
+        t.source
+    );
+}
+
+#[test]
+fn cmp_normalizes_w_registers_and_managed_booleans() {
+    for (kind, cset, needle) in [
+        (9u64, 0x1a9fa7e0, "unchecked((int)(arg)) < 0"),
+        (10, 0x1a9f17e0, "unchecked((int)(arg)) == 0"),
+        (2, 0x1a9f07e0, "(arg ? 1 : 0) != 0"),
+    ] {
+        let mut data = example(&[0x7100003f, cset, 0xd65f03c0]);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].return_type = 0;
+        m.md.methods[0].parameters[0].type_index = 17;
+        let t = recover(&m, 0, 128, true).unwrap();
+        assert!(t.source.contains(needle), "{} {}", t.ssa, t.source);
+    }
+}
+#[test]
+fn extended_compare_shifts_after_widening_and_reads_the_prior_predicate() {
+    let t = run(&[0xeb224c3f, 0x1a9f17e0, 0xd65f03c0]);
+    assert!(
+        t.source.contains("unchecked((long)(uint)(") && t.source.contains("<< 3"),
+        "{} {}",
+        t.ssa,
+        t.source
+    );
+    // cmp w1,#0; ccmp w1,#3,#4,ne; cset w0,eq; ret
+    let t = run(&[0x7100003f, 0x7a431824, 0x1a9f17e0, 0xd65f03c0]);
+    assert!(
+        t.source.contains("!(arg != 0)")
+            && t.source.contains(" || ")
+            && !t.source.contains("Native."),
+        "{} {}",
+        t.ssa,
+        t.source
+    );
+}

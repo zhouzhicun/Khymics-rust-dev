@@ -203,6 +203,14 @@ pub fn decode(word: u32, pc: u64) -> Instruction {
                 operands.push(cond.name().into());
             }
             RegShift(style, shift, size, index) => {
+                // The decoder may print UXTW as LSL for a W source.
+                // In 64-bit extended ADD/SUB the W source still zero-extends
+                // before the shift, even when the shift distance is zero.
+                let style = if word & 0x9fe0_e000 == 0x8b20_4000 {
+                    ShiftStyle::UXTW
+                } else {
+                    style
+                };
                 operands.push(Register(size, index).to_string());
                 if shift != 0
                     || matches!(style, ShiftStyle::LSR | ShiftStyle::ASR | ShiftStyle::ROR)

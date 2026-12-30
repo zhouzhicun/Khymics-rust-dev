@@ -17,7 +17,9 @@ struct Interface {
     method: usize,
     class: Id,
     ty: i32,
-    indexed: bool,
+    // Computed slots and joined metadata both require the full inline
+    // offset proof and a known register-only signature.
+    strict: bool,
 }
 
 /// A managed enum uses the integer ABI of its sole underlying field. Check
@@ -275,23 +277,32 @@ impl Analysis {
                     .is_some_and(|h| h.name == "il2cpp_codegen_get_interface_invoke_data")
                 && let (Some(rx), Some(klass), Some(arg), Some(out)) =
                     (s.read(0), s.read(1), s.read(2), s.written(0))
-                && let Some(t) = self.class(klass).or_else(|| {
-                    if facts.specs.is_empty() || !matches!(m.md.version, 29 | 31 | 39) {
-                        return None;
-                    }
-                    let inits = initialized.get_or_init(|| {
-                        context::Initializers::collect(self, g, |pc| {
-                            m.helpers.get(&pc).is_some_and(|h| {
-                                h.name == "il2cpp_codegen_init_class" && h.returns && h.args == 1
+                && !self
+                    .class(klass)
+                    .zip(facts.joined_classes.get(&self.root(klass)))
+                    .is_some_and(|(known, &joined)| known != joined)
+                && let Some(t) = self
+                    .class(klass)
+                    .or_else(|| facts.joined_classes.get(&self.root(klass)).copied())
+                    .or_else(|| {
+                        if facts.specs.is_empty() || !matches!(m.md.version, 29 | 31 | 39) {
+                            return None;
+                        }
+                        let inits = initialized.get_or_init(|| {
+                            context::Initializers::collect(self, g, |pc| {
+                                m.helpers.get(&pc).is_some_and(|h| {
+                                    h.name == "il2cpp_codegen_init_class"
+                                        && h.returns
+                                        && h.args == 1
+                                })
                             })
-                        })
-                    });
-                    let (spec, slot) = inits.source(self, facts, klass)?;
-                    let ctx = crate::layout::context_type(m, spec, slot)?;
-                    let ty = ctx.declaration;
-                    self.context_classes.insert(self.root(klass), ctx);
-                    Some(ty)
-                })
+                        });
+                        let (spec, slot) = inits.source(self, facts, klass)?;
+                        let ctx = crate::layout::context_type(m, spec, slot)?;
+                        let ty = ctx.declaration;
+                        self.context_classes.insert(self.root(klass), ctx);
+                        Some(ty)
+                    })
                 && let Some(d) = m
                     .info(t as u32)
                     .and_then(|v| v.definition)
@@ -307,7 +318,7 @@ impl Analysis {
                         method: id,
                         class: self.root(klass),
                         ty: t,
-                        indexed: false,
+                        strict: facts.joined_classes.contains_key(&self.root(klass)),
                     },
                 );
             }
@@ -329,7 +340,7 @@ impl Analysis {
                     continue;
                 };
                 let indexed = a.offset != layout.vtable + 16 * i64::from(slot);
-                let context = self.context_classes.contains_key(&lookup.class);
+                let strict = self.context_classes.contains_key(&lookup.class) || lookup.strict;
                 let extra = if indexed {
                     Slot::Constant(slot)
                 } else {
@@ -339,9 +350,9 @@ impl Analysis {
                     && object.offset == 0
                     && object.index.is_none()
                     && object.root == lookup.object
-                    && (!context || !indexed || extension == Some(true))
+                    && (!strict || !indexed || extension == Some(true))
                     && (!indexed || a.offset == layout.vtable)
-                    && ((!context && !indexed)
+                    && ((!strict && !indexed)
                         || from.is_some_and(|b| {
                             self.indexed_slot(g, b, subscript, extra, lookup.class, a.root)
                                 .is_some()
@@ -350,7 +361,7 @@ impl Analysis {
                     found.insert(
                         phi.id,
                         Interface {
-                            indexed: lookup.indexed || indexed,
+                            strict: lookup.strict || indexed,
                             ..lookup
                         },
                     );
@@ -392,7 +403,7 @@ impl Analysis {
                 None
             } else {
                 let closed = crate::specialize::interface_signature(m, lookup.ty, mid);
-                if lookup.indexed && closed.is_none() {
+                if lookup.strict && closed.is_none() {
                     return None;
                 }
                 closed

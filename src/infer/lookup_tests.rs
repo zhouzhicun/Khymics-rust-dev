@@ -10,6 +10,15 @@ fn custom(
     class_fact: bool,
     count_offset: i64,
 ) -> LookupPlan {
+    with_join(change, bound, class_fact, count_offset, None)
+}
+fn with_join(
+    change: impl FnOnce(&mut Vec<u32>),
+    bound: bool,
+    class_fact: bool,
+    count_offset: i64,
+    joined: Option<i32>,
+) -> LookupPlan {
     let mut words = vec![
         0xaa1e03f3, 0xaa0003f4, // save LR and object
         0xf9400288, 0x79425d09, 0xb4000129, // klass, count, cbz slow
@@ -55,6 +64,9 @@ fn custom(
     if class_fact {
         facts.classes.insert(1, 12);
     }
+    if let Some(ty) = joined {
+        facts.joined_classes.insert(1, ty);
+    }
     let reads = a.consumed_dispatch(&g, &facts);
     a.lookup_plan(
         &g,
@@ -76,6 +88,16 @@ fn a_bound_private_dispatch_is_represented_by_the_invocation() {
     assert_eq!(p.redirect.get(&0), Some(&6));
     assert!(p.silent.contains(&2) && p.silent.contains(&3) && p.silent.contains(&4));
     assert!(plan(|_| {}, false).redirect.is_empty());
+}
+
+#[test]
+fn joined_slot_preserves_interface_lookup_guards() {
+    let run = |ty, bound| with_join(|_| {}, bound, false, 302, Some(ty));
+    assert_eq!(run(12, true).redirect.get(&0), Some(&6));
+    assert!(run(13, true).redirect.is_empty());
+    assert!(run(12, false).redirect.is_empty());
+    let changed = with_join(|w| w[8] = 0xeb02017f, true, false, 302, Some(12));
+    assert!(changed.redirect.is_empty());
 }
 
 #[test]

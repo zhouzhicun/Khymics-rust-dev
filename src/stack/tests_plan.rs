@@ -462,3 +462,76 @@ fn only_a_complete_register_signature_bounds_an_indirect_call() {
     args.resize(7, args[0].clone()); // receiver + 7 args spills MethodInfo*
     assert_eq!(action(&m, &a), Keep);
 }
+
+fn boxed_plan(middle: &[u32], outgoing: Option<u64>) -> (Graph, Plan) {
+    let input = managed_input();
+    let mut m = crate::model::Model::load(&input).unwrap();
+    let mut words = vec![
+        0xf81e0ffe, // str lr,[sp,#-32]!
+        0xa9014ff4, // stp x20,x19,[sp,#16]
+    ];
+    words.extend_from_slice(middle);
+    words.extend([0xa9414ff4, 0xf84207fe, RET]);
+    let (g, _) = plan(&words, None);
+    for s in &g.steps {
+        if s.ins.word == CALL
+            && let crate::arm64::Flow::Call(target) = s.ins.flow
+        {
+            m.helpers.insert(
+                target,
+                crate::helpers::Helper {
+                    name: "il2cpp_value_box",
+                    args: 2,
+                    returns: true,
+                },
+            );
+        }
+    }
+    let p = Plan::build(&g, |_| outgoing, Some((&m, &Default::default())));
+    (g, p)
+}
+
+#[test]
+fn a_box_source_marks_only_the_possible_read_suffix() {
+    let (g, p) = boxed_plan(
+        &[
+            0xb9000fe8, // str w8,[sp,#12]
+            0x910033e1, // add x1,sp,#12
+            CALL, 0xb9400fe2, // ldr w2,[sp,#12]
+        ],
+        Some(0),
+    );
+    assert_eq!(p.action(PC, 0), Drop, "{}", g.dump());
+    assert_eq!(p.action(PC + 28, 0), Drop);
+    // Neither the payload nor any potential higher fields are private.
+    for i in [1, 2, 5, 6] {
+        assert_eq!(p.action(PC + i * 4, 0), Keep);
+    }
+    assert!(!p.silent(g.steps[3].written(1).unwrap()));
+    assert_eq!(p.locals(), 0);
+    let (_, p) = boxed_plan(&[0x910023e1, CALL], Some(0)); // starts just after saved lr
+    assert_eq!(p.action(PC, 0), Drop);
+}
+
+#[test]
+fn boxed_payloads_cannot_hide_aliases_or_unknown_call_arguments() {
+    for middle in [
+        vec![0x91001fe1, CALL], // payload starts in the last byte of saved lr
+        vec![0x910023e1, CALL, 0x910003e1, CALL], // second read starts lower
+        vec![0x910023e1, CALL, 0x910023e1, 0x94000010], // unknown second callee
+        vec![0x910023e0, CALL], // address in class argument
+        vec![0x910023e1, 0x910023e8, CALL], // possible indirect result
+        vec![0x910023e1, 0xf90007e1, CALL], // pointer copied to memory
+        vec![0x910023e1, CALL, 0xb94007e2], // partial alias of saved lr
+        vec![0x910023e1, CALL, 0xb90007e2], // partial overwrite of saved lr
+        vec![0xb4000060, 0x910023e1, 0x14000002, 0x910003e1, CALL], // mixed incoming addresses
+        vec![0x910023e1, CALL, 0xb4000060, FREE, ALLOC], // one path frees and reallocates the frame
+    ] {
+        let (g, p) = boxed_plan(&middle, Some(0));
+        assert_eq!(p.action(PC, 0), Keep, "{}", g.dump());
+    }
+    for size in [None, Some(8)] {
+        let (_, p) = boxed_plan(&[0x910023e1, CALL], size);
+        assert_eq!(p.action(PC, 0), Keep);
+    }
+}

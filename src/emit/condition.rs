@@ -1,0 +1,350 @@
+//! Condition codes describe a particular SSA definition of NZCV. A later
+//! register write cannot change the operands of an earlier comparison.
+use super::*;
+use crate::arm64::Condition::{self, *};
+
+#[derive(Clone, Copy)]
+enum Rule {
+    Sub,
+    Add,
+    And,
+    Float,
+}
+
+pub(super) enum Source {
+    Flags(Predicate),
+    Boolean(Condition),
+}
+
+pub(super) struct Predicate {
+    rule: Rule,
+    wide: bool,
+    a: String,
+    b: String,
+}
+
+fn relation(a: &str, b: &str, symbol: &str, negate: bool) -> String {
+    let expr = format!("{} {symbol} {}", guarded(a), guarded(b));
+    if negate { format!("!({expr})") } else { expr }
+}
+
+impl Predicate {
+    // FCMP gives 1000, 0110, 0010, 0011 for less, equal, greater and
+    // unordered. A negated ordered predicate includes the unordered case.
+    fn floating(&self, cc: Condition) -> String {
+        let (a, b) = (&self.a, &self.b);
+        let (op, negate) = match cc {
+            Eq => ("==", false),
+            Ne => ("!=", false),
+            Mi | Lo => ("<", false),
+            Ls => ("<=", false),
+            Ge => (">=", false),
+            Gt => (">", false),
+            Pl | Hs => ("<", true),
+            Hi => ("<=", true),
+            Lt => (">=", true),
+            Le => (">", true),
+            Vs | Vc => {
+                let ty = if self.wide { "double" } else { "float" };
+                let mut test = format!("{ty}.IsNaN({a})");
+                if a != b && !matches!(b.as_str(), "0.0" | "0.0F" | "0") {
+                    let _ = write!(test, " || {ty}.IsNaN({b})");
+                }
+                return if cc == Vc {
+                    format!("!({test})")
+                } else {
+                    format!("({test})")
+                };
+            }
+            Al | Nv => return "true".into(),
+        };
+        relation(a, b, op, negate)
+    }
+    fn mask(&self, cc: Condition) -> String {
+        // AND(S) and TST set N and Z from the truncated result and
+        // clear C and V. In particular, HS is never a signed comparison.
+        let op = match cc {
+            Eq => "==",
+            Ne => "!=",
+            Mi | Lt => "<",
+            Pl | Ge => ">=",
+            Gt => ">",
+            Le => "<=",
+            Hs | Hi | Vs => return "false".into(),
+            Lo | Ls | Vc | Al | Nv => return "true".into(),
+        };
+        let ty = if self.wide { "long" } else { "int" };
+        let b = if imm(&self.b).is_some_and(|n| (0..=i32::MAX as i64).contains(&n)) {
+            self.b.clone()
+        } else {
+            format!("({ty})({})", self.b)
+        };
+        format!("unchecked(({ty})({}) & {b}) {op} 0", self.a)
+    }
+    fn arithmetic(&self, cc: Condition) -> String {
+        let (a, b) = (&self.a, &self.b);
+        let signed = if self.wide { "long" } else { "int" };
+        let unsigned = if self.wide { "ulong" } else { "uint" };
+        let sub = matches!(self.rule, Rule::Sub);
+        let symbol = match cc {
+            Eq => "==",
+            Ne => "!=",
+            Ge | Hs => ">=",
+            Gt | Hi => ">",
+            Le | Ls => "<=",
+            Lt | Lo => "<",
+            Pl | Vc => ">=",
+            Mi | Vs => "<",
+            Al | Nv => return "true".into(),
+        };
+        if sub {
+            match cc {
+                Hs | Lo | Hi | Ls => {
+                    return format!(
+                        "({unsigned}){} {symbol} ({unsigned}){}",
+                        guarded(a),
+                        guarded(b)
+                    );
+                }
+                Eq | Ne | Ge | Gt | Le | Lt => return relation(a, b, symbol, false),
+                _ => {}
+            }
+        }
+        // Sign tests inspect the wrapped difference, unlike GE and LT.
+        // Sign overflow depends on both input signs and the result sign.
+        let x = format!("({signed})({a})");
+        let y = format!("({signed})({b})");
+        let op = if sub { "-" } else { "+" };
+        match cc {
+            Eq | Ne | Mi | Pl => format!("unchecked({x} {op} {y}) {symbol} 0"),
+            Vs | Vc => {
+                let complement = if sub { "" } else { "~" };
+                format!("unchecked({complement}({x} ^ {y}) & ({x} ^ ({x} {op} {y}))) {symbol} 0")
+            }
+            // In two's complement ~b = -1-b. These comparisons work
+            // even for the most negative operand, which cannot be negated.
+            Hs | Lo | Hi | Ls | Ge | Lt | Gt | Le => {
+                let cast = if matches!(cc, Hs | Lo | Hi | Ls) {
+                    unsigned
+                } else {
+                    signed
+                };
+                let positive = matches!(cc, Hs | Hi | Ge | Gt);
+                let rel = if positive { ">" } else { "<=" };
+                let test = format!("unchecked(({cast})({a}) {rel} ~({cast})({b}))");
+                match cc {
+                    Hi | Gt => format!("({test} && unchecked({x} + {y}) != 0)"),
+                    Ls | Le => format!("({test} || unchecked({x} + {y}) == 0)"),
+                    _ => test,
+                }
+            }
+            Al | Nv => "true".into(),
+        }
+    }
+    fn test(&self, cc: Condition) -> String {
+        match self.rule {
+            Rule::Sub | Rule::Add => self.arithmetic(cc),
+            Rule::And => self.mask(cc),
+            Rule::Float => self.floating(cc),
+        }
+    }
+}
+
+impl Writer<'_> {
+    pub(super) fn branch(&self, s: &Step) -> String {
+        if let Some(cc) = s.ins.condition
+            && let Some(id) = s.read(FLAGS)
+            && let Some(p) = self.comparisons.get(&id)
+        {
+            return match p {
+                Source::Flags(p) => p.test(cc),
+                Source::Boolean(same) if *same == cc => self.values[id as usize].clone(),
+                Source::Boolean(inverse) => {
+                    debug_assert_eq!(*inverse as u8 ^ 1, cc as u8);
+                    format!("!({})", self.values[id as usize])
+                }
+            };
+        }
+        let cc = s.ins.condition.map_or("unknown", Condition::name);
+        format!("Native.Test({}, \"{cc}\")", self.get(s, FLAGS))
+    }
+    // Only replace the bundle itself if *every* use is the same
+    // predicate or its exact complement. A carry, a phi, or a distant
+    // consumer outside this bounded lookahead keeps the physical NZCV.
+    fn common_test(&self, id: Id) -> Option<Condition> {
+        let mut remaining = self.g.uses[id as usize];
+        let mut first = None;
+        for next in self.g.steps[self.at + 1..].iter().take(24) {
+            if next.read(FLAGS) != Some(id) {
+                continue;
+            }
+            if !matches!(next.ins.flow, Flow::Conditional(_))
+                && !matches!(
+                    next.ins.mnemonic.as_str(),
+                    "cset"
+                        | "csetm"
+                        | "csel"
+                        | "fcsel"
+                        | "csinc"
+                        | "csneg"
+                        | "csinv"
+                        | "cinc"
+                        | "cneg"
+                        | "cinv"
+                )
+            {
+                return None;
+            }
+            let cc = next.ins.condition?;
+            if cc as u8 >= 14 || *first.get_or_insert(cc) as u8 >> 1 != cc as u8 >> 1 {
+                return None;
+            }
+            remaining = remaining.checked_sub(1)?;
+            if remaining == 0 {
+                return first;
+            }
+        }
+        None
+    }
+    fn boolean_flags(&mut self, s: &Step, id: Id, cc: Condition, expr: String, c: &mut Code) {
+        self.comparisons.insert(id, Source::Boolean(cc));
+        self.assign(s, FLAGS, expr, false, c);
+    }
+
+    // If the incoming condition fails, a conditional compare writes the
+    // literal NZCV nibble. Evaluate it with the consumer's condition,
+    // not the condition guarding the compare.
+    pub(super) fn conditional_compare(&mut self, s: &Step, c: &mut Code) -> Option<()> {
+        let id = s.written(FLAGS)?;
+        let cc = self.common_test(id)?;
+        let prev = s.read(FLAGS)?;
+        let Source::Flags(before) = self.comparisons.get(&prev)? else {
+            return None;
+        };
+        let gate = before.test(s.ins.condition?);
+        let [lhs, _, literal, _] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        let fallback = u8::try_from(imm(literal)?).ok().filter(|v| *v < 16)?;
+        let fp = matches!(s.ins.mnemonic.as_str(), "fccmp" | "fccmpe");
+        let (a, b) = (self.arg(s, 0), self.arg(s, 1));
+        let p = if fp && lhs.starts_with(['s', 'd']) {
+            Predicate {
+                rule: Rule::Float,
+                wide: lhs.starts_with('d'),
+                a,
+                b,
+            }
+        } else if !fp {
+            let wide = lhs.starts_with('x');
+            let ty = if wide { "long" } else { "int" };
+            // Force signed width even when a preceding operation left
+            // an unsigned or a wider dynamic value in the local.
+            let narrow = |n, x| {
+                self.flag_value(s, n, x)
+                    .map(|v| format!("unchecked(({ty})({v}))"))
+            };
+            Predicate {
+                rule: if s.ins.mnemonic == "ccmp" {
+                    Rule::Sub
+                } else {
+                    Rule::Add
+                },
+                wide,
+                a: narrow(0, a)?,
+                b: narrow(1, b)?,
+            }
+        } else {
+            return None;
+        };
+        let rhs = p.test(cc);
+        let expr = if cc.test(fallback) {
+            format!("(!({gate}) || ({rhs}))")
+        } else {
+            format!("(({gate}) && ({rhs}))")
+        };
+        self.boolean_flags(s, id, cc, expr, c);
+        Some(())
+    }
+    fn flag_value(&self, s: &Step, n: usize, value: String) -> Option<String> {
+        let Some(id) = reg(s.ins.operands.get(n)?).and_then(|r| s.read(r)) else {
+            return Some(value);
+        };
+        let root = self.analysis.root(id);
+        let info = self
+            .analysis
+            .ty(id)
+            .or_else(|| *self.argument_types.get(root as usize)?)
+            .and_then(|ty| self.model.info(ty as u32));
+        if self.managed_bools.contains(&root) || info.is_some_and(|t| t.kind == 2 && !t.by_ref) {
+            return Some(format!("({value} ? 1 : 0)"));
+        }
+        if info.is_some_and(|t| t.by_ref || crate::infer::reference(self.model, t)) {
+            return None;
+        }
+        Some(self.compare_value(s, n, value))
+    }
+    pub(super) fn record_condition(&mut self, s: &Step, n: usize, c: &mut Code) {
+        let Some(id) = s.written(FLAGS).filter(|id| self.g.uses[*id as usize] != 0) else {
+            return;
+        };
+        let op = s.ins.mnemonic.as_str();
+        let a = self.arg(s, n);
+        let b = self.shifted(s, n + 1);
+        // Avoid building and retaining a fallback call for each compare /
+        // branch pair. Conservatively keep it for non-predicate consumers.
+        let direct = self.common_test(id);
+        let raw = direct
+            .is_none()
+            .then(|| format!("Native.Flags(\"{op}\", {a}, {b})"));
+        let wide = s.ins.word >> 31 != 0;
+        let pred = match op {
+            "fcmp" | "fcmpe" if s.ins.operands[n].starts_with(['d', 's']) => Some(Predicate {
+                rule: Rule::Float,
+                wide: s.ins.operands[n].starts_with('d'),
+                a,
+                b,
+            }),
+            "cmp" | "subs" => Some(Predicate {
+                rule: Rule::Sub,
+                wide,
+                a: self.compare_value(s, n, a),
+                b: self.compare_value(s, n + 1, b),
+            }),
+            "tst" | "ands" | "cmn" | "adds" if s.ins.operands.len() == n + 2 => self
+                .flag_value(s, n, a)
+                .zip(self.flag_value(s, n + 1, b))
+                .map(|(a, b)| Predicate {
+                    rule: if matches!(op, "tst" | "ands") {
+                        Rule::And
+                    } else {
+                        Rule::Add
+                    },
+                    wide,
+                    a,
+                    b,
+                }),
+            _ => None,
+        };
+        if let (Some(cc), Some(pred)) = (direct, &pred) {
+            self.boolean_flags(s, id, cc, pred.test(cc), c);
+            return;
+        }
+        let raw = raw.unwrap_or_else(|| {
+            format!(
+                "Native.Flags(\"{op}\", {}, {})",
+                self.arg(s, n),
+                self.shifted(s, n + 1)
+            )
+        });
+        if let Some(pred) = pred
+            && (self.g.uses[id as usize] == 1
+                || raw.len() <= 128 && !pred.a.contains("Native.") && !pred.b.contains("Native."))
+        {
+            self.comparisons.insert(id, Source::Flags(pred));
+            self.values[id as usize] = raw;
+            return;
+        }
+        self.assign(s, FLAGS, raw, false, c);
+    }
+}

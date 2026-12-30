@@ -80,6 +80,8 @@ pub(crate) struct Facts {
     // can contain two floats, or even a non-finite double hiding two ints.
     pub literals: crate::fold::Constants,
     pub classes: HashMap<Id, i32>,
+    // TypeInfo read through a proven loop-carried metadata slot.
+    pub joined_classes: HashMap<Id, i32>,
     pub methods: HashMap<Id, usize>,
     pub specs: HashMap<Id, u32>,
     pub init: HashSet<u64>,
@@ -156,6 +158,108 @@ fn literal_bits(native: &crate::native::Native<'_>, va: u64, dst: &str) -> Optio
 fn float_literal(bits: u128, dst: &str) -> Option<String> {
     let width = crate::arm64::register_bits(dst)?;
     crate::fold::Constants::float_literal(bits, i64::from(width) / 8)
+}
+
+// The compiler can hoist a metadata slot address above a loop and carry it
+// through several phi nodes. Check all external inputs, including backedges.
+// A cycle on its own proves nothing. Never merge by rendered type names.
+fn joined_slot(
+    root: Id,
+    phis: &HashMap<Id, &crate::graph::Phi>,
+    address: impl Fn(Id) -> Option<u64>,
+) -> Option<u64> {
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    let mut slot = None;
+    let mut users = HashMap::<Id, Vec<Id>>::new();
+    let mut anchored = Vec::new();
+    let mut budget = 512usize;
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let phi = phis.get(&id)?;
+        budget = budget.checked_sub(phi.args.len())?;
+        for &(_, input) in &phi.args {
+            if phis.contains_key(&input) {
+                users.entry(input).or_default().push(id);
+                pending.push(input);
+            } else {
+                let va = address(input)?;
+                if slot.is_some_and(|v| v != va) {
+                    return None;
+                }
+                slot = Some(va);
+                anchored.push(id);
+            }
+        }
+    }
+    // A separate ungrounded cycle must not borrow a sibling's evidence.
+    while let Some(id) = anchored.pop() {
+        if visited.remove(&id)
+            && let Some(mut next) = users.remove(&id)
+        {
+            anchored.append(&mut next);
+        }
+    }
+    if visited.is_empty() { slot } else { None }
+}
+
+// Keep the actual loads visible. Only interface dispatch may use this
+// extra evidence, independently of the normal class propagation.
+fn joined_classes(g: &Graph, model: &Model<'_>, values: &HashMap<Id, Address>, f: &mut Facts) {
+    let lookup = |s: &Step| {
+        let Flow::Call(pc) = s.ins.flow else {
+            return false;
+        };
+        model.helpers.get(&pc).is_some_and(|h| {
+            h.name == "il2cpp_codegen_get_interface_invoke_data" && h.args == 3 && h.returns
+        })
+    };
+    if f.slots.is_empty()
+        || !g.blocks.iter().any(|b| !b.phis.is_empty())
+        || !g.steps.iter().any(lookup)
+    {
+        return;
+    }
+    let phis: HashMap<_, _> = g
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .filter(|p| p.reg < 31)
+        .map(|p| (p.id, p))
+        .collect();
+    let mut slots = HashMap::new();
+    for s in &g.steps {
+        if matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
+            && let Some(mem) = s.ins.memory.as_ref()
+            && !mem.writeback
+            && !mem.post_index
+            && mem.index.is_none()
+            && mem.offset == 0
+            && let Some(src) = reg(&mem.base).and_then(|r| s.read(r))
+            && phis.contains_key(&src)
+            && let Some(dst) = s
+                .ins
+                .operands
+                .first()
+                .filter(|t| t.starts_with('x'))
+                .and_then(|t| reg(t))
+                .and_then(|r| s.written(r))
+            && let Some(slot) = *slots.entry(src).or_insert_with(|| {
+                joined_slot(src, &phis, |id| {
+                    f.slots.get(&id)?;
+                    Some(values.get(&id)?.va)
+                })
+            })
+            && let Some((1, ty)) = model
+                .native
+                .pointer(slot)
+                .and_then(|v| unpack(v, model.md.version))
+        {
+            f.joined_classes.insert(dst, ty as i32);
+        }
+    }
 }
 
 pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
@@ -237,6 +341,7 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             f.derefs.insert(dst, label);
         }
     }
+    joined_classes(g, model, &values, &mut f);
     // Keep this a visible native effect. Repeated calls to the same target
     // with distinct validated usage slots are needed to name the operation.
     for (target, slots) in evidence {
@@ -250,6 +355,33 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loop_carried_slot_requires_a_single_proven_address() {
+        use crate::graph::Phi;
+        let check = |a: &[Id], b: &[Id]| {
+            let phi = |id, args: &[Id]| Phi {
+                reg: 20,
+                id,
+                args: args.iter().map(|&id| (None, id)).collect(),
+            };
+            let first = phi(3, a);
+            let second = phi(4, b);
+            let phis = HashMap::from([(3, &first), (4, &second)]);
+            joined_slot(3, &phis, |v| match v {
+                0 | 1 => Some(0x1010),
+                2 => Some(0x2020),
+                _ => None,
+            })
+        };
+        assert_eq!(check(&[0, 4], &[1, 3]), Some(0x1010));
+        assert_eq!(check(&[0, 4], &[3, 2]), None); // conflict on a backedge
+        assert_eq!(check(&[0, 4], &[3, 5]), None); // unknown source
+        assert_eq!(check(&[4], &[3]), None); // no external definition
+        assert_eq!(check(&[0, 4], &[4]), None); // separate cycle
+        assert_eq!(check(&[0, 4], &[]), None);
+        assert_eq!(check(&[0; 513], &[1]), None);
+    }
+
     #[test]
     fn tags_are_versioned_and_bounded() {
         assert_eq!(unpack(0xa0000011, 39), Some((5, 8)));

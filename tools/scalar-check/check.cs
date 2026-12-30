@@ -40,5 +40,6 @@ static void Main()
         Expect(asr64(a, b, 0), (BigInteger)a >> (j & 63));
     }
     Console.WriteLine($"PASS {checks} generated arithmetic checks");
+    CheckConditions(edge);
 }
 }

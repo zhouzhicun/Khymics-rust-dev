@@ -456,7 +456,22 @@ impl Scan {
         if private_only
             && (saved & (1 << 30) == 0 || self.highest_escape.is_some_and(|p| p >= boundary))
         {
-            return;
+            // A local can share a 16-byte allocation with LR. When there
+            // is no contiguous save area, use a separate byte-range proof.
+            // Keep all application slots, even below this boundary.
+            let Some(floor) = managed.and_then(|(m, _)| self.read_floor(g, m)) else {
+                return;
+            };
+            candidates.clear();
+            for (&start, slot) in self.slots.range(..floor).rev() {
+                if slot.sites.len() > 1
+                    && !slot.blocked
+                    && slot.end <= floor
+                    && self.preserved(g, slot).is_some()
+                {
+                    candidates.push((start, slot, true));
+                }
+            }
         }
         for chunk in candidates.chunks(128) {
             let bad = uninitialized(g, chunk, &self.pops);
@@ -495,6 +510,38 @@ impl Scan {
                 }
             }
         }
+    }
+
+    // il2cpp_value_box copies from the unboxed payload in X1. The
+    // payload length may be unknown: conservatively reserve the entire
+    // suffix starting at the first byte. Never infer size from a preceding
+    // store, which might only have initialized one field.
+    fn read_floor(&self, g: &Graph, m: &Model<'_>) -> Option<i64> {
+        if !self.unbounded.is_empty()
+            || self.outgoing_end.is_some()
+            || !self.pointer_slots.is_empty()
+        {
+            return None;
+        }
+        let mut floor = None;
+        for &(site, start) in &self.arguments {
+            let s = &g.steps[site.i];
+            let Flow::Call(target) = s.ins.flow else {
+                return None;
+            };
+            let h = m.helpers.get(&target)?;
+            if h.name != "il2cpp_value_box"
+                || h.args != 2
+                || !h.returns
+                || site.n != 1
+                || s.read(1).is_none()
+                || start >= 0
+            {
+                return None;
+            }
+            floor = Some(start.min(floor.unwrap_or(0)));
+        }
+        floor
     }
 
     // Recognize a single entry-register store and one terminal restore in

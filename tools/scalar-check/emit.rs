@@ -51,3 +51,72 @@ fn generate_arithmetic() {
     }
     std::fs::write(std::env::var("ARITH_OUT").unwrap(), code).unwrap();
 }
+
+// Encode independent flag producers followed by CSET for every non-trivial
+// A64 condition. The C# runner computes NZCV independently using BigInteger.
+#[test]
+fn generate_predicates() {
+    let mut methods = String::new();
+    for (op, ins, kind, ty) in [
+        ("Sub32", 0x6b01001fu32, 8u64, "int"),
+        ("Sub64", 0xeb01001f, 10, "long"),
+        ("Add32", 0x2b01001f, 8, "int"),
+        ("Add64", 0xab01001f, 10, "long"),
+        ("And32", 0x6a01001f, 8, "int"),
+        ("And64", 0xea01001f, 10, "long"),
+        ("F32", 0x1e212000, 12, "float"),
+        ("F64", 0x1e612000, 13, "double"),
+        ("SubU32", 0x6b01001f, 9, "uint"),
+        ("SubU64", 0xeb01001f, 11, "ulong"),
+        ("SubLow", 0x6b01001f, 10, "long"),
+        ("SubExt", 0xeb214c1f, 10, "long"),
+        ("SubBool", 0x6b01001f, 2, "bool"),
+        ("GateSub", 0x7a41100a, 8, "int"),
+        ("GateAdd", 0x3a411005, 8, "int"),
+        ("GateFloat", 0x1e211406, 12, "float"),
+    ] {
+        for cc in 0..14 {
+            let mut code = Vec::new();
+            match op {
+                "GateSub" | "GateAdd" => code.push(0x7100001f), // cmp w0, #0
+                "GateFloat" => code.push(0x1e202008),           // fcmp s0, #0
+                _ => {}
+            }
+            code.extend([ins, 0x1a9f07e0 | ((cc ^ 1) << 12), 0xd65f03c0]);
+            let mut data = example(&code);
+            data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+            data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+            let mut m = Model::load(&data).unwrap();
+            let f = &mut m.md.methods[0];
+            f.flags |= 16;
+            f.name = format!("Test{op}_{cc}");
+            f.return_type = 0;
+            let param = f.parameters[0].clone();
+            f.parameters = ["a", "b"]
+                .map(|name| {
+                    let mut p = param.clone();
+                    p.type_index = 17;
+                    p.name = name.into();
+                    p
+                })
+                .to_vec();
+            let out = recover(&m, 0, 128, true).unwrap();
+            assert_eq!(out.opaque, 0, "{}", out.source);
+            assert!(
+                !out.source.contains("Native."),
+                "{} {}",
+                out.ssa,
+                out.source
+            );
+            methods.push_str(&out.source);
+        }
+        let names = (0..14)
+            .map(|i| format!("Test{op}_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        methods.push_str(&format!(
+            "static Func<{ty}, {ty}, int>[] {op} = {{ {names} }};\n"
+        ));
+    }
+    std::fs::write(std::env::var("PRED_OUT").unwrap(), methods).unwrap();
+}

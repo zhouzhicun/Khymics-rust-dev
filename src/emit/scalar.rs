@@ -78,7 +78,8 @@ impl Writer<'_> {
         if !self.managed_bools.contains(&self.analysis.root(boolean)) {
             return None;
         }
-        let condition = self.branch(set, set.ins.condition?.name());
+        set.ins.condition?;
+        let condition = self.branch(set);
         let value = format!("({condition}) {operator} ({})", self.arg(merge, n));
         Some(if test.ins.mnemonic == "tbz" {
             format!("!({value})")
@@ -91,6 +92,11 @@ impl Writer<'_> {
         let Some(r) = s.ins.operands.get(n).and_then(|v| reg(v)) else {
             return value;
         };
+        if s.read(r)
+            .is_some_and(|id| self.managed_bools.contains(&self.analysis.root(id)))
+        {
+            return format!("({value} ? 1 : 0)");
+        }
         // These are register values, not addresses of boxed objects. Keep
         // the entry type separate from pointer/field propagation.
         let Some(ty) = s.read(r).and_then(|v| {
@@ -109,8 +115,13 @@ impl Writer<'_> {
         let wide = s.ins.word >> 31 != 0;
         let cast = if wide { "long" } else { "int" };
         match t.kind {
-            0x0f | 0x18 if wide => format!("unchecked((long)(nint)({value}))"),
-            0x19 if wide => format!("unchecked((long)(nuint)({value}))"),
+            2 => format!("({value} ? 1 : 0)"),
+            // CMP W truncates even a 64-bit managed argument. Signed
+            // predicates use the sign bit of the register, not the C# type.
+            9 | 10 if !wide => format!("unchecked((int)({value}))"),
+            11 => format!("unchecked(({cast})({value}))"),
+            0x0f | 0x18 => format!("unchecked(({cast})(nint)({value}))"),
+            0x19 => format!("unchecked(({cast})(nuint)({value}))"),
             0x11 if crate::infer::enum_storage(self.model, ty).is_some() => {
                 format!("unchecked(({cast})({value}))")
             }

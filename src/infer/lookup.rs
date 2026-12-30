@@ -384,6 +384,11 @@ impl Analysis {
             let root = self.root(interface);
             let ty = if let Some(ctx) = self.context_classes.get(&root) {
                 ctx.declaration
+            } else if let Some(&ty) = facts.joined_classes.get(&root) {
+                if self.class(interface).is_some_and(|v| v != ty) {
+                    return None;
+                }
+                ty
             } else {
                 let &ty = facts.classes.get(&root)?;
                 if ty != self.class(interface)? {

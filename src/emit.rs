@@ -1,5 +1,7 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 mod barrier;
+mod condition;
+mod constructors;
 mod cursors;
 mod packed;
 mod pair;
@@ -207,8 +209,7 @@ struct Writer<'a> {
     decls: String,
     opaque: usize,
     calls: usize,
-    comparisons: std::collections::HashMap<Id, (String, String, bool)>,
-    fp_comparisons: std::collections::HashMap<Id, (String, String)>,
+    comparisons: std::collections::HashMap<Id, condition::Source>,
     repeated: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
     bool_outputs: std::collections::HashSet<Id>,
@@ -332,7 +333,6 @@ impl<'a> Writer<'a> {
             opaque: 0,
             calls: 0,
             comparisons: Default::default(),
-            fp_comparisons: Default::default(),
             repeated: repeated_inputs(g),
             vector_defs: Default::default(),
             bool_outputs,
@@ -350,6 +350,8 @@ impl<'a> Writer<'a> {
     }
     fn render(mut self) -> Result<(String, usize, usize)> {
         let mut codes = Vec::with_capacity(self.g.blocks.len());
+        let base = self.base_initializer();
+        let mut initialized = false;
         let mut bytes = 0;
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
         self.consumed.extend(self.analysis.consumed_addresses(
@@ -409,6 +411,10 @@ impl<'a> Writer<'a> {
                 }
                 self.at = i;
                 let op = &self.g.steps[i];
+                if base == Some(i) && !scan && !class_head && guard.is_none() && c.body.is_empty() {
+                    initialized = true;
+                    continue;
+                }
                 if !scan
                     && !class_head
                     && (index != 0 || guard.is_none())
@@ -454,8 +460,16 @@ impl<'a> Writer<'a> {
             }
             for &edge in &b.edges {
                 if !self.g.index.contains_key(&edge) {
-                    c.external
-                        .push((edge, self.tail(&self.g.steps[b.ops.end - 1], edge)))
+                    let last = b.ops.end - 1;
+                    let tail = if initialized
+                        && base == Some(last)
+                        && matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
+                    {
+                        "return;".to_owned()
+                    } else {
+                        self.tail(&self.g.steps[last], edge)
+                    };
+                    c.external.push((edge, tail))
                 }
             }
             bytes += c.body.iter().map(String::len).sum::<usize>();
@@ -486,8 +500,9 @@ impl<'a> Writer<'a> {
         self.array_interval(&mut codes);
         let body = projected(self.g, codes, &self.values, &self.lookup);
         let source = format!(
-            "{}\n{{\n{phis}{}{}\n}}\n",
+            "{}{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),
+            if initialized { " : base()" } else { "" },
             self.decls,
             body.trim_end()
         );
@@ -599,47 +614,6 @@ impl<'a> Writer<'a> {
         } else {
             self.values[i] = expr;
         }
-    }
-    fn branch(&self, s: &Step, cc: &str) -> String {
-        let flag = s.read(FLAGS);
-        if let Some((a, b)) = flag.and_then(|id| self.fp_comparisons.get(&id)) {
-            // These relations have the same unordered behavior as C#.
-            let cmp = match cc {
-                "mi" | "lo" | "cc" => "<",
-                "ls" => "<=",
-                "gt" => ">",
-                "ge" => ">=",
-                "eq" => "==",
-                "ne" => "!=",
-                _ => "",
-            };
-            if !cmp.is_empty() {
-                return format!("{} {cmp} {}", guarded(a), guarded(b));
-            }
-        }
-        if let Some((a, b, wide)) = flag.and_then(|id| self.comparisons.get(&id)) {
-            let cmp = match cc {
-                "eq" => "==",
-                "ne" => "!=",
-                "ge" => ">=",
-                "gt" => ">",
-                "le" => "<=",
-                "lt" => "<",
-                "hs" | "cs" => ">=",
-                "lo" | "cc" => "<",
-                "hi" => ">",
-                "ls" => "<=",
-                _ => "",
-            };
-            if !cmp.is_empty() {
-                if matches!(cc, "hs" | "cs" | "lo" | "cc" | "hi" | "ls") {
-                    let cast = if *wide { "ulong" } else { "uint" };
-                    return format!("({cast}){} {cmp} ({cast}){}", guarded(a), guarded(b));
-                }
-                return format!("{} {cmp} {}", guarded(a), guarded(b));
-            }
-        }
-        format!("Native.Test({}, \"{cc}\")", self.get(s, FLAGS))
     }
     // AAPCS64 passes scalar arguments and each HFA element in the low
     // portion of its own SIMD register. A splat is not a scalar float.
@@ -888,8 +862,9 @@ impl<'a> Writer<'a> {
             || method.flags & 16 != 0
             || s.read(0).map(|i| self.analysis.root(i)) != Some(allocated)
             || !self.model.info(ty as u32).is_some_and(|v| {
-                v.definition == Some(method.declaring_type)
-                    && crate::infer::reference(self.model, v)
+                crate::infer::reference(self.model, v)
+                    && (v.definition == Some(method.declaring_type)
+                        || self.forwarding_constructor(s, allocated, ty, id).is_some())
             })
             || self.model.param_mask(method) & (bit(7) | bit(V0 + 7)) != 0
         {
@@ -1479,15 +1454,18 @@ impl<'a> Writer<'a> {
             _ => return v,
         };
         if n == "0" {
-            format!("({code})({v})")
+            format!("unchecked(({code})({v}))")
+        } else if s.ins.word >> 31 != 0 {
+            // Extend to the operation width before shifting, even for a W
+            // source. The shift can populate bits above 31.
+            format!("unchecked((long)({code})({v}) << {n})")
         } else {
-            format!("(({code})({v}) << {n})")
+            format!("unchecked((int)({code})({v}) << {n})")
         }
     }
     fn step(&mut self, s: &Step, c: &mut Code) {
         let ins = &s.ins;
         let op = ins.mnemonic.as_str();
-        let cc = ins.condition.map_or("unknown", |c| c.name());
         let ret = self.model.return_reg(self.id);
         match ins.flow {
             Flow::Return => {
@@ -1603,7 +1581,7 @@ impl<'a> Writer<'a> {
                         self.arg(s, 0),
                         self.arg(s, 1)
                     ),
-                    _ => self.branch(s, cc),
+                    _ => self.branch(s),
                 });
                 return;
             }
@@ -1612,33 +1590,17 @@ impl<'a> Writer<'a> {
         if ins.op == Op::Nop || (matches!(ins.op, Op::Load | Op::Store) && self.memory(s, c)) {
             return;
         }
+        if matches!(op, "ccmp" | "ccmn" | "fccmp" | "fccmpe")
+            && self.conditional_compare(s, c).is_some()
+        {
+            return;
+        }
         if matches!(
             op,
             "cmp" | "cmn" | "tst" | "fcmp" | "fcmpe" | "adds" | "subs" | "ands"
         ) {
             let n = usize::from(matches!(op, "adds" | "subs" | "ands"));
-            let left = self.arg(s, n);
-            let right = self.shifted(s, n + 1);
-            if let Some(id) = s.written(FLAGS)
-                && matches!(op, "fcmp" | "fcmpe")
-            {
-                self.fp_comparisons
-                    .insert(id, (left.clone(), right.clone()));
-            }
-            if let Some(id) = s.written(FLAGS)
-                && matches!(op, "cmp" | "subs")
-            {
-                let a = self.compare_value(s, n, left.clone());
-                let b = self.compare_value(s, n + 1, right.clone());
-                self.comparisons.insert(id, (a, b, ins.word >> 31 != 0));
-            }
-            self.assign(
-                s,
-                FLAGS,
-                format!("Native.Flags(\"{op}\", {left}, {right})"),
-                false,
-                c,
-            );
+            self.record_condition(s, n, c);
             if n == 0 {
                 return;
             }
@@ -1887,13 +1849,13 @@ impl<'a> Writer<'a> {
                                 _ => "uint",
                             }
                         )),
-                        "cset" if returns_bool() => Some(format!("({})", self.branch(s, cc))),
+                        "cset" if returns_bool() => Some(format!("({})", self.branch(s))),
                         "cset" | "csetm" => Some(format!(
                             "({} ? {} : 0)",
-                            self.branch(s, cc),
+                            self.branch(s),
                             if op == "cset" { "1" } else { "-1" }
                         )),
-                        "csel" | "fcsel" => Some(format!("({} ? {a} : {b})", self.branch(s, cc))),
+                        "csel" | "fcsel" => Some(format!("({} ? {a} : {b})", self.branch(s))),
                         "csinc" | "csneg" | "csinv" | "cinc" | "cneg" | "cinv" => {
                             let unary = op.starts_with("cs");
                             let other = if unary { &b } else { &a };
@@ -1904,7 +1866,7 @@ impl<'a> Writer<'a> {
                             } else {
                                 format!("~{other}")
                             };
-                            let cond = self.branch(s, cc);
+                            let cond = self.branch(s);
                             Some(if unary {
                                 format!("({cond} ? {a} : {expr})")
                             } else {
