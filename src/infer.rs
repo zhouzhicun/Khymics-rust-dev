@@ -1,6 +1,7 @@
 //! Propagate types on SSA identities before rendering. A disagreement at
 //! a join kills the fact. No inference depends on emitted variable names.
 mod abstract_slots;
+mod checked_cast;
 mod context;
 mod delegate;
 pub(crate) use delegate::invoke as delegate_invoke;
@@ -186,6 +187,7 @@ pub(crate) struct Analysis {
     dispatch_reads: HashMap<u64, (Id, Id)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
     pub delegate_receivers: HashMap<u64, Id>,
+    pub checked_receivers: HashMap<u64, i32>,
     pub static_owners: HashMap<u64, i32>,
     pub indirect_values: HashMap<u64, Indirect>,
     pub specialized: HashMap<u64, (crate::metadata::MethodDef, String)>,

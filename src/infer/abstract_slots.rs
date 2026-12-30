@@ -119,7 +119,12 @@ pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize
 // changes MEM, not the managed object or its metadata. Follow only the
 // exact version chain back to a full pointer load. Prove that every store
 // uses the call's SP and lies entirely inside its allocated frame.
-fn private_read(prior: &[Step], call: &Step, id: Id, sp: impl Fn() -> Option<i64>) -> bool {
+pub(super) fn private_read(
+    prior: &[Step],
+    call: &Step,
+    id: Id,
+    sp: impl Fn() -> Option<i64>,
+) -> bool {
     let Some(mut mem) = call.read(MEM) else {
         return false;
     };
@@ -566,5 +571,104 @@ mod tests {
         check(&[save, base, pair, br], false); // frame still live
         check(&[save, base, pair, 0xa8c173fd, br], false); // restores X28, not LR
         check(&[0xf9400049, pair, br], false);
+    }
+
+    #[test]
+    fn virtual_type_from_a_checked_cast_only_applies_on_its_success_edge() {
+        let input = input();
+        let check = |code: &[u32], pass: bool| {
+            let bytes = code
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>();
+            let mut m = hierarchy(&input);
+            m.md.types[0].declaring_type = -1;
+            m.md.types[0].flags = 1;
+            m.md.methods[0].flags = 0x46;
+            m.md.vtable_methods[0] = 0x6000_0001;
+            let fail = 0x1000 + bytes.len() as u64 - 4;
+            m.helpers.insert(
+                fail + 0x400,
+                crate::helpers::Helper::new(
+                    "il2cpp_codegen_raise_invalid_cast_exception",
+                    2,
+                    false,
+                ),
+            );
+            let g = Graph::build_with_islands(
+                0x1000,
+                &bytes,
+                |_| 3u128,
+                1,
+                |pc| pc == fail + 0x400,
+                |_| None,
+            )
+            .unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.tags[0] = Tag::Value(2);
+            a.tags[1] = Tag::Class(0);
+            a.track(&g);
+            a.bind_checked_virtuals(&g, &m);
+            let pc = fail - 8;
+            assert_eq!(a.calls.get(&pc).copied(), pass.then_some(0), "{code:x?}");
+            assert_eq!(a.ty(0), Some(2));
+        };
+        // klass == T. Only that edge permits using T's vtable as the target.
+        let exact = [
+            0xf9400008, 0xeb01011f, 0x54000081, 0xa9538428, 0xd63f0100, 0xd65f03c0, 0x94000100,
+        ];
+        check(&exact, true);
+        for (i, w) in [
+            (0, 0xf9400048),
+            (1, 0x6b01011f),
+            (2, 0x54000080),
+            (3, 0xa9538828),
+            (6, 0x94000104),
+        ] {
+            let mut bad = exact;
+            bad[i] = w;
+            check(&bad, false);
+        }
+        // The immediate successor is private, but the call in its
+        // continuation can also be reached without checking the cast.
+        let mut join = [
+            0xd503201f, 0xf9400008, 0xeb01011f, 0x540000c1, 0x14000001, 0xf9400009, 0xa9538528,
+            0xd63f0100, 0xd65f03c0, 0x94000100,
+        ];
+        check(&join, true);
+        join[0] = 0xb40000a3; // cbz x3, reload
+        check(&join, false);
+        // The class, method pointer and hidden argument must all be
+        // private reads of the same memory state.
+        join[0] = 0xd503201f;
+        join[4] = 0xf9000085; // store before class reload
+        check(&join, true);
+        join[5] = 0xf9000085;
+        join[6] = 0xa9538508; // reuse pre-store class
+        check(&join, false);
+        // klass.depth >= T.depth && klass.hierarchy[T.depth-1] == T
+        let depth = [
+            0xd503201f, 0xf9400008, 0x3944c10a, 0x3944c029, 0x6b09015f, 0x54000123, 0xf940650a,
+            0x8b090d49, 0xf85f8129, 0xeb01013f, 0x54000081, 0xa9538508, 0xd63f0100, 0xd65f03c0,
+            0x94000100,
+        ];
+        check(&depth, true);
+        for (i, w) in [
+            (0, 0xb4000163), // path bypasses the cast
+            (2, 0x3944bd0a),
+            (5, 0x54000122),
+            (6, 0xf940610a),
+            (7, 0x8b090949),
+            (8, 0xf85f0129),
+            (9, 0xeb02013f),
+            (11, 0xa9538428),
+        ] {
+            let mut bad = depth;
+            bad[i] = w;
+            check(&bad, false);
+        }
     }
 }

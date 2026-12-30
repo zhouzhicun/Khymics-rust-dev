@@ -234,6 +234,27 @@ pub(crate) fn class_call_with(
     wrappers: bool,
 ) -> Option<MethodDef> {
     let method = m.md.methods.get(id)?;
+    let (owner, c) = class_container(m, ty, method, args)?;
+    for &index in args {
+        if !supported(m, index, m.info(index as u32)?, false) {
+            return None;
+        }
+    }
+    let replace = |index, result| substitute(m, index, result, owner, c, args, wrappers);
+    let mut signature = method.clone();
+    for p in &mut signature.parameters {
+        p.type_index = replace(p.type_index, false)?;
+    }
+    signature.return_type = replace(signature.return_type, true)?;
+    register_call(m, &signature).then_some(signature)
+}
+
+fn class_container<'a>(
+    m: &'a Model<'_>,
+    ty: i32,
+    method: &MethodDef,
+    args: &[i32],
+) -> Option<(u32, &'a GenericContainer)> {
     let t = m.info(ty as u32)?;
     if t.kind != 0x15
         || t.by_ref
@@ -251,18 +272,45 @@ pub(crate) fn class_call_with(
     if args.len() != c.parameter_count as usize {
         return None;
     }
-    for &index in args {
-        if !supported(m, index, m.info(index as u32)?, false) {
+    Some((owner, c))
+}
+
+/// A closed interface returning its class variable through an implicit
+/// X8 buffer. Keep this out of class_call and the register-only ABI.
+pub(crate) fn interface_result(
+    m: &Model<'_>,
+    ty: i32,
+    id: usize,
+    args: &[i32],
+) -> Option<(MethodDef, u8)> {
+    let method = m.md.methods.get(id)?;
+    let (owner, c) = class_container(m, ty, method, args)?;
+    if c.parameter_count != 1
+        || method.flags & 0x50 != 0x40
+        || m.typedef(method.declaring_type).flags & 0x20 == 0
+        || method.parameters.len() > 6
+    {
+        return None;
+    }
+    let index = argument(
+        m.info(method.return_type as u32)?,
+        owner,
+        c,
+        &m.md.generic_parameters,
+        args,
+    )?;
+    let bytes = crate::layout::indirect_size(m, m.info(index as u32)?)?;
+    // Neither a second composite nor a borrowed address can alias the
+    // destination. Restrict explicit arguments to ordinary integer values.
+    for p in &method.parameters {
+        let t = m.info(p.type_index as u32)?;
+        if t.by_ref || !matches!(t.kind, 2..=11) {
             return None;
         }
     }
-    let replace = |index, result| substitute(m, index, result, owner, c, args, wrappers);
-    let mut signature = method.clone();
-    for p in &mut signature.parameters {
-        p.type_index = replace(p.type_index, false)?;
-    }
-    signature.return_type = replace(signature.return_type, true)?;
-    register_call(m, &signature).then_some(signature)
+    let mut sig = method.clone();
+    sig.return_type = index;
+    (m.param_mask(&sig) == (1u128 << (sig.parameters.len() + 1)) - 1).then_some((sig, bytes))
 }
 
 pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, String)> {
@@ -511,6 +559,66 @@ mod tests {
         assert!(register_only(0x7f, [0, 1, V0, V0 + 7].into_iter()));
         assert!(!register_only(0xff, [0, 1, V0].into_iter()));
         assert!(!register_only(3, [0, 1, u8::MAX].into_iter()));
+    }
+
+    #[test]
+    fn class_variable_result_needs_a_closed_interface_and_indirect_layout() {
+        for (fields, element, ok) in [
+            (4, 0x000a_0000, true),
+            (2, 0x000a_0000, false),
+            (4, 0x000d_0000, false),
+        ] {
+            let mut input = method_spec_input(0x680, element);
+            let mut put =
+                |at: usize, v: u64| input.elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            put(0x550, 2); // Register both the aggregate and the interface.
+            put(0x560, 2);
+            put(0x6a8, 0x130000); // Type variable T, owned by the interface.
+            put(0x6b0, 0x780); // ISource<T>
+            put(0x6b8, 0x150000);
+            put(0x780, 0x790);
+            put(0x790, 1);
+            put(0x798, 0x120000);
+            input.elf[0x6e0] = 16 + 8 * fields;
+            for n in 0..fields as usize {
+                let off = 0x6f0 + 4 * n;
+                input.elf[off..off + 4].copy_from_slice(&(16 + 8 * n as u32).to_le_bytes());
+            }
+            let mut m = generic_model(&input);
+            m.md.types[0].bitfield = 1;
+            m.md.types[0].field_count = fields.into();
+            m.md.fields = vec![m.md.fields[0].clone(); fields as usize];
+            let mut interface = m.md.types[0].clone();
+            interface.bitfield = 0;
+            interface.flags = 0x20;
+            interface.generic_container = 0;
+            m.md.types.push(interface);
+            let c = &mut m.md.generic_containers[0];
+            c.is_method = false;
+            c.owner = 1;
+            let method = &mut m.md.methods[0];
+            method.flags = 0x46;
+            method.generic_container = -1;
+            method.declaring_type = 1;
+            method.parameters[0].type_index = 1;
+            let check = |m: &Model<'_>| {
+                interface_result(m, 3, 0, &[0]).map(|(sig, n)| (sig.return_type, n))
+            };
+            assert_eq!(check(&m), ok.then_some((0, 32)));
+            if ok {
+                assert!(class_call(&m, 3, 0, &[0]).is_none());
+                assert!(interface_result(&m, 3, 0, &[]).is_none());
+                assert!(interface_result(&m, 3, 0, &[2]).is_none());
+                m.md.methods[0].parameters[0].type_index = 2;
+                assert_eq!(check(&m), None);
+                m.md.methods[0].parameters[0].type_index = 1;
+                m.md.methods[0].generic_container = 0;
+                assert_eq!(check(&m), None);
+                m.md.methods[0].generic_container = -1;
+                m.md.generic_parameters[0].owner = 2;
+                assert_eq!(check(&m), None);
+            }
+        }
     }
 
     #[test]

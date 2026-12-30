@@ -685,6 +685,7 @@ impl Analysis {
         // result. Finish binding and propagating nonterminal calls before
         // deciding which incoming registers remain unavailable at BR.
         self.bind_delegates(g, m);
+        self.bind_checked_virtuals(g, m);
         self.direct_results(g, m, facts);
         if !self.calls.is_empty() || !self.specialized.is_empty() {
             self.solve(g, m, method, facts)

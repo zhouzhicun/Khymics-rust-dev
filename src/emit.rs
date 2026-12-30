@@ -805,6 +805,19 @@ impl<'a> Writer<'a> {
                 _ => {}
             }
         }
+        // A zero-extending load can still feed a signed short through a
+        // W register. Overload resolution cannot recover its managed type
+        // from a dynamic argument. Narrow only at the bound call site.
+        if first < 8
+            && s.ins.flow == Flow::CallIndirect
+            && self.analysis.calls.contains_key(&s.ins.pc)
+            && let Some(t) = self.model.info(ty as u32).filter(|t| !t.by_ref)
+            && matches!(t.kind, 3..=7)
+            && s.read(first).and_then(|id| self.entry_integer(id)) != Some(t.kind)
+            && let Some(cast) = scalar::narrow_argument(t.kind, &value)
+        {
+            return cast;
+        }
         value
     }
     fn arguments(&mut self, s: &Step, id: usize) -> (String, Vec<String>) {
@@ -856,6 +869,18 @@ impl<'a> Writer<'a> {
                 "Native.StackArg()".into()
             };
             if label == "this" {
+                if let Some(&ty) = self.analysis.checked_receivers.get(&s.ins.pc)
+                    && let Some(class) = self.model.info(ty as u32).and_then(|t| t.definition)
+                {
+                    let d = self.model.typedef(class);
+                    let prefix = if d.namespace.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}.", crate::model::namespace(&d.namespace))
+                    };
+                    receiver = format!("((global::{prefix}{}){})", bare(&d.name), guarded(&val));
+                    continue;
+                }
                 receiver = self
                     .analysis
                     .delegate_receivers

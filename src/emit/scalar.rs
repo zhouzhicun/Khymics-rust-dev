@@ -217,6 +217,37 @@ pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
     format!("(unchecked(({ty})({value})) >> {count})")
 }
 
+pub(super) fn narrow_argument(kind: u8, value: &str) -> Option<String> {
+    let to = match kind {
+        3 => "char",
+        4 => "sbyte",
+        5 => "byte",
+        6 => "short",
+        7 => "ushort",
+        _ => return None,
+    };
+    Some(format!("unchecked(({to})({value}))"))
+}
+
+#[test]
+fn narrow_arguments_use_the_formal_width_and_keep_the_original_expression() {
+    for (kind, name) in [
+        (3, "char"),
+        (4, "sbyte"),
+        (5, "byte"),
+        (6, "short"),
+        (7, "ushort"),
+    ] {
+        assert_eq!(
+            narrow_argument(kind, "x + 1"),
+            Some(format!("unchecked(({name})(x + 1))"))
+        );
+    }
+    for kind in [2, 8, 9, 10, 11, 12, 14, 0x11, 0x12] {
+        assert!(narrow_argument(kind, "x").is_none());
+    }
+}
+
 // A register literal has no intrinsic managed type. Use the proven
 // parameter signature only at this specific call, never at its definition.
 pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Option<String> {
@@ -249,7 +280,7 @@ impl Writer<'_> {
             return self.integer_moves.get(&id).copied();
         }
         let t = self.model.info(self.argument_types[id as usize]? as u32)?;
-        (!t.by_ref && matches!(t.kind, 8..=11)).then_some(t.kind)
+        (!t.by_ref && matches!(t.kind, 3..=11)).then_some(t.kind)
     }
 
     pub(super) fn track_integer_move(&mut self, s: &Step, r: Reg) {
