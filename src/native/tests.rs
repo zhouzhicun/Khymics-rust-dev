@@ -244,3 +244,101 @@ fn reverse_type_map_matches_relocated_and_raw_pointers() {
     assert_eq!(n.type_indices(), expected);
     assert_eq!(expected[&0x680], 0);
 }
+
+#[test]
+fn table_in_rx_needs_an_unambiguous_immutable_data_section() {
+    let mut b = example();
+    assert!(
+        Native::parse(&b, &[])
+            .unwrap()
+            .jump_table_bytes(0x4180, 4)
+            .is_none()
+    );
+    b.resize(0x9c0, 0);
+    write(&mut b, 40, &[0x900]);
+    b[58] = 64;
+    b[60] = 2;
+    let section = [
+        u64::from(elf::SHT_PROGBITS) << 32,
+        u64::from(elf::SHF_ALLOC),
+        0x4180,
+        0x180,
+        32,
+        0,
+        1,
+        0,
+    ];
+    write(&mut b, 0x940, &section);
+    let n = Native::parse(&b, &[]).unwrap();
+    assert_eq!(n.jump_table_bytes(0x4180, 32), Some(&b[0x180..0x1a0]));
+    assert!(n.readonly(0x4180, 4).is_none());
+    assert!(n.jump_table_bytes(0x417f, 4).is_none());
+    assert!(n.jump_table_bytes(0x419e, 4).is_none());
+    for (at, word) in [
+        (0x940, u64::from(elf::SHT_NOBITS) << 32),
+        (0x948, u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR)),
+        (0x948, u64::from(elf::SHF_ALLOC | elf::SHF_WRITE)),
+        (0x958, 0x184), // section bytes do not match PT_LOAD
+        (0x960, u64::MAX),
+        (0x240, 0x417c),   // RELATIVE fixup overlaps the first four bytes
+        (64, 0x700000001), // writable PT_LOAD
+    ] {
+        let mut altered = b.clone();
+        write(&mut altered, at, &[word]);
+        assert!(
+            Native::parse(&altered, &[])
+                .unwrap()
+                .jump_table_bytes(0x4180, 4)
+                .is_none(),
+            "{at:x}/{word:x}"
+        );
+    }
+    b[60] = 3;
+    write(&mut b, 0x980, &section);
+    assert!(
+        Native::parse(&b, &[])
+            .unwrap()
+            .jump_table_bytes(0x4180, 4)
+            .is_none()
+    );
+}
+
+#[test]
+fn class_context_uses_the_owning_module_and_exact_token_range() {
+    fn lookup(change: impl Fn(&mut [u8])) -> Option<u32> {
+        let mut b = example();
+        // Relocate A's module record. Other registration data is unchanged.
+        write(&mut b, 0x418, &[0x700]);
+        write(&mut b, 0x700, &[0x480, 2, 0x4a0]);
+        write(&mut b, 0x740, &[2, 0x780, 3, 0x7a0]);
+        write(
+            &mut b,
+            0x780,
+            &[0x02000001, 0x02000002_00000001, 0x00000002_00000001],
+        );
+        write(&mut b, 0x7a0, &[2, 0x800, 3, 0x808, 2, 0x810]);
+        write(&mut b, 0x810, &[3]);
+        change(&mut b);
+        let n = Native::parse(&b, &["A.dll".into(), "B.dll".into()]).unwrap();
+        assert_eq!(n.method_address("A.dll", 0x06000001), Some(0x4100));
+        assert_eq!(n.context_class("B.dll", 0x02000002, 1), None);
+        assert_eq!(n.context_class("A.dll", 0x02000002, 2), None);
+        assert_eq!(n.context_class("A.dll", 0x02000003, 0), None);
+        assert_eq!(n.context_class("A.dll", 0x02000002, 0), None);
+        n.context_class("A.dll", 0x02000002, 1)
+    }
+    assert_eq!(lookup(|_| {}), Some(3));
+    for (offset, value) in [
+        (0x7c0, 3),
+        (0x7c8, 0),
+        (0x7c8, u64::MAX),
+        (0x810, 4),
+        (0x790, 0x00000003_00000001),
+        (0x790, 0x00000002_ffffffff),
+        (0x780, 0x02000002),
+        (0x750, 0),
+        (0x758, 0x8f8),
+    ] {
+        assert_eq!(lookup(|b| write(b, offset, &[value])), None, "{offset:#x}");
+    }
+}

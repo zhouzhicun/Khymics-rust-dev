@@ -685,6 +685,39 @@ fn first_bit_branches_on_managed_booleans_keep_their_polarity() {
 }
 
 #[test]
+fn boolean_combine_requires_a_private_unshifted_low_bit() {
+    let check = |kind, op, test, after| {
+        let mut input = example(&[
+            0x94000030, // bl Do
+            0x7100067f, // cmp w19, #1
+            0x1a9fb7e8, // cset w8, ge
+            op, test, after, 0xd65f03c0,
+        ]);
+        input.elf[0x81a] = kind;
+        let model = Model::load(&input).unwrap();
+        recover(&model, 0, 128, false).unwrap().source
+    };
+    let run = |kind, op, test| check(kind, op, test, 0x52800020);
+    for (op, sign) in [
+        (0x2a000108, " | "),
+        (0x0a080008, " & "),
+        (0x4a000108, " ^ "),
+    ] {
+        let zero = run(2, op, 0x36000048);
+        let one = run(2, op, 0x37000048);
+        assert!(zero.contains(sign) && !zero.contains("1UL <<"), "{zero}");
+        assert_ne!(zero, one);
+    }
+    // A use after the branch keeps the original integer definition alive.
+    for (op, branch) in [(0x2a000108, 0x36000048), (0x2a000109, 0x36000049)] {
+        assert!(check(2, op, branch, 0x2a0803e0).contains("1UL <<")); // mov w0, w8
+    }
+    assert!(run(8, 0x2a000108, 0x36000048).contains("1UL <<")); // integer
+    assert!(run(2, 0x2a000508, 0x36000048).contains("1UL <<")); // shifted
+    assert!(run(2, 0x2a000108, 0x36080048).contains("1UL <<")); // bit one
+}
+
+#[test]
 fn scheduled_switch_uses_original_value_and_keeps_memory_order() {
     let input = example(&[]);
     let model = Model::load(&input).unwrap();
@@ -908,4 +941,98 @@ fn repeated_simd_operands_share_the_same_expression() {
         assert_eq!(text.matches("Native.VectorBits(").count(), 1, "{text}");
         assert!(!text.contains("Native.After("), "{text}");
     }
+}
+
+#[test]
+fn managed_frame_reference_preserves_the_place_across_calls_and_joins() {
+    use crate::model::AddressMethods;
+    let code = [
+        0xf81c0ffe, // str x30,[sp,#-64]!
+        0xd503201f, 0xf90007ff, // str xzr,[sp,#8]
+        0x910023e0, // add x0,sp,#8
+        0xd503201f, 0x9400002c, // bl Update
+        0x35000040, // cbnz w0,done
+        0xf90007ff, // str xzr,[sp,#8]
+        0xf94007e0, // done: ldr x0,[sp,#8]
+        0xf84407fe, // ldr x30,[sp],#64
+        0xd65f03c0,
+    ];
+    let check = |words: &[u32], element: u64, count: usize| {
+        let mut data = example(words);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x7d0, 0x840),
+            (0x7d8, 0x850),
+            (0x838, 0x000e0000),
+            (0x848, element),
+            (0x858, 0x00020000),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        let method = &mut m.md.methods[0];
+        method.parameters[0].type_index = 17;
+        method.return_type = 17;
+        let mut update = method.clone();
+        update.name = "Update".into();
+        update.flags |= 0x10;
+        update.parameters[0].type_index = 18;
+        update
+            .parameters
+            .resize(count, update.parameters[0].clone());
+        update.return_type = 19;
+        m.md.methods.push(update);
+        m.address_map
+            .insert(0x41c4, AddressMethods::Single(m.md.methods.len() - 1));
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    const OUT: u64 = 0x200e0002;
+    let source = check(&code, OUT, 1);
+    assert!(source.contains("string __stack0;"), "{source}");
+    assert_eq!(source.matches("__stack0 = null;").count(), 2, "{source}");
+    let (_, after) = source.split_once("Update(out __stack0)").unwrap();
+    assert!(after.contains(" = __stack0;"), "{source}");
+    assert!(
+        !source.contains("Native.Stack") && !source.contains("Native.ByRef"),
+        "{source}"
+    );
+    let mut byref = code;
+    byref[2] = 0xf90007e1; // str x1,[sp,#8]
+    let source = check(&byref, 0x200e0000, 1);
+    assert!(
+        source.contains("__stack0 = arg;") && source.contains("Update(ref __stack0)"),
+        "{source}"
+    );
+    for (at, word) in [
+        (1, 0xb4000041), // an uninitialized path
+        (1, 0xd63f0100), // unknown call may read stack arguments
+        (2, 0xf90007f3), // untyped payload
+        (3, 0x910033e0), // pointer into slot interior
+        (4, 0xf9000be0), // address escapes to a different slot
+        (4, 0xb9000fff), // str wzr,[sp,#12] overlaps
+        (4, 0xd65f03c0), // incomplete frame lifetime
+        (8, 0xb9400be0), // ldr w0,[sp,#8]
+    ] {
+        let mut bad = code;
+        bad[at] = word;
+        let source = check(&bad, OUT, 1);
+        assert!(!source.contains("out __stack"), "{at}: {source}");
+    }
+    let mut popped = code;
+    popped[3] = 0x910103ff; // add sp,sp,#64
+    popped[4] = 0xd10103ff; // sub sp,sp,#64
+    popped[5] = 0x910023e0;
+    popped[6] = 0x9400002b;
+    let stale = check(&popped, OUT, 1);
+    assert!(stale.contains("Native.ByRef<string>"), "{stale}");
+    let mut alias = code;
+    alias[4] = 0xaa0003e1; // mov x1,x0
+    let source = check(&alias, OUT, 2);
+    assert_eq!(
+        source.matches("Native.ByRef<string>").count(),
+        2,
+        "{source}"
+    );
+    let source = check(&code, 0x20080002, 1);
+    assert!(source.contains("Native.ByRef<int>"), "{source}");
 }

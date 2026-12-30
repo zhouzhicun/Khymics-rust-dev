@@ -106,3 +106,61 @@ pub(super) fn class_fields(
     result.extend(registered.iter().filter(|f| f.is_static).copied());
     Some(result.into_boxed_slice())
 }
+
+/// Identity of the declaring interface and its independently resolved
+/// parameters. The registration need not contain a closed wrapper TypeIndex.
+/// Never propagate the open declaration as a concrete managed type.
+pub(crate) struct ContextClass {
+    pub declaration: i32,
+    pub arguments: Vec<i32>,
+}
+
+pub(crate) fn context_type(m: &Model<'_>, spec: u32, slot: u32) -> Option<ContextClass> {
+    if !matches!(m.md.version, 29 | 31 | 39) {
+        return None;
+    }
+    let mid = m.native.method_spec(spec)? as usize;
+    let method = m.md.methods.get(mid)?;
+    let d = m.md.types.get(method.declaring_type as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    if c.is_method || c.owner != method.declaring_type || method.generic_container != -1 {
+        return None;
+    }
+    let index = i32::try_from(m.native.context_class(m.image(mid), d.token, slot)?).ok()?;
+    let args = m.native.owner_arguments(spec, c.parameter_count)?;
+    let ids = m.type_ids.get_or_init(|| m.native.type_indices());
+    let args = args
+        .iter()
+        .map(|addr| {
+            let ty = *ids.get(addr)?;
+            let arg = m.info(ty as u32)?;
+            (!arg.by_ref && closed_element(m, arg)).then_some(ty)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let t = m.info(index as u32)?;
+    let def = m.md.types.get(t.definition? as usize)?;
+    if t.by_ref || t.kind != 0x15 || def.flags & 0x20 == 0 || def.bitfield & 1 != 0 {
+        return None;
+    }
+    let parts = expression(m, t)?;
+    if !(1..=32).contains(&parts.len()) {
+        return None;
+    }
+    let mut walker = Walker::new(m);
+    let arguments = parts
+        .into_iter()
+        .map(|part| match walker.substitute(d, &args, part, 0)? {
+            Resolved::Type(t)
+                if m.info(t as u32)
+                    .is_some_and(|i| !i.by_ref && closed_element(m, i)) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ContextClass {
+        declaration: index,
+        arguments,
+    })
+}

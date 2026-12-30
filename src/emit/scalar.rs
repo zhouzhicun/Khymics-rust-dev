@@ -31,10 +31,62 @@ pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Optio
             return Some(format!("({name})null"));
         }
     }
+    if number == 0 && crate::layout::single_gpr_fields(model, t).is_some() {
+        return Some(format!("default({})", model.ty(ty)));
+    }
     crate::infer::enum_storage(model, ty).map(|_| format!("unchecked(({}){value})", model.ty(ty)))
 }
 
 impl Writer<'_> {
+    /// Only bit zero of the merge is observed. CSET and CSETM share
+    /// that bit, and a managed boolean result has already been evaluated.
+    /// Keep shifted operands, other bits and shared definitions explicit.
+    pub(super) fn boolean_test(&self, tail: &[Step]) -> Option<String> {
+        let [set, merge, test] = tail else {
+            return None;
+        };
+        if !matches!(set.ins.mnemonic.as_str(), "cset" | "csetm")
+            || !matches!(test.ins.flow, Flow::Conditional(_))
+            || !matches!(test.ins.mnemonic.as_str(), "tbz" | "tbnz")
+            || test.ins.operands.get(1).and_then(|v| imm(v)) != Some(0)
+        {
+            return None;
+        }
+        let operator = match merge.ins.mnemonic.as_str() {
+            "orr" => "|",
+            "and" => "&",
+            "eor" => "^",
+            _ => return None,
+        };
+        let [dest, a, b] = merge.ins.operands.as_slice() else {
+            return None;
+        };
+        let flag = set.written(reg(set.ins.operands.first()?)?)?;
+        let result = merge.written(reg(dest)?)?;
+        if self.g.uses[flag as usize] != 1
+            || self.g.uses[result as usize] != 1
+            || test.read(reg(test.ins.operands.first()?)?) != Some(result)
+        {
+            return None;
+        }
+        let pair = (merge.read(reg(a)?)?, merge.read(reg(b)?)?);
+        let (boolean, n) = match pair {
+            (id, other) if id == flag => (other, 2),
+            (other, id) if id == flag => (other, 1),
+            _ => return None,
+        };
+        if !self.managed_bools.contains(&self.analysis.root(boolean)) {
+            return None;
+        }
+        let condition = self.branch(set, set.ins.condition?.name());
+        let value = format!("({condition}) {operator} ({})", self.arg(merge, n));
+        Some(if test.ins.mnemonic == "tbz" {
+            format!("!({value})")
+        } else {
+            value
+        })
+    }
+
     pub(super) fn compare_value(&self, s: &Step, n: usize, value: String) -> String {
         let Some(r) = s.ins.operands.get(n).and_then(|v| reg(v)) else {
             return value;
@@ -154,15 +206,24 @@ mod tests {
         {
             put(0x808 + i * 16, kind);
         }
+        put(0x760, 0x840);
+        put(0x848, 0x8011_0000);
+        put(0x6e0, 20);
         let pair = Inputs {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
         };
-        let m = Model::load(&pair).unwrap();
+        let mut m = Model::load(&pair).unwrap();
+        m.md.types[0].name = "Wrapper".to_owned();
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].generic_container = -1;
+        m.md.fields[0].type_index = 2;
         let lit = |t, v| argument_literal(&m, t, v);
         assert_eq!(lit(0, "0").as_deref(), Some("false"));
         assert_eq!(lit(0, "1").as_deref(), Some("true"));
         assert_eq!(lit(1, "0").as_deref(), Some("(object)null"));
+        assert_eq!(lit(4, "0").as_deref(), Some("default(Wrapper)"));
+        assert!(lit(4, "1").is_none());
         for (t, v) in [(0, "2"), (1, "1"), (2, "0"), (3, "0"), (0, "arg")] {
             assert_eq!(lit(t, v), None);
         }

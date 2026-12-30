@@ -51,7 +51,7 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
             if model.disable_jump_tables {
                 None
             } else {
-                model.native.readonly(va, len)
+                model.native.jump_table_bytes(va, len)
             }
         },
     )?;
@@ -294,14 +294,21 @@ impl<'a> Writer<'a> {
                 values[p.id as usize] = label;
             }
         }
-        let stack = crate::stack::Plan::new(g, |target| {
-            if model.helpers.contains_key(&target) || facts.init.contains(&target) {
-                return Some(0);
-            }
-            model.outgoing_stack(target)
-        });
+        let stack = crate::stack::Plan::build(
+            g,
+            |target| {
+                if model.helpers.contains_key(&target) || facts.init.contains(&target) {
+                    return Some(0);
+                }
+                model.outgoing_stack(target)
+            },
+            Some((model, &analysis)),
+        );
         for n in 0..stack.locals() {
-            let _ = writeln!(decls, "    dynamic __stack{n};");
+            let ty = stack.typed.get(&n).map(|&ty| model.ty(ty));
+            let ty = ty.as_deref().unwrap_or("dynamic");
+            let ty = ty.strip_prefix("ref ").unwrap_or(ty);
+            let _ = writeln!(decls, "    {ty} __stack{n};");
         }
         Self {
             model,
@@ -393,6 +400,16 @@ impl<'a> Writer<'a> {
                     }
                 }
                 let op = &self.g.steps[i];
+                if !scan
+                    && !class_head
+                    && (index != 0 || guard.is_none())
+                    && b.ops.end - i == 3
+                    && !self.managed_bools.is_empty()
+                    && let Some(condition) = self.boolean_test(&self.g.steps[i..b.ops.end])
+                {
+                    c.condition = Some(condition);
+                    break;
+                }
                 if op.ins.op == Op::Load
                     && let Some(ret) = self.aggregate_return(b, i)
                 {
@@ -672,6 +689,10 @@ impl<'a> Writer<'a> {
                 } else {
                     "ref"
                 };
+                if let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, r as usize) {
+                    args.push(format!("{mode} __stack{k}"));
+                    continue;
+                }
                 let forwarded = s.read(r).and_then(|id| {
                     if cursor.is_some() {
                         return Some(&val);
@@ -1118,7 +1139,13 @@ impl<'a> Writer<'a> {
                 match self.stack.action(ins.pc, n) {
                     Action::Drop => continue,
                     Action::Save(k) => {
-                        c.body.push(format!("__stack{k} = {};", self.arg(s, n)));
+                        let value = if ins.operands[n] == "xzr" && self.stack.typed.contains_key(&k)
+                        {
+                            "null".to_string()
+                        } else {
+                            self.arg(s, n)
+                        };
+                        c.body.push(format!("__stack{k} = {value};"));
                         continue;
                     }
                     Action::Load(k) if target.is_some() => {
@@ -1393,16 +1420,18 @@ impl<'a> Writer<'a> {
                 } else {
                     "!="
                 };
-                if let Some(t) = ins
-                    .operands
-                    .first()
-                    .and_then(|a| reg(a))
-                    .and_then(|r| s.read(r))
-                    .and_then(|id| self.analysis.ty(id))
-                    .and_then(|ty| self.model.info(ty as u32))
-                    && matches!(op, "cbz" | "cbnz")
+                if matches!(op, "cbz" | "cbnz")
+                    && let Some(id) = ins
+                        .operands
+                        .first()
+                        .and_then(|a| reg(a))
+                        .and_then(|r| s.read(r))
                 {
-                    if t.kind == 2 && !t.by_ref {
+                    let t = self
+                        .analysis
+                        .ty(id)
+                        .and_then(|ty| self.model.info(ty as u32));
+                    if t.is_some_and(|t| t.kind == 2 && !t.by_ref) {
                         c.condition = Some(if op == "cbz" {
                             format!("!({})", self.arg(s, 0))
                         } else {
@@ -1410,7 +1439,11 @@ impl<'a> Writer<'a> {
                         });
                         return;
                     }
-                    if ins.operands[0].starts_with('x') && crate::infer::reference(self.model, t) {
+                    if ins.operands[0].starts_with('x')
+                        && (t.is_some_and(|t| crate::infer::reference(self.model, t))
+                            || (!self.stack.reference_loads.is_empty()
+                                && self.stack.reference_loads.contains(&self.analysis.root(id))))
+                    {
                         c.condition = Some(format!(
                             "{} is {}null",
                             self.arg(s, 0),

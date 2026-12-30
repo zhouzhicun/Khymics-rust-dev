@@ -2,13 +2,13 @@
 //! before the loader adds its image base. Raw bytes never include fixups.
 use anyhow::{Context, Result, ensure};
 use gimli::{BaseAddresses, EhFrame, EhFrameHdr, EndianSlice, ParsedEhFrameHdr, UnwindSection};
-use object::read::elf::{Dyn, FileHeader, ProgramHeader};
+use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::{LittleEndian as Le, elf};
 use std::collections::HashMap;
 
 mod registration;
 mod reloc;
-use registration::{Metadata, Table};
+use registration::{Metadata, Module};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TypeInfo {
@@ -24,6 +24,7 @@ pub struct TypeInfo {
 struct Segment<'a> {
     start: u64,
     memory_end: u64,
+    offset: u64,
     bytes: &'a [u8],
     flags: u32,
 }
@@ -38,12 +39,13 @@ struct Unwind<'a> {
 
 pub struct Native<'a> {
     segments: Vec<Segment<'a>>,
+    sections: &'a [elf::SectionHeader64<Le>],
     relocations: Vec<(u64, u64)>,
     relocation_index: Option<reloc::Index>,
     // All potential loader writes into read-only bytes, including unresolved
     // imports. None disables literal folding for unsupported relocation tables.
     readonly_fixups: Option<Vec<u64>>,
-    modules: HashMap<&'a str, Table>,
+    modules: HashMap<&'a str, Module>,
     code: Option<u64>,
     metadata: Option<Metadata>,
     unwind: Option<Unwind<'a>>,
@@ -72,6 +74,7 @@ impl<'a> Native<'a> {
                     segments.push(Segment {
                         start,
                         memory_end: start + ph.p_memsz(Le),
+                        offset: ph.p_offset(Le),
                         bytes,
                         flags: ph.p_flags(Le),
                     });
@@ -97,6 +100,11 @@ impl<'a> Native<'a> {
             .start;
         let mut image = Self {
             segments,
+            sections: elf
+                .section_headers(Le, data)
+                .ok()
+                .filter(|s| s.len() <= 4096)
+                .unwrap_or_default(),
             relocations: vec![],
             relocation_index: None,
             readonly_fixups: None,
@@ -141,6 +149,17 @@ impl<'a> Native<'a> {
 
     /// A literal must fit one unambiguous, file-backed, read-only PT_LOAD.
     pub(crate) fn readonly(&self, va: u64, len: usize) -> Option<&'a [u8]> {
+        self.immutable_bytes(va, len, false)
+    }
+
+    /// Some linkers put both .text and .rodata in one RX segment. Only a
+    /// bounded relative dispatch may consult these bytes. Ordinary literal
+    /// folding still requires a non-executable segment.
+    pub(crate) fn jump_table_bytes(&self, va: u64, len: usize) -> Option<&'a [u8]> {
+        self.immutable_bytes(va, len, true)
+    }
+
+    fn immutable_bytes(&self, va: u64, len: usize, table: bool) -> Option<&'a [u8]> {
         let end = va.checked_add(len as u64)?;
         if len == 0 {
             return None;
@@ -150,8 +169,38 @@ impl<'a> Native<'a> {
             .iter()
             .filter(|s| s.start < end && va < s.memory_end);
         let segment = matches.next()?;
-        if matches.next().is_some() || segment.flags != elf::PF_R {
+        if matches.next().is_some() {
             return None;
+        }
+        if segment.flags != elf::PF_R {
+            if !table || segment.flags != (elf::PF_R | elf::PF_X) {
+                return None;
+            }
+            // Exactly one allocated section may intersect this range. Require
+            // the same file mapping as PT_LOAD, not just matching addresses.
+            let alloc = u64::from(elf::SHF_ALLOC);
+            let mut sections = self.sections.iter().filter(|s| {
+                s.sh_flags(Le) & alloc != 0
+                    && s.sh_size(Le) != 0
+                    && s.sh_addr(Le) < end
+                    && s.sh_addr(Le).saturating_add(s.sh_size(Le)) > va
+            });
+            let s = sections.next()?;
+            let start = s.sh_addr(Le);
+            let limit = start.checked_add(s.sh_size(Le))?;
+            if sections.next().is_some()
+                || s.sh_type(Le) != elf::SHT_PROGBITS
+                || s.sh_flags(Le) != alloc
+                || start > va
+                || limit < end
+                || limit > segment.start + segment.bytes.len() as u64
+                || s.sh_offset(Le)
+                    != segment
+                        .offset
+                        .checked_add(start.checked_sub(segment.start)?)?
+            {
+                return None;
+            }
         }
         let fixups = self.readonly_fixups.as_ref()?;
         let pos = fixups.partition_point(|&slot| slot < end);

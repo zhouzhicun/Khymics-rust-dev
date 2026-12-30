@@ -6,6 +6,7 @@ use super::*;
 mod tests;
 
 pub(super) enum Slot {
+    Offset(Option<bool>),
     Constant(u16),
     Loaded(Id),
 }
@@ -191,30 +192,46 @@ impl Analysis {
                 .rev()
                 .find(|s| s.outputs.iter().any(|&(_, written)| written == id))
         };
-        let add = find(subscript)?;
-        let ops = &add.ins.operands;
-        if add.ins.mnemonic != "add" || ops.len() != 3 {
-            return None;
-        }
-        let offset_id = match slot {
-            Slot::Constant(k) if literal(&ops[2]) == Some(i64::from(k)) => op_id(add, 1)?,
-            Slot::Loaded(id) if ops.iter().all(|r| r.starts_with('w')) => {
-                let (x, y) = (op_id(add, 1)?, op_id(add, 2)?);
-                if x == id {
-                    y
-                } else if y == id {
-                    x
-                } else {
-                    return None;
-                }
+        let offset_id = if let Slot::Offset(extension) = slot {
+            if extension != Some(true)
+                && (extension.is_some()
+                    || !matches!(find(subscript)?.ins.mnemonic.as_str(), "ldrsw" | "ldursw"))
+            {
+                return None;
             }
-            _ => return None,
+            subscript
+        } else {
+            let add = find(subscript)?;
+            let ops = &add.ins.operands;
+            if add.ins.mnemonic != "add" || ops.len() != 3 {
+                return None;
+            }
+            match slot {
+                Slot::Constant(k) if literal(&ops[2]) == Some(i64::from(k)) => op_id(add, 1)?,
+                Slot::Loaded(id) if ops.iter().all(|r| r.starts_with('w')) => {
+                    let (x, y) = (op_id(add, 1)?, op_id(add, 2)?);
+                    if x == id {
+                        y
+                    } else if y == id {
+                        x
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
         };
         let index = find(self.root(offset_id))?;
         if !matches!(
             index.ins.mnemonic.as_str(),
             "ldr" | "ldur" | "ldrsw" | "ldursw"
         ) || stack::layout(&index.ins) != Some((4, 1))
+            || index
+                .ins
+                .memory
+                .as_ref()
+                .is_none_or(|m| m.writeback || m.post_index)
+            || index.written(reg(index.ins.operands.first()?)?)? != self.root(offset_id)
             || index.read(MEM)? != read.read(MEM)?
         {
             return None;
@@ -229,7 +246,7 @@ impl Analysis {
     /// Il2Cpp's interface lookup can either return the pair directly or join
     /// an inline search. In the latter case, also require the same receiver,
     /// slot and pair stride on the fast side of the phi.
-    fn interfaces(&self, g: &Graph, m: &Model<'_>) -> HashMap<Id, Interface> {
+    fn interfaces(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) -> HashMap<Id, Interface> {
         let mut found = HashMap::new();
         let Some(layout) = layout(m.md.version) else {
             return found;
@@ -237,6 +254,7 @@ impl Analysis {
         if !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             return found;
         }
+        let initialized = std::cell::OnceCell::new();
         let mut constants = HashMap::new();
 
         for s in &g.steps {
@@ -257,7 +275,23 @@ impl Analysis {
                     .is_some_and(|h| h.name == "il2cpp_codegen_get_interface_invoke_data")
                 && let (Some(rx), Some(klass), Some(arg), Some(out)) =
                     (s.read(0), s.read(1), s.read(2), s.written(0))
-                && let Some(t) = self.class(klass)
+                && let Some(t) = self.class(klass).or_else(|| {
+                    if facts.specs.is_empty() || !matches!(m.md.version, 29 | 31 | 39) {
+                        return None;
+                    }
+                    let inits = initialized.get_or_init(|| {
+                        context::Initializers::collect(self, g, |pc| {
+                            m.helpers.get(&pc).is_some_and(|h| {
+                                h.name == "il2cpp_codegen_init_class" && h.returns && h.args == 1
+                            })
+                        })
+                    });
+                    let (spec, slot) = inits.source(self, facts, klass)?;
+                    let ctx = crate::layout::context_type(m, spec, slot)?;
+                    let ty = ctx.declaration;
+                    self.context_classes.insert(self.root(klass), ctx);
+                    Some(ty)
+                })
                 && let Some(d) = m
                     .info(t as u32)
                     .and_then(|v| v.definition)
@@ -291,27 +325,27 @@ impl Analysis {
                 };
                 let a = self.origin(fast);
                 let slot = m.md.methods[lookup.method].slot;
-                let Some((subscript, 4, _)) = a.index else {
+                let Some((subscript, 4, extension)) = a.index else {
                     continue;
                 };
                 let indexed = a.offset != layout.vtable + 16 * i64::from(slot);
+                let context = self.context_classes.contains_key(&lookup.class);
+                let extra = if indexed {
+                    Slot::Constant(slot)
+                } else {
+                    Slot::Offset(extension)
+                };
                 if let Some(object) = self.loads.get(&a.root)
                     && object.offset == 0
                     && object.index.is_none()
                     && object.root == lookup.object
-                    && (!indexed
-                        || (a.offset == layout.vtable
-                            && from.is_some_and(|b| {
-                                self.indexed_slot(
-                                    g,
-                                    b,
-                                    subscript,
-                                    Slot::Constant(slot),
-                                    lookup.class,
-                                    a.root,
-                                )
+                    && (!context || !indexed || extension == Some(true))
+                    && (!indexed || a.offset == layout.vtable)
+                    && ((!context && !indexed)
+                        || from.is_some_and(|b| {
+                            self.indexed_slot(g, b, subscript, extra, lookup.class, a.root)
                                 .is_some()
-                            })))
+                        }))
                 {
                     found.insert(
                         phi.id,
@@ -347,7 +381,14 @@ impl Analysis {
             // Slot zero and immediate-offset fast paths need the closed
             // signature too. VAR can change both the register bank of an
             // argument and the type propagated from the managed result.
-            let specialized = if register_call(m, method) {
+            let specialized = if let Some(ctx) = self.context_classes.get(&lookup.class) {
+                Some(crate::specialize::class_call(
+                    m,
+                    ctx.declaration,
+                    mid,
+                    &ctx.arguments,
+                )?)
+            } else if register_call(m, method) {
                 None
             } else {
                 let closed = crate::specialize::interface_signature(m, lookup.ty, mid);
@@ -357,8 +398,13 @@ impl Analysis {
                 closed
             };
             let signature = specialized.as_ref().unwrap_or(method);
-            let hidden = (m.param_mask(signature) & 255).count_ones() as u8;
-            if !self.confirm_pair(s, *load, hidden) {
+            let mask = m.param_mask(signature);
+            let hidden = (mask & 255).count_ones() as u8;
+            let inputs = s
+                .inputs
+                .iter()
+                .fold(0u128, |mask, &(r, _)| mask | crate::graph::bit(r));
+            if inputs & mask != mask || !self.confirm_pair(s, *load, hidden) {
                 return None;
             }
             if let Some(signature) = specialized {
@@ -407,7 +453,7 @@ impl Analysis {
     /// The trailing MethodInfo is a hidden ABI input. Remember the pair
     /// here, before register refinement can remove that input from the call.
     pub(super) fn confirm_pair(&mut self, s: &Step, a: Origin, r: u8) -> bool {
-        if r >= 8 {
+        if r >= 8 || !generic::private_target(s, r) {
             return false;
         }
         let (Some(target), Some(hidden)) = (op_id(s, 0), s.read(r)) else {
@@ -419,12 +465,7 @@ impl Analysis {
         if a.root != b.root || a.index != b.index || a.offset.checked_add(8) != Some(b.offset) {
             return false;
         }
-        // A call through an argument register can consume the pointer twice,
-        // while the register SSA read mask contains only one occurrence.
-        if s.ins.mnemonic == "blr"
-            && reg(&s.ins.operands[0]).is_some_and(|target_reg| target_reg > r)
-            && self.root(target) == target
-        {
+        if self.root(target) == target {
             self.dispatch_reads.insert(s.ins.pc, (target, hidden));
         }
         true
@@ -543,7 +584,7 @@ impl Analysis {
         consumed
     }
     pub(super) fn bind_calls(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
-        let interfaces = self.interfaces(g, m);
+        let interfaces = self.interfaces(g, m, facts);
         for s in &g.steps {
             if s.ins.flow == Flow::CallIndirect
                 && let Some(id) = self.dispatch(m, s, facts, &interfaces)

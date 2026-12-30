@@ -183,6 +183,18 @@ impl Graph {
         code: impl Fn(u64) -> Option<u32>,
         table: impl Fn(u64, usize) -> Option<&'a [u8]>,
     ) -> Result<Self> {
+        Self::build_cfg(entry, bytes, args, returns, stops, code, (table, true))
+    }
+
+    fn build_cfg<'a>(
+        entry: u64,
+        bytes: &[u8],
+        args: impl Fn(u64) -> u128,
+        returns: u128,
+        stops: impl Fn(u64) -> bool,
+        code: impl Fn(u64) -> Option<u32>,
+        (table, cross_block): (impl Fn(u64, usize) -> Option<&'a [u8]>, bool),
+    ) -> Result<Self> {
         ensure!(
             entry & 3 == 0 && !bytes.is_empty() && bytes.len().is_multiple_of(4),
             "invalid AArch64 method range"
@@ -196,13 +208,14 @@ impl Graph {
         // the same large table. Exhausting the budget keeps ordinary BRs.
         let mut case_budget = bytes.len().clamp(4096, 262144);
         let mut tables = HashMap::new();
-        let mut todo = vec![entry];
+        // Keep the incoming conditional for dispatches on either branch.
+        let mut todo = vec![(entry, None)];
         let mut decoded: Vec<Option<Instruction>> =
             std::iter::repeat_with(|| None).take(count).collect();
         let mut leaders = vec![false; count];
         let mut islands = std::collections::HashSet::new();
         let mut occupied = std::collections::HashSet::new();
-        while let Some(mut pc) = todo.pop() {
+        while let Some((mut pc, guard)) = todo.pop() {
             if !local(pc) {
                 if pc.is_multiple_of(4) && !islands.contains(&pc) && islands.len() < 1024 {
                     let mut body = vec![];
@@ -229,7 +242,7 @@ impl Graph {
                                     leaders.push(ins.pc == pc);
                                     decoded.push(Some(ins));
                                 }
-                                todo.push(back);
+                                todo.push((back, None));
                             }
                             _ => {}
                         }
@@ -251,18 +264,26 @@ impl Graph {
                 match flow {
                     Flow::Call(t) if stops(t) => break,
                     Flow::Next | Flow::Call(_) | Flow::CallIndirect => continue,
-                    Flow::Jump(t) => todo.push(t),
+                    Flow::Jump(t) => todo.push((t, None)),
                     Flow::JumpIndirect => {
-                        if let Some(dispatch) =
-                            switch::recognize(&decoded, i, entry, limit, &table, &mut case_budget)
+                        if let Some(guard) = guard
+                            && let Some(dispatch) = switch::recognize(
+                                &decoded,
+                                (guard, i),
+                                entry,
+                                limit,
+                                &table,
+                                &mut case_budget,
+                                cross_block,
+                            )
                         {
-                            todo.extend(dispatch.targets());
+                            todo.extend(dispatch.targets().map(|pc| (pc, None)));
                             tables.insert(pc - 4, dispatch);
                         }
                     }
                     Flow::Conditional(t) => {
-                        todo.push(pc);
-                        todo.push(t);
+                        todo.push((pc, Some(i)));
+                        todo.push((t, Some(i)));
                     }
                     _ => {}
                 }
@@ -328,11 +349,25 @@ impl Graph {
             }
             blocks[b].edges = edges;
         }
+        // A speculative dispatch may invalidate another site's incoming
+        // edges. Retry once with local proofs to preserve independent tables.
+        let retry_local = tables.values().any(|t| t.cross_block());
         for dispatch in tables.into_values() {
             let Some((i, sw)) = dispatch.bind(&blocks, &steps, &index) else {
                 // Newly reached alternatives invalidated the proof. Rebuild
                 // without speculative successors, restoring Native.Jump.
                 drop((blocks, steps, index, reads, writes));
+                if retry_local {
+                    return Self::build_cfg(
+                        entry,
+                        bytes,
+                        args,
+                        returns,
+                        stops,
+                        code,
+                        (table, false),
+                    );
+                }
                 return Self::build_with_islands(entry, bytes, args, returns, stops, code);
             };
             blocks[i].switch = Some(sw);

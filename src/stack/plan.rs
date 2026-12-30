@@ -1,6 +1,8 @@
+mod borrow;
 use super::{Effect, State, layout, walk};
 use crate::arm64::{Flow, register_bits};
 use crate::graph::{Graph, Id, Reg, SP, reg};
+use crate::{infer::Analysis, model::Model};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -8,6 +10,7 @@ pub(crate) enum Action {
     #[default]
     Keep,
     Drop,
+    Borrow(usize),
     Save(usize),
     Load(usize),
 }
@@ -18,6 +21,8 @@ pub(crate) struct Plan {
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,
     locals: usize,
+    pub(crate) typed: HashMap<usize, i32>,
+    pub(crate) reference_loads: HashSet<Id>,
 }
 impl Plan {
     pub(crate) fn get(&self, pc: &u64) -> Option<&i64> {
@@ -38,7 +43,15 @@ impl Plan {
 
     /// The callback bounds outgoing stack arguments in bytes, starting at
     /// the caller's current SP. Unknown signatures include indirect calls.
+    #[cfg(test)]
     pub(crate) fn new(g: &Graph, outgoing: impl Fn(u64) -> Option<u64>) -> Self {
+        Self::build(g, outgoing, None)
+    }
+    pub(crate) fn build(
+        g: &Graph,
+        outgoing: impl Fn(u64) -> Option<u64>,
+        managed: Option<(&Model<'_>, &Analysis)>,
+    ) -> Self {
         let mut plan = Self::default();
         let mut scan = Scan::default();
         walk(g, |block, i, state, e| {
@@ -47,7 +60,7 @@ impl Plan {
             }
             scan.observe(g, Site { block, i, n: 0 }, state, e, &outgoing);
         });
-        scan.finish(g, &mut plan);
+        scan.finish(g, &mut plan, managed);
         plan
     }
 }
@@ -76,6 +89,9 @@ impl Site {
             && store.ins.memory.as_ref().is_some_and(|m| m.base == "sp")
     }
 
+    fn borrowed(self, g: &Graph) -> bool {
+        matches!(g.steps[self.i].ins.flow, Flow::Call(_) | Flow::CallIndirect)
+    }
     fn load(self, g: &Graph) -> bool {
         g.steps[self.i].ins.mnemonic.starts_with("ld")
     }
@@ -95,7 +111,8 @@ struct Scan {
     addresses: HashMap<Id, Id>,
     live: HashSet<Id>,
     invalid: bool,
-    unbounded_call: bool,
+    unbounded: Vec<usize>,
+    arguments: Vec<(Site, i64)>,
     highest_escape: Option<i64>,
     pointer_slots: Vec<(i64, i64)>,
     outgoing_end: Option<i64>,
@@ -150,7 +167,7 @@ impl Scan {
                 None
             };
             match size {
-                None => self.unbounded_call = true,
+                None => self.unbounded.push(site.i),
                 Some(0) => {}
                 Some(size) => {
                     self.outgoing_end = Some(
@@ -164,6 +181,13 @@ impl Scan {
             for r in 0..=8 {
                 if derived(r) {
                     if let Some(offset) = state.offsets[r as usize] {
+                        self.arguments.push((
+                            Site {
+                                n: r as usize,
+                                ..site
+                            },
+                            offset,
+                        ));
                         self.highest_escape =
                             Some(offset.max(self.highest_escape.unwrap_or(i64::MIN)));
                     } else {
@@ -276,7 +300,7 @@ impl Scan {
         }
     }
 
-    fn finish(mut self, g: &Graph, plan: &mut Plan) {
+    fn finish(mut self, g: &Graph, plan: &mut Plan, managed: Option<(&Model<'_>, &Analysis)>) {
         if self.invalid {
             return;
         }
@@ -292,7 +316,8 @@ impl Scan {
         // Even a call whose outgoing arguments fit in registers can return
         // an alias of an input. An unbounded stack argument window could
         // expose the copied pointer itself. Neither permits this rule.
-        if !self.pointer_slots.is_empty() && (self.unbounded_call || self.highest_escape.is_some())
+        if !self.pointer_slots.is_empty()
+            && (!self.unbounded.is_empty() || self.highest_escape.is_some())
         {
             return;
         }
@@ -320,10 +345,19 @@ impl Scan {
         }
         plan.silent
             .extend(self.addresses.keys().filter(|id| !self.live.contains(id)));
+        // Keep calls in the same definite-assignment dataflow as local loads.
+        // Even an out call may throw before writing to the slot.
+        let borrowed = managed.and_then(|(m, a)| self.borrowed(g, m, a));
+        if borrowed.is_some() {
+            for &(site, start) in &self.arguments {
+                self.slots.get_mut(&start).unwrap().sites.push(site);
+            }
+        }
         let mut candidates = vec![];
         let mut boundary = 0;
         let mut saved = 0u128;
-        let private_only = self.unbounded_call || self.highest_escape.is_some();
+        let private_only =
+            borrowed.is_none() && (!self.unbounded.is_empty() || self.highest_escape.is_some());
         for (&start, slot) in self.slots.iter().rev() {
             if slot.blocked {
                 continue;
@@ -335,6 +369,13 @@ impl Scan {
                     plan.actions
                         .insert((g.steps[site.i].ins.pc, site.n), Action::Drop);
                 }
+                continue;
+            }
+            if borrowed
+                .as_ref()
+                .is_some_and(|types| types.contains_key(&start))
+            {
+                candidates.push((start, slot, false));
                 continue;
             }
             let save = self.preserved(g, slot);
@@ -378,14 +419,29 @@ impl Scan {
         }
         for chunk in candidates.chunks(128) {
             let bad = uninitialized(g, chunk, &self.pops);
-            for (index, (_, slot, drop)) in chunk.iter().enumerate() {
+            for (index, (start, slot, drop)) in chunk.iter().enumerate() {
                 if bad & (1u128 << index) != 0 {
                     continue;
+                }
+                let ty = borrowed.as_ref().and_then(|types| types.get(start));
+                if let Some(&ty) = ty {
+                    plan.typed.insert(plan.locals, ty);
                 }
                 for &site in &slot.sites {
                     let action = if *drop {
                         Action::Drop
+                    } else if ty.is_some() && site.borrowed(g) {
+                        let id = g.steps[site.i].read(site.n as Reg).unwrap();
+                        if g.uses[id as usize] == 1 && self.addresses.contains_key(&id) {
+                            plan.silent.insert(id);
+                        }
+                        Action::Borrow(plan.locals)
                     } else if site.load(g) {
+                        if ty.is_some()
+                            && let Some(id) = site.reg(g).and_then(|r| g.steps[site.i].written(r))
+                        {
+                            plan.reference_loads.insert(id);
+                        }
                         Action::Load(plan.locals)
                     } else {
                         Action::Save(plan.locals)
@@ -460,7 +516,11 @@ fn uninitialized(g: &Graph, slots: &[(i64, &Slot, bool)], pops: &[(Site, i64)]) 
     for (n, (_, slot, _)) in slots.iter().enumerate() {
         let bit = 1u128 << n;
         for &site in &slot.sites {
-            let (loads, stores) = if site.load(g) { (bit, 0) } else { (0, bit) };
+            let (loads, stores) = if site.load(g) || site.borrowed(g) {
+                (bit, 0)
+            } else {
+                (0, bit)
+            };
             events.push((
                 site.i,
                 false,

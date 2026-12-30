@@ -1,6 +1,15 @@
 use super::*;
 
 fn check(replace: Option<(usize, u32)>, class: Id, iface: Id, slot: Slot) -> bool {
+    check_inputs(replace, class, iface, slot)
+}
+
+fn check_inputs(
+    changes: impl IntoIterator<Item = (usize, u32)>,
+    class: Id,
+    iface: Id,
+    slot: Slot,
+) -> bool {
     let mut words = [
         0xf940590a_u32, // ldr x10,[x8,#176]
         0x9100214a,     // add x10,x10,#8
@@ -14,7 +23,7 @@ fn check(replace: Option<(usize, u32)>, class: Id, iface: Id, slot: Slot) -> boo
         0x11000929, // add w9,w9,#2
         0xd65f03c0,
     ];
-    if let Some((i, word)) = replace {
+    for (i, word) in changes {
         words[i] = word;
     }
     let bytes = words
@@ -233,4 +242,32 @@ fn only_a_proven_scalar_literal_can_cross_the_pair() {
         .derefs
         .insert(g.steps[1].written(crate::graph::V0).unwrap(), "0.1F".into());
     assert_eq!(a.consumed_dispatch(&g, &facts).len(), 2);
+}
+
+#[test]
+fn offset_must_be_the_loaded_word_and_not_the_address_writeback() {
+    // ldr w9,[x10,#0]! ; add w9,w10,#2
+    assert!(!check_inputs(
+        [(8, 0xb8400d49), (9, 0x11000949)],
+        8,
+        1,
+        Slot::Constant(2)
+    ));
+    // A post-index load updates the table cursor on the fast path.
+    assert!(!check(Some((8, 0xb8404549)), 8, 1, Slot::Constant(2)));
+}
+
+#[test]
+fn branch_target_cannot_occupy_a_managed_argument_register() {
+    // ldp x1,x2,[x3] ; blr x1 ; ret, with MethodInfo in x2.
+    let bytes = [0xa9400861u32, 0xd63f0020, RET]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+    let mut a = Analysis::default();
+    a.track(&g);
+    let call = &g.steps[1];
+    let origin = a.loads[&op_id(call, 0).unwrap()];
+    assert!(!a.confirm_pair(call, origin, 2));
 }

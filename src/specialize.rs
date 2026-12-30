@@ -20,7 +20,7 @@ fn argument(
     {
         return None;
     }
-    let index = t.data as u32;
+    let index = u32::try_from(t.data).ok()?;
     let p = parameters.get(index as usize)?;
     if p.owner != owner || c.parameter_start.checked_add(u32::from(p.number))? != index {
         return None;
@@ -50,6 +50,11 @@ fn substitute(
         &m.md.generic_parameters,
         args,
     )?;
+    // MethodSpec arguments were validated as inputs. A substituted
+    // result has stricter requirements for packed aggregate components.
+    if result && !supported(m, inner, m.info(inner as u32)?, true) {
+        return None;
+    }
     // A closed reference and its address both take one X register.
     // Keep the concrete element for formatting. The original VAR or
     // MVAR determines the call site's ref/out modifier.
@@ -61,6 +66,13 @@ fn substitute(
 }
 
 fn supported(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
+    // A packed return can be consumed by individual shifts and compares.
+    // Until those uses are modelled, accept only single-field wrappers.
+    scalar_or_hfa(m, index, t, result)
+        || crate::layout::single_gpr_fields(m, t).is_some_and(|n| !result || n == 1)
+}
+
+fn scalar_or_hfa(m: &Model<'_>, index: i32, t: TypeInfo, result: bool) -> bool {
     if t.by_ref {
         return false;
     }
@@ -105,16 +117,25 @@ fn borrowed(m: &Model<'_>, t: TypeInfo) -> bool {
 /// signatures requiring unmodelled composite returns, generic parameters,
 /// or a stack argument in place of the trailing MethodInfo pointer.
 pub(crate) fn register_call(m: &Model<'_>, method: &MethodDef) -> bool {
-    let known = |index: i32, result| {
-        m.info(index as u32).is_some_and(|t| {
-            (!result && borrowed(m, t))
-                || crate::infer::reference(m, t)
-                || supported(m, index, t, result)
-        })
+    // Keep the existing reference-only ABI for open reference types.
+    // Extending the signature to a value aggregate requires every type
+    // to be closed, including its other arguments and result.
+    let accepts = |closed: bool| {
+        let known = |index: i32, result| {
+            m.info(index as u32).is_some_and(|t| {
+                (!result && borrowed(m, t))
+                    || if closed {
+                        supported(m, index, t, result)
+                    } else {
+                        crate::infer::reference(m, t) || scalar_or_hfa(m, index, t, result)
+                    }
+            })
+        };
+        known(method.return_type, true)
+            && method.parameters.iter().all(|p| known(p.type_index, false))
     };
     method.generic_container == -1
-        && known(method.return_type, true)
-        && method.parameters.iter().all(|p| known(p.type_index, false))
+        && (accepts(false) || accepts(true))
         && register_only(m.param_mask(method), m.params(method).iter().map(|p| p.0))
 }
 
@@ -130,6 +151,17 @@ pub(crate) fn interface_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<M
 /// of a method's MVAR. The generic context must describe the exact declaring
 /// class. Reuse the registration's address-to-type index for substitutions.
 pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef> {
+    let t = m.info(ty as u32)?;
+    let d = m.md.types.get(t.definition? as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    if !(1..=32).contains(&c.parameter_count) {
+        return None;
+    }
+    let args = crate::layout::arguments(m, t, d)?;
+    class_call(m, ty, id, &args)
+}
+
+pub(crate) fn class_call(m: &Model<'_>, ty: i32, id: usize, args: &[i32]) -> Option<MethodDef> {
     let method = m.md.methods.get(id)?;
     let t = m.info(ty as u32)?;
     if t.kind != 0x15
@@ -145,25 +177,15 @@ pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<Metho
     if c.is_method || c.owner != method.declaring_type || !(1..=32).contains(&c.parameter_count) {
         return None;
     }
-    let inst = m.native.pointer(t.data.checked_add(8)?)?;
-    if inst == 0 || m.native.bytes_at(inst, 4)? != c.parameter_count.to_le_bytes() {
+    if args.len() != c.parameter_count as usize {
         return None;
     }
-    let argv = m.native.pointer(inst.checked_add(8)?)?;
-    if argv == 0 {
-        return None;
-    }
-    let ids = m.type_ids.get_or_init(|| m.native.type_indices());
-    let mut args = Vec::with_capacity(c.parameter_count as usize);
-    for i in 0..c.parameter_count {
-        let address = m.native.pointer(argv.checked_add(u64::from(i) * 8)?)?;
-        let index = *ids.get(&address)?;
+    for &index in args {
         if !supported(m, index, m.info(index as u32)?, false) {
             return None;
         }
-        args.push(index);
     }
-    let replace = |index, result| substitute(m, index, result, owner, c, &args);
+    let replace = |index, result| substitute(m, index, result, owner, c, args);
     let mut signature = method.clone();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;
@@ -326,6 +348,16 @@ mod tests {
         assert_eq!(lookup(TypeInfo { kind: 0x13, ..t }, 5), None);
         assert_eq!(lookup(TypeInfo { by_ref: true, ..t }, 5), None);
         assert_eq!(lookup(t, 6), None);
+        assert_eq!(
+            lookup(
+                TypeInfo {
+                    data: 0x1_0000_0001,
+                    ..t
+                },
+                5
+            ),
+            None
+        );
         let ty = GenericContainer {
             is_method: false,
             ..c.clone()
@@ -342,5 +374,27 @@ mod tests {
         assert!(register_only(0x7f, [0, 1, V0, V0 + 7].into_iter()));
         assert!(!register_only(0xff, [0, 1, V0].into_iter()));
         assert!(!register_only(3, [0, 1, u8::MAX].into_iter()));
+    }
+
+    #[test]
+    fn method_spec_accepts_a_wrapper_but_not_a_packed_result() {
+        let mut input = method_spec_input(0x680, 0x0008_0000);
+        input.elf[0x6e0] = 20;
+        input.elf[0x6f4..0x6f8].copy_from_slice(&20u32.to_le_bytes());
+        let mut m = generic_model(&input);
+        m.md.types[0].bitfield = 1;
+        let (_, method, text) = resolve(&m, 0).unwrap();
+        assert_eq!(text, "<Mode>");
+        assert_eq!(method.return_type, 0);
+        assert_eq!(method.parameters[0].type_index, 0);
+        assert_eq!(m.result_mask(&method), bit(0));
+        input.elf[0x6e0] = 24;
+        let mut m = generic_model(&input);
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].field_count = 2;
+        m.md.fields = vec![m.md.fields[0].clone(); 2];
+        assert!(resolve(&m, 0).is_none());
+        m.md.methods[0].return_type = 1;
+        assert!(resolve(&m, 0).is_some());
     }
 }

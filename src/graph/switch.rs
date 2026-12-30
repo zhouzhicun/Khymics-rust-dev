@@ -46,13 +46,80 @@ impl Switch {
     }
 }
 
+// Follow reaching definitions only after all switch targets have contributed
+// their edges. A loop with no write preserves the incoming fact. The function
+// entry itself has unconstrained registers, including on a back edge.
+fn all_definitions(
+    blocks: &[Block],
+    steps: &[Step],
+    guard: usize,
+    r: Reg,
+    accepts: impl Fn(&Instruction, u64) -> bool,
+) -> bool {
+    let mut pending = vec![guard];
+    let mut visited = std::collections::HashSet::new();
+    let mut budget = 512;
+    let mut found = false;
+    'walk: while let Some(i) = pending.pop() {
+        if !visited.insert(i) {
+            continue;
+        }
+        let b = &blocks[i];
+        for step in steps[b.ops.clone()].iter().rev() {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            // Step outputs also cover call clobbers and unknown opcodes.
+            if step.written(r).is_some() {
+                if !accepts(&step.ins, b.start) {
+                    return false;
+                }
+                found = true;
+                continue 'walk;
+            }
+        }
+        if i == 0 || b.preds.is_empty() || b.preds.len() + pending.len() > 128 {
+            return false;
+        }
+        pending.extend(b.preds.iter().copied());
+    }
+    found
+}
+
+fn upper_half_zero(blocks: &[Block], steps: &[Step], guard: usize, r: Reg) -> bool {
+    all_definitions(blocks, steps, guard, r, |op, _| {
+        matches!(
+            op.mnemonic.as_str(),
+            "mov" | "add" | "sub" | "ldr" | "ldrb" | "ldrh"
+        ) && op
+            .operands
+            .first()
+            .is_some_and(|dst| dst.starts_with('w') && reg(dst) == Some(r))
+    })
+}
+
+struct Hoisted {
+    reg: Reg,
+    page: u64,
+    add: u64,
+}
+
 pub(super) struct Candidate {
     proof: u64,
+    guard: u64,
+    taken: bool,
+    upper: Option<Reg>,
+    hoisted: Option<Hoisted>,
     start: u64,
     branch: u64,
     data: Switch,
 }
 impl Candidate {
+    pub(super) fn cross_block(&self) -> bool {
+        self.taken || self.upper.is_some() || self.hoisted.is_some()
+    }
+
     pub(super) fn targets(&self) -> impl Iterator<Item = u64> + '_ {
         self.data.cases.iter().map(|c| c.0)
     }
@@ -73,13 +140,25 @@ impl Candidate {
                 return None;
             }
         }
-        let prev = blocks.get(i.checked_sub(1)?)?;
-        if b.start != self.start
-            || b.preds != [i - 1]
+        let &[pred] = b.preds.as_slice() else {
+            return None;
+        };
+        let prev = &blocks[pred];
+        if i == 0
+            || b.start != self.start
+            || steps.get(prev.ops.end.checked_sub(1)?)?.ins.pc != self.guard
             || prev.start > self.proof
+            || self
+                .upper
+                .is_some_and(|r| !upper_half_zero(blocks, steps, pred, r))
+            || self.hoisted.is_some_and(|base| {
+                !all_definitions(blocks, steps, pred, base.reg, |op, start| {
+                    op.pc == base.add && start <= base.page
+                })
+            })
             || prev.edges.len() != 2
-            || prev.edges[0] == b.start
-            || prev.edges[1] != b.start
+            || prev.edges[0] == prev.edges[1]
+            || prev.edges[usize::from(!self.taken)] != b.start
             || steps.get(b.ops.end.checked_sub(1)?)?.ins.pc != self.branch
         {
             return None;
@@ -126,6 +205,8 @@ fn interleaved(op: &Instruction) -> bool {
     }
     match op.mnemonic.as_str() {
         "adr" | "adrp" | "add" | "mov" | "movz" | "movn" | "nop" => true,
+        // Scalar FP immediate writes only a SIMD register, never a GPR or NZCV.
+        "fmov" => op.word & 0xff20_1fe0 == 0x1e20_1000,
         "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "ldp" | "str" | "strb" | "strh"
         | "stp" => op
             .memory
@@ -153,6 +234,43 @@ fn bounds_cmp(ins: &[Option<Instruction>], guard: usize) -> Option<usize> {
     None
 }
 
+fn page_offset(word: u32) -> u64 {
+    u64::from((word >> 10) & 0xfff) << (12 * ((word >> 22) & 1))
+}
+
+fn relative_address(op: &Instruction, offset: u64) -> Option<u64> {
+    if !matches!(op.mnemonic.as_str(), "adr" | "adrp") {
+        return None;
+    }
+    u64::from_str_radix(op.operands.get(1)?.strip_prefix("#0x")?, 16)
+        .ok()?
+        .checked_add(offset)
+}
+
+// An optimizer may hoist ADRP + ADD outside the dispatch loop. This is
+// only a proposal. Bind must find this exact ADD on every incoming path
+// and prove that its basic block still contains the page definition.
+fn hoisted_base(ins: &[Option<Instruction>], guard: usize, r: Reg) -> Option<(u64, Hoisted)> {
+    if !(19..=29).contains(&r) {
+        return None;
+    }
+    let add = (guard.saturating_sub(256)..guard).rev().find(|&i| {
+        ins[i].as_ref().is_some_and(|op| {
+            op.word & 0xff80_001f == 0x9100_0000 | u32::from(r) && rn(op.word) == r
+        })
+    })?;
+    let page = definition(ins, add.saturating_sub(16), add, r)?;
+    let (page, add) = (ins[page].as_ref()?, ins[add].as_ref()?);
+    Some((
+        relative_address(page, page_offset(add.word))?,
+        Hoisted {
+            reg: r,
+            page: page.pc,
+            add: add.pc,
+        },
+    ))
+}
+
 struct Dispatch<'a> {
     ins: &'a [Option<Instruction>],
     start: usize,
@@ -170,51 +288,59 @@ impl Dispatch<'_> {
         let mut op = self.ins[pos].as_ref()?;
         let mut off = 0;
         if op.word & 0xff80_0000 == 0x9100_0000 {
-            off = u64::from((op.word >> 10) & 0xfff) << (12 * ((op.word >> 22) & 1));
+            off = page_offset(op.word);
             let page = self.def(pos, rn(op.word))?;
             op = self.ins[page].as_ref()?;
         }
-        if !matches!(op.mnemonic.as_str(), "adr" | "adrp") {
-            return None;
-        }
-        u64::from_str_radix(op.operands.get(1)?.strip_prefix("#0x")?, 16)
-            .ok()?
-            .checked_add(off)
+        relative_address(op, off)
     }
 }
 
 pub(super) fn recognize<'a>(
     ins: &[Option<Instruction>],
-    branch: usize,
+    (guard, branch): (usize, usize),
     entry: u64,
     end: u64,
     table: &impl Fn(u64, usize) -> Option<&'a [u8]>,
     budget: &mut usize,
+    cross_block: bool,
 ) -> Option<Candidate> {
     let br = ins[branch].as_ref()?;
     if br.word & 0xffff_fc1f != 0xd61f_0000 {
         return None;
     }
-    let guard = (branch.saturating_sub(16)..branch)
-        .rev()
-        .find(|&p| !matches!(ins[p].as_ref().map(|i| i.flow), Some(Flow::Next)))?;
     let check = ins[guard].as_ref()?;
-    // CMP Wn/Xn, #limit, followed by B.HI (inclusive) or B.HS (exclusive).
+    let Flow::Conditional(target) = check.flow else {
+        return None;
+    };
     let cmp = bounds_cmp(ins, guard)?;
     let test = ins[cmp].as_ref()?;
     let limit = ((test.word >> 10) & 0xfff) as usize;
-    let count = match check.word & 0xff00_001f {
-        0x5400_0008 => limit + 1,
-        0x5400_0002 => limit,
+    // Unsigned HI/HS put the bounded path on fallthrough. LS/LO put
+    // it on the taken edge, possibly far away from the comparison.
+    let (taken, count) = match check.word & 0xff00_001f {
+        0x5400_0008 => (false, limit + 1),
+        0x5400_0002 => (false, limit),
+        0x5400_0009 if cross_block => (true, limit + 1),
+        0x5400_0003 if cross_block => (true, limit),
         _ => return None,
     };
+    let start_pc = if taken {
+        target
+    } else {
+        check.pc.checked_add(4)?
+    };
+    let start = usize::try_from(start_pc.checked_sub(entry)? / 4).ok()?;
+    if branch.checked_sub(start)? >= u32::BITS as usize {
+        return None;
+    }
     if !(2..=4096).contains(&count) {
         return None;
     }
     let checked = rn(test.word);
     let mut d = Dispatch {
         ins,
-        start: guard + 1,
+        start,
         branch,
         mask: 1,
     };
@@ -273,18 +399,31 @@ pub(super) fn recognize<'a>(
         return None;
     }
     // A W comparison alone cannot constrain the upper half of an X offset.
-    let proof = if test.word >> 31 == 0 && matches!(extend, 3 | 7) && !zero_extended {
-        let pos = definition(ins, cmp.saturating_sub(16), cmp, checked)?;
-        let op = ins[pos].as_ref()?;
-        let dst = op.operands.first()?;
-        if !dst.starts_with('w') || reg(dst) != Some(checked) {
+    let mut proof = test.pc;
+    let mut upper = None;
+    if test.word >> 31 == 0 && matches!(extend, 3 | 7) && !zero_extended {
+        if let Some(pos) = definition(ins, cmp.saturating_sub(16), cmp, checked) {
+            let op = ins[pos].as_ref()?;
+            let dst = op.operands.first()?;
+            if !dst.starts_with('w') || reg(dst) != Some(checked) {
+                return None;
+            }
+            proof = op.pc;
+        } else if cross_block {
+            upper = Some(checked);
+        } else {
             return None;
         }
-        op.pc
+    }
+    let base_reg = rn(word);
+    let (base, hoisted) = if let Some(base) = d.address(load, base_reg) {
+        (base, None)
+    } else if cross_block && definition(ins, d.start, load, base_reg).is_none() {
+        let (base, proof) = hoisted_base(ins, guard, base_reg)?;
+        (base, Some(proof))
     } else {
-        test.pc
+        return None;
     };
-    let base = d.address(load, rn(word))?;
     let bytes = table(base, count * width)?;
     if bytes.len() != count * width {
         return None;
@@ -317,7 +456,11 @@ pub(super) fn recognize<'a>(
     }
     Some(Candidate {
         proof,
-        start: check.pc + 4,
+        upper,
+        hoisted,
+        guard: check.pc,
+        taken,
+        start: start_pc,
         branch: br.pc,
         data: Switch {
             index,
@@ -419,6 +562,147 @@ mod tests {
         v.extend(tail);
         v.extend(&WORDS[7..]);
         v
+    }
+
+    #[test]
+    fn a_hoisted_base_requires_the_same_address_pair_on_all_paths() {
+        let mut words = vec![
+            0x90000013, // adrp x19, 0x4000
+            0x52800031, // mov w17, #1
+            0x91043273, // add x19,x19,#0x10c
+            0x94001000, // bl across which x19 is preserved
+        ];
+        words.extend(WORDS);
+        words[7] = 0xd503201f; // no local base definition
+        words[9] = 0x38616a6a; // ldrb w10,[x19,x1]
+        words[12] = 0x17fffff8; // unchanged x19 on the loop to the selector
+        let g = build(&words, &[0, 2, 2]);
+        let sw = g.blocks[g.index[&0x401c]].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4030, vec![0]), (0x4038, vec![1, 2])]);
+        assert!(!sw.skip(0) && !sw.skip(2));
+        for (i, op) in [
+            (1, 0xaa0003f3),  // mov x19,x0 between ADRP and ADD
+            (3, 0x52800033),  // W write also invalidates X19
+            (7, 0xf9400273),  // redefined inside the dispatcher
+            (12, 0x17fffff6), // late entry directly to ADD
+        ] {
+            let mut invalid = words.clone();
+            invalid[i] = op;
+            preserved(&build(&invalid, &[0, 2, 2]));
+        }
+        words[12] = 0xaa0003f3; // mov x19,x0 on the back edge
+        words[13] = 0x17fffff7;
+        preserved(&build(&words, &[0, 2, 2]));
+    }
+
+    #[test]
+    fn taken_unsigned_guard_can_target_a_nonadjacent_dispatch() {
+        let mut words = WORDS.to_vec();
+        words.insert(3, 0xd65f03c0); // out of range: ret
+        words[4] -= 32;
+        for (cmp, guard) in [
+            (WORDS[1], 0x54000049),   // cmp w1,#2; b.ls to dispatch
+            (0x71000c3f, 0x54000043), // cmp w1,#3; b.lo to dispatch
+        ] {
+            words[1] = cmp;
+            words[2] = guard;
+            let g = build(&words, &[0, 2, 2]);
+            let sw = g.blocks[g.index[&0x4010]].switch.as_ref().unwrap();
+            assert_eq!(g.blocks[0].edges, [0x4010, 0x400c]);
+            assert_eq!(sw.cases, [(0x4024, vec![0]), (0x402c, vec![1, 2])]);
+        }
+        words[1] = WORDS[1];
+        for wrong in [
+            0x5400004d, // b.le: negative values are not bounded
+            0x54000048, // b.hi reaches the table only when out of range
+            0x54000029, // b.ls to the same target as fallthrough
+        ] {
+            words[2] = wrong;
+            if wrong == 0x54000029 {
+                words[3] = 0xd503201f;
+            } // keep BR reachable
+            preserved(&build(&words, &[0, 2, 2]));
+        }
+        words[2] = 0x54000049;
+        words[3] = 0x14000001; // the out-of-range path rejoins the dispatcher
+        preserved(&build(&words, &[0, 2, 2]));
+        words[3] = 0xd65f03c0;
+        words[9] = 0x17fffffb; // an arm bypasses the guard
+        preserved(&build(&words, &[0, 2, 2]));
+    }
+
+    #[test]
+    fn every_path_must_zero_extend_a_wide_offset() {
+        fn joined(other: u32) -> Vec<u32> {
+            // Both arms converge on the CMP. The unconditional branch also
+            // prevents a simple backwards instruction scan finding the MOV.
+            let mut v = vec![WORDS[0], 0x34000060, other, 0x14000001]; // cbz w0,cmp
+            v.extend(&WORDS[1..]);
+            v[6] -= 3 * 32;
+            v
+        }
+        let g = build(&joined(0x51000401), &[0, 2, 2]); // sub w1,w0,#1
+        let dispatch = &g.blocks[g.index[&0x4018]];
+        assert_eq!(dispatch.switch.as_ref().unwrap().index, 1);
+        assert_eq!(dispatch.edges, [0x402c, 0x4034]);
+        for op in [
+            0xaa0003e1,  // mov x1,x0
+            0x94001000,  // bl may clobber x1
+            0xffff_ffff, // unknown effects
+        ] {
+            let rejected = build(&joined(op), &[0, 2, 2]);
+            preserved(&rejected);
+            assert!(!rejected.index.contains_key(&0x402c));
+        }
+        let mut words = joined(0x51000401);
+        words[0] = 0xd503201f; // one unconstrained live-in via entry
+        preserved(&build(&words, &[0, 2, 2]));
+        let mut words = joined(0xd503201f);
+        words[11] = 0xaa0003e1; // only a newly recovered arm writes x1
+        words[12] = 0x17fffff8; // back to CMP
+        preserved(&build(&words, &[0, 2, 2]));
+        words[11] = 0xd503201f; // unchanged on the back edge
+        assert!(
+            build(&words, &[0, 2, 2])
+                .blocks
+                .iter()
+                .any(|b| b.switch.is_some())
+        );
+    }
+
+    #[test]
+    fn rejected_cross_block_candidate_keeps_an_independent_local_dispatch() {
+        let mut words = WORDS.to_vec();
+        words[8] = 0x14000004; // arm zero enters another guard
+        words.extend(WORDS);
+        words[12] = 0x14000001; // no local W definition
+        words[15] -= 12 * 32;
+        words[0] = 0x2a0003e2; // W2 is the checked first selector
+        words[1] = 0x7100085f;
+        words[5] = 0x3862690a;
+        let g = build(&words, &[0, 2, 2]);
+        assert!(g.blocks[g.index[&0x400c]].switch.is_some());
+        assert!(g.blocks[g.index[&0x403c]].switch.is_none());
+        assert!(!g.index.contains_key(&0x4050));
+    }
+
+    #[test]
+    fn scheduled_fp_immediates_and_dispatch_mask_boundary() {
+        let gap = [0x1e6c100a]; // fmov d10, #0.5
+        let words = scheduled(&gap, &[0xd503201f; 27], &[]);
+        let g = build(&words, &[0, 2, 2]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert_eq!(g.blocks[1].edges, [0x4090, 0x4098]);
+        assert!(sw.skip(4)); // ADR at a distance of 31
+        assert!(!sw.skip(2));
+        assert!(!sw.skip(5));
+        preserved(&build(&scheduled(&gap, &[0xd503201f; 28], &[]), &[0, 2, 2]));
+        for op in [
+            0x1e260001, // fmov w1, s0 clobbers the selector
+            0x1e602008, // fcmp d0, #0 clobbers NZCV
+        ] {
+            preserved(&build(&scheduled(&[op], &[], &[]), &[0, 2, 2]));
+        }
     }
 
     #[test]

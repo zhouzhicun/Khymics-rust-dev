@@ -72,7 +72,7 @@ impl Native<'_> {
         let ro_end = self
             .segments
             .iter()
-            .filter(|s| s.flags == elf::PF_R)
+            .filter(|s| s.flags & !elf::PF_X == elf::PF_R)
             .map(|s| s.start + s.bytes.len() as u64)
             .max()
             .unwrap_or_default();
@@ -84,7 +84,7 @@ impl Native<'_> {
                 blocked = None; // symbol-sized write
             } else if let Some(list) = &mut blocked
                 && self.segments.iter().any(|s| {
-                    s.flags == elf::PF_R
+                    s.flags & !elf::PF_X == elf::PF_R
                         && slot < s.start + s.bytes.len() as u64
                         && s.start < slot.saturating_add(16)
                 })

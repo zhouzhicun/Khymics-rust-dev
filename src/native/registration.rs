@@ -5,7 +5,13 @@ use anyhow::{Result, ensure};
 use object::elf;
 use std::collections::{HashMap, HashSet};
 
+mod context;
 mod generic;
+
+pub(super) struct Module {
+    address: u64,
+    methods: Table,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Table {
@@ -66,7 +72,7 @@ impl<'a> Native<'a> {
             return None;
         }
         let row = (token & 0x00ff_ffff).checked_sub(1)?;
-        let slot = self.modules.get(image)?.slot(row)?;
+        let slot = self.modules.get(image)?.methods.slot(row)?;
         let address = self.pointer(slot)?;
         (address != 0 && address % 4 == 0 && self.is_executable(address)).then_some(address)
     }
@@ -147,7 +153,7 @@ impl<'a> Native<'a> {
         Some(Table { base, count })
     }
 
-    fn module(&self, addr: u64) -> Option<(&'a str, Table)> {
+    fn module(&self, addr: u64) -> Option<(&'a str, Module)> {
         if addr == 0 {
             return None;
         }
@@ -177,10 +183,16 @@ impl<'a> Native<'a> {
                 return None;
             }
         }
-        Some((name, methods))
+        Some((
+            name,
+            Module {
+                address: addr,
+                methods,
+            },
+        ))
     }
 
-    fn modules_at(&self, addr: u64) -> Option<HashMap<&'a str, Table>> {
+    fn modules_at(&self, addr: u64) -> Option<HashMap<&'a str, Module>> {
         let table = self.table(addr, 8)?;
         let mut modules = HashMap::new();
         for i in 0..table.count {

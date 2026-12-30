@@ -9,6 +9,7 @@ use crate::{
 };
 
 mod closed;
+pub(crate) use closed::{ContextClass, context_type};
 mod invariant;
 use closed::Resolved;
 pub(crate) use invariant::generic_reference_field;
@@ -129,7 +130,7 @@ fn pack(d: &TypeDef) -> Option<i64> {
     }
 }
 
-fn arguments(m: &Model<'_>, t: TypeInfo, d: &TypeDef) -> Option<Vec<i32>> {
+pub(crate) fn arguments(m: &Model<'_>, t: TypeInfo, d: &TypeDef) -> Option<Vec<i32>> {
     if t.kind != 0x15 {
         // Open definitions may have an invariant layout, e.g. T* followed by int.
         return Some(Vec::new());
@@ -161,6 +162,60 @@ fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
         ]),
         _ => None,
     }
+}
+
+/// An exact reference or a direct, closed interface implementation. The
+/// registration is authoritative even when distinct types print alike.
+pub(crate) fn reference_store(m: &Model<'_>, src: TypeInfo, dst: TypeInfo) -> bool {
+    if !reference(m, src) || !closed_element(m, src) {
+        return false;
+    }
+    let same = |t: TypeInfo| !t.by_ref && t.kind == dst.kind && t.data == dst.data;
+    if same(src) {
+        return true;
+    }
+    let Some(d) = src.definition.and_then(|id| m.md.types.get(id as usize)) else {
+        return false;
+    };
+    let matches = |index: i32| -> Option<()> {
+        let interface = m.info(index as u32)?;
+        if same(interface) {
+            return Some(());
+        }
+        if interface.kind != 0x15
+            || dst.kind != 0x15
+            || interface.by_ref
+            || interface.definition != dst.definition
+        {
+            return None;
+        }
+        // Compare the supplied bindings directly. Building or looking
+        // up every constructed type just to compare one interface is
+        // expensive on a cold model. Nested substitutions stay unknown.
+        let args = arguments(m, src, d)?;
+        let pattern = expression(m, interface)?;
+        let target = expression(m, dst)?;
+        if pattern.len() != target.len() || target.is_empty() {
+            return None;
+        }
+        let mut walker = Walker::new(m);
+        for (open, expected) in pattern.into_iter().zip(target) {
+            if open == expected {
+                continue;
+            }
+            if m.info(open as u32)?.kind != 0x13
+                || !matches!(walker.substitute(d,&args,open,0)?,Resolved::Type(ty) if ty==expected)
+            {
+                return None;
+            }
+        }
+        Some(())
+    };
+    m.md.interfaces
+        .iter()
+        .skip(d.interface_start as usize)
+        .take(d.interface_count as usize)
+        .any(|&i| matches(i).is_some())
 }
 
 /// Only a fully closed element can be named at a specialized call site.
@@ -368,6 +423,68 @@ impl<'m, 'a> Walker<'m, 'a> {
         }
         Some(Storage { bytes, align })
     }
+}
+
+/// AAPCS64 places the same small aggregate in a single X register both
+/// as a parameter and as a result. A failed HFA query is not evidence:
+/// a closed generic of floats may have an unresolved definition-level HFA.
+/// Require a concrete integer, enum or reference member and a complete
+/// layout. Return the number of fields so a consumer can distinguish a
+/// scalar wrapper from several packed components.
+pub(crate) fn single_gpr_fields(m: &Model<'_>, t: TypeInfo) -> Option<usize> {
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    if t.by_ref
+        || d.bitfield & 3 != 1
+        || d.flags & 0x10 != 0
+        || !matches!(t.kind, 0x11 | 0x15)
+        || !closed_element(m, t)
+        || matches!(
+            d.name.as_str(),
+            "__Il2CppFullySharedGenericType" | "__Il2CppFullySharedGenericStructType"
+        )
+    {
+        return None;
+    }
+    // Reject oversized non-generic values before walking their fields.
+    if (t.kind == 0x11 && registered_size(m, owner)? > 8) || (t.kind == 0x15 && d.flags & 0x18 != 8)
+    {
+        return None;
+    }
+    let mut members = Vec::new();
+    let size = Walker::new(m).measure(t, Some(&mut members))?.bytes;
+    if !(1..=8).contains(&size) {
+        return None;
+    }
+    let mut general = false;
+    let count = members.len();
+    let mut members = members.iter();
+    for i in 0..d.field_count {
+        let number = d.field_start.checked_add(i)? as usize;
+        if m.info(m.md.fields.get(number)?.type_index as u32)?
+            .attributes
+            & 0x50
+            != 0
+        {
+            continue;
+        }
+        let field = members.next()?;
+        let value = m.info(field.ty as u32)?;
+        if field.number != number
+            || value.by_ref
+            || (t.kind == 0x11 && i64::from(m.native.field_offset(owner, i)?) != field.offset)
+        {
+            return None;
+        }
+        match value.kind {
+            2..=11 | 0x18 | 0x19 => general = true,
+            12 | 13 => {}
+            0x11 if crate::infer::enum_storage(m, field.ty).is_some() => general = true,
+            _ if reference(m, value) && closed_element(m, value) => general = true,
+            _ => return None,
+        }
+    }
+    general.then_some(count)
 }
 
 #[cfg(test)]

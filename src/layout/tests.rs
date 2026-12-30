@@ -278,6 +278,108 @@ fn missing_array_identity_does_not_mask_invalid_owner_or_depth() {
 }
 
 #[test]
+fn one_word_struct_uses_the_original_signature_and_one_integer_register() {
+    let mut input = fixture();
+    // Two integers at boxed offsets 16 and 20.
+    input.elf[0x6e0..0x6e4].copy_from_slice(&24u32.to_le_bytes());
+    input.elf[0x6f0..0x6f8].copy_from_slice(&0x0000_0014_0000_0010u64.to_le_bytes());
+    fn build(data: &Inputs) -> Model<'_> {
+        let mut m = model(data, &[3, 3]);
+        m.md.types[0].generic_container = -1;
+        m
+    }
+    let m = build(&input);
+    let mut f = m.md.methods[0].clone();
+    f.name = "Map".into();
+    f.flags = 64;
+    f.generic_container = -1;
+    f.return_type = 3;
+    f.parameters[0].type_index = 0;
+    assert!(crate::specialize::register_call(&m, &f));
+    assert_eq!(m.param_mask(&f), 0b11);
+    assert_eq!(m.result_mask(&f), 1);
+    let mut explicit = build(&input);
+    explicit.md.types[0].flags |= 0x10;
+    assert!(!crate::specialize::register_call(&explicit, &f));
+    f.parameters = vec![f.parameters[0].clone(); 7];
+    assert!(!crate::specialize::register_call(&m, &f));
+    f.parameters.truncate(1);
+    f.return_type = 0;
+    assert!(!crate::specialize::register_call(&m, &f)); // packed result
+    f.return_type = 3;
+    input.elf[0x6e0] = 32;
+    assert!(!crate::specialize::register_call(&build(&input), &f));
+    input.elf[0x6e0] = 24;
+    input.elf[0x6f4] = 16;
+    assert!(!crate::specialize::register_call(&build(&input), &f));
+}
+
+#[test]
+fn one_word_generic_requires_non_float_evidence_and_closed_ownership() {
+    let mut input = fixture();
+    let accepts = |m: &Model<'_>, ty| {
+        let mut f = m.md.methods[0].clone();
+        f.name = "Create".into();
+        f.generic_container = -1;
+        f.parameters[0].type_index = ty;
+        f.return_type = 3;
+        crate::specialize::register_call(m, &f)
+    };
+    let build = |data| {
+        let mut m = model(data, &[2, 1]);
+        m.md.types[0].flags = 8;
+        m
+    };
+    let m = build(&input);
+    assert!(accepts(&m, 5)); // bool + int (eight bytes including padding)
+    assert!(accepts(&m, 6)); // bool + bool
+    assert!(!accepts(&m, 0)); // open
+    assert!(!accepts(&m, 7)); // twelve bytes
+    assert!(!accepts(&m, 8)); // recursive
+    let mut invalid = build(&input);
+    invalid.md.generic_parameters[0].owner = 1;
+    assert!(!accepts(&invalid, 5));
+
+    // T is float. The definition alone does not prove the HFA lane,
+    // and a four-byte size does not prove a general register.
+    input.elf[0x7b8..0x7c0].copy_from_slice(&0x000c_0000u64.to_le_bytes());
+    let mut m = model(&input, &[1]);
+    m.md.types[0].flags = 8;
+    assert_eq!(width(&m, m.info(5).unwrap()), Some(4));
+    assert_eq!(m.hfa(5), None);
+    assert!(!accepts(&m, 5));
+}
+
+#[test]
+fn narrow_wrapper_cannot_certify_a_second_open_argument_or_wide_value() {
+    let mut data = fixture();
+    // Marker<...> with the verified layout of a single reference.
+    data.elf[0x7b8..0x7c0].copy_from_slice(&0x001c_0000u64.to_le_bytes());
+    data.elf[0x530] = 11;
+    data.elf[0x750..0x758].copy_from_slice(&0x8e0u64.to_le_bytes());
+    data.elf[0x8e0..0x8e8].copy_from_slice(&0x790u64.to_le_bytes());
+    data.elf[0x8e8..0x8f0].copy_from_slice(&0x1d0000u64.to_le_bytes());
+    let mut m = model(&data, &[1]);
+    m.md.types[0].flags = 8;
+    let mut f = m.md.methods[0].clone();
+    f.name = "Wrap".into();
+    f.generic_container = -1;
+    f.return_type = 5;
+    f.parameters[0].type_index = 3;
+    assert!(crate::specialize::register_call(&m, &f));
+    f.parameters[0].type_index = 10; // open T[]
+    assert!(!crate::specialize::register_call(&m, &f));
+    f.parameters[0].type_index = 3;
+    for n in [2, 3] {
+        let mut m = model(&data, &vec![1; n]);
+        m.md.types[0].flags = 8;
+        assert_eq!(width(&m, m.info(5).unwrap()), Some((n * 8) as i64));
+        assert!(!crate::specialize::register_call(&m, &f));
+        assert!(single_gpr_fields(&m, m.info(5).unwrap()).is_none());
+    }
+}
+
+#[test]
 fn open_reference_has_invariant_storage_only_when_measuring() {
     let mut input = collection_input();
     input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
@@ -337,6 +439,39 @@ fn generic_class(input: &Inputs) -> Model<'_> {
 }
 
 #[test]
+fn reference_assignment_checks_the_implemented_interface_argument() {
+    // Entity<T> implements Marker<T>. Index 7 is Entity<int>, index 8
+    // carries the open interface from the implementing class.
+    let mut input = ref_layout_fixture();
+    for (at, addr) in [(0x880, 0x810u64), (0x8a8, 0x7b0), (0x8d8, 0x790)] {
+        input.elf[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+    }
+    let mut m = generic_class(&input);
+    m.md.types[0].flags |= 0x20;
+    m.md.types[1].generic_container = 1;
+    m.md.types[1].interface_start = 0;
+    m.md.types[1].interface_count = 1;
+    m.md.interfaces = vec![8];
+    m.md.generic_containers.push(GenericContainer {
+        owner: 1,
+        ..m.md.generic_containers[0].clone()
+    });
+    m.md.generic_containers[0].parameter_start = 1;
+    m.md.generic_parameters
+        .push(m.md.generic_parameters[0].clone());
+    m.md.generic_parameters[0].owner = 1;
+    m.md.generic_parameters[0].constraint_count = 0;
+    let src = m.info(7).unwrap();
+    let target = m.info(5).unwrap();
+    assert!(reference_store(&m, src, src));
+    assert!(reference_store(&m, src, target));
+    assert!(!reference_store(&m, src, m.info(6).unwrap()));
+    assert!(m.constructed_types.get().is_none());
+    m.md.generic_parameters[0].owner = 0;
+    assert!(!reference_store(&m, src, target));
+}
+
+#[test]
 fn class_layout_requires_proven_reference_constraints() {
     let input = ref_layout_fixture();
     let mut m = generic_class(&input);
@@ -378,4 +513,53 @@ fn class_layout_validates_offsets_and_ignores_static_fields() {
     input.elf[0x798..0x79a].copy_from_slice(&0x10u16.to_le_bytes());
     let m = generic_class(&input);
     assert_eq!(generic_reference_field(&m, 0, 16).unwrap().number, 1);
+}
+
+#[test]
+fn context_recovers_argument_identity_without_fabricating_an_interface_index() {
+    let mut input = fixture();
+    let mut put = |at: usize, v: u64| input.elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    // A class-only MethodSpec with an int argument. The module supplies
+    // one RGCTX class entry for the open interface expression Marker<T>.
+    put(0x418, 0x280);
+    put(0x280, 0x480);
+    put(0x288, 2);
+    put(0x290, 0x4a0);
+    put(0x2c0, 1);
+    put(0x2c8, 0x4b0);
+    put(0x2d0, 1);
+    put(0x2d8, 0x4c0);
+    put(0x4b0, 0x02000001);
+    put(0x4b8, 1);
+    put(0x4c0, 2);
+    put(0x4c8, 0x4d0);
+    put(0x4d0, 8);
+    put(0x600, 0x4e0);
+    put(0x4e0, 1);
+    put(0x4e8, 0x4f0);
+    put(0x4f0, 0x7b0);
+    put(0x640, 0);
+    put(0x648, 0xffff_ffff);
+    put(0x788, 0x00120000);
+    put(0x8d8, 0x790);
+    put(0x848, 0x7a0); // no registered Marker<int>
+    let mut m = model(&input, &[]);
+    m.md.types[0].flags = 0x20;
+    m.md.types[0].token = 0x02000001;
+    m.md.types[0].bitfield = 0;
+    m.md.methods[0].generic_container = -1;
+    m.md.methods[0].return_type = 1;
+    m.md.methods[0].parameters.clear();
+    let ctx = context_type(&m, 0, 0).unwrap();
+    assert_eq!(ctx.declaration, 8);
+    assert_eq!(ctx.arguments, vec![3]);
+    assert!(!constructed(&m).contains_key(&(Some(0), vec![3])));
+    let signature = crate::specialize::class_call(&m, ctx.declaration, 0, &ctx.arguments).unwrap();
+    assert_eq!(signature.return_type, 3);
+    assert!(context_type(&m, 0, 1).is_none());
+    m.md.generic_parameters[0].owner = 1;
+    assert!(context_type(&m, 0, 0).is_none());
+    m.md.generic_parameters[0].owner = 0;
+    m.md.types[0].flags = 0;
+    assert!(context_type(&m, 0, 0).is_none());
 }

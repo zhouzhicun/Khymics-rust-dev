@@ -381,10 +381,16 @@ impl Analysis {
         } else {
             // A runtime klass inferred from an interface-typed object is not
             // evidence that the metadata denotes the declaring interface.
-            let &ty = facts.classes.get(&self.root(interface))?;
-            if ty != self.class(interface)? {
-                return None;
-            }
+            let root = self.root(interface);
+            let ty = if let Some(ctx) = self.context_classes.get(&root) {
+                ctx.declaration
+            } else {
+                let &ty = facts.classes.get(&root)?;
+                if ty != self.class(interface)? {
+                    return None;
+                }
+                ty
+            };
             let slot_load = prep.iter().find(|s| dst(s) == Some(slot_value))?;
             let slot = match slot_load.ins.operands.get(1)?.as_str() {
                 "wzr" | "xzr" => 0,

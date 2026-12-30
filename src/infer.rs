@@ -1,6 +1,7 @@
 //! Propagate types on SSA identities before rendering. A disagreement at
 //! a join kills the fact. No inference depends on emitted variable names.
 mod abstract_slots;
+mod context;
 mod delegate;
 mod generic;
 mod indirect;
@@ -169,6 +170,7 @@ pub(crate) struct Analysis {
     loads: HashMap<Id, Origin>,
     integer_conversions: HashMap<Id, (bool, i64)>,
     pub calls: HashMap<u64, usize>,
+    context_classes: HashMap<Id, crate::layout::ContextClass>,
     dispatch_reads: HashMap<u64, (Id, Id)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
     pub delegate_receivers: HashMap<u64, Id>,
