@@ -152,7 +152,7 @@ pub(crate) fn arguments(m: &Model<'_>, t: TypeInfo, d: &TypeDef) -> Option<Vec<i
 pub(crate) type Constructed = std::collections::HashMap<(Option<u32>, Vec<i32>), i32>;
 pub(crate) type FieldCache = std::sync::OnceLock<Option<Box<[Field]>>>;
 
-fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
+pub(crate) fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
     match t.kind {
         0x15 => arguments(m, t, m.md.types.get(t.definition? as usize)?),
         0x1d => Some(vec![

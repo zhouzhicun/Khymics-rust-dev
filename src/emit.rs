@@ -215,6 +215,7 @@ struct Writer<'a> {
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
     wide_results: std::collections::HashSet<Id>,
+    bool_masks: std::collections::HashMap<Id, Id>,
     live_in: Vec<bool>,
     argument_types: [Option<i32>; 8],
     stack: crate::stack::Plan,
@@ -296,11 +297,6 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 let label = ident_of(p.reg, p.id);
-                let _ = write!(decls, "    dynamic {label}");
-                if p.args.iter().any(|(pred, _)| pred.is_none()) {
-                    let _ = write!(decls, " = {}", values[p.reg as usize]);
-                }
-                decls.push_str(";\n");
                 values[p.id as usize] = label;
             }
         }
@@ -343,6 +339,7 @@ impl<'a> Writer<'a> {
             managed_bools: Default::default(),
             raw_integers: Default::default(),
             wide_results: Default::default(),
+            bool_masks: Default::default(),
             live_in,
             argument_types,
             stack,
@@ -422,6 +419,12 @@ impl<'a> Writer<'a> {
                     c.condition = Some(condition);
                     break;
                 }
+                if op.ins.flow == Flow::Return
+                    && let Some(ret) = self.joined_result(b, op)
+                {
+                    c.exit = Some(ret);
+                    break;
+                }
                 if op.ins.op == Op::Load
                     && let Some(ret) = self.aggregate_return(b, i)
                 {
@@ -462,9 +465,28 @@ impl<'a> Writer<'a> {
             );
             codes.push(c);
         }
+        // A pair of phis may have become a single managed local. Emit
+        // declarations once their surviving destinations are known.
+        let mut phis = String::new();
+        for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
+            let label = &self.values[p.id as usize];
+            if p.reg == MEM
+                || label.is_empty()
+                || self.lookup.retired.contains(&p.id)
+                || self.cursors.contains_key(&p.id)
+            {
+                continue;
+            }
+            let _ = write!(phis, "    dynamic {label}");
+            if p.args.iter().any(|(pred, _)| pred.is_none()) {
+                let _ = write!(phis, " = {}", self.values[p.reg as usize]);
+            }
+            phis.push_str(";\n");
+        }
+        self.array_interval(&mut codes);
         let body = projected(self.g, codes, &self.values, &self.lookup);
         let source = format!(
-            "{}\n{{\n{}{}\n}}\n",
+            "{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),
             self.decls,
             body.trim_end()
@@ -547,8 +569,26 @@ impl<'a> Writer<'a> {
         // A single-use flags value is a fallback for conditions that cannot
         // use the original comparison. Materializing it eagerly produces a
         // dead Native.Flags call as soon as the operands become long.
+        // A terminal ORR packing one word of a returned record can be
+        // discarded by field reconstruction. Keep that pure, single-use
+        // expression inline through a short epilogue, with a hard size cap.
+        let packed_return = !effect
+            && (129..=384).contains(&expr.len())
+            && r < 2
+            && self.g.uses[i] == 1
+            && s.ins.mnemonic == "orr"
+            && self.g.steps[self.at + 1..]
+                .iter()
+                .take(8)
+                .find(|op| op.ins.flow != Flow::Next)
+                .is_some_and(|op| op.ins.flow == Flow::Return && op.read(r) == Some(id))
+            && self
+                .model
+                .pair_size(self.model.md.methods[self.id].return_type)
+                .is_some();
         if effect
-            || (r != FLAGS || self.g.uses[i] != 1)
+            || !packed_return
+                && (r != FLAGS || self.g.uses[i] != 1)
                 && (expr.len() > 128
                     || (expr.len() > 26 && (self.g.uses[i] > 1 || self.repeated.contains(&id))))
         {
@@ -645,6 +685,17 @@ impl<'a> Writer<'a> {
         {
             return value;
         }
+        if first < 8
+            && !self.bool_masks.is_empty()
+            && self
+                .model
+                .info(ty as u32)
+                .is_some_and(|t| !t.by_ref && t.kind == 2)
+            && let Some(id) = s.read(first)
+            && let Some(src) = self.bool_masks.get(&id)
+        {
+            return self.values[*src as usize].clone();
+        }
         let value = self.get(s, first);
         // A register containing a raw byte slice may be wider than the
         // managed return value or call parameter. Apply the ABI narrowing
@@ -670,7 +721,10 @@ impl<'a> Writer<'a> {
             .get(&s.ins.pc)
             .map_or(&self.model.md.methods[id], |v| &v.0);
         let mut args = vec![];
-        let mut receiver = bare(&self.model.typedef(m.declaring_type).name);
+        let mut receiver = self.analysis.static_owners.get(&s.ins.pc).map_or_else(
+            || bare(&self.model.typedef(m.declaring_type).name),
+            |&ty| self.model.ty(ty),
+        );
         let mut original = self.model.md.methods[id].parameters.iter();
         for (r, label, ty) in self.model.params(m) {
             let cursor = if self.cursors.is_empty() {
@@ -762,6 +816,27 @@ impl<'a> Writer<'a> {
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
         let (mut receiver, mut args) = self.arguments(s, id);
+        // A static conversion on a closed generic type has no receiver.
+        // Bind its input statically so a byref-like result is never boxed
+        // at a dynamic operator call site.
+        if let Some(&owner) = self.analysis.static_owners.get(&s.ins.pc)
+            && let Some((sig, _)) = self.analysis.specialized.get(&s.ins.pc)
+            && sig.return_type == owner
+            // Public, Static and SpecialName.
+            && m.flags & 0x817 == 0x816
+            && matches!(m.name.as_str(), "op_Implicit" | "op_Explicit")
+            && let [formal] = sig.parameters.as_slice()
+            && let [arg] = args.as_slice()
+            && self
+                .model
+                .info(formal.type_index as u32)
+                .is_some_and(|t| t.kind == 0x1d && !t.by_ref)
+        {
+            return format!(
+                "(({receiver})({})({arg}))",
+                self.model.ty(formal.type_index)
+            );
+        }
         if let Some(expr) = self.equality(id, &args) {
             return expr;
         }
@@ -1524,7 +1599,7 @@ impl<'a> Writer<'a> {
                 c.condition = Some(match op {
                     "cbz" | "cbnz" => format!("{} {test} 0", self.arg(s, 0)),
                     "tbz" | "tbnz" => format!(
-                        "({} & (1UL << {})) {test} 0",
+                        "(unchecked((ulong)({})) & (1UL << {})) {test} 0",
                         self.arg(s, 0),
                         self.arg(s, 1)
                     ),
@@ -1587,6 +1662,27 @@ impl<'a> Writer<'a> {
                 self.assign(s, r, field, false, c);
                 return;
             }
+            if op == "and"
+                && ins.operands.len() == 3
+                && imm(&ins.operands[2]) == Some(1)
+                && let Some(src) = reg(&ins.operands[1]).and_then(|r| s.read(r))
+                && self
+                    .analysis
+                    .ty(src)
+                    .and_then(|ty| self.model.info(ty as u32))
+                    .is_some_and(|t| !t.by_ref && t.kind == 2)
+                && let Some(dst) = s.written(r)
+            {
+                self.bool_masks.insert(dst, src);
+                self.assign(
+                    s,
+                    r,
+                    format!("({} ? 1 : 0)", self.values[src as usize]),
+                    false,
+                    c,
+                );
+                return;
+            }
             // A full register move changes no bits. A scalar field, HFA
             // part or argument carried through it remains a scalar value.
             if dest.starts_with('v')
@@ -1643,7 +1739,32 @@ impl<'a> Writer<'a> {
                     _ => "",
                 };
                 if !sign.is_empty() {
-                    let expr = if op == "lsr" {
+                    let expr = if op == "lsl"
+                        && dest.starts_with('x')
+                        && imm(&b).is_some_and(|n| (32..64).contains(&n))
+                    {
+                        // C# masks the shift by the left operand width.
+                        // At these distances only the low 32 input bits survive.
+                        format!("(unchecked((ulong)(uint)({a})) << {b})")
+                    } else if op == "orr"
+                        && dest.starts_with('x')
+                        && let Some(n) = ins
+                            .operands
+                            .get(3)
+                            .and_then(|x| x.strip_prefix("lsl "))
+                            .and_then(imm)
+                        && (32..64).contains(&n)
+                    {
+                        let low = if reg(&ins.operands[1])
+                            .and_then(|r| s.read(r))
+                            .is_some_and(|id| self.low_word(id))
+                        {
+                            format!("unchecked((ulong)(uint)({a}))")
+                        } else {
+                            format!("unchecked((ulong)({a}))")
+                        };
+                        format!("({low} | (unchecked((ulong)(uint)({b})) << {n}))")
+                    } else if op == "lsr" {
                         scalar::logical_right(&a, &b, dest.starts_with('x'))
                     } else if op == "asr" {
                         let ty = if dest.starts_with('x') { "long" } else { "int" };

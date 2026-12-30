@@ -735,6 +735,15 @@ fn whole_pair_stack_access_requires_both_halves_in_order_and_no_other_use() {
     m.md.methods[0].parameters[0].type_index = 5;
     m.md.methods[0].return_type = 5;
     assert_eq!(m.pair_size(5), Some(16));
+    let text = pair_source(&m, &[0xa9078440, 0xd65f03c0]);
+    assert!(
+        text.contains("Native.StorePair64(") && text.contains(", 120, arg);"),
+        "{text}"
+    );
+    for stp in [0xa9000041, 0xa9000040, 0xa9810440] {
+        let text = pair_source(&m, &[stp, 0xd65f03c0]);
+        assert!(!text.contains("StorePair64"), "{text}");
+    }
     let text = pair_source(&m, &[0xd10043ff, 0xa90007e0, 0x910043ff, 0xd65f03c0]);
     assert!(text.contains("Native.StackWrite16(-16, arg)"), "{text}");
     let text = pair_source(&m, &[0xd10043ff, 0xa90003e1, 0x910043ff, 0xd65f03c0]);
@@ -766,4 +775,33 @@ fn a_scalar_tail_cannot_supply_both_halves_of_a_record() {
         .insert(0x1100, crate::model::AddressMethods::Single(id));
     let text = pair_source(&m, &[0x14000040]);
     assert!(text.contains("return Native.Tail("), "{text}");
+}
+
+#[test]
+fn join_only_coalesces_matching_pair_or_all_zero_predecessors() {
+    let data = fixture();
+    let m = pair_model(&data);
+    // cbz x2,default; bl Relay; and x1,x1,#0xffffffff; b done
+    // default: mov x0,xzr; mov x1,xzr; done: ret
+    let mut words = [
+        0xb4000082, 0x9400003f, 0x92407c21, 0x14000003, 0xaa1f03e0, 0xaa1f03e1, 0xd65f03c0,
+    ];
+    let text = pair_source(&m, &words);
+    assert!(
+        text.contains("default(")
+            && text.contains("dynamic __x0_")
+            && !text.contains("dynamic __x1_")
+            && !text.contains("Native.FromWords"),
+        "{text}"
+    );
+    for (idx, op) in [(5, 0xd2800021), (2, 0xaa0003e1), (2, 0x92403c21)] {
+        let prev = words[idx];
+        words[idx] = op;
+        let text = pair_source(&m, &words);
+        assert!(
+            text.contains("Native.FromWords") && text.contains("dynamic __x1_"),
+            "{text}"
+        );
+        words[idx] = prev;
+    }
 }

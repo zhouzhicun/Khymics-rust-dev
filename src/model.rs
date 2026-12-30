@@ -1257,4 +1257,58 @@ mod abi_tests {
         let text = pair_render(&m, 0, &[0xd37ff800, 0xd65f03c0]); // lsl x0,x0,#1
         assert!(text.contains("Native.FromWords<Example>"), "{text}");
     }
+
+    #[test]
+    fn flag_record_requires_boolean_bits_and_an_exact_constructor() {
+        for (store, value, expected) in [
+            (0x39001002u32, 0xd2c00020, true), // strb w2,[x0,#4], byte = 1
+            (0x39001002, 0xd2c00040, false),   // byte = 2, not canonical
+            (0x39001402, 0xd2c00020, false),   // wrong offset
+            (0xb9000402, 0xd2c00020, false),   // wrong width
+            (0x39001001, 0xd2c00020, false),   // duplicated first argument
+        ] {
+            let mut data = input(4, 28);
+            data.elf[0x818..0x820].copy_from_slice(&0x00080001u64.to_le_bytes());
+            data.elf[0x828..0x830].copy_from_slice(&0x00020001u64.to_le_bytes());
+            for (i, op) in [0xb9000001, store, 0xb9000803, 0xd65f03c0]
+                .into_iter()
+                .enumerate()
+            {
+                data.elf[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&op.to_le_bytes());
+            }
+            let mut m = aggregate(&data, &[1, 2, 1]);
+            m.boundaries = vec![0x4100, 0x4110];
+            let d = &mut m.md.types[0];
+            d.generic_container = -1;
+            d.flags = 8;
+            d.method_start = 0;
+            d.method_count = 1;
+            for (f, name) in m.md.fields.iter_mut().zip(["a", "flag", "b"]) {
+                f.name = name.into();
+            }
+            let f = &mut m.md.methods[0];
+            f.name = ".ctor".into();
+            f.flags = 6;
+            f.generic_container = -1;
+            f.parameters = [1, 2, 1]
+                .map(|type_index| Parameter {
+                    name: String::new(),
+                    type_index,
+                    token: 0,
+                })
+                .to_vec();
+            let mut caller = f.clone();
+            caller.name = "Build".into();
+            caller.declaring_type = 1;
+            caller.flags = 16;
+            caller.return_type = 0;
+            caller.parameters.clear();
+            let id = m.md.methods.len();
+            m.md.methods.push(caller);
+            assert_eq!(m.pair_size(0), Some(12));
+            let text = pair_render(&m, id, &[value, 0x528000e1, 0xd65f03c0]);
+            assert_eq!(text.contains("return new Example("), expected, "{text}");
+            assert_eq!(text.contains("Native.FromWords"), !expected, "{text}");
+        }
+    }
 }

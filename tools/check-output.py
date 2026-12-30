@@ -14,10 +14,10 @@ issues = []
 seen = set()
 strings = re.compile(r'"(?:[^"\\]|\\.)*"')
 temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
-# Address-taken managed stack locals have explicit types for C# ref/out.
-typed_stack = re.compile(
+# Managed ref/out stack locals and byref-like results have explicit types.
+typed_local = re.compile(
     r'^[ \t]*(?!(?:dynamic|return|throw|goto|yield)\b)'
-    r'[\w@.]+(?:<[\w@.<> ,\[\]]+>)?(?:\[,*\])*[ \t]+(__stack\d+);$', re.M)
+    r'[\w@.]+(?:<[\w@.<> ,\[\]]+>)?(?:\[,*\])*[ \t]+(__(?:stack\d+|result_[0-9A-F]+));$', re.M)
 for r in rows:
     key = r['package'], r['method_index']
     if key in seen:
@@ -36,8 +36,8 @@ for r in rows:
     if set(targets) != set(labels) or len(labels) != len(set(labels)) or len(targets) != int(r['gotos']):
         issues.append([key, "labels"])
     decls = re.findall(r'dynamic (' + temp + ')', code)
-    if "__stack" in code:
-        decls.extend(typed_stack.findall(code))
+    if "__stack" in code or "__result_" in code:
+        decls.extend(typed_local.findall(code))
     if set(re.findall(temp, code)) - set(decls) or len(decls) != len(set(decls)):
         issues.append([key, "temp declarations"])
     if any(code.count(a) != code.count(b) for a, b in [('(', ')'), ('{', '}'), ('[', ']')]):

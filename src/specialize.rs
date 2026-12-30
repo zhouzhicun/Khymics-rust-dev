@@ -38,12 +38,14 @@ fn substitute(
     wrappers: bool,
 ) -> Option<i32> {
     let t = m.info(u32::try_from(index).ok()?)?;
-    // A signature can wrap a variable in a registered type (e.g.
-    // Nullable<T>). Bind only direct variables from this exact container,
-    // then require the complete closed instance and its supported ABI.
-    if wrappers && t.kind == 0x15 && !t.by_ref && !crate::layout::closed_element(m, t) {
-        let d = m.md.types.get(t.definition? as usize)?;
-        let mut parts = crate::layout::arguments(m, t, d)?;
+    // A registered wrapper or SZARRAY can contain a direct variable.
+    // Require the exact closed registration, including the element of T[].
+    if wrappers
+        && matches!(t.kind, 0x15 | 0x1d)
+        && !t.by_ref
+        && !crate::layout::closed_element(m, t)
+    {
+        let mut parts = crate::layout::expression(m, t)?;
         if !(1..=32).contains(&parts.len()) {
             return None;
         }
@@ -59,7 +61,8 @@ fn substitute(
             .constructed_types
             .get_or_init(|| crate::layout::constructed(m))
             .get(&(t.definition, parts))?;
-        return supported(m, closed, m.info(closed as u32)?, result).then_some(closed);
+        let actual = m.info(closed as u32)?;
+        return (actual.kind == t.kind && supported(m, closed, actual, result)).then_some(closed);
     }
     if !matches!(t.kind, 0x13 | 0x1e) {
         return ((!result && borrowed(m, t)) || supported(m, index, t, result)).then_some(index);
@@ -184,6 +187,39 @@ pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<Metho
     }
     let args = crate::layout::arguments(m, t, d)?;
     class_call(m, ty, id, &args)
+}
+
+/// No receiver is available for a static factory or conversion. The
+/// MethodSpec must identify a registered closed declaring type, which
+/// need not be the type returned by the conversion.
+pub(crate) fn static_pair(m: &Model<'_>, spec: u32) -> Option<(MethodDef, i32)> {
+    let id = m.native.method_spec(spec)? as usize;
+    let f = m.md.methods.get(id)?;
+    if f.flags & 16 == 0 || f.generic_container != -1 {
+        return None;
+    }
+    let d = m.md.types.get(f.declaring_type as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    let addresses = m.native.owner_arguments(spec, c.parameter_count)?;
+    let ids = m.type_ids.get_or_init(|| m.native.type_indices());
+    let args = addresses
+        .iter()
+        .map(|p| ids.get(p).copied())
+        .collect::<Option<Vec<_>>>()?;
+    let key = (Some(f.declaring_type), args);
+    let ty = *m
+        .constructed_types
+        .get_or_init(|| crate::layout::constructed(m))
+        .get(&key)?;
+    if m.native
+        .class_arguments(m.info(ty as u32)?, c.parameter_count)?
+        != addresses
+    {
+        return None;
+    }
+    let closed = class_call_with(m, ty, id, &key.1, true)?;
+    m.pair_size(closed.return_type)?;
+    Some((closed, ty))
 }
 
 pub(crate) fn class_call(m: &Model<'_>, ty: i32, id: usize, args: &[i32]) -> Option<MethodDef> {

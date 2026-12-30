@@ -1,26 +1,39 @@
 //! Two-GPR aggregates. Track identity separately from word expressions so
 //! a forwarded value doesn't need projections, and a split use never
 //! treats a complete managed object as the contents of its first word.
+mod constructor;
+mod flags;
+mod interval;
+mod merge;
 mod record;
 use super::*;
 
 use crate::infer::Field;
 
-// A private reference can still have an observable managed name. Check
+// A private field can still have an observable managed name. Check
 // both instructions, the exact unboxed offset and the declared result.
 // Inspect a bounded leaf only; never recursively decompile a callee.
-fn reference_getter(model: &Model<'_>, owner: u32, f: &Field) -> Option<String> {
+fn trivial_getter(model: &Model<'_>, owner: u32, f: &Field) -> Option<String> {
     let d = model.md.types.get(owner as usize)?;
     let t = model.info(f.ty as u32)?;
     if d.generic_container != -1
-        || !crate::infer::reference(model, t)
-        || f.width != 8
-        || !matches!(f.offset, 16 | 24)
+        || t.by_ref
+        || !(16..32).contains(&f.offset)
         || d.method_count > 256
     {
         return None;
     }
-    let opcode = 0xf9400000u32 | (((f.offset - 16) as u32 / 8) << 10);
+    let load = match f.width {
+        8 if crate::infer::reference(model, t) || matches!(t.kind, 10 | 11) => 0xf9400000u32,
+        4 if matches!(t.kind, 8 | 9) || crate::infer::enum_storage(model, f.ty).is_some() => {
+            0xb9400000u32
+        }
+        _ => return None,
+    };
+    if (f.offset - 16) % f.width != 0 {
+        return None;
+    }
+    let opcode = load | ((((f.offset - 16) / f.width) as u32) << 10);
     let mut result = None;
     for i in d.method_start..d.method_start.checked_add(d.method_count)? {
         let mid = i as usize;
@@ -101,7 +114,7 @@ fn member(model: &Model<'_>, id: usize, ty: i32, value: &str, f: &Field) -> Opti
             _ => return None,
         }
     } else {
-        reference_getter(model, owner, f)?
+        trivial_getter(model, owner, f)?
     };
     Some(format!("{value}.{name}"))
 }
@@ -202,6 +215,7 @@ impl Writer<'_> {
         } else {
             return None;
         };
+        let mut keep = None;
         let (offset, bytes) = match s.ins.mnemonic.as_str() {
             "mov" if width == 4 && ops.len() == 2 => (0, 4),
             "lsr" if ops.len() == 3 => {
@@ -213,13 +227,17 @@ impl Writer<'_> {
             }
             "and" if ops.len() == 3 => {
                 let mask = imm(&ops[2])? as u64;
-                if mask == 0
-                    || !mask.wrapping_add(1).is_power_of_two()
-                    || mask.count_ones() % 8 != 0
-                {
+                if mask == 0 {
                     return None;
                 }
-                (0, i64::from(mask.count_ones() / 8))
+                let bytes = (64 - mask.leading_zeros()).div_ceil(8);
+                if bytes > 4 && mask != (u64::MAX >> (64 - 8 * bytes)) {
+                    return None;
+                }
+                if mask != (u64::MAX >> (64 - 8 * bytes)) {
+                    keep = Some(mask);
+                }
+                (0, i64::from(bytes))
             }
             _ => return None,
         };
@@ -227,7 +245,12 @@ impl Writer<'_> {
         if start + bytes > i64::from(size) || bytes > width {
             return None;
         }
-        slice(self.model, self.id, *source, value, 16 + start, bytes)
+        let bits = slice(self.model, self.id, *source, value, 16 + start, bytes)?;
+        Some(if let Some(mask) = keep {
+            format!("({bits} & 0x{mask:x}U)")
+        } else {
+            bits
+        })
     }
 
     pub(super) fn whole(&self, s: &Step, first: Reg, count: u8, ty: i32) -> Option<&str> {
@@ -256,6 +279,7 @@ impl Writer<'_> {
             return format!("default({name})");
         }
         self.integer_record(s, first, ty)
+            .or_else(|| self.flag_record(s, first, ty))
             .unwrap_or_else(|| format!("Native.FromWords<{name}>({lo}, {hi})"))
     }
 
@@ -267,7 +291,12 @@ impl Writer<'_> {
             return;
         };
         let result = format!("__result_{:X}", s.ins.pc);
-        let _ = writeln!(self.decls, "    dynamic {result};");
+        let declared = if self.analysis.static_owners.contains_key(&s.ins.pc) {
+            self.model.ty(ty)
+        } else {
+            "dynamic".to_owned()
+        };
+        let _ = writeln!(self.decls, "    {declared} {result};");
         c.body.push(format!("{result} = {text};"));
         for n in 0..2 {
             if let Some(id) = s.written(n) {
@@ -326,7 +355,7 @@ impl Writer<'_> {
 
     // Only combine ordinary, adjacent physical stores. A stack local
     // selected by the alias analysis must keep its own read/write plan.
-    pub(super) fn store_pair(&self, s: &Step, c: &mut Code) -> Option<()> {
+    pub(super) fn store_pair(&mut self, s: &Step, c: &mut Code) -> Option<()> {
         let ins = &s.ins;
         if self.parts.is_empty()
             || ins.mnemonic != "stp"
@@ -353,14 +382,32 @@ impl Writer<'_> {
         if let Some(offset) = self.stack.get(&ins.pc) {
             c.body
                 .push(format!("Native.StackWrite16({offset}, {value});"));
-        } else {
-            let (member, dst) = self.managed_access(s, 0, 16)?;
+        } else if let Some((member, dst)) = self.managed_access(s, 0, 16) {
             let a = self.model.info(ty as u32)?;
             let b = self.model.info(dst as u32)?;
             if a.kind != b.kind || a.data != b.data || b.by_ref {
                 return None;
             }
             c.body.push(format!("{member} = {value};"));
+        } else {
+            // Preserve a single STP with its byte displacement when the base
+            // is unknown. Never hide a field or packed access on either side.
+            let mem = ins.memory.as_ref()?;
+            if mem.index.is_some()
+                || mem.post_index
+                || (0..2).any(|n| {
+                    self.analysis.access(self.model, s, n, 8).is_some()
+                        || self.analysis.span(self.model, s, n, 8).is_some()
+                })
+            {
+                return None;
+            }
+            let base = self.get(s, reg(&mem.base)?);
+            c.body.push(format!(
+                "Native.StorePair64({base}, {}, {value});",
+                mem.offset
+            ));
+            self.opaque += 1;
         }
         Some(())
     }

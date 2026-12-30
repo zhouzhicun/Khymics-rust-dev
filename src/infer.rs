@@ -175,6 +175,7 @@ pub(crate) struct Analysis {
     dispatch_reads: HashMap<u64, (Id, Id)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
     pub delegate_receivers: HashMap<u64, Id>,
+    pub static_owners: HashMap<u64, i32>,
     pub specialized: HashMap<u64, (crate::metadata::MethodDef, String)>,
 }
 fn op_id(s: &Step, n: usize) -> Option<Id> {

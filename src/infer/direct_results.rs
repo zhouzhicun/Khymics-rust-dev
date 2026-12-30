@@ -6,6 +6,7 @@ use crate::{graph::bit, metadata::MethodDef};
 
 struct PairSignature {
     extra: Option<(u8, Id)>,
+    owner: Option<i32>,
     signature: MethodDef,
     suffix: String,
 }
@@ -135,11 +136,18 @@ impl Analysis {
             if m.native.method_spec(spec)? as usize != mid {
                 return None;
             }
-            let (signature, suffix) = if f.generic_container >= 0 {
+            let (signature, suffix, owner) = if f.generic_container >= 0 {
                 let (_, closed, names) = crate::specialize::resolve_with(m, spec, true)?;
-                (closed, names)
+                (closed, names, None)
+            } else if result && f.flags & 16 != 0 {
+                let (closed, owner) = crate::specialize::static_pair(m, spec)?;
+                (closed, String::new(), Some(owner))
             } else {
-                (self.class_result(m, step, spec, mid, true)?, String::new())
+                (
+                    self.class_result(m, step, spec, mid, true)?,
+                    String::new(),
+                    None,
+                )
             };
             if !crate::specialize::register_call(m, &signature)
                 || !m
@@ -152,17 +160,18 @@ impl Analysis {
             {
                 return None;
             }
-            Some((signature, suffix))
+            Some((signature, suffix, owner))
         };
         // A closed result may occupy both words even when every input
         // remains unchanged. Keep the original argument vector in that case.
         if result
-            && let Some((signature, suffix)) = resolve(high)
+            && let Some((signature, suffix, owner)) = resolve(high)
             && m.result_mask(&signature) == 3
             && m.param_mask(&signature) == mask
         {
             return Some(PairSignature {
                 extra: None,
+                owner,
                 signature,
                 suffix,
             });
@@ -170,7 +179,7 @@ impl Analysis {
         if !last || !(1..7).contains(&high) || step.read(high).is_some() {
             return None;
         }
-        let (signature, suffix) = resolve(high + 1)?;
+        let (signature, suffix, owner) = resolve(high + 1)?;
         if m.param_mask(&signature) != mask | bit(high)
             || m.params(&signature).last()?.0 != high - 1
         {
@@ -192,6 +201,7 @@ impl Analysis {
         }
         Some(PairSignature {
             extra: Some((high, id)),
+            owner,
             signature,
             suffix,
         })
@@ -218,6 +228,7 @@ impl Analysis {
                 }
                 let Some(PairSignature {
                     extra,
+                    owner,
                     signature,
                     suffix,
                 }) = self.direct_pair(m, caller, earlier, block.ops.start, step, facts)
@@ -227,6 +238,9 @@ impl Analysis {
                 if let Some((high, id)) = extra {
                     step.inputs.push((high, id));
                     g.uses[id as usize] += 1;
+                }
+                if let Some(ty) = owner {
+                    self.static_owners.insert(step.ins.pc, ty);
                 }
                 self.specialized.insert(step.ins.pc, (signature, suffix));
             }
@@ -428,10 +442,8 @@ mod tests {
         input
     }
 
-    #[test]
-    fn forwarded_pair_needs_exact_hidden_spec_and_both_words() {
-        let input = pair_fixture();
-        let mut m = Model::load(&input).unwrap();
+    fn pair_model(input: &Inputs) -> Model<'_> {
+        let mut m = Model::load(input).unwrap();
         m.md.types.push(m.md.types[0].clone());
         m.md.types[1].generic_container = -1;
         let d = &mut m.md.types[0];
@@ -476,6 +488,143 @@ mod tests {
         caller.parameters[0].type_index = 1;
         caller.return_type = 1;
         m.md.methods.push(caller);
+        m
+    }
+
+    // A class-only MethodSpec for Marker<U>.Create(U[]). No receiver is
+    // available to infer U and the caller's first input is just the array.
+    fn static_fixture() -> Inputs {
+        let mut input = pair_fixture();
+        let mut put = |p: usize, v: u64| input.elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x640, 0);
+        put(0x648, 0xffff_ffff);
+        put(0x790, 0x750); // Marker<U> uses VAR, not MVAR
+        put(0x530, 8);
+        put(0x830, 0x840);
+        put(0x838, 0x850);
+        put(0x840, 0x750); // 6: U[]
+        put(0x848, 0x1d0000);
+        put(0x850, 0x6b0); // 7: long[]
+        put(0x858, 0x1d0000);
+        input
+    }
+
+    fn static_model(input: &Inputs) -> Model<'_> {
+        let mut m = pair_model(input);
+        let f = &mut m.md.methods[0];
+        f.generic_container = -1;
+        f.declaring_type = 0;
+        f.parameters[0].type_index = 6;
+        m.md.methods[1].parameters[0].type_index = 7;
+        m
+    }
+
+    #[test]
+    fn conversion_operator_uses_the_closed_owner_and_a_static_array_argument() {
+        let input = static_fixture();
+        let mut m = static_model(&input);
+        m.md.methods[0].flags = 0x896; // public static hidebysig specialname
+        m.md.methods[0].name = "op_Implicit".into();
+        let code = [0xf9400061u32, 0x9400003f, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut g = Graph::build(0x4000, &code, |pc| m.call_mask(pc), 3).unwrap();
+        let mut facts = Facts::default();
+        facts.specs.insert(g.steps[0].outputs[0].1, 0);
+        let mut a = Analysis::new(&g, &m, 1, &facts);
+        a.direct_pairs(&mut g, &m, 1, &facts);
+        let text = crate::emit::render(&m, &g, 1, facts, a).unwrap().0;
+        let ty = m.ty(1);
+        assert!(
+            text.contains(&format!("{ty} __result_4004;"))
+                && text.contains(&format!("(({ty})(long[])("))
+                && !text.contains("op_Implicit"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn static_class_spec_closes_registered_array_and_pair_return() {
+        let check = |m: &Model<'_>, info, branch| {
+            // ldr x1,[x3] ; bl/b 0x4100 ; ret
+            let bytes = [info, branch, 0xd65f03c0u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x4000, &bytes, |pc| m.call_mask(pc), 3).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(g.steps[0].outputs[0].1, 0);
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.track(&g);
+            let inputs = g.steps[1].inputs.clone();
+            a.direct_pairs(&mut g, m, 1, &facts);
+            assert_eq!(g.steps[1].inputs, inputs);
+            a.specialized.get(&0x4004).map(|(s, _)| {
+                assert_eq!(a.static_owners.get(&0x4004), Some(&1));
+                (
+                    s.parameters[0].type_index,
+                    s.return_type,
+                    m.param_mask(s),
+                    m.result_mask(s),
+                )
+            })
+        };
+        let input = static_fixture();
+        let mut m = static_model(&input);
+        for branch in [0x9400003f, 0x1400003f] {
+            assert_eq!(check(&m, 0xf9400061, branch), Some((7, 1, 1, 3)));
+            assert_eq!(check(&m, 0xf9400062, branch), None); // wrong hidden register
+        }
+        m.md.methods[0].flags = 0;
+        assert_eq!(check(&m, 0xf9400062, 0x9400003f), None); // instance requires a receiver
+        for (off, value) in [
+            (0x648, 0u64),  // independent method instantiation
+            (0x840, 0x6a0), // MVAR under a class container
+            (0x850, 0x750), // missing closed array
+            (0x730, 0x750), // missing closed owner
+        ] {
+            let mut bad = static_fixture();
+            bad.elf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(check(&static_model(&bad), 0xf9400061, 0x9400003f), None);
+        }
+    }
+
+    #[test]
+    fn static_conversion_can_take_and_return_a_pair() {
+        let input = static_fixture();
+        let mut m = static_model(&input);
+        m.md.methods[0].parameters[0].type_index = 4; // Marker<U>
+        m.md.methods[1].parameters[0].type_index = 1; // Marker<long>
+        for (transfer, expected) in [(0xaa0103e1u32, true), (0xaa0303e1, false)] {
+            // mov x1,x1 (or unrelated x3) ; ldr x2,[x3] ; bl 0x4100 ; ret
+            let bytes = [transfer, 0xf9400062, 0x9400003e, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x4000, &bytes, |pc| m.call_mask(pc), 3).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(g.steps[1].written(2).unwrap(), 0);
+            let mut a = Analysis::default();
+            a.track(&g);
+            a.direct_pairs(&mut g, &m, 1, &facts);
+            assert_eq!(a.specialized.contains_key(&0x4008), expected);
+            assert_eq!(
+                g.steps[2].read(1),
+                expected.then(|| g.steps[0].written(1).unwrap())
+            );
+        }
+        m.md.methods[0].return_type = 5; // U = long does not return a pair
+        assert!(crate::specialize::static_pair(&m, 0).is_none());
+    }
+
+    #[test]
+    fn forwarded_pair_needs_exact_hidden_spec_and_both_words() {
+        let input = pair_fixture();
+        let mut m = pair_model(&input);
         assert_eq!(m.pair_size(1), Some(16));
         assert_eq!(m.call_mask(0x4100), 1);
         let check = |m: &Model<'_>, transfer, branch, spec| {

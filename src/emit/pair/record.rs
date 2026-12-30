@@ -1,6 +1,7 @@
 //! Build a writable integer aggregate only from a proven source for each
 //! field. Keep masks and shifts in the SSA domain until their ranges are
 //! known: C# shifts on a 32-bit operand wrap the count at 32.
+mod words;
 use super::*;
 
 impl Writer<'_> {
@@ -14,7 +15,7 @@ impl Writer<'_> {
             .find(|s| s.outputs.iter().any(|&(_, out)| out == id))
     }
 
-    fn low_word(&self, id: Id) -> bool {
+    pub(in crate::emit) fn low_word(&self, id: Id) -> bool {
         if imm(&self.values[id as usize]).is_some_and(|x| u32::try_from(x).is_ok()) {
             return true;
         }
@@ -147,6 +148,9 @@ impl Writer<'_> {
         let d = self.model.md.types.get(t.definition? as usize)?;
         if t.kind != 0x11 || d.flags & 0x18 != 8 || !(2..=8).contains(&d.field_count) {
             return None;
+        }
+        if let Some(value) = self.packed_constructor(s, first, ty) {
+            return Some(value);
         }
         let methods =
             self.model.md.methods.get(
