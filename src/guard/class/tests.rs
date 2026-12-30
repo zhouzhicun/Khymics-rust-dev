@@ -28,6 +28,7 @@ fn requires_matching_helper_slot_class_and_branch() {
             Some(off),
             |_| helper,
             |_| Some(1),
+            |_, _| false,
         );
         assert_eq!(a.heads.contains(&0), expected, "{}", g.dump());
         assert_eq!(a.consumed.contains(&class), expected);
@@ -50,6 +51,7 @@ fn plan(g: &Graph, loads: &[(usize, u8)], uses: HashMap<Id, u32>) -> Initializer
         Some(224),
         |_| true,
         |_| Some(7),
+        |_, _| false,
     )
 }
 #[test]
@@ -192,4 +194,35 @@ fn guarded_adapter_rejects_extra_effects_and_live_clobbers() {
         0xb940e008, 0x35000048, 0x94000030, 0xf9400009, 0xaa1303fe, 0xd65f03c0,
     ];
     assert!(guard_wrapper(void, |_| {}).guarded.is_empty());
+}
+
+#[test]
+fn scheduled_field_access_requires_independent_storage() {
+    for (op, proven, ok) in [
+        (0xb9005e7f, true, true), // str wzr,[x19,#92]
+        (0xb9005e7f, false, false),
+        (0xb90007ff, false, true),  // str wzr,[sp,#4]
+        (0xb8004e7f, true, false),  // base writeback
+        (0x94000080, true, false),  // call
+        (0xd5033bbf, true, false),  // memory barrier
+        (0xb900e01f, false, false), // possibly the flag itself
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, op, 0x35000048, 0x94000030, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        let class = g.steps[0].written(0).unwrap();
+        f.classes.insert(class, 7);
+        let a = recognize(
+            &g,
+            &f,
+            Addresses::collect(&g, &f, HashMap::new(), None, |_, _| false),
+            Some(224),
+            |_| true,
+            |_| Some(7),
+            |s, bytes| proven && s.read(19) == Some(19) && bytes == 4,
+        );
+        assert_eq!(a.heads.contains(&0), ok, "{}", g.dump());
+        assert!(!a.loads.contains(&2));
+    }
 }

@@ -8,6 +8,7 @@ use crate::{
     native::TypeInfo,
 };
 
+mod auto;
 mod closed;
 pub(crate) use closed::{ContextClass, context_type};
 mod invariant;
@@ -487,10 +488,27 @@ pub(crate) fn indirect_size(m: &Model<'_>, t: TypeInfo) -> Option<u8> {
     gpr_layout(m, t, 17..=255).map(|(n, _)| n)
 }
 
+pub(crate) fn auto_return(m: &Model<'_>, t: TypeInfo) -> Option<u8> {
+    let d = m.md.types.get(t.definition? as usize)?;
+    if t.kind != 0x15 || d.flags & 0x18 != 0 {
+        return None;
+    }
+    measured_abi(m, t, 9..=255, true).map(|p| p.0)
+}
+
 fn gpr_layout(
     m: &Model<'_>,
     t: TypeInfo,
     sizes: std::ops::RangeInclusive<i64>,
+) -> Option<(u8, usize)> {
+    measured_abi(m, t, sizes, false)
+}
+
+fn measured_abi(
+    m: &Model<'_>,
+    t: TypeInfo,
+    sizes: std::ops::RangeInclusive<i64>,
+    return_only: bool,
 ) -> Option<(u8, usize)> {
     let owner = t.definition?;
     let d = m.md.types.get(owner as usize)?;
@@ -509,13 +527,20 @@ fn gpr_layout(
     // Reject oversized non-generic values before walking their fields.
     let pair = *sizes.start() > 8;
     if (t.kind == 0x11 && !sizes.contains(&registered_size(m, owner)?))
-        || (t.kind == 0x15 && d.flags & 0x18 != 8)
+        || (t.kind == 0x15
+            && d.flags & 0x18 != 8
+            && (!return_only || d.field_count != 2 || !m.layout_ctors.contains_key(&owner)))
     {
         return None;
     }
     let mut members = Vec::new();
     let Storage { bytes, align } = Walker::new(m).measure(t, Some(&mut members))?;
     if !sizes.contains(&bytes) || align > 8 {
+        return None;
+    }
+    // Auto-layout needs positive evidence for the instantiation. Neither
+    // a matching total size nor a zero-filled offset row proves field order.
+    if t.kind == 0x15 && d.flags & 0x18 != 8 && !auto::confirmed(m, t, &members, bytes) {
         return None;
     }
     let mut general = false;

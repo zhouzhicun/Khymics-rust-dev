@@ -46,14 +46,14 @@ impl Native<'_> {
     /// Fill absent slots, indexed by global MethodDefinition index, with
     /// the most widely shared registered implementation for that definition.
     pub fn bind_generic_methods(&self, addresses: &mut [Option<u64>], types: &[TypeDef]) {
-        self.link_generics(addresses, types, |_, _| {});
+        self.link_generics(addresses, types, |_, _, _| {});
     }
 
     pub(crate) fn link_generics(
         &self,
         addresses: &mut [Option<u64>],
         types: &[TypeDef],
-        mut visit: impl FnMut(u64, usize),
+        mut visit: impl FnMut(u64, usize, u32),
     ) {
         let Some(GenericTables {
             functions,
@@ -98,7 +98,7 @@ impl Native<'_> {
             if entry != 0 && entry % 4 == 0 && self.is_executable(entry) {
                 // A specialized implementation still has a managed call
                 // target even when another body best represents its definition.
-                visit(entry, definition);
+                visit(entry, definition, field(function, 0));
                 if priority <= *best {
                     continue;
                 }

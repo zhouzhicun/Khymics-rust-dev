@@ -671,4 +671,91 @@ mod tests {
             check(&bad, false);
         }
     }
+
+    #[test]
+    fn checked_return_requires_a_private_non_null_check_and_a_fixed_slot() {
+        let input = input();
+        let check = |ops: &[u32], sealed: bool, fixed: bool| {
+            let data = ops.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+            let mut m = hierarchy(&input);
+            m.md.types[0].flags = if sealed { 0x101 } else { 1 };
+            m.md.types[0].declaring_type = -1;
+            let fail = 0x1000 + data.len() as u64 - 4;
+            m.helpers.insert(
+                fail + 0x400,
+                crate::helpers::Helper::new(
+                    "il2cpp_codegen_raise_invalid_cast_exception",
+                    2,
+                    false,
+                ),
+            );
+            let g = Graph::build_with_islands(
+                0x1000,
+                &data,
+                |_| 3u128,
+                1,
+                |pc| pc == fail + 0x400,
+                |_| None,
+            )
+            .unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            let mut facts = Facts::default();
+            let expected = g.steps[3].written(1).unwrap();
+            a.tags[expected as usize] = Tag::Class(0);
+            facts.classes.insert(expected, 0);
+            facts.class_slots.insert(expected, 0x1000);
+            if fixed {
+                facts
+                    .fixed_slot_addresses
+                    .insert(g.steps[2].written(8).unwrap());
+            }
+            a.track(&g);
+            let stack = stack::Plan::new(&g, |_| Some(0));
+            let mut plan = lookup::LookupPlan::default();
+            let casts = a.project_casts(&g, &m, &facts, &stack, &mut plan);
+            if casts.is_empty() {
+                assert!(plan.redirect.is_empty());
+                return false;
+            }
+            let cast = &casts[&(ops.len() - 2)];
+            assert!(cast.at_return);
+            assert_eq!(cast.value, 0);
+            assert_eq!(cast.ty, 0);
+            assert_eq!(plan.redirect.get(&0), g.index.get(&(fail - 4)));
+            true
+        };
+        // cbz x0, return; load target TypeInfo and klass; b.ne failure
+        let exact = [
+            0xb40000e0, 0x90000008, 0xf9400108, 0xf9400101, 0xf9400008, 0xeb01011f, 0x54000041,
+            0xd65f03c0, 0x94000100,
+        ];
+        assert!(check(&exact, true, true));
+        assert!(!check(&exact, false, true)); // equality excludes subtypes
+        assert!(!check(&exact, true, false)); // writable slot address
+        for (i, w) in [
+            (0, 0x340000e0),
+            (0, 0xb40000e2),
+            (4, 0xf9400048),
+            (5, 0xeb02011f),
+            (8, 0x94000120),
+        ] {
+            let mut bad = exact;
+            bad[i] = w;
+            assert!(!check(&bad, true, true));
+        }
+        let mut effect = exact.to_vec();
+        effect.insert(8, 0xf9000064); // additional store on failure
+        assert!(!check(&effect, true, true));
+        let mut depth = [
+            0xb40001c0, 0x90000008, 0xf9400108, 0xf9400101, 0xf9400008, 0x3944c10a, 0x3944c029,
+            0x6b09015f, 0x540000e3, 0xf940650a, 0x8b090d49, 0xf85f8129, 0xeb01013f, 0x54000041,
+            0xd65f03c0, 0x94000100,
+        ];
+        assert!(check(&depth, false, true));
+        depth[9] = 0xf940610a;
+        assert!(!check(&depth, false, true));
+    }
 }

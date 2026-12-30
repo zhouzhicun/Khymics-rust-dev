@@ -261,3 +261,166 @@ impl Writer<'_> {
         None
     }
 }
+
+impl Writer<'_> {
+    // Infer the type of a frame range from the last complete typed store.
+    // A GC dirty notification may intervene, never a general call. Only
+    // carry type information: even here the LDP must read the stack again.
+    fn frame_record(&self, load: &Step, off: i64) -> Option<i32> {
+        use crate::graph::SP;
+        let addr = load.ins.memory.as_ref()?;
+        if addr.base != "sp" || addr.offset < 0 || off > -16 {
+            return None;
+        }
+        let base = load.read(SP)?;
+        let mut memory = load.read(MEM)?;
+        let mut dirty = None;
+        for i in (self.at.saturating_sub(12)..self.at).rev() {
+            if self.g.index.contains_key(&self.g.steps[i + 1].ins.pc) {
+                return None;
+            }
+            let op = &self.g.steps[i];
+            if op.written(SP).is_some() {
+                return None;
+            }
+            if let Flow::Call(target) = op.ins.flow {
+                let h = self.model.helpers.get(&target)?;
+                if dirty.is_some()
+                    || h.name != "il2cpp_codegen_write_barrier_dirty"
+                    || h.args != 1
+                    || h.returns
+                    || op.written(MEM)? != memory
+                {
+                    return None;
+                }
+                memory = op.read(MEM)?;
+                dirty = Some(op.read(0)?);
+                continue;
+            }
+            if op.ins.flow != Flow::Next {
+                return None;
+            }
+            if op.written(MEM).is_none() {
+                continue;
+            }
+            let loc = op.ins.memory.as_ref()?;
+            if op.ins.mnemonic != "stp"
+                || !self.plain_pair(op)
+                || op.written(MEM)? != memory
+                || loc.base != "sp"
+                || loc.offset != addr.offset
+                || op.read(SP)? != base
+                || *self.stack.get(&op.ins.pc)? != off
+            {
+                return None;
+            }
+            if let Some(arg) = dirty {
+                let address = self.g.steps[i + 1..self.at]
+                    .iter()
+                    .find(|s| s.written(0) == Some(arg))?;
+                if address.ins.word & 0xffc0_03ff != 0x9100_03e0
+                    || address.read(SP)? != base
+                    || i64::from((address.ins.word >> 10) & 4095) != addr.offset
+                {
+                    return None;
+                }
+            }
+            let &(group, 0) = self.parts.get(&op_id_for_store(op, 0)?)? else {
+                return None;
+            };
+            if self.parts.get(&op_id_for_store(op, 1)?) != Some(&(group, 1)) {
+                return None;
+            }
+            return Some(self.aggregates.get(&group)?.0);
+        }
+        None
+    }
+
+    fn plain_pair(&self, op: &Step) -> bool {
+        ordinary(op)
+            && crate::stack::layout(&op.ins) == Some((8, 2))
+            && (0..2).all(|n| {
+                op.ins.operands[n].starts_with('x')
+                    && self.stack.action(op.ins.pc, n) == crate::stack::Action::Keep
+            })
+    }
+
+    // Preserve the two memory operations at their original positions.
+    // Each X register must be used once, in the same lane of a single STP.
+    pub(in crate::emit) fn paired_transfer(
+        &mut self,
+        load: &Step,
+        rest: &[Step],
+        c: &mut Code,
+    ) -> Option<()> {
+        if !self.plain_pair(load) {
+            return None;
+        }
+        let lane = |n: usize| {
+            let r = reg(load.ins.operands.get(n)?)?;
+            let id = load.written(r)?;
+            (self.g.uses[id as usize] == 1
+                && !self.stack.silent(id)
+                && !self.consumed.contains(&id)
+                && !self.facts.derefs.contains_key(&id)
+                && !self.facts.slots.contains_key(&id))
+            .then_some((r, id))
+        };
+        let (first, lo) = lane(0)?;
+        let (second, hi) = lane(1)?;
+        if first == second {
+            return None;
+        }
+        let store = rest.iter().take(12).find(|s| {
+            s.ins.flow != Flow::Next || s.read(first) == Some(lo) || s.read(second) == Some(hi)
+        })?;
+        if store.ins.mnemonic != "stp"
+            || !self.plain_pair(store)
+            || op_id_for_store(store, 0)? != lo
+            || op_id_for_store(store, 1)? != hi
+            || reg(&store.ins.memory.as_ref()?.base).is_some_and(|r| r == first || r == second)
+        {
+            return None;
+        }
+        let source = self.stack.get(&load.ins.pc);
+        let target = self.stack.get(&store.ins.pc);
+        let (ty, text) = match (source, target) {
+            (None, Some(_)) => {
+                let (field, ty) = self.whole_record(load, 16, false)?;
+                (ty, format!("this.{field}"))
+            }
+            (Some(&off), _) => {
+                let ty = if target.is_some() {
+                    self.frame_record(load, off)?
+                } else {
+                    let (_, ty) = self.whole_record(store, 16, true)?;
+                    if self.managed_access(store, 0, 16)?.1 != ty {
+                        return None;
+                    }
+                    ty
+                };
+                (
+                    ty,
+                    format!(
+                        "Native.StackRead16<{}>({off})",
+                        record_name(self.model, ty)?
+                    ),
+                )
+            }
+            _ => return None,
+        };
+        if self.model.pair_size(ty) != Some(16) {
+            return None;
+        }
+        self.assign(load, first, text, true, c);
+        let name = self.values[lo as usize].clone();
+        self.aggregates.insert(lo, (ty, name));
+        self.parts.insert(lo, (lo, 0));
+        self.parts.insert(hi, (lo, 1));
+        Some(())
+    }
+}
+
+fn op_id_for_store(op: &Step, n: usize) -> Option<Id> {
+    op.read(reg(op.ins.operands.get(n)?)?)
+}

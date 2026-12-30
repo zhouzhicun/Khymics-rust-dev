@@ -84,6 +84,7 @@ pub struct Model<'a> {
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
+    pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
@@ -350,7 +351,24 @@ impl<'a> Model<'a> {
             }
         }
         let mut specializations = HashMap::new();
-        native.link_generics(&mut addresses, &md.types, |addr, id| {
+        let mut layout_ctors = HashMap::<u32, Vec<(u32, u64)>>::new();
+        native.link_generics(&mut addresses, &md.types, |addr, id, spec| {
+            let method = &md.methods[id];
+            if method.parameters.len() == 2
+                && method.name == ".ctor"
+                && let Some(owner) = md.types.get(method.declaring_type as usize)
+                && owner.bitfield & 3 == 1
+                && owner.flags & 0x18 == 0
+                && owner.field_count == 2
+                && method.generic_container == -1
+                && method.flags & 0x10 == 0
+                && owner.generic_container >= 0
+            {
+                layout_ctors
+                    .entry(method.declaring_type)
+                    .or_default()
+                    .push((spec, addr));
+            }
             let existing = specializations.entry(addr).or_insert(id);
             if *existing != id {
                 *existing = usize::MAX
@@ -399,6 +417,7 @@ impl<'a> Model<'a> {
             address_map,
             image_of_type,
             boundaries,
+            layout_ctors,
             specializations,
             helpers,
             keep_fallthrough: false,
@@ -1293,6 +1312,60 @@ mod abi_tests {
     }
 
     #[test]
+    fn paired_frame_copies_read_the_value_after_the_barrier() {
+        let data = pair_field_input();
+        let mut m = pair_field(&data);
+        m.md.types[0].generic_container = -1;
+        m.md.types[1].declaring_type = -1;
+        m.md.types[1].name = "Record".into();
+        m.md.types[1].namespace = "Example".into();
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.parameters = vec![Parameter {
+            name: "arg".into(),
+            type_index: 5,
+            token: 0,
+        }];
+        assert_eq!(m.pair_size(5), Some(16));
+        m.helpers.insert(
+            0x5200,
+            crate::helpers::Helper::new("il2cpp_codegen_write_barrier_dirty", 1, false),
+        );
+        let ops = [
+            0xd10083ff, // sub sp,sp,#32
+            0xa90107e0, // stp x0,x1,[sp,#16]
+            0x910043e0, // add x0,sp,#16
+            0x9400003d, // bl dirty
+            0xd503201f, // nop
+            0xa94127e8, // ldp x8,x9,[sp,#16]
+            0xd503201f, // nop
+            0xa90027e8, // stp x8,x9,[sp]
+            0x910083ff, 0xd65f03c0,
+        ];
+        let out = pair_render(&m, 0, &ops);
+        let read = "Native.StackRead16<global::Example.Record>(-16)";
+        assert!(out.contains(read), "{out}");
+        assert!(out.find("il2cpp_codegen_write_barrier_dirty").unwrap() < out.find(read).unwrap());
+        assert!(out.contains("Native.StackWrite16(-32, __x8_"), "{out}");
+        for (n, op) in [
+            (1, 0xa90103e1), // reversed initial pair
+            (2, 0x910003e0), // unrelated barrier address
+            (3, 0x9400003f), // unknown call
+            (4, 0xf9000bff), // overwrite half
+            (5, 0xa94027e8), // other source
+            (6, 0xaa0803ea), // extra use
+            (6, 0x14000001), // block boundary
+            (7, 0xa90023e9), // swapped
+            (7, 0x290027e8), // narrow
+        ] {
+            let mut bad = ops;
+            bad[n] = op;
+            let out = pair_render(&m, 0, &bad);
+            assert!(!out.contains(read), "{bad:x?} {out}");
+        }
+    }
+
+    #[test]
     fn record_transfers_keep_the_source_order_and_the_stack_access() {
         let data = pair_field_input();
         let mut m = pair_field(&data);
@@ -1312,6 +1385,29 @@ mod abi_tests {
             words.extend_from_slice(&[0x910043ff, ret]);
             pair_render(m, 0, &words)
         };
+        let pair_read = 0xa9412408; // ldp x8,x9,[x0,#16]
+        let pair_write = 0xa9012408; // stp x8,x9,[x0,#16]
+        let pair_save = 0xa90027e8; // stp x8,x9,[sp]
+        let pair_reload = 0xa94027e8; // ldp x8,x9,[sp]
+        let copy = frame(&m, &[pair_read, clear, pair_save, ret]);
+        assert!(
+            copy.contains(" = this.Captured;") && copy.contains("Native.StackWrite16(-16, __x8_"),
+            "{copy}"
+        );
+        assert!(copy.find(" = this.Captured;") < copy.find("this.Captured = default;"));
+        let copy = frame(&m, &[pair_reload, pair_write, ret]);
+        assert!(
+            copy.contains("Native.StackRead16<global::Example.Record>(-16)")
+                && copy.contains("this.Captured = __x8_"),
+            "{copy}"
+        );
+        for ops in [
+            vec![pair_read, 0xa90023e9, ret], // reverse the two halves
+            vec![pair_read, 0xaa0903ea, pair_save, ret], // second use of high half
+            vec![pair_read, 0x14000001, pair_save, ret], // block boundary
+        ] {
+            assert!(!frame(&m, &ops).contains("Native.StackWrite16("));
+        }
         let read = frame(&m, &[field_read, clear, save, ret]);
         assert!(
             read.contains(" = this.Captured;") && read.contains("Native.StackWrite16("),

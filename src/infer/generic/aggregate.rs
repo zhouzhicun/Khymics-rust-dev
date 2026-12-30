@@ -9,7 +9,9 @@ impl Analysis {
         pc: u64,
         sig: &crate::metadata::MethodDef,
     ) -> u128 {
-        if self.indirect_values.get(&pc).is_some_and(|a| a.reg == 8) {
+        if self.auto_pairs.contains(&pc) {
+            3
+        } else if self.indirect_values.get(&pc).is_some_and(|a| a.reg == 8) {
             0
         } else {
             m.result_mask(sig)

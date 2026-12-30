@@ -1,5 +1,5 @@
-//! A checked class cast is an edge fact. Keep the original checks and
-//! failure path, and narrow only the receiver of proven virtual calls.
+//! A checked class cast narrows virtual receivers only on the success edge.
+//! A separate rendering pass replaces private checks with managed casts.
 use super::*;
 use crate::graph::MEM;
 
@@ -81,7 +81,6 @@ impl Analysis {
             || !bad.edges.is_empty()
             || fail == yes
             || success == 0
-            || g.blocks[success].preds != [b]
         {
             return None;
         }
@@ -176,7 +175,9 @@ impl Analysis {
         }
         let mut guards = HashMap::new();
         for i in 0..g.blocks.len() {
-            if let Some(cast) = self.checked_cast(g, m, i) {
+            if let Some(cast) = self.checked_cast(g, m, i)
+                && g.blocks[cast.success].preds == [i]
+            {
                 // A second cast of this receiver could describe a different
                 // type. Avoid choosing a type by block or iteration order.
                 guards
@@ -269,5 +270,208 @@ impl Analysis {
                 }
             }
         }
+    }
+}
+
+// A successful null test followed by a private class check can be
+// expressed by a managed checked cast. The tested object was evaluated
+// before the null split. An explicit object conversion prevents dynamic
+// binding or a user-defined conversion from changing the test.
+pub(crate) struct Checked {
+    pub value: Id,
+    pub ty: i32,
+    pub at_return: bool,
+}
+
+struct Projection {
+    head: usize,
+    step: usize,
+    value: Id,
+    skip: Vec<usize>,
+    at_return: bool,
+}
+
+impl Analysis {
+    pub(crate) fn project_casts(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        facts: &Facts,
+        stack: &stack::Plan,
+        plan: &mut lookup::LookupPlan,
+    ) -> HashMap<usize, Checked> {
+        let mut result = HashMap::new();
+        if facts.class_slots.is_empty() {
+            return result;
+        }
+        for b in 1..g.blocks.len() {
+            let Some(cast) = self.checked_cast(g, m, b) else {
+                continue;
+            };
+            let Some(Projection {
+                head,
+                step,
+                value,
+                skip,
+                at_return,
+            }) = self.private_cast(g, m, facts, stack, b, &cast)
+            else {
+                continue;
+            };
+            let blocked =
+                |j: usize| plan.skip.get(j) == Some(&true) || plan.redirect.contains_key(&j);
+            if blocked(head) || blocked(cast.success) || skip.iter().any(|&j| blocked(j)) {
+                continue;
+            }
+            if plan.skip.is_empty() {
+                plan.skip.resize(g.blocks.len(), false)
+            }
+            for idx in skip {
+                plan.skip[idx] = true;
+            }
+            plan.redirect.insert(head, cast.success);
+            if at_return {
+                plan.silent.insert(g.blocks[head].ops.end - 1);
+            } else {
+                plan.silent.extend(g.blocks[head].ops.clone());
+            }
+            result.insert(
+                step,
+                Checked {
+                    value,
+                    ty: cast.ty,
+                    at_return,
+                },
+            );
+        }
+        result
+    }
+
+    fn private_cast(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        facts: &Facts,
+        stack: &stack::Plan,
+        b: usize,
+        c: &Cast,
+    ) -> Option<Projection> {
+        let tail = &g.blocks[b];
+        let start = if c.exact { b } else { *tail.preds.first()? };
+        let head = &g.blocks[start];
+        let fail = *g.index.get(&tail.edges[0])?;
+        let bad = &g.blocks[fail];
+        let join = &g.blocks[c.success];
+        let [before] = head.preds[..] else {
+            return None;
+        };
+        let pre = &g.blocks[before];
+        let branch = g.steps.get(pre.ops.end.checked_sub(1)?)?;
+        let value = op_id(branch, 0)?;
+        if start == 0
+            || fail == 0
+            || c.success == start
+            || !head.phis.is_empty()
+            || !tail.phis.is_empty()
+            || !bad.phis.is_empty()
+            || !join.phis.is_empty()
+            || branch.ins.word >> 24 != 0xb4
+            || pre.edges.len() != 2
+            || pre.edges[1] != head.start
+            || pre.edges[0] == head.start
+            || self.root(value) != c.receiver
+            || facts.classes.get(&c.expected) != Some(&c.ty)
+            || !facts.class_slots.contains_key(&c.expected)
+            || (c.exact && m.typedef(m.info(c.ty as u32)?.definition?).flags & 0x100 == 0)
+            || bad.preds.len() != if c.exact { 1 } else { 2 }
+            || !bad.preds.iter().all(|&p| p == start || p == b)
+            || !matches!(&g.steps[bad.ops.clone()], [_] | [_, _])
+        {
+            return None;
+        }
+        if bad.ops.len() == 2 {
+            let mov = &g.steps[bad.ops.start];
+            if mov.ins.word & 0xffe0_ffff != 0xaa00_03e0
+                || mov.written(0) != g.steps[bad.ops.end - 1].read(0)
+            {
+                return None;
+            }
+        }
+        // Require a fixed address for the class slot and no unrelated
+        // operations. All register definitions in the check must be private.
+        let ops = &g.steps[head.ops.clone()];
+        let suffix = if c.exact { 2 } else { 4 };
+        let [page, slot, expected, actual] = ops.get(..ops.len().checked_sub(suffix)?)? else {
+            return None;
+        };
+        let (ptr, base, _) = crate::guard::class::pointer(slot)?;
+        if !matches!(page.ins.mnemonic.as_str(), "adrp" | "adr")
+            || output(page) != Some(base)
+            || !facts.fixed_slot_addresses.contains(&ptr)
+            || crate::guard::class::pointer(expected)? != (c.expected, ptr, 0)
+            || output(actual) != Some(c.class)
+        {
+            return None;
+        }
+        let mut skipped = vec![start, fail];
+        if !c.exact {
+            skipped.push(b)
+        }
+        let mut uses = HashMap::new();
+        for op in skipped
+            .iter()
+            .flat_map(|&k| &g.steps[g.blocks[k].ops.clone()])
+        {
+            for &(_, id) in &op.inputs {
+                *uses.entry(id).or_insert(0) += 1;
+            }
+        }
+        for op in skipped
+            .iter()
+            .flat_map(|&k| &g.steps[g.blocks[k].ops.clone()])
+        {
+            if op
+                .outputs
+                .iter()
+                .any(|&(_, id)| g.uses[id as usize] != uses.get(&id).copied().unwrap_or(0))
+            {
+                return None;
+            }
+        }
+        // A shared return may also be reached directly on null. Both
+        // paths return the tested object. Only frame restores may follow.
+        if pre.edges[0] == join.start
+            && join.preds.len() == 2
+            && join.preds.contains(&before)
+            && join.preds.contains(&b)
+            && let [rest @ .., ret] = &g.steps[join.ops.clone()]
+            && ret.ins.word == 0xd65f03c0
+            && ret.read(0) == Some(value)
+            && rest.iter().all(|s| {
+                s.ins.op == Op::Load
+                    && stack::layout(&s.ins).is_some_and(|(_, n)| {
+                        (0..n).all(|i| matches!(stack.action(s.ins.pc, i), stack::Action::Drop))
+                    })
+            })
+        {
+            return Some(Projection {
+                head: before,
+                step: join.ops.end - 1,
+                value,
+                skip: skipped,
+                at_return: true,
+            });
+        }
+        if join.preds != [b] {
+            return None;
+        }
+        skipped.retain(|&i| i != start);
+        Some(Projection {
+            head: start,
+            step: head.ops.end - 1,
+            value,
+            skip: skipped,
+            at_return: false,
+        })
     }
 }

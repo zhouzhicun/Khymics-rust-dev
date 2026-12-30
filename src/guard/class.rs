@@ -44,6 +44,14 @@ pub(crate) fn initializers(
         m.class_init_offset,
         known,
         |id| analysis.class(id),
+        |step, bytes| match analysis.access(m, step, 0, bytes) {
+            Some(crate::infer::Access::Member(receiver, _)) => analysis
+                .ty(receiver)
+                .and_then(|t| m.info(t as u32))
+                .is_some_and(|t| crate::infer::reference(m, t)),
+            Some(crate::infer::Access::Static(_, _)) => true,
+            _ => false,
+        },
     );
     plan.wrappers(g, &m.guarded_initializers);
     plan
@@ -251,7 +259,47 @@ impl Addresses {
     }
 }
 
-fn flag(g: &Graph, end: usize, start: usize, offset: i64, facts: &Facts) -> Option<(usize, Id)> {
+// The flag belongs to Il2CppClass itself. Ordinary accesses to a
+// managed instance, a separate static field area, or the current stack
+// frame cannot update it. Leave those instructions in the original head.
+fn scheduled(s: &Step, field: &impl Fn(&Step, i64) -> bool) -> bool {
+    if !matches!(
+        s.ins.mnemonic.as_str(),
+        "str"
+            | "stur"
+            | "strb"
+            | "sturb"
+            | "strh"
+            | "sturh"
+            | "ldr"
+            | "ldur"
+            | "ldrb"
+            | "ldurb"
+            | "ldrh"
+            | "ldurh"
+    ) {
+        return false;
+    }
+    let Some(mem) = &s.ins.memory else {
+        return false;
+    };
+    let Some((bytes, 1)) = crate::stack::layout(&s.ins) else {
+        return false;
+    };
+    !mem.writeback
+        && !mem.post_index
+        && mem.index.is_none()
+        && ((mem.base == "sp" && mem.offset >= 0) || field(s, bytes))
+}
+
+fn flag(
+    g: &Graph,
+    end: usize,
+    start: usize,
+    offset: i64,
+    facts: &Facts,
+    field: &impl Fn(&Step, i64) -> bool,
+) -> Option<(usize, Id)> {
     let test = &g.steps[end - 1];
     let dst = test.ins.operands.first().filter(|r| r.starts_with('w'))?;
     let r = reg(dst)?;
@@ -275,13 +323,14 @@ fn flag(g: &Graph, end: usize, start: usize, offset: i64, facts: &Facts) -> Opti
             return Some((index, s.read(reg(&m.base)?)?));
         }
         // Scheduling may interleave register setup and metadata reads.
-        // Keep these in place. Stores, calls and unknown memory stop the proof.
+        // No call, barrier, or unproved memory alias may intervene.
         if !matches!(
             s.ins.mnemonic.as_str(),
-            "mov" | "movz" | "movk" | "adrp" | "adr" | "add" | "sub"
+            "mov" | "movz" | "movk" | "adrp" | "adr" | "add" | "sub" | "fmov"
         ) && !pointer(s).is_some_and(|(id, _, _)| {
             facts.slots.contains_key(&id) || facts.derefs.contains_key(&id)
-        }) {
+        }) && !scheduled(s, field)
+        {
             return None;
         }
     }
@@ -295,6 +344,7 @@ fn recognize(
     offset: Option<i64>,
     init: impl Fn(u64) -> bool,
     class: impl Fn(Id) -> Option<i32>,
+    field: impl Fn(&Step, i64) -> bool,
 ) -> Initializers {
     let mut proof = Initializers::default();
     // Visit later guards first. A use of a joined pointer counts only
@@ -316,7 +366,8 @@ fn recognize(
         {
             continue;
         }
-        let Some((index, klass)) = flag(g, head.ops.end, head.ops.start, offset, facts) else {
+        let Some((index, klass)) = flag(g, head.ops.end, head.ops.start, offset, facts, &field)
+        else {
             continue;
         };
         let Some(&slot) = a.classes.get(&klass) else {

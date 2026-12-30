@@ -430,6 +430,9 @@ impl Writer<'_> {
         {
             return None;
         }
+        if self.paired_transfer(load, rest, c).is_some() {
+            return Some(());
+        }
         let first = reg(ins.operands.first()?)?;
         if first >= 7 {
             return None;
@@ -502,7 +505,13 @@ impl Writer<'_> {
     pub(super) fn boolean_member(&self, s: &Step) -> Option<String> {
         let &(group, n) = self.parts.get(&s.read(reg(s.ins.operands.first()?)?)?)?;
         let (ty, value) = self.aggregates.get(&group)?;
-        self.model.pair_size(*ty)?;
+        // A two-register result can also be proven for an individual
+        // closed interface dispatch using its native constructor.
+        if self.model.pair_size(*ty).is_none()
+            && crate::layout::auto_return(self.model, self.model.info(*ty as u32)?) != Some(16)
+        {
+            return None;
+        }
         let field = crate::layout::fields(self.model, *ty)?
             .iter()
             .find(|f| !f.is_static && f.offset == 16 + 8 * i64::from(n))?;

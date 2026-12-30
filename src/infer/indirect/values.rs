@@ -86,6 +86,7 @@ impl Analysis {
                             lookup.method,
                             &ctx.arguments,
                         )
+                        && bytes > 16
                         && let Some(&frame) = frames
                             .get_or_init(|| stack::indirect_frames(g))
                             .get(&s.ins.pc)

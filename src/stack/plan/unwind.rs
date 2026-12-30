@@ -3,6 +3,55 @@
 use super::*;
 use gimli::{CfaRule, Register, RegisterRule};
 
+// A compiler can put an address-taken 4- or 8-byte local in the upper
+// half of an aligned save unit. Bound *every* use of its address by the
+// callee's ABI, never by a nearby store. Keep the actual local and call.
+fn argument_bytes(g: &Graph, m: &Model<'_>, site: Site) -> Option<i64> {
+    use crate::helpers::libm::Operation;
+    let call = &g.steps[site.i];
+    let Flow::Call(target) = call.ins.flow else {
+        return None;
+    };
+    call.read(site.n as Reg)?;
+    if let Some(h) = m.helpers.get(&target) {
+        let math = h.math?;
+        let count = match math.op {
+            Operation::Split => 1,
+            Operation::SinCos => 2,
+            _ => return None,
+        };
+        return (h.args == count && site.n < usize::from(count)).then_some(if math.single {
+            4
+        } else {
+            8
+        });
+    }
+    // An instance call on a core primitive receives the address of that
+    // primitive in X0. Reject shared bodies, generics and ref returns.
+    let id = m.unique(target)?;
+    let f = m.md.methods.get(id)?;
+    let d = m.md.types.get(f.declaring_type as usize)?;
+    let t = m.info(d.byval_type as u32)?;
+    let result = m.info(f.return_type as u32)?;
+    if site.n != 0
+        || f.flags & 0x10 != 0
+        || f.generic_container >= 0
+        || d.generic_container >= 0
+        || d.bitfield & 3 != 1
+        || t.by_ref
+        || !matches!(t.kind, 2..=13)
+        || t.data != u64::from(f.declaring_type)
+        || result.by_ref
+        || !matches!(result.kind, 1..=14)
+        || !matches!(m.image(id), "mscorlib.dll" | "System.Private.CoreLib.dll")
+        || m.addresses[id] != Some(target)
+        || !crate::specialize::register_call(m, f)
+    {
+        return None;
+    }
+    crate::layout::width(m, t)
+}
+
 impl Scan {
     pub(super) fn unwind_saves(&self, g: &Graph, m: &Model<'_>, plan: &mut Plan) {
         let (Some(first), Some(sp)) = (self.first_call, self.call_sp) else {
@@ -33,16 +82,22 @@ impl Scan {
             }))
         });
         if let Some(offsets) = offsets {
-            self.saved_area(g, plan, &offsets);
+            self.saved_area(g, plan, &offsets, |site| argument_bytes(g, m, site));
         }
     }
 
-    pub(super) fn saved_area(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>; 20]) {
+    pub(super) fn saved_area(
+        &self,
+        g: &Graph,
+        plan: &mut Plan,
+        offsets: &[Option<i64>; 20],
+        bytes: impl Fn(Site) -> Option<i64>,
+    ) {
         if self.returns == 0 {
             self.terminal_pair(g, plan, offsets);
             return;
         }
-        if self.try_area(g, plan, offsets).is_some() {
+        if self.try_area(g, plan, offsets, &bytes).is_some() {
             return;
         }
         // A pointer may reach a D-register spill or adjacent padding but
@@ -53,7 +108,7 @@ impl Scan {
             && simd.iter().any(Option::is_some)
             && simd.iter().flatten().all(|&d| d % 8 == 0 && d < base)
         {
-            self.try_area(g, plan, gpr);
+            self.try_area(g, plan, gpr, &bytes);
         }
     }
 
@@ -165,20 +220,50 @@ impl Scan {
         Some(())
     }
 
-    fn try_area(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>]) -> Option<()> {
+    fn try_area(
+        &self,
+        g: &Graph,
+        plan: &mut Plan,
+        offsets: &[Option<i64>],
+        bytes: &impl Fn(Site) -> Option<i64>,
+    ) -> Option<()> {
         // An AAPCS caller reserves its live save area across each call.
         // The unwind row must agree with every entry save and terminal
-        // restore. Keep a separate lower area for outgoing arguments, and
+        // restore. The save area can start at SP only with a proven
+        // zero-size outgoing window. In either case,
         // never use this proof for a slot containing an application value.
         let base = *offsets.iter().flatten().min()?;
         if offsets[11].is_none()
             || !(-160..0).contains(&base)
             || base % 16 != 0
-            || !self.call_sp.is_some_and(|sp| sp < base && sp % 16 == 0)
-            || self.highest_escape.is_some_and(|a| a >= base)
+            || !self.call_sp.is_some_and(|sp| {
+                sp % 16 == 0 && (sp < base || sp == base && self.unbounded.is_empty())
+            })
             || self.outgoing_end.is_some_and(|end| end > base)
         {
             return None;
+        }
+        if self.highest_escape.is_some_and(|a| a >= base) {
+            // Only the upper half of a genuine single-register allocation
+            // may contain a payload. The complete CFI sequence, padding and
+            // save/restore pairs are checked below before committing.
+            if !self.pointer_slots.is_empty() || self.arguments.is_empty() {
+                return None;
+            }
+            for &(site, p) in &self.arguments {
+                let n = bytes(site)?;
+                let end = p.checked_add(n)?;
+                if n <= 0
+                    || p % n != 0
+                    || end > 0
+                    || offsets
+                        .iter()
+                        .flatten()
+                        .any(|&off| p < off.saturating_add(8) && off < end)
+                {
+                    return None;
+                }
+            }
         }
         let mut copied = HashSet::new();
         for &(p, ptr, store) in &self.pointer_slots {

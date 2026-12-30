@@ -10,6 +10,15 @@ fn check(
     outgoing: Option<u64>,
     edit: impl FnOnce(&mut [Option<i64>; 20]),
 ) -> (Graph, Plan) {
+    with_width(middle, outgoing, edit, |_| None)
+}
+
+fn with_width(
+    middle: &[u32],
+    outgoing: Option<u64>,
+    edit: impl FnOnce(&mut [Option<i64>; 20]),
+    size: impl Fn(Site) -> Option<i64>,
+) -> (Graph, Plan) {
     let mut words = vec![
         0xd10103ff, // sub sp,sp,#64
         0xf90013fe, // str lr,[sp,#32]
@@ -35,7 +44,7 @@ fn check(
     edit(&mut offsets);
     assert!(!scan.invalid, "{}", g.dump());
     scan.mark_overlaps();
-    scan.saved_area(&g, &mut plan, &offsets);
+    scan.saved_area(&g, &mut plan, &offsets, size);
     (g, plan)
 }
 
@@ -164,7 +173,7 @@ fn private_terminal_pair_needs_the_entire_unwind_proof() {
         offsets[0] = other;
         let mut plan = Plan::default();
         scan.mark_overlaps();
-        scan.saved_area(&g, &mut plan, &offsets);
+        scan.saved_area(&g, &mut plan, &offsets, |_| None);
         plan.action(PC, 1)
     };
     let save = 0xa9bf4ffe; // stp x30,x19,[sp,#-16]!
@@ -210,5 +219,74 @@ fn a_full_overwrite_must_dominate_all_reads_of_the_copied_address() {
     ] {
         let (g, p) = check(&[&[PTR, COPY, CALL][..], &body].concat(), None, |_| {});
         assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+    }
+}
+
+#[test]
+fn unwind_keeps_the_bounded_output_and_excludes_all_overlaps() {
+    let arg = |r: u32, off: u32| 0x910003e0 | (off << 10) | r; // ADD Xr, SP, #off
+    for (off, n, accepted) in [
+        (40, 8, true),
+        (40, 4, true),
+        (44, 4, true),
+        (39, 4, false),
+        (44, 8, false),
+        (32, 8, false),
+        (48, 4, false),
+        (40, 16, false),
+        (60, 8, false),
+    ] {
+        let (g, p) = with_width(&[arg(0, off), CALL], None, |_| {}, |_| Some(n));
+        let action = if accepted { Drop } else { Keep };
+        assert_eq!(p.action(PC + 4, 0), action, "{}", g.dump());
+        assert_eq!(p.action(PC + 8, 1), action);
+        assert_eq!(p.action(PC + 12, 0), Keep);
+        assert_eq!(p.action(PC + 20, 0), Keep);
+    }
+    for n in [Some(4), None, Some(8)] {
+        let (_, p) = with_width(
+            &[arg(0, 40), arg(1, 44), CALL],
+            None,
+            |_| {},
+            |site| if site.n == 0 { Some(4) } else { n },
+        );
+        assert_eq!(p.action(PC + 4, 0), if n == Some(4) { Drop } else { Keep });
+    }
+    let (_, p) = with_width(&[arg(0, 40), PTR, COPY, CALL], None, |_| {}, |_| Some(8));
+    assert_eq!(p.action(PC + 4, 0), Keep);
+}
+#[test]
+fn unwind_at_sp_requires_zero_outgoing_bytes() {
+    let bytes = [
+        0xd10083ffu32,
+        0xf90003fe,
+        0xa9014ff4,
+        0x910023e0,
+        CALL,
+        0xa9414ff4,
+        0xf94003fe,
+        0x910083ff,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let g = Graph::build(PC, &bytes, |_| 1, 0).unwrap();
+    for outgoing in [Some(0), Some(8), None] {
+        let mut scan = Scan::default();
+        walk(&g, |block, i, s, e| {
+            scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, None)
+        });
+        scan.mark_overlaps();
+        let mut offsets = [None; 20];
+        offsets[0] = Some(-8);
+        offsets[1] = Some(-16);
+        offsets[11] = Some(-32);
+        let mut plan = Plan::default();
+        scan.saved_area(&g, &mut plan, &offsets, |_| Some(8));
+        assert_eq!(
+            plan.action(PC + 4, 0),
+            if outgoing == Some(0) { Drop } else { Keep }
+        );
     }
 }

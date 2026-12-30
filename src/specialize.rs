@@ -275,8 +275,8 @@ fn class_container<'a>(
     Some((owner, c))
 }
 
-/// A closed interface returning its class variable through an implicit
-/// X8 buffer. Keep this out of class_call and the register-only ABI.
+/// Separate result-only evidence from the argument ABI. Auto-layout
+/// constructor stores cannot justify changing unrelated call sites.
 pub(crate) fn interface_result(
     m: &Model<'_>,
     ty: i32,
@@ -299,7 +299,9 @@ pub(crate) fn interface_result(
         &m.md.generic_parameters,
         args,
     )?;
-    let bytes = crate::layout::indirect_size(m, m.info(index as u32)?)?;
+    let info = m.info(index as u32)?;
+    let bytes =
+        crate::layout::indirect_size(m, info).or_else(|| crate::layout::auto_return(m, info))?;
     // Neither a second composite nor a borrowed address can alias the
     // destination. Restrict explicit arguments to ordinary integer values.
     for p in &method.parameters {

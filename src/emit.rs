@@ -403,6 +403,13 @@ impl<'a> Writer<'a> {
         self.consumed.extend(class_init.consumed);
         self.consumed
             .extend(self.analysis.consumed_delegate(self.g));
+        let checked = self.analysis.project_casts(
+            self.g,
+            self.model,
+            &self.facts,
+            &self.stack,
+            &mut self.lookup,
+        );
         let mut internal =
             crate::guard::interior(self.g, self.model, &self.facts, &self.stack, &self.lookup)
                 .into_iter()
@@ -425,6 +432,29 @@ impl<'a> Writer<'a> {
             let class_head = class_init.heads.contains(&index);
             let scan = self.lookup.redirect.contains_key(&index);
             for i in b.ops.clone() {
+                if !checked.is_empty()
+                    && let Some(cast) = checked.get(&i)
+                {
+                    let d = self.model.typedef(
+                        self.model
+                            .info(cast.ty as u32)
+                            .and_then(|t| t.definition)
+                            .expect("validated cast class"),
+                    );
+                    let prefix = if d.namespace.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}.", crate::model::namespace(&d.namespace))
+                    };
+                    let value = &self.values[cast.value as usize];
+                    let expr = format!("(global::{prefix}{})(object)({value})", bare(&d.name));
+                    if cast.at_return {
+                        c.exit = Some(format!("return {expr};"));
+                    } else {
+                        c.body.push(format!("_ = {expr};"));
+                    }
+                    continue;
+                }
                 if scan && self.lookup.silent.contains(&i) {
                     continue;
                 }
@@ -1345,7 +1375,7 @@ impl<'a> Writer<'a> {
                 ));
                 return;
             }
-            let mask = self.model.result_mask(m);
+            let mask = self.analysis.special_result(self.model, s.ins.pc, m);
             if mask == 3 {
                 self.pair_result(s, m.return_type, text, c);
             } else if let Some((_, count)) = self.model.hfa(m.return_type) {

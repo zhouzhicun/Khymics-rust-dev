@@ -435,13 +435,29 @@ impl Analysis {
             // Slot zero and immediate-offset fast paths need the closed
             // signature too. VAR can change both the register bank of an
             // argument and the type propagated from the managed result.
+            let mut auto_pair = false;
             let specialized = if let Some(ctx) = self.context_classes.get(&lookup.class) {
-                Some(crate::specialize::class_call(
-                    m,
-                    ctx.declaration,
-                    mid,
-                    &ctx.arguments,
-                )?)
+                let signature =
+                    crate::specialize::class_call(m, ctx.declaration, mid, &ctx.arguments);
+                if signature.is_some() {
+                    signature
+                } else {
+                    let (sig, size) = crate::specialize::interface_result(
+                        m,
+                        ctx.declaration,
+                        mid,
+                        &ctx.arguments,
+                    )?;
+                    if size != 16
+                        || s.ins.flow != Flow::CallIndirect
+                        || s.written(0).is_none()
+                        || s.written(1).is_none()
+                    {
+                        return None;
+                    }
+                    auto_pair = true;
+                    Some(sig)
+                }
             } else if register_call(m, method) {
                 None
             } else {
@@ -460,6 +476,9 @@ impl Analysis {
                 .fold(0u128, |mask, &(r, _)| mask | crate::graph::bit(r));
             if inputs & mask != mask || !self.confirm_pair(s, *load, hidden) {
                 return None;
+            }
+            if auto_pair {
+                self.auto_pairs.insert(s.ins.pc);
             }
             if let Some(signature) = specialized {
                 self.specialized
