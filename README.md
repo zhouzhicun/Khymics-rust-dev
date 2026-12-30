@@ -59,6 +59,8 @@ bin=./target/release/khymics
 
 ## 可复现检查
 
+可选的 [标量执行检查](tools/scalar-check/run.sh)需要 .NET 10 SDK 和已缓存的 Rust 依赖。脚本从合成 ELF 输入生成 12 个 C# 方法，直接编译并执行输出，对照 BigInteger 验证有符号与无符号的长乘法、累加减和寄存器右移。该检查不需要游戏样本。
+
 回归输入可以是一个目录，也可以是若干包子目录。每个包内放置 libil2cpp.so、global-metadata.dat 和无表头的 targets.tsv。五列以制表符分隔，依次为方法索引、入口虚拟地址、token、程序集文件名、方法名。每条记录先核对这五项，任何不匹配都记入报告并使最终退出码非零。
 
 ~~~sh
@@ -69,6 +71,7 @@ python3 tools/compare-output.py out/previous out/regression --native
 "$bin" --no-jump-tables regress cases out/without-tables -j 6
 tools/xdec-check/run.sh /path/to/xdec-master out/xdec
 tools/zword-check/run.sh /path/to/zword
+tools/scalar-check/run.sh
 ~~~
 
 回归命令在同一个线程池中最多同时分析两个包。只有两个输入文件对的总大小不超过 384 MiB 且至少有两个线程时才会并行，同一时刻只允许一个超过大方法阈值的任务。

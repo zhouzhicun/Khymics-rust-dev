@@ -1,5 +1,6 @@
 //! Runtime identities anchored at ELF dynamic function symbols. Look through
 //! exact AArch64 thunks only; do not decode or walk managed call graphs.
+mod cast;
 mod classes;
 mod exceptions;
 mod imports;
@@ -42,6 +43,7 @@ impl Helper {
                     | "il2cpp_codegen_rethrow"
                     | "il2cpp_codegen_raise_exception_reset_trace"
                     | "il2cpp_codegen_throw_null_reference_exception_message"
+                    | "il2cpp_codegen_raise_invalid_cast_exception"
                     | "cxa_terminate_caught"
             )
     }
@@ -389,6 +391,7 @@ pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> 
         }
     }
     exceptions::collect(native, &sites, &mut known);
+    cast::collect(native, &sites, &mut known);
     metadata::collect(native, &sites, &mut known);
     let inits = interface::collect(native, &sites, &mut known);
     known.retain(|a, _| !matches!(anchors.get(a), Some(None)));

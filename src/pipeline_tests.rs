@@ -290,7 +290,10 @@ fn terminal_expressions_respect_scalar_return_type() {
     assert!(typed(&cmp, 8).contains("? 1 : 0"));
     // lsr w0,w1,#31; ret
     let high = typed(&[0x531f7c20, 0xd65f03c0], 2);
-    assert!(high.contains(">>> 31) != 0"), "{high}");
+    assert!(
+        high.contains(">> 31) != 0") && high.contains("unchecked((uint)"),
+        "{high}"
+    );
     assert!(typed(&[0x1e2e1000, 0xd65f03c0], 12).contains("return 1.0F;"));
 }
 
@@ -410,4 +413,98 @@ fn structured_memory_keeps_the_pre_and_post_index_bases_distinct() {
         after.source
     );
     assert!(after.source.contains("Native.ldr4"), "{}", after.source);
+}
+
+#[test]
+fn string_operator_syntax_requires_a_concrete_metadata_contract() {
+    let mut data = example(&[0x14000030]);
+    data.elf[0x818..0x820].copy_from_slice(&0xe0000u64.to_le_bytes());
+    data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    data.elf[0x838..0x840].copy_from_slice(&0x20000u64.to_le_bytes());
+    let mut m = Model::load(&data).unwrap();
+    m.md.types[0].name = "String".into();
+    m.md.types[0].namespace = "System".into();
+    let method = &mut m.md.methods[0];
+    method.return_type = 17;
+    method.generic_container = -1;
+    method.flags |= 0x810;
+    method.name = "op_Equality".into();
+    let mut right = method.parameters[0].clone();
+    right.name = "other".into();
+    method.parameters.push(right);
+    let src = recover(&m, 0, 128, false).unwrap().source;
+    assert!(src.contains("(string)(arg) == (string)(other)"), "{src}");
+    m.md.methods[0].flags &= !0x800;
+    assert!(
+        recover(&m, 0, 128, false)
+            .unwrap()
+            .source
+            .contains("String.op_Equality(")
+    );
+}
+
+#[test]
+fn native_pointer_comparison_converts_before_dynamic_dispatch() {
+    let mut data = example(&[0xf9400808, 0xf100011f, 0x1a9f07e0, 0xd65f03c0]);
+    data.elf[0x818..0x820].copy_from_slice(&0xf0000u64.to_le_bytes());
+    data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    data.elf[0x838..0x840].copy_from_slice(&0x20000u64.to_le_bytes());
+    let mut m = Model::load(&data).unwrap();
+    m.md.methods[0].return_type = 17;
+    let src = recover(&m, 0, 128, false).unwrap().source;
+    assert!(
+        src.contains("(long)(nint)") && src.contains("!= 0"),
+        "{src}"
+    );
+}
+
+#[test]
+fn comparison_uses_entry_types_only_until_overwritten() {
+    for (first, uses_arg) in [(0xd503201fu32, true), (0xd2800041, false)] {
+        // compare a loaded native pointer against an argument, then against
+        // an immediate written into the same physical argument register.
+        let mut data = example(&[first, 0xf9400808, 0xeb01011f, 0x1a9f07e0, 0xd65f03c0]);
+        data.elf[0x818..0x820].copy_from_slice(&0xf0000u64.to_le_bytes());
+        let m = Model::load(&data).unwrap();
+        let src = recover(&m, 0, 128, false).unwrap().source;
+        assert_eq!(src.contains("(nint)(arg)"), uses_arg, "{src}");
+        assert!(src.contains("(nint)(__x8_"), "{src}");
+    }
+}
+
+#[test]
+fn scalar_long_products_extend_both_operands_before_multiplication() {
+    // All long multiply forms, with and without an accumulator.
+    for (word, kind, acc) in [
+        (0x9b017c20, "(long)(int)", ""),
+        (0x9ba17c20, "(ulong)(uint)", ""),
+        (0x9b01fc20, "(long)(int)", "-"),
+        (0x9ba1fc20, "(ulong)(uint)", "-"),
+        (0x9b010420, "(long)(int)", "+"),
+        (0x9ba10420, "(ulong)(uint)", "+"),
+        (0x9b018420, "(long)(int)", "-"),
+        (0x9ba18420, "(ulong)(uint)", "-"),
+    ] {
+        let word = word | 0x00200000u32;
+        let result = run(&[word, 0xd65f03c0]);
+        let text = result.source;
+        assert_eq!(result.opaque, 0, "{text}");
+        assert!(
+            text.contains(kind)
+                && text.contains(" * ")
+                && text.contains(acc)
+                && text.contains("return unchecked((int)"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn large_comparisons_do_not_emit_a_redundant_flags_statement() {
+    // mul-long; lsr x9,x8,#63; asr x8,x8,#34; add w8,w8,w9; cmp w8,#1
+    let text = run(&[
+        0x9b217c28, 0xd37ffd09, 0x9362fd08, 0x0b090108, 0x7100051f, 0x1a9f17e0, 0xd65f03c0,
+    ])
+    .source;
+    assert!(!text.contains("Native.") && text.contains("== 1"), "{text}");
 }

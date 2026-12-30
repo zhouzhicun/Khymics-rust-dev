@@ -35,6 +35,7 @@ pub(super) struct Sites {
     pub guards: Vec<u64>,
     pub interface: Vec<u64>,
     pub isinst: Vec<u64>,
+    pub cast: Vec<u64>,
     pub generic_lookup: Vec<u64>,
 }
 impl Sites {
@@ -49,6 +50,9 @@ impl Sites {
         let [a, b, c] = words.map(u32::from_le_bytes);
         match a {
             PUSH_LR if b >> 26 == 0x25 || b & 0xffc07fff == 0xa9007c1f => self.calls.push(start),
+            0xd100c3ff if matches!(b, 0xa9024ffe | 0xa9027bf3) && c == 0xf9400008 => {
+                self.cast.push(start)
+            }
             0xd100c3ff
                 if b & 0xffc003e0 == 0xa90003e0
                     && c & 0xffc003e0 == 0xa90003e0

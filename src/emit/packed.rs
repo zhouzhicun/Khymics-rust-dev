@@ -144,7 +144,7 @@ impl Writer<'_> {
             } else {
                 value
             };
-            self.raw_loads.insert(s.written(dst)?);
+            self.raw_integers.insert(s.written(dst)?);
             self.assign(s, dst, value, true, c);
         } else {
             if span.fields.len() < 2 {

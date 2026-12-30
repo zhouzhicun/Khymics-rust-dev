@@ -2,6 +2,7 @@
 mod barrier;
 mod packed;
 mod receiver;
+mod scalar;
 use crate::{
     arm64::{Flow, Op},
     graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, name, reg},
@@ -159,8 +160,10 @@ struct Writer<'a> {
     fp_comparisons: std::collections::HashMap<Id, (String, String)>,
     vector_defs: std::collections::HashSet<Id>,
     bool_outputs: std::collections::HashSet<Id>,
-    raw_loads: std::collections::HashSet<Id>,
+    raw_integers: std::collections::HashSet<Id>,
+    wide_results: std::collections::HashSet<Id>,
     live_in: Vec<bool>,
+    argument_types: [Option<i32>; 8],
     stack: crate::stack::Plan,
     facts: crate::usage::Facts,
     analysis: crate::infer::Analysis,
@@ -179,10 +182,14 @@ impl<'a> Writer<'a> {
         let mut aggregates = std::collections::HashMap::new();
         let mut parts = std::collections::HashMap::new();
         let mut live_in = vec![false; 66];
+        let mut argument_types = [None; 8];
         for r in 0..66u8 {
             values[r as usize] = format!("Native.Input(\"{}\")", name(r));
         }
         for (r, label, t) in model.params(&model.md.methods[id]) {
+            if let Some(slot) = argument_types.get_mut(r as usize) {
+                *slot = Some(t);
+            }
             if (V0..V0 + 8).contains(&r)
                 && let Some((_, count)) = model.hfa(t)
             {
@@ -257,8 +264,10 @@ impl<'a> Writer<'a> {
             fp_comparisons: Default::default(),
             vector_defs: Default::default(),
             bool_outputs,
-            raw_loads: Default::default(),
+            raw_integers: Default::default(),
+            wide_results: Default::default(),
             live_in,
+            argument_types,
             stack,
             facts,
             analysis,
@@ -379,6 +388,12 @@ impl<'a> Writer<'a> {
         }
         if let Some(r) = reg(a) {
             let v = self.get(s, r);
+            if a.starts_with('w')
+                && !self.wide_results.is_empty()
+                && s.read(r).is_some_and(|id| self.wide_results.contains(&id))
+            {
+                return format!("unchecked((int)({v}))");
+            }
             if a.starts_with(['s', 'd', 'h', 'b'])
                 && s.read(r).is_some_and(|id| self.vector_defs.contains(&id))
             {
@@ -416,7 +431,13 @@ impl<'a> Writer<'a> {
         }
         // Materialize calls and memory reads at their original position. Never
         // duplicate long expression trees or move a potentially throwing read.
-        if effect || expr.len() > 128 || (self.g.uses[i] > 1 && expr.len() > 26) {
+        // A single-use flags value is a fallback for conditions that cannot
+        // use the original comparison. Materializing it eagerly produces a
+        // dead Native.Flags call as soon as the operands become long.
+        if effect
+            || (r != FLAGS || self.g.uses[i] != 1)
+                && (expr.len() > 128 || (self.g.uses[i] > 1 && expr.len() > 26))
+        {
             let symbol = ident_of(r, id);
             let _ = writeln!(self.decls, "    dynamic {symbol};");
             c.body.push(format!("{symbol} = {expr};"));
@@ -497,8 +518,9 @@ impl<'a> Writer<'a> {
         // managed return value or call parameter. Apply the ABI narrowing
         // at this use, without changing the value for other consumers.
         if first < V0
-            && !self.raw_loads.is_empty()
-            && s.read(first).is_some_and(|v| self.raw_loads.contains(&v))
+            && !self.raw_integers.is_empty()
+            && s.read(first)
+                .is_some_and(|v| self.raw_integers.contains(&v))
             && let Some(info) = self.model.info(ty as u32).filter(|v| !v.by_ref)
         {
             match info.kind {
@@ -545,6 +567,9 @@ impl<'a> Writer<'a> {
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
         let (mut receiver, mut args) = self.arguments(s, id);
+        if let Some(expr) = self.equality(id, &args) {
+            return expr;
+        }
         if let Some(ty) = self.elided_receiver(s, id) {
             if m.name == ".ctor" && !args.is_empty() {
                 for (param, arg) in m.parameters.iter().zip(&mut args) {
@@ -1070,7 +1095,7 @@ impl<'a> Writer<'a> {
         let n = literal(shift);
         let code = match kind {
             "lsl" => return format!("({v} << {n})"),
-            "lsr" => return format!("({v} >>> {n})"),
+            "lsr" => return scalar::logical_right(&v, &n, s.ins.operands[i].starts_with('x')),
             "asr" => return format!("({v} >> {n})"),
             "ror" => return format!("Native.Ror({v}, {n})"),
             "sxtw" => "int",
@@ -1196,8 +1221,9 @@ impl<'a> Writer<'a> {
             if let Some(id) = s.written(FLAGS)
                 && matches!(op, "cmp" | "subs")
             {
-                self.comparisons
-                    .insert(id, (left.clone(), right.clone(), ins.word >> 31 != 0));
+                let a = self.compare_value(s, n, left.clone());
+                let b = self.compare_value(s, n + 1, right.clone());
+                self.comparisons.insert(id, (a, b, ins.word >> 31 != 0));
             }
             self.assign(
                 s,
@@ -1231,7 +1257,21 @@ impl<'a> Writer<'a> {
                 s.written(r)
                     .is_some_and(|id| self.bool_outputs.contains(&id))
             };
-            let val = if matches!(ins.op, Op::Vector | Op::VectorShift)
+            let long_product = dest.starts_with('x')
+                && matches!(
+                    op,
+                    "smull"
+                        | "umull"
+                        | "smnegl"
+                        | "umnegl"
+                        | "smaddl"
+                        | "umaddl"
+                        | "smsubl"
+                        | "umsubl"
+                );
+            let val = if long_product {
+                Some(scalar::long_product(op, &a, &b, third))
+            } else if matches!(ins.op, Op::Vector | Op::VectorShift)
                 || matches!(op, "addv" | "saddlv" | "uaddlv" | "movi" | "mvni")
             {
                 self.vector(s, r)
@@ -1245,12 +1285,24 @@ impl<'a> Writer<'a> {
                     "orr" => "|",
                     "eor" => "^",
                     "lsl" => "<<",
-                    "lsr" => ">>>",
+                    "lsr" => ">>",
                     "asr" => ">>",
                     _ => "",
                 };
                 if !sign.is_empty() {
-                    let expr = format!("({a} {sign} {})", self.shifted(s, 2));
+                    let expr = if op == "lsr" {
+                        scalar::logical_right(&a, &b, dest.starts_with('x'))
+                    } else if op == "asr" {
+                        let ty = if dest.starts_with('x') { "long" } else { "int" };
+                        let n = if imm(&b).is_some() {
+                            b.clone()
+                        } else {
+                            format!("unchecked((int)({b}))")
+                        };
+                        format!("(unchecked(({ty})({a})) >> {n})")
+                    } else {
+                        format!("({a} {sign} {})", self.shifted(s, 2))
+                    };
                     Some(if op == "lsr" && returns_bool() {
                         format!("({expr} != 0)")
                     } else {
@@ -1398,6 +1450,16 @@ impl<'a> Writer<'a> {
                 }
             };
             if let Some(expr) = val {
+                if (long_product || matches!(op, "lsr" | "asr"))
+                    && r < crate::graph::SP
+                    && !(op == "lsr" && returns_bool())
+                    && let Some(id) = s.written(r)
+                {
+                    self.raw_integers.insert(id);
+                    if dest.starts_with('x') {
+                        self.wide_results.insert(id);
+                    }
+                }
                 self.assign(s, r, expr, false, c);
                 return;
             }
