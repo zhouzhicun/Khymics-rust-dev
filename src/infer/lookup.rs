@@ -416,7 +416,7 @@ impl Analysis {
             let mut pair_uses = 0;
             let mut call = None;
             for s in ops(join).iter().take(16) {
-                if s.ins.flow == Flow::CallIndirect {
+                if matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect) {
                     call = Some(s);
                     break;
                 }
@@ -427,7 +427,9 @@ impl Analysis {
                     && s.outputs.iter().all(|(_, v)| reads.contains(v))
                 {
                     pair_uses += 1;
-                } else if !indirect::argument_step(s, facts) {
+                } else if !indirect::argument_step(s, facts)
+                    && !self.tail_restores.contains(&s.ins.pc)
+                {
                     return None;
                 }
             }

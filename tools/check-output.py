@@ -14,6 +14,11 @@ issues = []
 seen = set()
 strings = re.compile(r'"(?:[^"\\]|\\.)*"')
 temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
+# Exact-width snapshots of contiguous primitive fields. Accept only
+# the two to four scalar components emitted by packed/copy.rs.
+scalar = r'(?:char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double)'
+tuple_local = re.compile(r'^[ \t]*\(' + scalar + r'(?:, ' + scalar +
+                         r'){1,3}\) (__[xv]\d+_\d+);$', re.M)
 # Managed ref/out stack locals and byref-like results have explicit types.
 typed_local = re.compile(
     r'^[ \t]*(?!(?:dynamic|return|throw|goto|yield)\b)'
@@ -38,6 +43,8 @@ for r in rows:
     decls = re.findall(r'dynamic (' + temp + ')', code)
     if "__stack" in code or "__result_" in code:
         decls.extend(typed_local.findall(code))
+    if ") __" in code:
+        decls.extend(tuple_local.findall(code))
     if set(re.findall(temp, code)) - set(decls) or len(decls) != len(set(decls)):
         issues.append([key, "temp declarations"])
     if any(code.count(a) != code.count(b) for a, b in [('(', ')'), ('{', '}'), ('[', ']')]):

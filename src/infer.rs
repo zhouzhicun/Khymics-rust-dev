@@ -8,6 +8,7 @@ mod generic;
 mod indirect;
 pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
+mod nested;
 mod span;
 use crate::layout::{fields, width};
 use crate::{
@@ -124,6 +125,7 @@ fn merge(a: Tag, b: Tag, m: &Model<'_>) -> Tag {
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum Access {
     Member(Id, Field),
+    Nested(Id, usize, Field),
     Static(i32, Field),
     Length(Id),
     Index {
@@ -175,6 +177,7 @@ pub(crate) struct Analysis {
     integer_conversions: HashMap<Id, (bool, i64)>,
     pub calls: HashMap<u64, usize>,
     context_classes: HashMap<Id, crate::layout::ContextClass>,
+    tail_restores: std::collections::HashSet<u64>,
     dispatch_reads: HashMap<u64, (Id, Id)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
     pub delegate_receivers: HashMap<u64, Id>,
@@ -350,10 +353,7 @@ impl Analysis {
                     {
                         return None;
                     }
-                    let element = elem
-                        .definition
-                        .and_then(|d| m.md.types.get(d as usize))
-                        .map(|d| d.byval_type);
+                    let element = crate::layout::array_element(m, info.data, elem);
                     Some(Access::Index {
                         base: a.root,
                         subscript: a.index.map(|v| v.0),
@@ -362,7 +362,19 @@ impl Analysis {
                         element,
                     })
                 } else if a.index.is_none() && !info.by_ref {
-                    Some(Access::Member(a.root, field(m, t, a.offset, bytes, false)?))
+                    if let Some(f) = field(m, t, a.offset, bytes, false).or_else(|| {
+                        // An open class can have a proven invariant prefix even when
+                        // another member depends on an unknown type argument.
+                        crate::layout::generic_reference_field(m, t, a.offset).filter(|f| {
+                            f.width == bytes
+                                && (load
+                                    || m.info(f.ty as u32)
+                                        .is_some_and(|t| t.attributes & 0x20 == 0))
+                        })
+                    }) {
+                        return Some(Access::Member(a.root, f));
+                    }
+                    nested::member(m, a.root, t, a.offset, bytes, load)
                 } else {
                     None
                 }
@@ -376,16 +388,9 @@ impl Analysis {
         element.by_ref = false;
         let address = self.origin(id);
         let bytes = width(m, element)?;
-        let access = self.classify(m, address, bytes, false).or_else(|| {
-            if address.index.is_some() {
-                return None;
-            }
-            let field =
-                crate::layout::generic_reference_field(m, self.ty(address.root)?, address.offset)?;
-            (field.width == bytes).then_some(Access::Member(address.root, field))
-        })?;
+        let access = self.classify(m, address, bytes, false)?;
         let actual = match access {
-            Access::Member(_, f) | Access::Static(_, f) => {
+            Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f) => {
                 // Readonly belongs to the field declaration, not to the
                 // type argument substituted for an open field.
                 let declared = m.md.fields.get(f.number)?.type_index;
@@ -408,7 +413,9 @@ impl Analysis {
         let operand = s.ins.operands.get(n)?;
         let fp = operand.starts_with(['s', 'd', 'q', 'v']);
         let info = match access {
-            Access::Member(_, f) | Access::Static(_, f) => m.info(f.ty as u32)?,
+            Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f) => {
+                m.info(f.ty as u32)?
+            }
             Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
             Access::Length(_) => return (!fp).then_some(access),
         };
@@ -522,7 +529,9 @@ impl Analysis {
             _ => {}
         }
         match self.classify(m, a, bytes, true) {
-            Some(Access::Member(_, f) | Access::Static(_, f)) => Value(f.ty),
+            Some(Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f)) => {
+                Value(f.ty)
+            }
             Some(Access::Index {
                 element: Some(t), ..
             }) => Value(t),
@@ -756,7 +765,7 @@ impl Analysis {
         };
         a.track(g);
         a.solve(g, m, method, facts);
-        a.bind_calls(g, m, facts);
+        a.bind_calls(g, m, facts, method);
         a.bind_delegates(g, m);
         a.direct_results(g, m, facts);
         if !a.calls.is_empty() || !a.specialized.is_empty() {

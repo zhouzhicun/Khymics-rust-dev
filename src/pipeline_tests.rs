@@ -1132,3 +1132,59 @@ fn extended_compare_shifts_after_widening_and_reads_the_prior_predicate() {
         t.source
     );
 }
+
+#[test]
+fn one_carrier_copies_equal_lanes_at_the_original_memory_operations() {
+    // ldr d0,[x0,#16]; str w1,[x0,#16]; stur d0,[x0,#20].
+    // Overlap and a clobber: the two old fields must be sampled before
+    // either write. Reading this.Right at the final store would be wrong.
+    let words = [0xfd400800, 0xb9001001, 0xfc014000, 0xd65f03c0];
+    let text = packed_literal(&words, 8, [0; 4], false);
+    let load = text
+        .find(" = (this.Field, this.Right);")
+        .unwrap_or_else(|| panic!("{text}"));
+    let clobber = text
+        .find("this.Field = arg;")
+        .unwrap_or_else(|| panic!("{text}"));
+    let store = text
+        .find("(this.Right, this.Next) = __v")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        load < clobber && clobber < store && text.contains("(int, int) __v"),
+        "{text}"
+    );
+    for (ldr, str, decl) in [
+        (0x3dc00400, 0x3d800400, "(float, float, float, float) __v"),
+        (0xf9400808, 0xf9000808, "(float, float) __x"),
+    ] {
+        let text = packed_literal(&[ldr, str, 0xd65f03c0], 12, [0; 4], false);
+        assert!(
+            text.contains(decl) && !text.contains("Native.str") && !text.contains("Native.ldr"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn carrier_copies_reject_other_uses_gaps_and_unstable_addresses() {
+    let load = 0xfd400800;
+    let store = 0xfd000800;
+    let ret = 0xd65f03c0;
+    for code in [
+        vec![load, store, store, ret],
+        vec![load, 0x54000040, store, ret],
+        vec![load, 0xbd001000, ret],
+        vec![load, 0xfc010c00, ret],
+        vec![load, 0xfd000820, ret],
+        vec![load, 0x1e604001, store, ret],
+        vec![load, 0x1e604020, store, ret],
+        vec![0x6d410000, store, ret],
+    ] {
+        let text = paired_fields(&code, 20, 0);
+        assert!(!text.contains("(int, int) __v"), "{code:x?} {text}");
+    }
+    for (offset, flags) in [(16, 0), (17, 0), (21, 0), (20, 0x10)] {
+        let text = paired_fields(&[load, store, ret], offset, flags);
+        assert!(!text.contains("(int, int) __v"), "{text}");
+    }
+}

@@ -164,6 +164,28 @@ pub(crate) fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
     }
 }
 
+/// Preserve the runtime identity of a closed reference element. The
+/// definition index would turn C<int> into C<T>, and a jagged array has
+/// no definition at all. Do not propagate a generic aggregate loaded
+/// into a register as an address into the array's unboxed storage.
+pub(crate) fn array_element(m: &Model<'_>, address: u64, elem: TypeInfo) -> Option<i32> {
+    if elem.by_ref {
+        return None;
+    }
+    match elem.kind {
+        0x11 | 0x12 => Some(m.md.types.get(elem.definition? as usize)?.byval_type),
+        2 | 0xe | 0x15 | 0x1c | 0x1d
+            if (elem.kind == 2 || reference(m, elem)) && closed_element(m, elem) =>
+        {
+            m.type_ids
+                .get_or_init(|| m.native.type_indices())
+                .get(&address)
+                .copied()
+        }
+        _ => None,
+    }
+}
+
 /// An exact reference or a direct, closed interface implementation. The
 /// registration is authoritative even when distinct types print alike.
 pub(crate) fn reference_store(m: &Model<'_>, src: TypeInfo, dst: TypeInfo) -> bool {

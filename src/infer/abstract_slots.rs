@@ -36,7 +36,7 @@ fn intrinsic(m: &Model<'_>, t: TypeInfo, slot: u32) -> Option<usize> {
     .then_some(mid)
 }
 
-fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize> {
+pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize> {
     if slot >= u32::from(u16::MAX) {
         return None;
     }
@@ -384,5 +384,57 @@ mod tests {
         assert_eq!(declaration(&m, 2, 0), Some(0));
         m.md.vtable_methods[0] = 0x60000003;
         assert_eq!(declaration(&m, 2, 0), None);
+    }
+
+    #[test]
+    fn tail_binding_requires_a_private_pair_and_the_entry_link() {
+        let input = input();
+        let m = hierarchy(&input);
+        let check = |words: &[u32], expected: bool| {
+            let bytes = words
+                .iter()
+                .copied()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.tags[0] = Tag::Value(1);
+            a.track(&g);
+            let facts = Facts::default();
+            a.bind_calls(&g, &m, &facts, 0);
+            let pc = g.steps.last().unwrap().ins.pc;
+            assert_eq!(
+                a.calls.get(&pc).copied(),
+                expected.then_some(0),
+                "{}",
+                g.dump()
+            );
+            g.refine_arguments(1, |s| a.calls.get(&s.ins.pc).map(|_| (1, 1)));
+            let br = g.steps.last().unwrap();
+            assert!(br.read(8).is_some());
+            assert_eq!(br.read(0).is_some(), expected);
+            assert_eq!(br.inputs.len(), 1 + usize::from(expected));
+            if expected {
+                let reads = a.consumed_dispatch(&g, &facts);
+                assert!(reads.contains(&br.read(8).unwrap()));
+            }
+        };
+        let base = 0xf9400009; // ldr x9,[x0]
+        let pair = 0xa9538528; // ldp x8,x1,[x9,#312]
+        let br = 0xd61f0100;
+        let save = 0xa9bf7bfd;
+        let restore = 0xa8c17bfd;
+        check(&[base, pair, br], true);
+        check(&[save, base, pair, restore, br], true);
+        check(&[base, 0xa9538928, br], false); // wrong MethodInfo register
+        check(&[base, pair, 0xf900013f, br], false); // intervening store
+        check(&[base, pair, 0xaa0403fe, br], false); // foreign return link
+        check(&[base, pair, 0xaa0803e5, br], false); // target escapes
+        check(&[save, base, pair, br], false); // frame still live
+        check(&[save, base, pair, 0xa8c173fd, br], false); // restores X28, not LR
+        check(&[0xf9400049, pair, br], false);
     }
 }

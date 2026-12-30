@@ -805,3 +805,118 @@ fn join_only_coalesces_matching_pair_or_all_zero_predecessors() {
         words[idx] = prev;
     }
 }
+
+fn access_source(m: &mut Model<'_>, parameter: i32, words: &[u32]) -> String {
+    let method = &mut m.md.methods[0];
+    method.flags |= 16;
+    method.parameters[0].type_index = parameter;
+    method.return_type = 3;
+    let bytes = words
+        .iter()
+        .copied()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = crate::graph::Graph::build(0x2000, &bytes, |_| 0, 1).unwrap();
+    let facts = crate::usage::analyze(&g, m);
+    let analysis = crate::infer::Analysis::new(&g, m, 0, &facts);
+    crate::emit::render(m, &g, 0, facts, analysis).unwrap().0
+}
+
+#[test]
+fn array_load_preserves_closed_arguments_not_definition_or_struct_address() {
+    let mut input = collection_input();
+    input.elf[0x8e0..0x8e8].copy_from_slice(&0x7d0u64.to_le_bytes()); // Marker<int>[]
+    let mut m = model(&input, &[1]);
+    m.md.types[0].bitfield = 0;
+    m.md.types[0].parent_type = 11;
+    m.md.fields[0].name = "payload".into();
+    let elem = m.info(5).unwrap();
+    assert_eq!(array_element(&m, 0x7d0, elem), Some(5));
+    assert_eq!(array_element(&m, 0x7d1, elem), None);
+    let src = access_source(&mut m, 10, &[0xf9401008, 0xb9401100, 0xd65f03c0]);
+    assert!(
+        src.contains("[0]") && src.contains(".payload") && !src.contains("Native.ldr"),
+        "{src}"
+    );
+    m.md.types[0].bitfield = 1;
+    assert_eq!(array_element(&m, 0x7d0, elem), None);
+    m.md.types[0].bitfield = 0;
+    m.md.generic_containers[0].is_method = true;
+    assert_eq!(array_element(&m, 0x7d0, elem), None);
+}
+
+#[test]
+fn ordinary_memory_requires_a_proven_generic_prefix_and_matching_width() {
+    let input = ref_layout_fixture();
+    let mut m = generic_class(&input);
+    m.md.fields[1].name = "count".into();
+    let load = |m: &mut Model<'_>, word| access_source(m, 0, &[word, 0xd65f03c0]);
+    assert!(load(&mut m, 0xb9401800).contains(".count"));
+    assert!(!load(&mut m, 0xf9400c00).contains(".count")); // 8 bytes, field is 4
+    m.md.generic_parameters[0].constraint_count = 0;
+    assert!(!load(&mut m, 0xb9401800).contains(".count"));
+}
+
+fn holder(input: &Inputs) -> Model<'_> {
+    // Marker<T> { bool valid; T number; }, Holder { Marker<int> record; }
+    let mut m = model(input, &[2, 1, 5]);
+    m.md.types[0].flags = 8;
+    m.md.types[0].field_count = 2;
+    m.md.fields[1].name = "number".into();
+    m.md.fields[2].name = "record".into();
+    let mut holder = m.md.types[0].clone();
+    holder.name = "Holder".into();
+    holder.byval_type = 9;
+    holder.bitfield = 0;
+    holder.generic_container = -1;
+    holder.field_start = 2;
+    holder.field_count = 1;
+    holder.parent_type = 4;
+    m.md.types.push(holder);
+    m.fields.push(Default::default());
+    m
+}
+
+#[test]
+fn embedded_generic_member_keeps_object_storage_and_rejects_nonexact_paths() {
+    let mut input = ref_layout_fixture();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x6e0..0x6e8].copy_from_slice(&16u64.to_le_bytes());
+    let mut m = holder(&input);
+    let path = ".record.number";
+    let read = [0xb9401400, 0xd65f03c0]; // ldr w0,[x0,#20]
+    let write = [0xb900141f, 0xd65f03c0]; // str wzr,[x0,#20]
+    for words in [read, write] {
+        let src = access_source(&mut m, 9, &words);
+        assert!(src.contains(path), "{src}");
+    }
+    for op in [0x79402800, 0xb9401000, 0xbd401400] {
+        // partial, padding, wrong register bank
+        assert!(!access_source(&mut m, 9, &[op, 0xd65f03c0]).contains(path));
+    }
+    m.md.types[0].flags |= 0x10;
+    assert!(!access_source(&mut m, 9, &read).contains(path));
+    input.elf[0x7d8] |= 0x20; // readonly record
+    let mut m = holder(&input);
+    assert!(access_source(&mut m, 9, &read).contains(path));
+    assert!(!access_source(&mut m, 9, &write).contains(path));
+}
+
+#[test]
+fn inline_float_member_requires_the_right_register_bank_and_mutable_leaf() {
+    let mut input = ref_layout_fixture();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x6e0..0x6e8].copy_from_slice(&16u64.to_le_bytes());
+    input.elf[0x7ba] = 12; // Marker<float>
+    let mut m = holder(&input);
+    let path = ".record.number";
+    let read = [0xbd401400, 0xd65f03c0];
+    let write = [0xbd001400, 0xd65f03c0];
+    assert!(access_source(&mut m, 9, &read).contains(path));
+    assert!(access_source(&mut m, 9, &write).contains(path));
+    assert!(!access_source(&mut m, 9, &[0xb9401400, 0xd65f03c0]).contains(path));
+    input.elf[0x798] |= 0x20; // readonly on the T declaration, not float
+    let mut m = holder(&input);
+    assert!(access_source(&mut m, 9, &read).contains(path));
+    assert!(!access_source(&mut m, 9, &write).contains(path));
+}

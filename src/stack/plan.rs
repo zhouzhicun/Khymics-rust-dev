@@ -294,7 +294,9 @@ impl Scan {
             self.addresses.insert(out, input);
         }
         for &(r, id) in &s.inputs {
-            if !derived(r) {
+            // The synthetic SP input of an unresolved exit records frame
+            // balance. It does not pass a stack address to the target.
+            if !derived(r) || r == SP && ins.flow == Flow::JumpIndirect {
                 continue;
             }
             if !call
@@ -586,8 +588,12 @@ impl Scan {
             let s = &g.steps[site.i];
             let last = &g.steps[g.blocks[site.block].ops.end - 1];
             let id = s.written(r)?;
-            let used_to_return =
-                r == 30 && last.ins.flow == Flow::Return && last.read(r) == Some(id);
+            let used_to_return = r == 30
+                && (last.ins.flow == Flow::Return
+                    || last.ins.flow == Flow::JumpIndirect
+                        && last.read(crate::graph::MEM).is_some()
+                        && last.ins.operands.first().and_then(|v| reg(v)) != Some(30))
+                && last.read(r) == Some(id);
             if previous == Some(site.block)
                 || !site.load(g)
                 || site.reg(g) != Some(r)

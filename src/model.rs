@@ -653,6 +653,42 @@ impl<'a> Model<'a> {
         (names.len() == usize::from(count)).then_some(names)
     }
 
+    /// A flat HFA may also be assembled from independently computed
+    /// lanes. An object initializer must not run user initialization code
+    /// or assign a readonly field, even if reading its name was valid.
+    pub(crate) fn writable_hfa_members(&self, ty: i32) -> Option<Vec<String>> {
+        let fields = self.hfa_members(ty)?;
+        let def = self
+            .md
+            .types
+            .get(self.info(ty as u32)?.definition? as usize)?;
+        if def.flags & 0x18 != 8 || def.bitfield & 3 != 1 {
+            return None;
+        }
+        for field in self
+            .md
+            .fields
+            .get(def.field_start as usize..def.field_start.checked_add(def.field_count)? as usize)?
+        {
+            let t = self.info(field.type_index as u32)?;
+            if t.attributes & 0x50 == 0 && t.attributes & 0x20 != 0 {
+                return None;
+            }
+        }
+        if self
+            .md
+            .methods
+            .get(
+                def.method_start as usize..def.method_start.checked_add(def.method_count)? as usize,
+            )?
+            .iter()
+            .any(|f| matches!(f.name.as_str(), ".cctor" | ".ctor") && f.parameters.is_empty())
+        {
+            return None;
+        }
+        Some(fields)
+    }
+
     fn hfa_info(&self, info: TypeInfo) -> Option<Hfa> {
         if info.by_ref || !matches!(info.kind, 0x11 | 0x15) {
             return None;
@@ -1071,6 +1107,24 @@ mod abi_tests {
         data.elf[0x818] = 6;
         let mut m = named(&data);
         assert_eq!(m.hfa_members(0).unwrap(), ["first", "second"]);
+        m.md.types[0].flags = 8;
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].method_count = 0;
+        assert_eq!(m.writable_hfa_members(0).unwrap(), ["first", "second"]);
+        m.md.types[0].method_count = 1;
+        m.md.methods[0].parameters.clear();
+        m.md.methods[0].name = ".ctor".into();
+        assert!(m.writable_hfa_members(0).is_none());
+        m.md.methods[0].name = ".cctor".into();
+        assert!(m.writable_hfa_members(0).is_none());
+        let mut readonly = input(4, 24);
+        readonly.elf[0x818] = 0x26;
+        let mut other = named(&readonly);
+        other.md.types[0].flags = 8;
+        other.md.types[0].bitfield = 1;
+        other.md.types[0].method_count = 0;
+        assert!(other.hfa_members(0).is_some());
+        assert!(other.writable_hfa_members(0).is_none());
         m.md.fields[1].name = "first".into();
         assert!(m.hfa_members(0).is_none());
         let mut gap = input(8, 24);

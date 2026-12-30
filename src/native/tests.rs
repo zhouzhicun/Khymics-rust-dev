@@ -251,7 +251,7 @@ fn table_in_rx_needs_an_unambiguous_immutable_data_section() {
     assert!(
         Native::parse(&b, &[])
             .unwrap()
-            .jump_table_bytes(0x4180, 4)
+            .jump_table_bytes(0x4180, 4, 0x4100)
             .is_none()
     );
     b.resize(0x9c0, 0);
@@ -270,10 +270,13 @@ fn table_in_rx_needs_an_unambiguous_immutable_data_section() {
     ];
     write(&mut b, 0x940, &section);
     let n = Native::parse(&b, &[]).unwrap();
-    assert_eq!(n.jump_table_bytes(0x4180, 32), Some(&b[0x180..0x1a0]));
+    assert_eq!(
+        n.jump_table_bytes(0x4180, 32, 0x4100),
+        Some(&b[0x180..0x1a0])
+    );
     assert!(n.readonly(0x4180, 4).is_none());
-    assert!(n.jump_table_bytes(0x417f, 4).is_none());
-    assert!(n.jump_table_bytes(0x419e, 4).is_none());
+    assert!(n.jump_table_bytes(0x417f, 4, 0x4100).is_none());
+    assert!(n.jump_table_bytes(0x419e, 4, 0x4100).is_none());
     for (at, word) in [
         (0x940, u64::from(elf::SHT_NOBITS) << 32),
         (0x948, u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR)),
@@ -288,7 +291,7 @@ fn table_in_rx_needs_an_unambiguous_immutable_data_section() {
         assert!(
             Native::parse(&altered, &[])
                 .unwrap()
-                .jump_table_bytes(0x4180, 4)
+                .jump_table_bytes(0x4180, 4, 0x4100)
                 .is_none(),
             "{at:x}/{word:x}"
         );
@@ -298,7 +301,7 @@ fn table_in_rx_needs_an_unambiguous_immutable_data_section() {
     assert!(
         Native::parse(&b, &[])
             .unwrap()
-            .jump_table_bytes(0x4180, 4)
+            .jump_table_bytes(0x4180, 4, 0x4100)
             .is_none()
     );
 }
@@ -340,5 +343,144 @@ fn class_context_uses_the_owning_module_and_exact_token_range() {
         (0x758, 0x8f8),
     ] {
         assert_eq!(lookup(|b| write(b, offset, &[value])), None, "{offset:#x}");
+    }
+}
+
+// One RX section covers immutable constants and code with the unwind
+// directory in between. Keep the existing synthetic PT_LOAD mapping.
+fn merged_rx() -> Vec<u8> {
+    let mut b = example();
+    b.resize(0x9c0, 0);
+    write(&mut b, 40, &[0x900]);
+    b[58] = 64;
+    b[60] = 2;
+    write(
+        &mut b,
+        0x940,
+        &[
+            u64::from(elf::SHT_PROGBITS) << 32,
+            u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+            0x4120,
+            0x120,
+            0xe0,
+            0,
+            1,
+            0,
+        ],
+    );
+    b[56] = 4;
+    write(
+        &mut b,
+        232,
+        &[
+            u64::from(elf::PT_GNU_EH_FRAME) | (4u64 << 32),
+            0x160,
+            0x4160,
+            0,
+            20,
+            20,
+            4,
+        ],
+    );
+    // A single FDE at 0x4194 for [0x41c0, 0x41e0).
+    b[0x160..0x174].copy_from_slice(&[
+        1, 0x1b, 3, 0x3b, 0x1c, 0, 0, 0, 1, 0, 0, 0, 0x60, 0, 0, 0, 0x34, 0, 0, 0,
+    ]);
+    b[0x180..0x194].copy_from_slice(&[
+        16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 30, 1, 0x1b, 0, 0, 0,
+    ]);
+    b[0x194..0x1a8].copy_from_slice(&[
+        16, 0, 0, 0, 24, 0, 0, 0, 0x24, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    b
+}
+
+#[test]
+fn merged_rx_table_requires_ordered_unwind_evidence_and_exact_mapping() {
+    let b = merged_rx();
+    let n = Native::parse(&b, &[]).unwrap();
+    assert_eq!(n.function_end(0x41c0), Some(0x41e0));
+    assert_eq!(
+        n.jump_table_bytes(0x415c, 4, 0x41c0),
+        Some(&b[0x15c..0x160])
+    );
+    assert_eq!(n.readonly(0x415c, 4), None);
+    for (start, size, entry) in [
+        (0x415d, 4, 0x41c0), // overlaps header
+        (0x41c0, 4, 0x41c0), // actual machine code
+        (0x415c, 4, 0x4150), // method before function region
+        (0x415c, 4, 0x41c4), // lies in an indexed function but not at its start
+        (0x415c, 4, 0x4200), // method outside merged section
+    ] {
+        assert!(n.jump_table_bytes(start, size, entry).is_none());
+    }
+    for (at, word) in [
+        (0x240, 0x4158), // overlapping relocation
+        (
+            0x948,
+            u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR | elf::SHF_WRITE),
+        ),
+        (0x958, 0x124),    // section and PT_LOAD disagree
+        (0x168, 0),        // empty directory
+        (0x1a0, 0x1000),   // FDE extends beyond section
+        (0x194, 0),        // broken FDE
+        (0x19c, 0x34),     // FDE disagrees with index
+        (64, 0x700000001), // writable mapped bytes
+    ] {
+        let mut alt = b.clone();
+        write(&mut alt, at, &[word]);
+        let n = Native::parse(&alt, &[]).unwrap();
+        assert!(
+            n.jump_table_bytes(0x415c, 4, 0x41c0).is_none(),
+            "{at:x}/{word:x}"
+        );
+    }
+}
+
+#[test]
+fn merged_rx_still_requires_a_bounded_dispatch_and_local_targets() {
+    let mut b = merged_rx();
+    b[0x1a0] = 0x40; // Extend the synthetic FDE to cover all cases.
+    b[0x140..0x143].copy_from_slice(&[0, 2, 2]);
+    let words: [u32; 12] = [
+        0x2a0003e1, // mov w1,w0
+        0x7100083f, // cmp w1,#2
+        0x54000108, // b.hi default
+        0x10fffba8, // adr x8,0x4140
+        0x10000089, // adr x9,case0
+        0x3861690a, // ldrb w10,[x8,x1]
+        0x8b0a0929, // add x9,x9,x10,lsl #2
+        0xd61f0120, // br x9
+        0x52800020, 0x14000002, 0x52800040, 0xd65f03c0,
+    ];
+    for (chunk, word) in b[0x1c0..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let edges = |bytes: &[u8]| {
+        let n = Native::parse(bytes, &[]).unwrap();
+        let g = crate::graph::Graph::build_with_tables(
+            0x41c0,
+            &bytes[0x1c0..0x200],
+            |_| 0,
+            1,
+            |_| false,
+            |_| None,
+            |addr, len| n.jump_table_bytes(addr, len, 0x41c0),
+        )
+        .unwrap();
+        g.blocks[1].switch.as_ref().map(|sw| sw.cases.clone())
+    };
+    assert_eq!(
+        edges(&b),
+        Some(vec![(0x41e0, vec![0]), (0x41e8, vec![1, 2])])
+    );
+    for (at, byte) in [
+        (0x142, 8),    // last target leaves this method
+        (0x1c8, 0x0c), // b.gt signed comparison
+        (0x160, 0),    // no unwind evidence
+    ] {
+        let mut alt = b.clone();
+        alt[at] = byte;
+        assert_eq!(edges(&alt), None);
     }
 }

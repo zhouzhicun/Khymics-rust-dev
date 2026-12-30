@@ -54,7 +54,7 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
             if model.disable_jump_tables {
                 None
             } else {
-                model.native.jump_table_bytes(va, len)
+                model.native.jump_table_bytes(va, len, start)
             }
         },
     )?;
@@ -216,6 +216,7 @@ struct Writer<'a> {
     bool_outputs: std::collections::HashSet<Id>,
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
+    field_copies: std::collections::HashMap<(u64, usize), String>,
     wide_results: std::collections::HashSet<Id>,
     bool_masks: std::collections::HashMap<Id, Id>,
     live_in: Vec<bool>,
@@ -340,6 +341,7 @@ impl<'a> Writer<'a> {
             bool_outputs,
             managed_bools: Default::default(),
             raw_integers: Default::default(),
+            field_copies: Default::default(),
             wide_results: Default::default(),
             bool_masks: Default::default(),
             live_in,
@@ -542,6 +544,20 @@ impl<'a> Writer<'a> {
             return "0".into();
         }
         if let Some(r) = reg(a) {
+            // A scalar FP consumer observes just the requested bits. In
+            // particular MOVI Dn,#0 is a common source of an FCSEL input.
+            if a.starts_with(['s', 'd'])
+                && matches!(
+                    s.ins.mnemonic.as_str(),
+                    "fcsel" | "fmin" | "fmax" | "fminnm" | "fmaxnm"
+                )
+                && let Some(id) = s.read(r)
+                && let Some(v) = self
+                    .constants
+                    .scalar_float(id, if a.starts_with('s') { 32 } else { 64 })
+            {
+                return v;
+            }
             if a.starts_with('w')
                 && !self.parts.is_empty()
                 && let Some(&(group, n)) = s.read(r).and_then(|id| self.parts.get(&id))
@@ -656,6 +672,16 @@ impl<'a> Writer<'a> {
             let parts = (0..count)
                 .map(|n| self.scalar_arg(s, first + n, width))
                 .collect::<Vec<_>>();
+            if let Some(names) = self.model.writable_hfa_members(ty) {
+                let scalar = if width == 32 { "float" } else { "double" };
+                let fields = names
+                    .iter()
+                    .zip(&parts)
+                    .map(|(name, value)| format!("{name} = ({scalar})({value})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return format!("new {} {{ {fields} }}", self.model.ty(ty));
+            }
             return format!("Native.Hfa<{}>({})", self.model.ty(ty), parts.join(", "));
         }
         if first >= V0
@@ -1164,6 +1190,10 @@ impl<'a> Writer<'a> {
         let field = |index: usize| ident(&self.model.md.fields[index].name);
         Some(match access {
             Access::Member(root, f) => (format!("{}.{}", value(root)?, field(f.number)), f.ty),
+            Access::Nested(root, outer, f) => (
+                format!("{}.{}.{}", value(root)?, field(outer), field(f.number)),
+                f.ty,
+            ),
             Access::Static(t, f) => (format!("{}.{}", self.model.ty(t), field(f.number)), f.ty),
             Access::Length(root) => (
                 format!(
@@ -1525,6 +1555,15 @@ impl<'a> Writer<'a> {
             Flow::Call(addr) => return self.call(s, Some(addr), c),
             Flow::CallIndirect => return self.call(s, None, c),
             Flow::JumpIndirect => {
+                if let Some(&id) = self.analysis.calls.get(&s.ins.pc) {
+                    let inv = self.invocation(s, id);
+                    c.exit = Some(if ret.is_some() {
+                        format!("return {inv};")
+                    } else {
+                        format!("{inv}; return;")
+                    });
+                    return;
+                }
                 self.calls += 1;
                 let tail = format!("Native.Jump({});", self.arg(s, 0));
                 c.exit = Some(if ret.is_some() {
@@ -1709,7 +1748,11 @@ impl<'a> Writer<'a> {
                         | "smsubl"
                         | "umsubl"
                 );
-            let val = if long_product {
+            let val = if matches!(op, "fmin" | "fmax" | "fminnm" | "fmaxnm")
+                && dest.starts_with(['s', 'd'])
+            {
+                scalar::extrema(ins, &a, &b)
+            } else if long_product {
                 Some(scalar::long_product(op, &a, &b, third))
             } else if matches!(ins.op, Op::Vector | Op::VectorShift)
                 || matches!(op, "addv" | "saddlv" | "uaddlv" | "movi" | "mvni")

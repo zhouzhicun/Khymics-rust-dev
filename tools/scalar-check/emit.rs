@@ -120,3 +120,46 @@ fn generate_predicates() {
     }
     std::fs::write(std::env::var("PRED_OUT").unwrap(), methods).unwrap();
 }
+
+// Scalar A64 op S0,S0,S1 and op D0,D0,D1, followed by RET. Test the
+// actually recovered method body, including parameter and return widths.
+#[test]
+fn generate_minmax() {
+    let mut methods = String::new();
+    for (op, single) in [
+        ("fmin", 0x1e215800u32),
+        ("fmax", 0x1e214800),
+        ("fminnm", 0x1e217800),
+        ("fmaxnm", 0x1e216800),
+    ] {
+        for (bits, kind, word) in [(32, 12u64, single), (64, 13, single | 0x00400000)] {
+            let mut data = example(&[word, 0xd65f03c0]);
+            data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+            data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+            let mut m = Model::load(&data).unwrap();
+            let f = &mut m.md.methods[0];
+            f.flags |= 16;
+            f.name = format!("{op}{bits}");
+            f.return_type = 17;
+            let param = f.parameters[0].clone();
+            f.parameters = ["a", "b"]
+                .map(|name| {
+                    let mut p = param.clone();
+                    p.type_index = 17;
+                    p.name = name.into();
+                    p
+                })
+                .to_vec();
+            let out = recover(&m, 0, 128, true).unwrap();
+            assert_eq!(out.opaque, 0, "{}", out.source);
+            assert!(
+                !out.source.contains("Native."),
+                "{} {}",
+                out.ssa,
+                out.source
+            );
+            methods.push_str(&out.source);
+        }
+    }
+    std::fs::write(std::env::var("MINMAX_OUT").unwrap(), methods).unwrap();
+}

@@ -54,7 +54,11 @@ fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::ops::Range<u
 
 fn arguments(s: &Step, mask: u128) -> Option<[Id; 3]> {
     let n = (mask & 255).count_ones() as u8;
-    if n == 0 || n >= 8 || s.ins.mnemonic != "blr" || (1u128 << n) - 1 != mask & 255 {
+    if n == 0
+        || n >= 8
+        || !matches!(s.ins.mnemonic.as_str(), "blr" | "br")
+        || (1u128 << n) - 1 != mask & 255
+    {
         return None;
     }
     let required = mask | (1u128 << n);
@@ -121,7 +125,7 @@ impl Analysis {
         };
         Some((object, field.number))
     }
-    fn delegate_at(
+    pub(super) fn delegate_at(
         &self,
         m: &Model<'_>,
         prior: &[Step],

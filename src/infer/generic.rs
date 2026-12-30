@@ -14,7 +14,7 @@ struct Lookup {
 // A target reused as a managed argument must remain visible. SSA input
 // edges are unique by register and cannot distinguish these two uses.
 pub(super) fn private_target(s: &Step, hidden: u8) -> bool {
-    s.ins.mnemonic == "blr"
+    matches!(s.ins.mnemonic.as_str(), "blr" | "br")
         && s.ins.operands.len() == 1
         && reg(&s.ins.operands[0]).is_some_and(|r| r > hidden)
 }

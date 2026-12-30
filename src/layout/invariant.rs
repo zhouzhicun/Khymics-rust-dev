@@ -40,7 +40,7 @@ fn variable_is_reference(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<bool
 }
 
 /// Some generic classes have all-zero registration offsets. Reconstruct
-/// only invariant scalar members used by an exactly typed ref/out argument.
+/// only invariant scalar members in the prefix preceding an unknown field.
 /// A nontrivial base, explicit offset, or ambiguous prefix stops the proof.
 pub(crate) fn generic_reference_field(m: &Model<'_>, ty: i32, target: i64) -> Option<Field> {
     let t = m.info(ty as u32)?;
@@ -58,6 +58,9 @@ pub(crate) fn generic_reference_field(m: &Model<'_>, ty: i32, target: i64) -> Op
     let c = m.md.generic_containers.get(d.generic_container as usize)?;
     let parent = m.info(d.parent_type as u32)?;
     if c.is_method || c.owner != class || parent.kind != 0x1c || parent.by_ref {
+        return None;
+    }
+    if d.field_count > 4096 || fields(m, ty)?.iter().any(|f| !f.is_static) {
         return None;
     }
     let mut end = HEADER;

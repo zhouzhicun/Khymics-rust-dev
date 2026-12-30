@@ -149,17 +149,57 @@ impl<'a> Native<'a> {
 
     /// A literal must fit one unambiguous, file-backed, read-only PT_LOAD.
     pub(crate) fn readonly(&self, va: u64, len: usize) -> Option<&'a [u8]> {
-        self.immutable_bytes(va, len, false)
+        self.immutable_bytes(va, len, None)
     }
 
     /// Some linkers put both .text and .rodata in one RX segment. Only a
     /// bounded relative dispatch may consult these bytes. Ordinary literal
     /// folding still requires a non-executable segment.
-    pub(crate) fn jump_table_bytes(&self, va: u64, len: usize) -> Option<&'a [u8]> {
-        self.immutable_bytes(va, len, true)
+    pub(crate) fn jump_table_bytes(&self, va: u64, len: usize, entry: u64) -> Option<&'a [u8]> {
+        self.immutable_bytes(va, len, Some(entry))
     }
 
-    fn immutable_bytes(&self, va: u64, len: usize, table: bool) -> Option<&'a [u8]> {
+    // Some ELF linkers describe immutable literals, unwind metadata and
+    // the function region with one RX PROGBITS section. Admit only a
+    // dispatch table in its prefix before both unwind tables and the
+    // first indexed function. Metadata ordering is additional evidence;
+    // bounds, element stride, local targets and CFG checks remain mandatory.
+    fn merged_prefix(&self, end: u64, limit: u64, entry: u64) -> Option<()> {
+        let unwind = self.unwind.as_ref()?;
+        let header = unwind.bases.eh_frame_hdr.section?;
+        let frames = unwind.bases.eh_frame.section?;
+        let (first, _) = unwind.header.table()?.iter(&unwind.bases).next().ok()??;
+        let first = first.direct().ok()?;
+        if !(end <= header && header < frames && frames < first && first <= entry && entry < limit)
+        {
+            return None;
+        }
+        // A coarse PC lookup can also return the FDE of a containing
+        // function. Require exact starts for both the first table entry
+        // and this method, including their complete extent in the section.
+        for start in [first, entry] {
+            let fde = unwind
+                .header
+                .table()?
+                .fde_for_address(
+                    &unwind.frames,
+                    &unwind.bases,
+                    start,
+                    EhFrame::cie_from_offset,
+                )
+                .ok()?;
+            if start % 4 != 0
+                || fde.initial_address() != start
+                || fde.len() == 0
+                || start.checked_add(fde.len())? > limit
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn immutable_bytes(&self, va: u64, len: usize, table: Option<u64>) -> Option<&'a [u8]> {
         let end = va.checked_add(len as u64)?;
         if len == 0 {
             return None;
@@ -173,7 +213,8 @@ impl<'a> Native<'a> {
             return None;
         }
         if segment.flags != elf::PF_R {
-            if !table || segment.flags != (elf::PF_R | elf::PF_X) {
+            let entry = table?;
+            if segment.flags != (elf::PF_R | elf::PF_X) {
                 return None;
             }
             // Exactly one allocated section may intersect this range. Require
@@ -190,7 +231,6 @@ impl<'a> Native<'a> {
             let limit = start.checked_add(s.sh_size(Le))?;
             if sections.next().is_some()
                 || s.sh_type(Le) != elf::SHT_PROGBITS
-                || s.sh_flags(Le) != alloc
                 || start > va
                 || limit < end
                 || limit > segment.start + segment.bytes.len() as u64
@@ -200,6 +240,12 @@ impl<'a> Native<'a> {
                         .checked_add(start.checked_sub(segment.start)?)?
             {
                 return None;
+            }
+            if s.sh_flags(Le) != alloc {
+                if s.sh_flags(Le) != (alloc | u64::from(elf::SHF_EXECINSTR)) {
+                    return None;
+                }
+                self.merged_prefix(end, limit, entry)?;
             }
         }
         let fixups = self.readonly_fixups.as_ref()?;

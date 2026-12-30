@@ -318,6 +318,15 @@ impl Graph {
             {
                 r |= args(t);
             }
+            // A terminal BR may forward the argument banks to a managed
+            // method. Table dispatches never have this ABI. The speculative
+            // inputs are pruned once the target and frame are checked.
+            if ins.flow == Flow::JumpIndirect
+                && ins.mnemonic == "br"
+                && !tables.contains_key(&ins.pc)
+            {
+                r |= 0xff | (0xff << V0) | bit(MEM) | bit(30) | bit(SP);
+            }
             reads[b] |= r & !writes[b];
             writes[b] |= w;
             steps.push(Step {
@@ -517,9 +526,15 @@ impl Graph {
         for s in &mut self.steps {
             let mask = match s.ins.flow {
                 Flow::Call(_) | Flow::CallIndirect => signature(s).map(|x| x.0),
+                Flow::JumpIndirect => Some(signature(s).map_or(0, |x| x.0)),
                 _ => continue,
             };
-            let required = s.ins.register_masks().0 | bit(MEM);
+            let required = s.ins.register_masks().0
+                | if s.ins.flow == Flow::JumpIndirect {
+                    0
+                } else {
+                    bit(MEM)
+                };
             let original = s.inputs.len();
             s.inputs.retain(|&(r, id)| {
                 required & bit(r) != 0 || mask.map_or(defined[id as usize], |m| m & bit(r) != 0)

@@ -1,5 +1,6 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
+mod tails;
 
 #[cfg(test)]
 #[path = "indirect_tests.rs"]
@@ -253,7 +254,10 @@ impl Analysis {
         let Some(layout) = layout(m.md.version) else {
             return found;
         };
-        if !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
+        if !g.steps.iter().any(|s| {
+            s.ins.flow == Flow::CallIndirect
+                || s.ins.flow == Flow::JumpIndirect && s.read(30).is_some()
+        }) {
             return found;
         }
         let initialized = std::cell::OnceCell::new();
@@ -450,7 +454,13 @@ impl Analysis {
             return None;
         }
         let slot = u32::try_from(off / 16).ok()?;
-        let method = Self::virtual_method(m, ty, slot)?;
+        let method = Self::virtual_method(m, ty, slot).or_else(|| {
+            if s.ins.flow == Flow::JumpIndirect {
+                abstract_slots::declaration(m, ty, slot)
+            } else {
+                None
+            }
+        })?;
         // Require the companion MethodInfo* from the very same slot.
         if !self.confirm_pair(s, *load, Self::hidden(m, method)?) {
             return None;
@@ -483,7 +493,7 @@ impl Analysis {
     }
 
     /// Retire only a complete, observed pair on the straight-line path to
-    /// a bound BLR. Other reads, writes, barriers and control transfers end
+    /// a bound BLR or tail BR. Other reads, writes, barriers and control transfers end
     /// the window. The hidden input may already have been pruned by ABI
     /// refinement. No stand-alone dead load is evidence for elimination.
     pub(crate) fn consumed_dispatch(
@@ -501,7 +511,7 @@ impl Analysis {
             let mut preceding = None;
             let mut moved = None;
             for s in &g.steps[block.ops.clone()] {
-                if s.ins.flow == Flow::CallIndirect
+                if matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect)
                     && let Some(&(target, hidden)) = self.dispatch_reads.get(&s.ins.pc)
                     && self.calls.contains_key(&s.ins.pc)
                     && op_id(s, 0) == Some(target)
@@ -556,7 +566,16 @@ impl Analysis {
                 {
                     moved = Some((src, dst));
                 }
-                if argument_step(s, facts) {
+                if argument_step(s, facts)
+                    || self.tail_restores.contains(&s.ins.pc)
+                    || matches!(
+                        s.ins.mnemonic.as_str(),
+                        "fadd" | "fsub" | "fdiv" | "fmul" | "fcmp" | "fcsel"
+                    ) && block.ops.clone().next_back().is_some_and(|i| {
+                        g.steps[i].ins.flow == Flow::JumpIndirect
+                            && self.calls.contains_key(&g.steps[i].ins.pc)
+                    })
+                {
                     continue;
                 }
                 pair = None;
@@ -594,7 +613,7 @@ impl Analysis {
         }
         consumed
     }
-    pub(super) fn bind_calls(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
+    pub(super) fn bind_calls(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts, method: usize) {
         let interfaces = self.interfaces(g, m, facts);
         for s in &g.steps {
             if s.ins.flow == Flow::CallIndirect
@@ -604,5 +623,6 @@ impl Analysis {
             }
         }
         self.generic_calls(g, m, facts);
+        self.bind_tails(g, m, facts, &interfaces, method);
     }
 }

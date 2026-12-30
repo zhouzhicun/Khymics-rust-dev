@@ -2,6 +2,32 @@
 //! C# type. In particular, dynamic operators are not ordinary integer casts.
 use super::*;
 
+/// Use the scalar operation at the physical operand width. Number forms
+/// select the numeric operand for a quiet NaN, unlike ordinary Min/Max.
+/// The pseudocode models numeric results, not FPCR or exception flags.
+pub(super) fn extrema(ins: &crate::arm64::Instruction, a: &str, b: &str) -> Option<String> {
+    let op = match ins.mnemonic.as_str() {
+        "fmin" => "Min",
+        "fmax" => "Max",
+        "fminnm" => "MinNumber",
+        "fmaxnm" => "MaxNumber",
+        _ => return None,
+    };
+    let [dst, x, y] = ins.operands.as_slice() else {
+        return None;
+    };
+    let (lane, ty) = match dst.as_bytes().first()? {
+        b's' => ('s', "float"),
+        b'd' => ('d', "double"),
+        _ => return None,
+    };
+    if !x.starts_with(lane) || !y.starts_with(lane) || [dst, x, y].iter().any(|r| reg(r).is_none())
+    {
+        return None;
+    }
+    Some(format!("{ty}.{op}(({ty})({a}), ({ty})({b}))"))
+}
+
 pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
     let ty = if wide { "ulong" } else { "uint" };
     // C# masks shift counts by the width of the left operand. Variable

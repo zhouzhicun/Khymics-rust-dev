@@ -1,5 +1,6 @@
 //! IL2CPP can coalesce adjacent stores or consume part of an integer
 //! field. Decode the little-endian pieces only with exact layout evidence.
+mod copy;
 use super::*;
 use crate::graph::Block;
 use crate::infer::{Field, Span};
@@ -107,10 +108,22 @@ impl Writer<'_> {
     pub(super) fn packed(&mut self, s: &Step, n: usize, bytes: i64, c: &mut Code) -> Option<()> {
         let operand = s.ins.operands.get(n)?;
         let load = s.ins.op == Op::Load;
-        if load && (!operand.starts_with(['x', 'w']) || bytes > 8) {
-            return None;
+        if !load
+            && !self.field_copies.is_empty()
+            && let Some(statement) = self.field_copies.remove(&(s.ins.pc, n))
+        {
+            c.body.push(statement);
+            return Some(());
         }
         let span = self.analysis.span(self.model, s, n, bytes)?;
+        if load {
+            if span.fields.len() > 1 && self.copy_load(s, n, bytes, c, &span).is_some() {
+                return Some(());
+            }
+            if !operand.starts_with(['x', 'w']) || bytes > 8 {
+                return None;
+            }
+        }
         let pieces = self.pieces(&span)?;
         if load {
             let dst = reg(operand)?;
