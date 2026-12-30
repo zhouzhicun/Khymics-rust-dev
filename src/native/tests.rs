@@ -484,3 +484,26 @@ fn merged_rx_still_requires_a_bounded_dispatch_and_local_targets() {
         assert_eq!(edges(&alt), None);
     }
 }
+
+#[test]
+fn unwind_compares_every_call_across_split_rows() {
+    // CFA = SP+64, then SP+0 in a cold epilogue, then SP+64 again.
+    let mut b = merged_rx();
+    b[0x194] = 24;
+    b[0x1a5..0x1ae].copy_from_slice(&[0x0c, 31, 64, 0x48, 0x0e, 0, 0x48, 0x0e, 64]);
+    let n = Native::parse(&b, &[]).unwrap();
+    let query = |sites: &[u64]| {
+        n.common_frame(0x41c0, sites.iter().copied(), |row| match row.cfa() {
+            gimli::CfaRule::RegisterAndOffset {
+                register: gimli::Register(31),
+                offset,
+            } => Some(*offset),
+            _ => None,
+        })
+    };
+    assert_eq!(query(&[0x41c0, 0x41c4, 0x41d0, 0x41dc]), Some(64));
+    assert_eq!(query(&[0x41c4, 0x41c8, 0x41d0]), None);
+    assert_eq!(query(&[0x41c4, 0x41e0]), None);
+    assert_eq!(query(&[0x41c4, 0x41c0]), None);
+    assert_eq!(query(&[]), None);
+}

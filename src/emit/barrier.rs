@@ -206,11 +206,7 @@ mod tests {
     use super::*;
     use crate::{helpers::Helper, infer::Analysis, input::Inputs};
 
-    const DIRTY: Helper = Helper {
-        name: "il2cpp_codegen_write_barrier_dirty",
-        args: 1,
-        returns: false,
-    };
+    const DIRTY: Helper = Helper::new("il2cpp_codegen_write_barrier_dirty", 1, false);
     fn source(sequence: &[u32], helper: Option<Helper>, reference: bool, live: bool) -> String {
         fixture(sequence, helper, reference, live, false)
     }

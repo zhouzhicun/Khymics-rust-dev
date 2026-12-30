@@ -42,5 +42,6 @@ static void Main()
     Console.WriteLine($"PASS {checks} generated arithmetic checks");
     CheckConditions(edge);
     CheckMinMax();
+    CheckRounding();
 }
 }

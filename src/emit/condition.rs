@@ -294,6 +294,23 @@ impl Writer<'_> {
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
         let direct = self.common_test(id);
+        if let Some(cc @ (Eq | Ne)) = direct
+            && op == "tst"
+            && n == 0
+            && s.ins.operands.len() == 2
+            && imm(&s.ins.operands[1]) == Some(255)
+            && !self.parts.is_empty()
+            && let Some(test) = self.low_byte_bool(s)
+        {
+            self.boolean_flags(
+                s,
+                id,
+                cc,
+                if cc == Eq { format!("!({test})") } else { test },
+                c,
+            );
+            return;
+        }
         let raw = direct
             .is_none()
             .then(|| format!("Native.Flags(\"{op}\", {a}, {b})"));

@@ -116,7 +116,7 @@ impl Analysis {
                         m.return_mask(method)
                     } else if let Flow::Call(addr) = step.ins.flow {
                         if let Some(h) = m.helpers.get(&addr) {
-                            u128::from(h.returns)
+                            h.result()
                         } else {
                             m.unique(addr).map_or(0, |id| m.return_mask(id))
                         }
@@ -167,6 +167,7 @@ impl Analysis {
         f: &Facts,
         interfaces: &HashMap<Id, Interface>,
         caller: usize,
+        mut generics: HashMap<u64, generic::Tail>,
     ) {
         let stack = std::cell::OnceCell::new();
         let unknown = std::cell::OnceCell::new();
@@ -206,6 +207,17 @@ impl Analysis {
             }
             let pc = s.ins.pc;
             let unavailable = unknown.get_or_init(|| self.unavailable(g, m, caller));
+            if let Some(tail) = generics.remove(&pc) {
+                if signature(m, caller, &tail.signature, s, |id| {
+                    !unavailable.contains(&self.root(id))
+                }) {
+                    self.calls.insert(pc, tail.method);
+                    self.specialized.insert(pc, (tail.signature, tail.suffix));
+                    self.tail_restores
+                        .extend(prior.iter().filter(|p| restore(p, plan)).map(|p| p.ins.pc));
+                }
+                continue;
+            }
             if let Some((mid, sig, rx, ids)) = self.delegate_at(m, prior, s) {
                 if !signature(m, caller, &sig, s, |id| {
                     !unavailable.contains(&self.root(id))

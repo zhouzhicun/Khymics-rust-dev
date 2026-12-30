@@ -163,3 +163,42 @@ fn generate_minmax() {
     }
     std::fs::write(std::env::var("MINMAX_OUT").unwrap(), methods).unwrap();
 }
+
+#[test]
+fn generate_rounding() {
+    let mut methods = String::new();
+    // (FRINT scalar, FCVT to signed W with the same rounding mode).
+    for (mode, frint, fcvt) in [
+        ('N', 0x1e24_4000u32, 0x1e20_0000u32),
+        ('A', 0x1e26_4000, 0x1e24_0000),
+        ('P', 0x1e24_c000, 0x1e28_0000),
+        ('M', 0x1e25_4000, 0x1e30_0000),
+        ('Z', 0x1e25_c000, 0x1e38_0000),
+    ] {
+        for (bits, fp, size) in [(32, 12u64, 0), (64, 13, 1 << 22)] {
+            for (kind, name, op) in [
+                (fp, "F", frint),
+                (8, "I", fcvt),
+                (9, "U", fcvt | (1 << 16)),
+                (10, "L", fcvt | (1 << 31)),
+                (11, "UL", fcvt | (1 << 31) | (1 << 16)),
+            ] {
+                let mut data = example(&[op | size, 0xd65f03c0]);
+                data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+                data.elf[0x838..0x840].copy_from_slice(&(fp << 16).to_le_bytes());
+                data.elf[0x818..0x820].copy_from_slice(&(kind << 16).to_le_bytes());
+                let mut m = Model::load(&data).unwrap();
+                let f = &mut m.md.methods[0];
+                f.flags |= 16;
+                f.name = format!("Round{bits}{mode}{name}");
+                f.return_type = 0;
+                f.parameters[0].type_index = 17;
+                let out = recover(&m, 0, 128, true).unwrap();
+                assert_eq!(out.opaque, 0, "{} {}", out.ssa, out.source);
+                assert!(!out.source.contains("Native."), "{}", out.source);
+                methods.push_str(&out.source);
+            }
+        }
+    }
+    std::fs::write(std::env::var("ROUND_OUT").unwrap(), methods).unwrap();
+}

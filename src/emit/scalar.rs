@@ -28,6 +28,53 @@ pub(super) fn extrema(ins: &crate::arm64::Instruction, a: &str, b: &str) -> Opti
     Some(format!("{ty}.{op}(({ty})({a}), ({ty})({b}))"))
 }
 
+/// Only scalar S/D instructions with an explicit rounding rule. Fixed-point
+/// scales, FPCR-selected modes and vector lane conversions are distinct.
+/// ConvertToInteger saturates at the destination width and maps NaN to zero.
+pub(super) fn rounding(ins: &crate::arm64::Instruction, value: &str) -> Option<String> {
+    let [dst, src] = ins.operands.as_slice() else {
+        return None;
+    };
+    reg(dst)?;
+    reg(src)?;
+    let fp = match src.as_bytes().first()? {
+        b's' => "float",
+        b'd' => "double",
+        _ => return None,
+    };
+    let op = ins.mnemonic.as_str();
+    let integer = if op.starts_with("frint") {
+        if dst.as_bytes().first() != src.as_bytes().first() {
+            return None;
+        }
+        None
+    } else {
+        Some(match (dst.as_bytes().first()?, op.as_bytes().last()?) {
+            (b'w', b's') => "int",
+            (b'w', b'u') => "uint",
+            (b'x', b's') => "long",
+            (b'x', b'u') => "ulong",
+            _ => return None,
+        })
+    };
+    let v = format!("({fp})({value})");
+    let rounded = match op {
+        "frintn" | "fcvtns" | "fcvtnu" => format!("{fp}.Round({v})"),
+        "frinta" | "fcvtas" | "fcvtau" => {
+            format!("{fp}.Round({v}, System.MidpointRounding.AwayFromZero)")
+        }
+        "frintm" | "fcvtms" | "fcvtmu" => format!("{fp}.Floor({v})"),
+        "frintp" | "fcvtps" | "fcvtpu" => format!("{fp}.Ceiling({v})"),
+        "frintz" => format!("{fp}.Truncate({v})"),
+        "fcvtzs" | "fcvtzu" => v,
+        _ => return None,
+    };
+    Some(match integer {
+        Some(ty) => format!("{fp}.ConvertToInteger<{ty}>({rounded})"),
+        None => rounded,
+    })
+}
+
 pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
     let ty = if wide { "ulong" } else { "uint" };
     // C# masks shift counts by the width of the left operand. Variable

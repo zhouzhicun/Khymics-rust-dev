@@ -8,7 +8,7 @@ use object::{
 use std::collections::HashMap;
 
 pub(super) fn prototype(symbol: &str) -> Option<Helper> {
-    // Only the integer-register ABI can be expressed by Helper.
+    // Integer ABI entries. libm declarations are restricted to undefined imports.
     let (name, args, returns) = match symbol {
         "__cxa_begin_catch" => ("__cxa_begin_catch", 1, true),
         "__cxa_end_catch" => ("__cxa_end_catch", 0, false),
@@ -35,11 +35,7 @@ pub(super) fn prototype(symbol: &str) -> Option<Helper> {
         "strcmp" => ("strcmp", 2, true),
         _ => return None,
     };
-    Some(Helper {
-        name,
-        args,
-        returns,
-    })
+    Some(Helper::new(name, args, returns))
 }
 
 fn slot(pc: u64, words: &[[u8; 4]]) -> Option<u64> {
@@ -100,6 +96,17 @@ pub(super) fn collect(
     else {
         return;
     };
+    // Use the dynamic symbol's own version index. Identical names in
+    // different DSOs do not establish the same calling convention.
+    let versions = match file {
+        object::File::Elf64(f) => f
+            .elf_section_table()
+            .versions(f.endian(), f.data())
+            .ok()
+            .flatten()
+            .map(|v| (f.endian(), v)),
+        _ => None,
+    };
     let mut slots = HashMap::new();
     for row in relocations {
         let address = u64::from_le_bytes(row[..8].try_into().unwrap());
@@ -111,11 +118,19 @@ pub(super) fn collect(
             continue;
         };
         // Preemptible definitions can have PLT slots in their own ELF.
-        let helper = symbol.name().ok().and_then(prototype).and_then(|h| {
+        let helper = symbol.name().ok().and_then(|name| {
             if symbol.is_undefined() {
-                Some(h)
+                prototype(name).or_else(|| {
+                    let (endian, versions) = versions.as_ref()?;
+                    let i = versions.version_index(*endian, symbol.index());
+                    let provider = versions.version(i).ok()??.file()?;
+                    let object::SymbolFlags::Elf { st_info, .. } = symbol.flags() else {
+                        return None;
+                    };
+                    super::libm::declaration(name, provider, st_info)
+                })
             } else {
-                super::local_contract(n, symbol.address(), symbol.size(), h)
+                super::local_contract(n, symbol.address(), symbol.size(), prototype(name)?)
             }
         });
         bind(&mut slots, address, helper);

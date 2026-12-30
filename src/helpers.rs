@@ -5,6 +5,7 @@ mod classes;
 mod exceptions;
 mod imports;
 mod interface;
+pub(crate) mod libm;
 mod metadata;
 mod sites;
 
@@ -18,14 +19,17 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Helper {
     pub name: &'static str,
+    /// General-purpose arguments only. FP inputs use a separate bank.
     pub args: u8,
+    pub math: Option<libm::Math>,
     pub returns: bool,
 }
 
 impl Helper {
-    const fn new(name: &'static str, args: u8, returns: bool) -> Self {
+    pub(crate) const fn new(name: &'static str, args: u8, returns: bool) -> Self {
         Self {
             name,
+            math: None,
             args,
             returns,
         }
@@ -60,22 +64,10 @@ impl Helper {
     }
 }
 
-const BARRIER: Helper = Helper {
-    name: "il2cpp_codegen_write_barrier",
-    args: 2,
-    returns: false,
-};
+const BARRIER: Helper = Helper::new("il2cpp_codegen_write_barrier", 2, false);
 
-const DIRTY: Helper = Helper {
-    name: "il2cpp_codegen_write_barrier_dirty",
-    args: 1,
-    returns: false,
-};
-const ARRAY32: Helper = Helper {
-    name: "il2cpp_codegen_array_new_specific_u32",
-    args: 2,
-    returns: true,
-};
+const DIRTY: Helper = Helper::new("il2cpp_codegen_write_barrier_dirty", 1, false);
+const ARRAY32: Helper = Helper::new("il2cpp_codegen_array_new_specific_u32", 2, true);
 
 fn api(name: &str) -> Option<Helper> {
     const APIS: &[(&str, u8, bool)] = &[
@@ -110,11 +102,7 @@ fn api(name: &str) -> Option<Helper> {
         _ => name,
     };
     let &(name, args, returns) = APIS.iter().find(|e| e.0 == name)?;
-    Some(Helper {
-        name,
-        args,
-        returns,
-    })
+    Some(Helper::new(name, args, returns))
 }
 
 fn page(pc: u64, word: u32) -> Option<u64> {

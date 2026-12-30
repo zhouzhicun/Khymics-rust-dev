@@ -78,7 +78,7 @@ pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result
         }
         if let Flow::Call(t) = s.ins.flow {
             if let Some(h) = model.helpers.get(&t) {
-                return Some((model.call_mask(t), u128::from(h.returns)));
+                return Some((model.call_mask(t), h.result()));
             }
             if facts.init.contains(&t) {
                 return Some((bit(0), bit(0)));
@@ -547,10 +547,11 @@ impl<'a> Writer<'a> {
             // A scalar FP consumer observes just the requested bits. In
             // particular MOVI Dn,#0 is a common source of an FCSEL input.
             if a.starts_with(['s', 'd'])
-                && matches!(
+                && (matches!(
                     s.ins.mnemonic.as_str(),
                     "fcsel" | "fmin" | "fmax" | "fminnm" | "fmaxnm"
-                )
+                ) || s.ins.mnemonic.starts_with("frint")
+                    || s.ins.mnemonic.starts_with("fcvt"))
                 && let Some(id) = s.read(r)
                 && let Some(v) = self
                     .constants
@@ -672,7 +673,12 @@ impl<'a> Writer<'a> {
             let parts = (0..count)
                 .map(|n| self.scalar_arg(s, first + n, width))
                 .collect::<Vec<_>>();
-            if let Some(names) = self.model.writable_hfa_members(ty) {
+            if let Some(names) = self.model.writable_hfa_members(
+                ty,
+                parts
+                    .iter()
+                    .all(|v| !v.is_empty() && !v.contains("Native.")),
+            ) {
                 let scalar = if width == 32 { "float" } else { "double" };
                 let fields = names
                     .iter()
@@ -936,8 +942,49 @@ impl<'a> Writer<'a> {
         c.body[lines - 1] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
         true
     }
+    fn math_call(&self, s: &Step, h: crate::helpers::Helper) -> Option<String> {
+        use crate::helpers::libm::Operation::*;
+        let fp = h.math?;
+        let (ty, width, lane) = if fp.single {
+            ("float", 32, "s")
+        } else {
+            ("double", 64, "d")
+        };
+        let arg = |r| {
+            let id = s.read(r)?;
+            let value = if let Some(k) = self.constants.scalar_float(id, width) {
+                k
+            } else if self.vector_defs.contains(&id) {
+                format!("Native.Lane_{lane}({}, 0)", self.get(s, r))
+            } else {
+                self.get(s, r)
+            };
+            Some(format!("({ty})({value})"))
+        };
+        let a = arg(V0)?;
+        Some(match fp.op {
+            Unary(name) => format!("{ty}.{name}({a})"),
+            Binary(name) => format!("{ty}.{name}({a}, {})", arg(V0 + 1)?),
+            RoundAway => format!("{ty}.Round({a}, System.MidpointRounding.AwayFromZero)"),
+            Scale => format!("{ty}.ScaleB({a}, unchecked((int)({})))", self.get(s, 0)),
+            Remainder => format!("({a} % {})", arg(V0 + 1)?),
+            // These calls also write through pointers. Keep every store
+            // observable until its destination and aliasing are proven.
+            Split => format!("Native.{}({a}, {})", h.name, self.get(s, 0)),
+            SinCos => format!(
+                "Native.{}({a}, {}, {})",
+                h.name,
+                self.get(s, 0),
+                self.get(s, 1)
+            ),
+        })
+    }
+
     fn helper(&self, s: &Step, addr: u64) -> Option<(String, bool, i32)> {
         let helper = self.model.helpers.get(&addr)?;
+        if helper.math.is_some() {
+            return None;
+        }
         let args = (0..helper.args).map(|r| self.get(s, r)).collect::<Vec<_>>();
         if helper.name == "il2cpp_codegen_isinst"
             && let Some(t) = s.read(1).and_then(|v| self.analysis.class(v))
@@ -1009,6 +1056,28 @@ impl<'a> Writer<'a> {
     }
     fn tail(&mut self, s: &Step, edge: u64) -> String {
         let ret = self.model.return_reg(self.id);
+        if let Some(&h) = self.model.helpers.get(&edge)
+            && let Some(fp) = h.math
+            && let Some(result) = self
+                .model
+                .info(self.model.md.methods[self.id].return_type as u32)
+            && !result.by_ref
+            && result.kind
+                == if !h.returns {
+                    1
+                } else if fp.single {
+                    12
+                } else {
+                    13
+                }
+            && let Some(expr) = self.math_call(s, h)
+        {
+            return if h.returns {
+                format!("return {expr};")
+            } else {
+                format!("{expr}; return;")
+            };
+        }
         if let Some(ex) = self.model.helpers.get(&edge).and_then(|h| h.exception()) {
             return format!("throw new System.{ex}();");
         }
@@ -1062,6 +1131,16 @@ impl<'a> Writer<'a> {
                     .join(", ");
                 format!("Native.{}({args}); // does not return", h.name)
             });
+            return;
+        }
+        if let Some(&h) = addr.and_then(|a| self.model.helpers.get(&a))
+            && let Some(inv) = self.math_call(s, h)
+        {
+            if h.returns {
+                self.assign(s, V0, inv, true, c);
+            } else {
+                c.body.push(format!("{inv};"));
+            }
             return;
         }
         if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
@@ -1752,6 +1831,11 @@ impl<'a> Writer<'a> {
                 && dest.starts_with(['s', 'd'])
             {
                 scalar::extrema(ins, &a, &b)
+            } else if (op.starts_with("frint") || op.starts_with("fcvt") && op != "fcvt")
+                && ins.op == Op::Float
+                && let Some(expr) = scalar::rounding(ins, &a)
+            {
+                Some(expr)
             } else if long_product {
                 Some(scalar::long_product(op, &a, &b, third))
             } else if matches!(ins.op, Op::Vector | Op::VectorShift)
@@ -1958,7 +2042,7 @@ impl<'a> Writer<'a> {
                 }
             };
             if let Some(expr) = val {
-                if (long_product || matches!(op, "lsr" | "asr"))
+                if (long_product || matches!(op, "lsr" | "asr") || op.starts_with("fcvt"))
                     && r < crate::graph::SP
                     && !(op == "lsr" && returns_bool())
                     && let Some(id) = s.written(r)

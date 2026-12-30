@@ -60,7 +60,7 @@ impl Dynamic {
         let end = ops
             .iter()
             .take(16)
-            .position(|s| s.ins.flow == Flow::CallIndirect)?;
+            .position(|s| matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect))?;
         let call = &ops[end];
         let target = op_id(call, 0)?;
         let before = &ops[..end];
@@ -105,7 +105,9 @@ impl Dynamic {
                 })
             {
                 removed.push(i);
-            } else if !indirect::argument_step(s, proof.facts) {
+            } else if !indirect::argument_step(s, proof.facts)
+                && !a.tail_restores.contains(&s.ins.pc)
+            {
                 return None;
             }
         }

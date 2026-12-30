@@ -8,7 +8,7 @@ const COPY: u32 = 0xf90007e9;
 fn check(
     middle: &[u32],
     outgoing: Option<u64>,
-    edit: impl FnOnce(&mut [Option<i64>; 12]),
+    edit: impl FnOnce(&mut [Option<i64>; 20]),
 ) -> (Graph, Plan) {
     let mut words = vec![
         0xd10103ff, // sub sp,sp,#64
@@ -28,7 +28,7 @@ fn check(
         scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, None)
     });
     let mut plan = Plan::default();
-    let mut offsets = [None; 12];
+    let mut offsets = [None; 20];
     offsets[0] = Some(-8);
     offsets[1] = Some(-16);
     offsets[11] = Some(-32);
@@ -81,4 +81,32 @@ fn reject_unmatched_or_exposed_saved_locations() {
         let (_, p) = check(&[CALL], None, |a| a[reg] = offset);
         assert_eq!(p.action(PC + 4, 0), Keep);
     }
+}
+
+#[test]
+fn unwind_requires_the_exact_low_half_of_each_saved_simd_register() {
+    // Add D8 at SP+16 to the existing frame, below LR and the X pair.
+    let middle = [0xfd000be8, CALL, 0xfd400be8];
+    let (g, p) = check(&middle, None, |a| a[12] = Some(-48));
+    for i in [4, 6] {
+        assert_eq!(p.action(PC + 4 * i, 0), Drop, "{}", g.dump());
+    }
+    assert_eq!(p.action(PC + 12, 0), Keep);
+    for (i, off) in [(13, -48), (12, -40), (12, -32)] {
+        let (_, p) = check(&middle, None, |a| a[i] = Some(off));
+        assert_eq!(p.action(PC + 16, 0), Keep);
+    }
+    let (_, p) = check(&[0x3d8007e8, CALL, 0x3dc007e8], None, |a| a[12] = Some(-48));
+    assert_eq!(p.action(PC + 16, 0), Keep);
+}
+
+#[test]
+fn unwind_can_validate_disjoint_integer_saves_when_the_lower_region_is_exposed() {
+    // An argument points into the padding above D8 but below LR.
+    let middle = [0xfd000be8, 0x910063e0, CALL, 0xfd400be8];
+    let (_, p) = check(&middle, None, |a| a[12] = Some(-48));
+    assert_eq!(p.action(PC + 4, 0), Drop);
+    assert_eq!(p.action(PC + 16, 0), Keep);
+    let (_, p) = check(&middle, None, |a| a[12] = Some(-32));
+    assert_eq!(p.action(PC + 4, 0), Keep);
 }

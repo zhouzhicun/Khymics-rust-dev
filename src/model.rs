@@ -656,7 +656,7 @@ impl<'a> Model<'a> {
     /// A flat HFA may also be assembled from independently computed
     /// lanes. An object initializer must not run user initialization code
     /// or assign a readonly field, even if reading its name was valid.
-    pub(crate) fn writable_hfa_members(&self, ty: i32) -> Option<Vec<String>> {
+    pub(crate) fn writable_hfa_members(&self, ty: i32, scalar_lanes: bool) -> Option<Vec<String>> {
         let fields = self.hfa_members(ty)?;
         let def = self
             .md
@@ -682,7 +682,19 @@ impl<'a> Model<'a> {
                 def.method_start as usize..def.method_start.checked_add(def.method_count)? as usize,
             )?
             .iter()
-            .any(|f| matches!(f.name.as_str(), ".cctor" | ".ctor") && f.parameters.is_empty())
+            .any(|f| match f.name.as_str() {
+                ".ctor" => f.parameters.is_empty(),
+                // No parameterless instance constructor: the initializer
+                // lowers to initobj + stfld, never newobj or a static read.
+                // Reject strict initialization and unknown lane conversions.
+                ".cctor" => {
+                    def.flags & 0x0010_0000 == 0
+                        || f.flags & 16 == 0
+                        || !f.parameters.is_empty()
+                        || !scalar_lanes
+                }
+                _ => false,
+            })
         {
             return None;
         }
@@ -892,7 +904,7 @@ impl<'a> Model<'a> {
     }
     pub fn call_mask(&self, addr: u64) -> u128 {
         if let Some(helper) = self.helpers.get(&addr) {
-            return (1 << helper.args) - 1;
+            return helper.inputs();
         }
         self.unique(addr)
             .map(|i| self.param_mask(&self.md.methods[i]))
@@ -1110,13 +1122,24 @@ mod abi_tests {
         m.md.types[0].flags = 8;
         m.md.types[0].bitfield = 1;
         m.md.types[0].method_count = 0;
-        assert_eq!(m.writable_hfa_members(0).unwrap(), ["first", "second"]);
+        assert_eq!(
+            m.writable_hfa_members(0, true).unwrap(),
+            ["first", "second"]
+        );
         m.md.types[0].method_count = 1;
         m.md.methods[0].parameters.clear();
         m.md.methods[0].name = ".ctor".into();
-        assert!(m.writable_hfa_members(0).is_none());
+        assert!(m.writable_hfa_members(0, true).is_none());
         m.md.methods[0].name = ".cctor".into();
-        assert!(m.writable_hfa_members(0).is_none());
+        assert!(m.writable_hfa_members(0, true).is_none());
+        m.md.methods[0].flags = 0x1891;
+        assert!(m.writable_hfa_members(0, true).is_none());
+        m.md.types[0].flags |= 0x0010_0000;
+        assert!(m.writable_hfa_members(0, true).is_some());
+        assert!(m.writable_hfa_members(0, false).is_none());
+        m.md.methods[0].name = ".ctor".into();
+        m.md.methods[0].flags = 0x1886;
+        assert!(m.writable_hfa_members(0, true).is_none());
         let mut readonly = input(4, 24);
         readonly.elf[0x818] = 0x26;
         let mut other = named(&readonly);
@@ -1124,7 +1147,7 @@ mod abi_tests {
         other.md.types[0].bitfield = 1;
         other.md.types[0].method_count = 0;
         assert!(other.hfa_members(0).is_some());
-        assert!(other.writable_hfa_members(0).is_none());
+        assert!(other.writable_hfa_members(0, true).is_none());
         m.md.fields[1].name = "first".into();
         assert!(m.hfa_members(0).is_none());
         let mut gap = input(8, 24);
@@ -1217,6 +1240,49 @@ mod abi_tests {
         let facts = crate::usage::Facts::default();
         let a = crate::infer::Analysis::new(&g, model, method, &facts);
         crate::emit::render(model, &g, method, facts, a).unwrap().0
+    }
+
+    #[test]
+    fn adjacent_loads_need_the_same_field_and_exact_return_width() {
+        let mut data = input(8, 32);
+        data.elf[0x828..0x830].copy_from_slice(&0xa0000u64.to_le_bytes());
+        data.elf[0x8c4..0x8c8].copy_from_slice(&24u32.to_le_bytes());
+        data.elf[0x8f0..0x8f4].copy_from_slice(&32u32.to_le_bytes());
+        let mut m = aggregate(&data, &[5]);
+        m.fields.push(Default::default());
+        m.hfas.push(Default::default());
+        m.md.types[0].bitfield = 0;
+        m.md.types[0].byval_type = 6;
+        m.md.types[1].byval_type = 5;
+        m.md.types[1].flags = 8;
+        m.md.types[1].generic_container = -1;
+        m.md.fields[0].name = "Captured".into();
+        m.md.fields[1].type_index = 2;
+        m.md.fields[2].type_index = 2;
+        m.md.methods[0].flags = 6;
+        m.md.methods[0].parameters.clear();
+        m.md.methods[0].return_type = 5;
+        let lo = 0xf9400800;
+        let hi = 0xf9400c01;
+        let ret = 0xd65f03c0;
+        for words in [vec![hi, lo, ret], vec![0xaa0003e8, lo, 0xf9400d01, ret]] {
+            let text = pair_render(&m, 0, &words);
+            assert!(
+                text.contains("this.Captured;") && !text.contains("Native.FromWords"),
+                "{text}"
+            );
+        }
+        for words in [
+            vec![0xf9401001, lo, ret],
+            vec![0xf9400c41, lo, ret],
+            vec![0xb9401801, lo, ret],
+            vec![hi, 0xb9001001, lo, ret],
+            vec![hi, lo, 0xaa0103e2, ret],
+            vec![0xf9400801, 0xf9400c00, ret],
+        ] {
+            let text = pair_render(&m, 0, &words);
+            assert!(!text.contains("this.Captured;"), "{words:x?} {text}");
+        }
     }
 
     #[test]

@@ -4,7 +4,9 @@
 mod constructor;
 mod flags;
 mod interval;
+mod loads;
 mod merge;
+mod nullable;
 mod record;
 use super::*;
 
@@ -416,6 +418,11 @@ impl Writer<'_> {
     /// the read across intervening instructions or bypass a stack plan.
     pub(super) fn load_pair(&mut self, load: &Step, rest: &[Step], c: &mut Code) -> Option<()> {
         let ins = &load.ins;
+        if matches!(ins.mnemonic.as_str(), "ldr" | "ldur")
+            && rest.first().is_some_and(|s| s.ins.op == Op::Load)
+        {
+            return self.split_load(load, rest, c);
+        }
         if ins.mnemonic != "ldp"
             || ins.memory.as_ref()?.writeback
             || crate::stack::layout(ins) != Some((8, 2))

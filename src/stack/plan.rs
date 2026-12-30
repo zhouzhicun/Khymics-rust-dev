@@ -2,6 +2,7 @@ mod borrow;
 #[cfg(test)]
 mod tests_unwind;
 mod unwind;
+mod views;
 use super::{Effect, State, layout, walk};
 use crate::arm64::{Flow, register_bits};
 use crate::graph::{Graph, Id, Reg, SP, reg};
@@ -128,7 +129,6 @@ struct Scan {
     outgoing_end: Option<i64>,
     first_call: Option<usize>,
     call_sp: Option<i64>,
-    last_call_pc: u64,
     pops: Vec<(Site, i64)>,
     returns: usize,
 }
@@ -191,7 +191,6 @@ impl Scan {
             } else if self.call_sp != Some(sp) {
                 self.call_sp = None;
             }
-            self.last_call_pc = ins.pc;
             let size = if let Flow::Call(t) = ins.flow {
                 outgoing(t)
             } else {
@@ -415,6 +414,7 @@ impl Scan {
             }
         }
         let mut candidates = vec![];
+        let mut views = None;
         let mut boundary = 0;
         let mut saved = 0u128;
         let private_only =
@@ -466,10 +466,19 @@ impl Scan {
                 boundary = start;
                 saved |= 1u128 << r;
             }
-            // Only lossless, same-view transfers can use a plain local.
-            // The emitter does not currently truncate W stores or pack SIMD.
-            if save.is_none() && (slot.view != b'x' || !slot.sites.iter().any(|s| s.load(g))) {
-                continue;
+            // A W store still needs explicit truncation. SIMD temporaries
+            // require a private frame and a proof for each SSA producer/use.
+            if save.is_none() {
+                let lossless = slot.view == b'x'
+                    || (matches!(slot.view, b's' | b'd' | b'q')
+                        && self.highest_escape.is_none()
+                        && self.unbounded.is_empty()
+                        && views
+                            .get_or_insert_with(|| views::Views::collect(g))
+                            .matches(g, slot));
+                if !lossless || !slot.sites.iter().any(|s| s.load(g)) {
+                    continue;
+                }
             }
             candidates.push((start, slot, save.is_some()));
         }

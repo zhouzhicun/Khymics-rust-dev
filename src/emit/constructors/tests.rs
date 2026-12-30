@@ -60,11 +60,7 @@ fn model(data: &Inputs) -> Model<'_> {
         .insert(0x41c0, crate::model::AddressMethods::Single(1));
     m.helpers.insert(
         0x4184,
-        crate::helpers::Helper {
-            name: "il2cpp_object_new",
-            args: 1,
-            returns: true,
-        },
+        crate::helpers::Helper::new("il2cpp_object_new", 1, true),
     );
     m
 }

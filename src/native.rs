@@ -284,13 +284,15 @@ impl<'a> Native<'a> {
             .or_else(|| self.raw(address))
     }
 
-    /// Query one unwind row for a function with this exact entry point.
+    /// Walk sorted call sites and CFI rows together. Cold epilogues can
+    /// interrupt otherwise identical rows. Only compare facts where there
+    /// is a call, and require coverage of every call by this exact FDE.
     /// Limit optional metadata work independently of the function size.
-    pub(crate) fn frame_row<T>(
+    pub(crate) fn common_frame<T: Eq>(
         &self,
         va: u64,
-        pc: u64,
-        read: impl FnOnce(&gimli::UnwindTableRow<usize>) -> Option<T>,
+        mut calls: impl Iterator<Item = u64>,
+        read: impl Fn(&gimli::UnwindTableRow<usize>) -> Option<T>,
     ) -> Option<T> {
         let unwind = self.unwind.as_ref()?;
         let fde = unwind
@@ -306,10 +308,26 @@ impl<'a> Native<'a> {
         }
         let mut ctx = gimli::UnwindContext::new();
         let mut rows = fde.rows(&unwind.frames, &unwind.bases, &mut ctx).ok()?;
+        let mut pc = calls.next()?;
+        let mut common = None;
         for _ in 0..256 {
             let row = rows.next_row().ok()??;
-            if row.contains(pc) {
-                return read(row);
+            if !row.contains(pc) {
+                continue;
+            }
+            let fact = read(row)?;
+            if common.as_ref().is_some_and(|v| v != &fact) {
+                return None;
+            }
+            common = Some(fact);
+            while row.contains(pc) {
+                let Some(next) = calls.next() else {
+                    return common;
+                };
+                if next <= pc {
+                    return None;
+                }
+                pc = next;
             }
         }
         None

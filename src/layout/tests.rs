@@ -920,3 +920,60 @@ fn inline_float_member_requires_the_right_register_bank_and_mutable_leaf() {
     assert!(access_source(&mut m, 9, &read).contains(path));
     assert!(!access_source(&mut m, 9, &write).contains(path));
 }
+
+#[test]
+fn nullable_test_requires_the_core_type_and_exact_flag_byte() {
+    let mut input = fixture();
+    input.elf[0x7b8..0x7c0].copy_from_slice(&0xa0000u64.to_le_bytes());
+    let mut m = model(&input, &[2, 1]);
+    let d = &mut m.md.types[0];
+    d.flags = 8;
+    d.namespace = "System".into();
+    d.name = "Nullable`1".into();
+    d.property_start = 0;
+    d.property_count = 1;
+    d.method_start = 0;
+    d.method_count = 1;
+    m.md.fields[0].name = "hasValue".into();
+    m.md.fields[1].name = "value".into();
+    m.md.images[0].name = "mscorlib.dll".into();
+    m.md.properties = vec![crate::metadata::PropertyDef {
+        name: "HasValue".into(),
+        get: 0,
+        set: -1,
+        attributes: 0,
+        token: 0,
+    }];
+    let mut f = m.md.methods[0].clone();
+    f.flags = 0x16;
+    f.name = "Exists".into();
+    f.return_type = 2;
+    f.parameters[0].type_index = 5;
+    m.md.methods.push(f);
+    let get = &mut m.md.methods[0];
+    get.name = "get_HasValue".into();
+    get.flags = 0x886;
+    get.return_type = 2;
+    get.parameters.clear();
+    let emit = |m: &Model<'_>, op: u32| {
+        let words = [op, 0x1a9f07e0, 0xd65f03c0]; // tst x0,#mask; cset w0,ne; ret
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = crate::graph::Graph::build(0x5000, &code, |_| 0, m.return_mask(1)).unwrap();
+        let facts = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, m, 1, &facts);
+        crate::emit::render(m, &g, 1, facts, a).unwrap().0
+    };
+    let positive = emit(&m, 0xf2401c1f);
+    assert!(
+        positive.contains(".HasValue") && !positive.contains("Native.StructWord"),
+        "{positive}"
+    );
+    for op in [0xf2403c1f, 0xf240001f, 0xf2401c3f] {
+        assert!(!emit(&m, op).contains(".HasValue"));
+    }
+    m.md.images[0].name = "Example.dll".into();
+    assert!(!emit(&m, 0xf2401c1f).contains(".HasValue"));
+    m.md.images[0].name = "mscorlib.dll".into();
+    m.md.properties[0].get = -1;
+    assert!(!emit(&m, 0xf2401c1f).contains(".HasValue"));
+}

@@ -134,11 +134,7 @@ fn interface_dispatch_needs_receiver_slot_and_companion() {
         method.parameters.clear();
         model.helpers.insert(
             0x418c,
-            crate::helpers::Helper {
-                name: "il2cpp_codegen_get_interface_invoke_data",
-                args: 3,
-                returns: true,
-            },
+            crate::helpers::Helper::new("il2cpp_codegen_get_interface_invoke_data", 3, true),
         );
         let g = crate::graph::Graph::build(0x4100, &data.elf[0x100..0x120], |_| 7, 1).unwrap();
         let mut facts = crate::usage::Facts::default();
@@ -172,11 +168,7 @@ fn allocation_fusion_does_not_cross_a_store() {
         method.parameters.clear();
         model.helpers.insert(
             0x4184,
-            crate::helpers::Helper {
-                name: "il2cpp_object_new",
-                args: 1,
-                returns: true,
-            },
+            crate::helpers::Helper::new("il2cpp_object_new", 1, true),
         );
         let g = crate::graph::Graph::build(0x4100, &data.elf[0x100..0x114], |_| 1, 0).unwrap();
         let mut f = crate::usage::Facts::default();
@@ -361,14 +353,8 @@ fn absent_struct_receiver_requires_all_paths_to_discard_x0() {
         d.generic_container = -1;
         m.md.methods[0].generic_container = -1;
         m.md.methods[0].return_type = 17;
-        m.helpers.insert(
-            0x5010,
-            crate::helpers::Helper {
-                name: "side_effect",
-                args: 0,
-                returns: false,
-            },
-        );
+        m.helpers
+            .insert(0x5010, crate::helpers::Helper::new("side_effect", 0, false));
         // bl 0x5010; mov w1,#1; bl 0x4100; ret
         let code = [0x94000004u32, 0x52800021, 0x97fffc3e, 0xd65f03c0]
             .into_iter()
@@ -1186,5 +1172,95 @@ fn carrier_copies_reject_other_uses_gaps_and_unstable_addresses() {
     for (offset, flags) in [(16, 0), (17, 0), (21, 0), (20, 0x10)] {
         let text = paired_fields(&[load, store, ret], offset, flags);
         assert!(!text.contains("(int, int) __v"), "{text}");
+    }
+}
+
+#[test]
+fn fixed_rounding_distinguishes_source_width_and_result_width() {
+    for (word, expected) in [
+        (
+            0x1e300000,
+            "float.ConvertToInteger<int>(float.Floor((float)(arg)))",
+        ),
+        (
+            0x1e690000,
+            "double.ConvertToInteger<uint>(double.Ceiling((double)(arg)))",
+        ),
+        (
+            0x9e640000,
+            "double.ConvertToInteger<long>(double.Round((double)(arg), System.MidpointRounding.AwayFromZero))",
+        ),
+        (0x9e390000, "float.ConvertToInteger<ulong>((float)(arg))"),
+        (0x1e244000, "float.Round((float)(arg))"),
+        (0x1e65c000, "double.Truncate((double)(arg))"),
+    ] {
+        let mut data = example(&[word, 0xd65f03c0]);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        let fp = if word & (1 << 22) == 0 { 12u64 } else { 13 };
+        data.elf[0x838..0x840].copy_from_slice(&(fp << 16).to_le_bytes());
+        data.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+        let integer = 8u64 + u64::from((word >> 16) & 1) + u64::from((word >> 31) * 2);
+        data.elf[0x848..0x850].copy_from_slice(&(integer << 16).to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        let method = &mut m.md.methods[0];
+        method.flags |= 16;
+        method.parameters[0].type_index = 17;
+        method.return_type = if expected.contains("ConvertToInteger") {
+            18
+        } else {
+            17
+        };
+        let out = recover(&m, 0, 128, true).unwrap();
+        assert!(out.source.contains(expected), "{} {}", out.ssa, out.source);
+        assert_eq!(out.opaque, 0);
+    }
+}
+
+#[test]
+fn imported_fp_calls_bind_separate_input_and_return_banks() {
+    // BL 0x4200 followed by RET, or a direct tail branch to the same target.
+    for (name, bits, tail, expected) in [
+        ("sinf", 12u64, false, "float.Sin((float)(x))"),
+        ("atan2", 13, false, "double.Atan2((double)(x), (double)(y))"),
+        (
+            "powf",
+            12,
+            true,
+            "return float.Pow((float)(x), (float)(y));",
+        ),
+        ("fmod", 13, false, "((double)(x) % (double)(y))"),
+        (
+            "ldexpf",
+            12,
+            false,
+            "float.ScaleB((float)(x), unchecked((int)(i)))",
+        ),
+        ("modf", 13, false, "Native.modf((double)(x), i)"),
+        ("sincosf", 12, false, "Native.sincosf((float)(x), i, j);"),
+    ] {
+        let mut data = example(&[if tail { 0x14000040 } else { 0x94000040 }, 0xd65f03c0]);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(bits << 16).to_le_bytes());
+        data.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+        data.elf[0x848..0x850].copy_from_slice(&0x10000u64.to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        let h = crate::helpers::libm::import(name).unwrap();
+        m.helpers.insert(0x4200, h);
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        f.return_type = if h.returns { 17 } else { 18 };
+        let param = f.parameters[0].clone();
+        f.parameters = [("i", 0), ("x", 17), ("j", 0), ("y", 17)]
+            .map(|(n, t)| {
+                let mut p = param.clone();
+                p.name = n.into();
+                p.type_index = t;
+                p
+            })
+            .to_vec();
+        let out = recover(&m, 0, 128, true).unwrap();
+        assert!(out.source.contains(expected), "{} {}", out.ssa, out.source);
+        assert!(!out.source.contains("Native.After") && !out.source.contains("Native.Input"));
+        assert_eq!(out.unresolved_calls, 0);
     }
 }

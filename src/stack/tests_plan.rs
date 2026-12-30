@@ -479,11 +479,7 @@ fn boxed_plan(middle: &[u32], outgoing: Option<u64>) -> (Graph, Plan) {
         {
             m.helpers.insert(
                 target,
-                crate::helpers::Helper {
-                    name: "il2cpp_value_box",
-                    args: 2,
-                    returns: true,
-                },
+                crate::helpers::Helper::new("il2cpp_value_box", 2, true),
             );
         }
     }
@@ -533,5 +529,76 @@ fn boxed_payloads_cannot_hide_aliases_or_unknown_call_arguments() {
     for size in [None, Some(8)] {
         let (_, p) = boxed_plan(&[0x910023e1, CALL], size);
         assert_eq!(p.action(PC, 0), Keep);
+    }
+}
+
+const DEF_S: u32 = 0xbd400121; // ldr s1,[x9]
+const PUT_S: u32 = 0xbd0003e1; // str s1,[sp]
+const GET_S: u32 = 0xbd4003e2; // ldr s2,[sp]
+const USE_S: u32 = 0x1e232840; // fadd s0,s2,s3
+const USE_D: u32 = 0x1e632840; // fadd d0,d2,d3
+const USE_Q: u32 = 0x4e23d440; // fadd v0.4s,v2.4s,v3.4s
+
+#[test]
+fn full_width_fp_spills_keep_each_load_and_store_across_register_calls() {
+    for (src, put, get, consumer) in [
+        (DEF_S, PUT_S, GET_S, USE_S),
+        (0xfd400121, 0xfd0003e1, 0xfd4003e2, USE_D),
+        (0x3dc00121, 0x3d8003e1, 0x3dc003e2, USE_Q),
+    ] {
+        let (g, p) = plan(&[ALLOC, src, put, CALL, get, consumer, FREE, RET], Some(0));
+        assert_eq!(p.action(PC + 8, 0), Save(0), "{}", g.dump());
+        assert_eq!(p.action(PC + 16, 0), Load(0));
+        assert_eq!(p.locals(), 1);
+    }
+    let (g, p) = plan(
+        &[
+            ALLOC, 0x2d400921, 0x2d000be1, CALL, 0x2d4013e3, 0x1e242865, FREE, RET,
+        ],
+        Some(0),
+    );
+    // Paired registers keep their own per-element definitions and uses.
+    for n in 0..2 {
+        assert_eq!(p.action(PC + 8, n), Save(1 - n), "{}", g.dump());
+        assert_eq!(p.action(PC + 16, n), Load(1 - n));
+    }
+}
+
+#[test]
+fn fp_spills_refuse_truncation_inactive_lanes_and_implicit_consumers() {
+    for seq in [
+        // Q8 may lose its upper half across a call even without an SSA kill.
+        vec![0x3dc00128, CALL, 0x3d8003e8, 0x3dc003e2, USE_Q],
+        vec![0x3dc00121, 0x3d8003e1, 0x3dc003e8, CALL, 0x4e23d500],
+        vec![0xfd400121, PUT_S, GET_S, USE_S], // D source
+        vec![0x3dc00121, PUT_S, GET_S, USE_S], // Q source
+        vec![DEF_S, PUT_S, GET_S, USE_D],
+        vec![DEF_S, PUT_S, GET_S, USE_Q],
+        vec![DEF_S, PUT_S, GET_S, USE_S, USE_D],
+        vec![DEF_S, PUT_S, GET_S, 0x6e0c0443], // mov v3.s[1],v2.s[0]
+        vec![PUT_S, GET_S, USE_S],             // unknown entry register
+        vec![DEF_S, CALL, PUT_S, GET_S, USE_S], // clobbered source
+        vec![DEF_S, PUT_S, GET_S, 0xb4000040, 0xbd400122, USE_S], // phi use
+    ] {
+        let words = [&[ALLOC][..], &seq, &[FREE, RET]].concat();
+        let (g, p) = plan(&words, Some(0));
+        assert_eq!(p.locals(), 0, "{}", g.dump());
+    }
+}
+
+#[test]
+fn private_fp_slot_requires_non_escape_and_assignment_on_every_path() {
+    for (seq, window) in [
+        (vec![DEF_S, PUT_S, CALL], None),
+        (vec![DEF_S, PUT_S, CALL], Some(8)),
+        (vec![DEF_S, PUT_S, 0x910003e0, CALL], Some(0)), // exposed address
+        (vec![DEF_S, PUT_S, 0x910003e8, CALL], Some(0)), // indirect result
+        (vec![DEF_S, PUT_S, 0x39000fe1], Some(0)),       // high byte overwritten
+        (vec![DEF_S, 0xb4000040, PUT_S], Some(0)),       // bypassing store
+        (vec![DEF_S, PUT_S, FREE, ALLOC], Some(0)),
+    ] {
+        let words = [&[ALLOC][..], &seq, &[GET_S, USE_S, FREE, RET]].concat();
+        let (g, p) = plan(&words, window);
+        assert_eq!(p.locals(), 0, "{}", g.dump());
     }
 }

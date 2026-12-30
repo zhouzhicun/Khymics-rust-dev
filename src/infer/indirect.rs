@@ -622,7 +622,7 @@ impl Analysis {
                 self.calls.insert(s.ins.pc, id);
             }
         }
-        self.generic_calls(g, m, facts);
-        self.bind_tails(g, m, facts, &interfaces, method);
+        let tails = self.generic_calls(g, m, facts);
+        self.bind_tails(g, m, facts, &interfaces, method, tails);
     }
 }
