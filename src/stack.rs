@@ -204,6 +204,38 @@ fn walk(g: &Graph, mut visit: impl FnMut(usize, usize, &State, &Effect)) {
     }
 }
 
+/// A stack argument read in the entry block before any possible clobber.
+/// Dynamic frame allocation later in this function does not affect the proof.
+pub(crate) fn incoming_pointer(g: &Graph, offset: i64) -> Option<crate::graph::Id> {
+    let mut state = State::default();
+    state.offsets[SP as usize] = Some(0);
+    let entry = g.blocks.first()?;
+    if !entry.preds.is_empty() || offset < 0 {
+        return None;
+    }
+    for s in &g.steps[entry.ops.clone()] {
+        if s.ins.flow != crate::arm64::Flow::Next {
+            return None;
+        }
+        let e = state.step(s);
+        if s.written(crate::graph::MEM).is_some() && e.local.is_none() {
+            return None;
+        }
+        if s.ins.op == crate::arm64::Op::Load
+            && let Some((8, count)) = layout(&s.ins)
+            && let Some(base) = e.address
+        {
+            for i in 0..count {
+                let r = &s.ins.operands[i];
+                if r.starts_with('x') && base.checked_add(i as i64 * 8)? == offset {
+                    return s.written(reg(r)?);
+                }
+            }
+        }
+    }
+    None
+}
+
 // Final incoming facts only. An indirect call can have an ABI result
 // pointer in X8 even when its ordinary method arguments occupy X0..X7.
 pub(crate) fn indirect_frames(g: &Graph) -> HashMap<u64, (i64, [Option<i64>; 9])> {

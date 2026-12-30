@@ -64,7 +64,7 @@ impl Native<'_> {
         addresses: &mut [Option<u64>],
         types: &[TypeDef],
         mut visit: impl FnMut(u64, usize, u32, u8),
-    ) {
+    ) -> Vec<u16> {
         let Some(GenericTables {
             functions,
             pointer_offset,
@@ -73,8 +73,9 @@ impl Native<'_> {
             insts,
         }) = self.generic_tables()
         else {
-            return;
+            return vec![];
         };
+        let mut fully_shared = vec![0; addresses.len()];
         let arguments = (0..insts.count)
             .map(|i| self.instance_arguments(insts, i, types))
             .collect::<Vec<_>>();
@@ -117,10 +118,19 @@ impl Native<'_> {
                 if priority <= *best {
                     continue;
                 }
+                // Only the selected MethodSpec supplies the entry ABI. A
+                // concrete body superseding it must clear the previous fact.
+                fully_shared[definition] =
+                    if class.total == 0 && method.total == method.placeholders {
+                        method.total as u16
+                    } else {
+                        0
+                    };
                 *best = priority;
                 addresses[definition] = Some(entry);
             }
         }
+        fully_shared
     }
 
     fn instance_arguments(&self, insts: Table, index: u32, types: &[TypeDef]) -> Option<Arguments> {

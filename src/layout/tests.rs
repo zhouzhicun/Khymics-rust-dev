@@ -903,6 +903,27 @@ fn embedded_generic_member_keeps_object_storage_and_rejects_nonexact_paths() {
 }
 
 #[test]
+fn indexed_generic_member_checks_instantiation_alignment_and_mutability() {
+    let mut input = ref_layout_fixture();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x6e0..0x6e8].copy_from_slice(&16u64.to_le_bytes());
+    let mut m = holder(&input);
+    let load = [0x528000a8, 0xb8685800, 0xd65f03c0]; // #5, UXTW #2
+    let store = [0x52800288, 0xb828681f, 0xd65f03c0]; // #20
+    let valid =
+        |m: &mut Model<'_>, code: &[u32]| access_source(m, 9, code).contains(".record.number");
+    assert!(valid(&mut m, &load));
+    assert!(valid(&mut m, &store));
+    assert!(!valid(&mut m, &[0x52800268, store[1], store[2]])); // padding
+    input.elf[0x798] |= 0x20; // readonly generic declaration
+    let mut m = holder(&input);
+    assert!(valid(&mut m, &load));
+    assert!(!valid(&mut m, &store));
+    input.elf[0x7ba] = 2; // Marker<bool> does not have an int at +4
+    assert!(!valid(&mut holder(&input), &load));
+}
+
+#[test]
 fn inline_float_member_requires_the_right_register_bank_and_mutable_leaf() {
     let mut input = ref_layout_fixture();
     input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());

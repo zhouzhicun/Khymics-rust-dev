@@ -12,6 +12,7 @@ pub(crate) use elements::ScalarPath;
 mod generic;
 pub(crate) use generic::Indirect;
 mod indirect;
+mod invoker;
 pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
 mod nested;
@@ -183,7 +184,10 @@ pub(crate) struct Analysis {
     addresses: HashMap<Id, Origin>,
     loads: HashMap<Id, Origin>,
     integer_conversions: HashMap<Id, (bool, i64)>,
+    indexed_constants: HashMap<Id, u64>,
     pub calls: HashMap<u64, usize>,
+    pub invokers: HashMap<u64, invoker::Invocation>,
+    pub invoker_reads: HashMap<Id, Id>,
     context_classes: HashMap<Id, crate::layout::ContextClass>,
     tail_restores: std::collections::HashSet<u64>,
     dispatch_reads: HashMap<u64, (Id, Id)>,
@@ -256,8 +260,28 @@ impl Analysis {
         Some(a)
     }
     fn track(&mut self, g: &Graph) {
+        // A large field can exceed the immediate displacement of LDRB
+        // or STRB. Remember only MOVZ definitions actually used as indices.
+        // Register reuse or a phi changes the SSA id and defeats the proof.
+        let mut movz = [None; 31];
         for s in &g.steps {
             let ops = &s.ins.operands;
+            let word = s.ins.word;
+            if word & 0x7f80_0000 == 0x5280_0000 && s.ins.mnemonic == "movz" {
+                let rd = (word & 31) as u8;
+                if rd < 31
+                    && let Some(id) = s.written(rd)
+                {
+                    let shift = ((word >> 21) & 3) * 16;
+                    movz[rd as usize] = Some((id, u64::from((word >> 5) & 65535) << shift));
+                }
+            } else if let Some(mem) = &s.ins.memory
+                && let Some(r) = mem.index.as_deref().and_then(reg)
+                && let Some(&Some((id, value))) = movz.get(r as usize)
+                && s.read(r) == Some(id)
+            {
+                self.indexed_constants.insert(id, value);
+            }
             if let Some((dst, updated)) = self.writeback(s) {
                 self.addresses.insert(dst, updated);
             }
@@ -354,6 +378,25 @@ impl Analysis {
             })
     }
 
+    // Resolve a displacement only when its defining MOVZ is still the
+    // actual SSA index. Preserve the extension before scaling, including
+    // sign extension of a W index, and refuse wrapping address arithmetic.
+    fn member_offset(&self, m: &Model<'_>, info: TypeInfo, a: Origin) -> Option<i64> {
+        let Some((index, shift, extend)) = a.index else {
+            return Some(a.offset);
+        };
+        if !reference(m, info) || shift > 4 {
+            return None;
+        }
+        let bits = *self.indexed_constants.get(&index)?;
+        let index = match extend {
+            Some(true) => i64::from(bits as i32),
+            Some(false) => i64::from(bits as u32),
+            None => bits as i64,
+        };
+        a.offset.checked_add(index.checked_mul(1i64 << shift)?)
+    }
+
     fn classify(&self, m: &Model<'_>, a: Origin, bytes: i64, load: bool) -> Option<Access> {
         match self.tags[a.root as usize] {
             Tag::Statics(t) if a.index.is_none() => {
@@ -382,11 +425,12 @@ impl Analysis {
                         delta: (a.offset - 32) / bytes,
                         element,
                     })
-                } else if a.index.is_none() && !info.by_ref {
-                    if let Some(f) = field(m, t, a.offset, bytes, false).or_else(|| {
+                } else if !info.by_ref {
+                    let offset = self.member_offset(m, info, a)?;
+                    if let Some(f) = field(m, t, offset, bytes, false).or_else(|| {
                         // An open class can have a proven invariant prefix even when
                         // another member depends on an unknown type argument.
-                        crate::layout::generic_reference_field(m, t, a.offset).filter(|f| {
+                        crate::layout::generic_reference_field(m, t, offset).filter(|f| {
                             f.width == bytes
                                 && (load
                                     || m.info(f.ty as u32)
@@ -399,12 +443,12 @@ impl Analysis {
                         && let Some(&f) = self
                             .shared_fields
                             .iter()
-                            .find(|f| f.offset == a.offset && f.width == bytes)
+                            .find(|f| f.offset == offset && f.width == bytes)
                         && (load || m.info(f.ty as u32)?.attributes & 0x20 == 0)
                     {
                         return Some(Access::Member(0, f));
                     }
-                    nested::member(m, a.root, t, a.offset, bytes, load)
+                    nested::member(m, a.root, t, offset, bytes, load)
                 } else {
                     None
                 }
@@ -464,6 +508,31 @@ impl Analysis {
         };
         (!actual.by_ref && element.kind == actual.kind && element.data == actual.data)
             .then_some(access)
+    }
+
+    // GPR bits can initialize an array element without converting its
+    // numeric value. Keep this separate from load and argument typing.
+    pub(crate) fn float_array_store(
+        &self,
+        m: &Model<'_>,
+        s: &Step,
+        n: usize,
+        bytes: i64,
+    ) -> Option<Access> {
+        if s.ins.op != Op::Store || !s.ins.operands.get(n)?.starts_with(['w', 'x']) {
+            return None;
+        }
+        let a = self.memory(s, n, bytes)?;
+        let info = m.info(self.ty(a.root)? as u32)?;
+        if info.kind != 0x1d || info.by_ref {
+            return None;
+        }
+        let element = m.native.type_at(info.data)?;
+        if element.by_ref || !matches!((element.kind, bytes), (12, 4) | (13, 8)) {
+            return None;
+        }
+        let index = self.classify(m, a, bytes, false)?;
+        matches!(index, Access::Index { .. }).then_some(index)
     }
 
     pub fn access(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Access> {
@@ -882,6 +951,7 @@ impl Analysis {
         a.solve(g, m, method, facts);
         a.bind_calls(g, m, facts, method);
         a.bind_context_methods(g, m, facts);
+        a.bind_invokers(g, m, method);
         a.track_static_joins(g, facts);
         a
     }

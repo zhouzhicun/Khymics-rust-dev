@@ -315,6 +315,16 @@ impl Writer<'_> {
         let [to, from] = s.ins.operands.as_slice() else {
             return;
         };
+        // A W copy preserves a canonical Boolean, including a result
+        // kept in a callee-saved register across another call.
+        if to.starts_with('w')
+            && from.starts_with('w')
+            && let Some(input) = reg(from).and_then(|src| s.read(src))
+            && self.managed_bool(input)
+            && let Some(output) = s.written(r)
+        {
+            self.managed_bools.insert(output);
+        }
         if let Some(input) = reg(from).and_then(|src| s.read(src))
             && let Some(kind) = self.entry_integer(input)
             && (to.starts_with('x') && from.starts_with('x')
@@ -346,6 +356,56 @@ impl Writer<'_> {
                 .is_some_and(|t| !t.by_ref && t.kind == 2)
     }
 
+    // CSET produces exactly 0 or 1. An AND with one canonical operand
+    // observes only bit zero of the other. ORR and EOR require both
+    // inputs to be canonical. Use eager C# operators to preserve reads.
+    pub(super) fn returned_logic(&self, s: &Step) -> Option<String> {
+        let [_, x, y] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        let bit = |arg: &str| -> Option<(String, bool)> {
+            let r = reg(arg)?;
+            let id = s.read(r)?;
+            let value = self.values.get(id as usize)?;
+            if value.is_empty() {
+                return None;
+            }
+            if self.managed_bool(id) {
+                return Some((value.clone(), true));
+            }
+            if self.bool_masks.contains_key(&id) {
+                return Some((format!("{value} != 0"), true));
+            }
+            if self.raw_integers.contains(&id) || self.entry_integer(id).is_some() {
+                return Some((format!("({value} & 1) != 0"), false));
+            }
+            let def = self.g.steps[..self.at]
+                .iter()
+                .rev()
+                .take(24)
+                .find(|p| p.written(r) == Some(id))?;
+            if def.ins.mnemonic != "cset" {
+                return None;
+            }
+            // Do not duplicate a predicate that assign() already materialized.
+            let expr = if self.g.uses[id as usize] == 1 && value != &ident_of(r, id) {
+                self.branch(def)
+            } else {
+                format!("{value} != 0")
+            };
+            Some((expr, true))
+        };
+        let (a, ca) = bit(x)?;
+        let (b, cb) = bit(y)?;
+        let op = match s.ins.mnemonic.as_str() {
+            "and" if ca || cb => "&",
+            "orr" if ca && cb => "|",
+            "eor" if ca && cb => "^",
+            _ => return None,
+        };
+        Some(format!("(({a}) {op} ({b}))"))
+    }
+
     // AND #1 and unshifted BIC on canonical bits also have an exact
     // Boolean interpretation. Retain an integer value for all other uses.
     pub(super) fn boolean_mask(&self, s: &Step) -> Option<String> {
@@ -356,6 +416,9 @@ impl Writer<'_> {
         let value = self.values.get(a as usize)?.as_str();
         if value.is_empty() {
             return None;
+        }
+        if s.ins.mnemonic == "eor" {
+            return (imm(y) == Some(1) && self.managed_bool(a)).then(|| format!("!({value})"));
         }
         if s.ins.mnemonic == "bic" {
             let b = s.read(reg(y)?)?;
@@ -397,6 +460,9 @@ impl Writer<'_> {
         for &(_, id) in &p.args {
             if self.managed_bool(id) {
                 boolean = true;
+            } else if self.bool_masks.contains_key(&id) {
+                boolean = true;
+                mixed = true;
             } else if matches!(imm(&self.values[id as usize]), Some(0 | 1)) {
                 mixed = true;
             } else if !self.values[id as usize].is_empty() {

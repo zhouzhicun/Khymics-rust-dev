@@ -294,6 +294,35 @@ impl Writer<'_> {
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
         let direct = self.common_test(id);
+        // CMP Xn, #0 tests the address itself. An integer comparison on
+        // a dynamic reference can invoke a user-defined operator instead.
+        if let Some(cc @ (Eq | Ne)) = direct
+            && op == "cmp"
+            && s.ins.word >> 31 != 0
+            && let [lhs, rhs] = s.ins.operands.as_slice()
+            && lhs.starts_with('x')
+            && (imm(rhs) == Some(0) || rhs == "xzr")
+            && let Some(input) = reg(lhs).and_then(|r| s.read(r))
+            && self
+                .analysis
+                .ty(input)
+                .or_else(|| {
+                    self.argument_types
+                        .get(self.analysis.root(input) as usize)
+                        .copied()
+                        .flatten()
+                })
+                .and_then(|ty| self.model.info(ty as u32))
+                .is_some_and(|t| crate::infer::reference(self.model, t))
+        {
+            let test = format!(
+                "{} is {}null",
+                guarded(&a),
+                if cc == Eq { "" } else { "not " }
+            );
+            self.boolean_flags(s, id, cc, test, c);
+            return;
+        }
         // Comparing object pointers must not dispatch a user-defined ==
         // operator. Delegate equality in a CompareExchange retry loop, for
         // example, can succeed for distinct objects with identical targets.

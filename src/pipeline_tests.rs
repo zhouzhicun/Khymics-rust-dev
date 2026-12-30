@@ -244,6 +244,28 @@ fn packed_store_requires_unique_contiguous_fields() {
 }
 
 #[test]
+fn indexed_span_requires_the_whole_range_and_known_offsets() {
+    let mov = 0x52800208; // movz w8,#16
+    let ret = 0xd65f03c0;
+    for (indexed, immediate) in [(0xf8686800, 0xf9400800), (0xf828681f, 0xf900081f)] {
+        let direct = paired_fields(&[mov, immediate, ret], 20, 0);
+        let dynamic = paired_fields(&[mov, indexed, ret], 20, 0);
+        assert!(
+            dynamic.contains("this.Right") && !dynamic.contains("Native."),
+            "{dynamic}"
+        );
+        assert_eq!(direct, dynamic);
+        for (start, flags) in [(21, 0), (18, 0), (20, 16)] {
+            let text = paired_fields(&[mov, indexed, ret], start, flags);
+            assert!(
+                text.contains("Native.") && !text.contains("this.Right"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn packed_load_uses_byte_order_and_unsigned_low_part() {
     let text = paired_fields(&[0xf9400800, 0xd65f03c0], 20, 0);
     assert!(
@@ -1563,6 +1585,89 @@ fn entry_integer_bits_are_reinterpreted_at_the_managed_use_only() {
     assert!(invoke(9, 9, true).contains("Take(arg)"));
 }
 
+fn predicate_source(ops: &[u32], parameter: i32, result: i32) -> String {
+    let mut data = example(ops);
+    data.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+    data.elf[0x848..0x850].copy_from_slice(&0x20000u64.to_le_bytes());
+    let mut m = Model::load(&data).unwrap();
+    m.md.methods[0].parameters[0].type_index = parameter;
+    m.md.methods[0].return_type = result;
+    recover(&m, 0, 128, true).unwrap().source
+}
+
+#[test]
+fn zero_comparison_requires_full_width_reference_and_equality() {
+    let run = |cmp, set, kind| predicate_source(&[cmp, set, 0xd65f03c0], kind, 18);
+    for cmp in [0xf100003f, 0xeb1f003f] {
+        // cmp x1,#0 or xzr
+        for (set, want) in [(0x1a9f07e0, "arg is not null"), (0x1a9f17e0, "arg is null")] {
+            let src = run(cmp, set, 16);
+            assert!(src.contains(want), "{src}");
+        }
+    }
+    for (cmp, set, ty) in [
+        (0x7100003f, 0x1a9f07e0, 16), // cmp w1,#0
+        (0xf100043f, 0x1a9f07e0, 16), // cmp x1,#1
+        (0xf100003f, 0x1a9f27e0, 16), // carry test
+        (0xf100003f, 0x1a9f07e0, 0),  // integer operand
+    ] {
+        let src = run(cmp, set, ty);
+        assert!(!src.contains("null"), "{src}");
+    }
+}
+
+#[test]
+fn register_logic_only_combines_boolean_results_with_proven_bits() {
+    let run = |ins, ret| {
+        predicate_source(
+            &[
+                0x52802e48, 0x7100243f, 0x1ac12508, 0x1a9f27e9, ins, 0xd65f03c0,
+            ],
+            0,
+            ret,
+        )
+    };
+    let src = run(0x0a080120, 18);
+    assert!(
+        src.contains("& 1) != 0") && !src.contains("? 1 : 0"),
+        "{src}"
+    );
+    for (ins, ret) in [
+        (0x0a080120, 0),  // integer result
+        (0x0a080520, 18), // shifted operand
+        (0x2a080120, 18), // ORR with a noncanonical integer
+        (0x4a080120, 18), // EOR with a noncanonical integer
+    ] {
+        let src = run(ins, ret);
+        assert!(src.contains("? 1 : 0"), "{src}");
+    }
+    for (ins, op) in [(0x0a080120, "&"), (0x2a080120, "|"), (0x4a080120, "^")] {
+        let src = predicate_source(
+            &[
+                0x7100243f, 0x1a9f27e9, 0x7100083f, 0x1a9f07e8, ins, 0xd65f03c0,
+            ],
+            0,
+            18,
+        );
+        assert!(src.contains(op) && !src.contains("? 1 : 0"), "{src}");
+    }
+}
+
+#[test]
+fn boolean_move_and_inversion_keep_their_integer_uses() {
+    let run = |op, arg, ret| predicate_source(&[0x2a0103e8, op, 0xd65f03c0], arg, ret);
+    let copy = run(0x12000100, 18, 18);
+    assert!(copy.contains("return arg;"), "{copy}");
+    let inverted = run(0x52000100, 18, 18);
+    assert!(inverted.contains("!(arg)"), "{inverted}");
+    let raw = run(0x52000100, 18, 0);
+    assert!(raw.contains("? 1 : 0"), "{raw}");
+    for (op, ty) in [(0x52000100, 0), (0x521f0100, 18)] {
+        let src = run(op, ty, 18);
+        assert!(!src.contains("!(arg)"), "{src}");
+    }
+}
+
 #[test]
 fn zero_return_needs_a_managed_reference_signature_for_null() {
     for (kind, want) in [
@@ -1681,4 +1786,95 @@ fn eliminate_scaled_addresses_only_for_complete_array_uses() {
         let raw = run(ops);
         assert!(raw.contains("arg + "), "{ops:x?} {raw}");
     }
+}
+
+#[test]
+fn constant_index_uses_ssa_definition_and_real_field_width() {
+    const LOAD: u32 = 0xb8686800; // ldr w0,[x0,x8]
+    const SCALED: u32 = 0xb8685800; // ldr w0,[x0,w8,uxtw #2]
+    const RET: u32 = 0xd65f03c0;
+    const IMM: u32 = 0x52800208; // movz w8,#16
+    for words in [
+        &[IMM, LOAD, RET][..],
+        &[0x52800088, SCALED, RET],    // #4 scaled by element width
+        &[IMM, 0xb8286801, LOAD, RET], // store to same field
+    ] {
+        let v = run(words);
+        assert!(
+            v.source.contains("this.Field") && !v.source.contains("Native."),
+            "{}",
+            v.source
+        );
+    }
+    for words in [
+        &[0x52800228, LOAD, RET][..],              // offset 17
+        &[IMM, 0x38686800, RET],                   // byte of int
+        &[IMM, 0xaa0103e8, LOAD, RET],             // replacement definition
+        &[IMM, 0x34000041, 0x52800008, LOAD, RET], // conflicting phi
+        &[IMM, SCALED, RET],                       // offset 64
+    ] {
+        let v = run(words);
+        assert!(
+            v.source.contains("Native.") && !v.source.contains("this.Field"),
+            "{}",
+            v.source
+        );
+    }
+}
+
+#[test]
+fn float_array_requires_exact_bits_and_matching_element() {
+    let write = |kind: u64, src: u32, store: u32| {
+        let mut data = example(&[src, store, 0xd65f03c0]);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x830, 0x840),
+            (0x838, 0x1d0000),
+            (0x848, kind << 16),
+            (0x7d0, 0x860),
+            (0x868, 0x10000),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        f.parameters[0].type_index = 17;
+        f.return_type = 18;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    const ONE: u32 = 0x52a7f008; // movz w8,#0x3f80,lsl #16
+    const STORE: u32 = 0xb9002008;
+    let good = write(12, ONE, STORE);
+    assert!(good.contains("arg[0] = 1.0F;"), "{good}");
+    let zero = write(12, 0x52b00008, STORE);
+    assert!(zero.contains("arg[0] = -0.0F;"), "{zero}");
+    let double = write(13, 0xd2e7fe08, 0xf9001408);
+    assert!(double.contains("arg[1] = 1.0D;"), "{double}");
+    for raw in [
+        write(13, ONE, STORE),
+        write(12, 0xaa0103e8, STORE),
+        write(12, ONE, 0xb9001808),
+    ] {
+        assert!(raw.contains("Native.str4("), "{raw}");
+    }
+}
+
+#[test]
+fn indexed_bool_xor_stays_numeric_for_an_integer_consumer() {
+    // movz w8,#16; ldrb w8,[x0,x8]; eor w0,w8,#1; ret
+    let mut data = example(&[0x52800208, 0x38686808, 0x52000100, 0xd65f03c0]);
+    data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    data.elf[0x83a] = 2;
+    let mut m = Model::load(&data).unwrap();
+    m.md.fields[0].type_index = 17;
+    m.md.methods[0].return_type = 1;
+    let text = recover(&m, 0, 128, true).unwrap().source;
+    assert!(
+        text.contains("public int Do") && text.contains("this.Field") && text.contains("? 1 : 0)"),
+        "{text}"
+    );
+    m.md.methods[0].return_type = 17;
+    let text = recover(&m, 0, 128, true).unwrap().source;
+    assert!(text.contains("return !("), "{text}");
 }

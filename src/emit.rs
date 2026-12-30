@@ -1312,7 +1312,31 @@ impl<'a> Writer<'a> {
             format!("Native.Tail(0x{edge:X}UL); return;")
         }
     }
+    // Use the same availability check at the metadata load and at BLR.
+    // If the buffer is only known later, retain the earlier loads.
+    fn invoker_buffer(&self, id: Id) -> Option<&str> {
+        let p = self.values.get(id as usize)?.as_str();
+        (!p.is_empty() && !p.starts_with("Native.After(")).then_some(p)
+    }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if addr.is_none()
+            && let Some(binding) = self.analysis.invokers.get(&s.ins.pc)
+            && let Some(pointer) = self.invoker_buffer(binding.buffer)
+        {
+            let method = ident(&self.model.md.methods[binding.method].name);
+            let ty = &binding.ty;
+            // The fully shared invoker receives raw storage. A return writes
+            // that storage, never x0. Keep the read/write at the BLR site.
+            let slot = format!(
+                "global::System.Runtime.CompilerServices.Unsafe.AsRef<{ty}>((void*)(nint)({pointer}))"
+            );
+            c.body.push(if binding.returns {
+                format!("unsafe {{ {slot} = this.{method}<{ty}>(); }}")
+            } else {
+                format!("unsafe {{ this.{method}<{ty}>({slot}); }}")
+            });
+            return;
+        }
         if !self.model.keep_fallthrough
             && let Some(h) = addr.and_then(|a| self.model.helpers.get(&a))
             && h.noreturn()
@@ -1630,7 +1654,13 @@ impl<'a> Writer<'a> {
                 }
                 // The real managed call/access is emitted at its use site.
                 // No unresolved operation is attributed to these proven reads.
-                if self.consumed.contains(&id) {
+                if self.consumed.contains(&id)
+                    || self
+                        .analysis
+                        .invoker_reads
+                        .get(&id)
+                        .is_some_and(|&v| self.invoker_buffer(v).is_some())
+                {
                     continue;
                 }
                 if bytes == 16
@@ -1709,6 +1739,17 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let field = self.managed_access(s, n, bytes);
+            if field.is_none()
+                && !load
+                && matches!(bytes, 4 | 8)
+                && let Some(bits) = self.constants.stored_bits(s, n)
+                && let Some(array) = self.analysis.float_array_store(self.model, s, n, bytes)
+                && let Some((target, _)) = self.render_access(array, bytes)
+                && let Some(literal) = crate::fold::Constants::float_literal(bits, bytes)
+            {
+                c.body.push(format!("{target} = {literal};"));
+                continue;
+            }
             if let Some((text, ty)) = field {
                 let info = self.model.info(ty as u32).filter(|v| !v.by_ref);
                 if load {
@@ -2076,7 +2117,16 @@ impl<'a> Writer<'a> {
                 self.assign(s, r, field, false, c);
                 return;
             }
-            if matches!(op, "and" | "bic")
+            if matches!(op, "and" | "orr" | "eor")
+                && r < crate::graph::SP
+                && s.written(r)
+                    .is_some_and(|id| self.bool_outputs.contains(&id))
+                && let Some(expr) = self.returned_logic(s)
+            {
+                self.assign(s, r, expr, false, c);
+                return;
+            }
+            if matches!(op, "and" | "bic" | "eor")
                 && r < crate::graph::SP
                 && let Some(dst) = s.written(r)
                 && let Some(expr) = self.boolean_mask(s)

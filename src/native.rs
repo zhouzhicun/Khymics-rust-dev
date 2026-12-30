@@ -55,6 +55,15 @@ pub struct Native<'a> {
 
 impl<'a> Native<'a> {
     pub fn parse(data: &'a [u8], images: &[String]) -> Result<Self> {
+        Self::read_image(data)?.register(images)
+    }
+
+    pub(crate) fn register(mut self, images: &[String]) -> Result<Self> {
+        self.discover(images)?;
+        Ok(self)
+    }
+
+    pub(crate) fn read_image(data: &'a [u8]) -> Result<Self> {
         let elf = elf::FileHeader64::<Le>::parse(data).context("invalid ELF64 header")?;
         ensure!(
             elf.is_little_endian() && elf.e_machine(Le) == elf::EM_AARCH64,
@@ -139,7 +148,6 @@ impl<'a> Native<'a> {
                 bases: bases.set_eh_frame(frames_va),
             })
         });
-        image.discover(images)?;
         Ok(image)
     }
 

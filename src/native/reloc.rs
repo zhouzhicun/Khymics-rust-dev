@@ -57,6 +57,51 @@ const DT_ANDROID_RELR: u32 = 0x6fff_e000;
 const DT_ANDROID_RELA: u32 = 0x60000011;
 const DT_ANDROID_RELASZ: u32 = 0x60000012;
 
+// Linkers commonly put a short run of symbol-based relocations after a
+// much longer ordered run of relative ones. Only merge when slots are
+// unique. Otherwise preserve the old lookup's tie break on the *original*
+// input, including already sorted runs of equal keys.
+fn order_fixups(rows: &mut [(u64, u64)]) {
+    let Some(i) = rows.windows(2).position(|r| r[0].0 >= r[1].0) else {
+        return;
+    };
+    let split = i + 1;
+    if rows[i].0 == rows[split].0 {
+        if rows[split..].is_sorted_by_key(|r| r.0) {
+            return;
+        }
+    } else if rows.len() - split <= (rows.len() / 16).min(8192) && merge_tail(rows, split) {
+        return;
+    }
+    rows.sort_unstable_by_key(|r| r.0);
+}
+
+fn merge_tail(rows: &mut [(u64, u64)], split: usize) -> bool {
+    let mut tail = rows[split..].to_vec();
+    tail.sort_unstable_by_key(|r| r.0);
+    if tail.windows(2).any(|w| w[0].0 == w[1].0) {
+        return false;
+    }
+    // Find the gaps before moving anything. The search range shrinks
+    // monotonically and each prefix record is moved at most once.
+    let mut gaps = Vec::with_capacity(tail.len());
+    let mut start = 0;
+    for &(slot, _) in &tail {
+        let Err(gap) = rows[start..split].binary_search_by_key(&slot, |r| r.0) else {
+            return false;
+        };
+        start += gap;
+        gaps.push(start);
+    }
+    let mut end = split;
+    for (i, (item, at)) in tail.into_iter().zip(gaps).enumerate().rev() {
+        rows.copy_within(at..end, at + i + 1);
+        rows[at + i] = item;
+        end = at;
+    }
+    true
+}
+
 impl Native<'_> {
     pub(super) fn read_relocations(
         &mut self,
@@ -180,9 +225,7 @@ impl Native<'_> {
                 }
             }
         }
-        if !fixups.is_sorted_by_key(|r| r.0) {
-            fixups.sort_unstable_by_key(|r| r.0);
-        }
+        order_fixups(&mut fixups);
         // PLT targets may be unresolved imports. They still receive writes.
         if let Some(&base) = dynamic.get(&elf::DT_JMPREL) {
             let table = dynamic
@@ -269,7 +312,44 @@ fn android_rela(bytes: &[u8], limit: usize, mut record: impl FnMut(u64, u64, i64
 
 #[cfg(test)]
 mod tests {
-    use super::{Index, android_rela};
+    use super::{Index, android_rela, order_fixups};
+
+    #[test]
+    fn tail_merge_matches_full_sort_and_preserves_duplicate_ties() {
+        let check = |mut rows: Vec<(u64, u64)>| {
+            let mut expected = rows.clone();
+            if !expected.is_sorted_by_key(|r| r.0) {
+                expected.sort_unstable_by_key(|r| r.0);
+            }
+            order_fixups(&mut rows);
+            assert_eq!(rows, expected);
+        };
+        check(vec![]);
+        let mut prefix: Vec<_> = (1..=512).map(|i| (i * 16, i)).collect();
+        for n in 0..=48 {
+            let mut rows = prefix.clone();
+            rows.extend((0..n).map(|i| (((i * 197) % 521) * 16 + 8, 1024 + i)));
+            check(rows);
+        }
+        for suffix in [
+            vec![0, 1, 2, 17, 18, u64::MAX],
+            vec![1, 3, 1, 4],
+            vec![3, 16, 0, 1],
+        ] {
+            let mut rows = prefix.clone();
+            rows.extend(
+                suffix
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, slot)| (slot, i as u64 + 2048)),
+            );
+            check(rows);
+        }
+        prefix[1].0 = 16;
+        check(prefix.clone());
+        prefix.push((0, 0));
+        check(prefix);
+    }
 
     #[test]
     fn bitmap_matches_binary_search_across_gaps_and_group_edges() {

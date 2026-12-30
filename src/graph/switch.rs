@@ -508,9 +508,16 @@ pub(super) fn recognize<'a>(
     if branch.checked_sub(start)? >= u32::BITS as usize || !(2..=4096).contains(&count) {
         return None;
     }
+    // The table base and anchor may be scheduled ahead of an in-block
+    // mask. Their definitions must reach the use without clobbers. The
+    // selector proof itself must still precede the indexed load.
     let mut d = Dispatch {
         ins,
-        start,
+        start: if guard.is_none() {
+            begin.max(branch.saturating_sub(31))
+        } else {
+            start
+        },
         branch,
         mask: 1,
     };
@@ -522,6 +529,9 @@ pub(super) fn recognize<'a>(
     }
     let anchor = d.address(add, rn(sum))?;
     let load = d.def(add, rm(sum))?;
+    if load < start {
+        return None;
+    }
     let word = ins[load].as_ref()?.word;
     // Integer LDRB/H/W or sign-extended LDRSB/H/SW into X, register
     // offset form only. Stride must match the exact element width.
@@ -543,7 +553,7 @@ pub(super) fn recognize<'a>(
     {
         return None;
     }
-    for (i, slot) in ins.iter().enumerate().take(branch).skip(d.start) {
+    for (i, slot) in ins.iter().enumerate().take(branch).skip(start) {
         let op = slot.as_ref()?;
         if i != load && !interleaved(op) {
             return None;
@@ -557,11 +567,11 @@ pub(super) fn recognize<'a>(
     let mut before = load;
     let mut zero_extended = false;
 
-    while let Some(i) = definition(ins, d.start, before, source) {
+    while let Some(i) = definition(ins, start, before, source) {
         let copy = ins[i].as_ref()?.word;
         // Only the first dispatch instruction may reload a spilled selector.
         // Preserve the load and any MOVs in SSA and emit the actual index.
-        if cross_block && i == d.start && copy & 0xffc0_03e0 == 0xb940_03e0 {
+        if cross_block && i == start && copy & 0xffc0_03e0 == 0xb940_03e0 {
             guard.as_mut()?.spill = Some(0xb900_03e0 | (copy & 0x003f_fc00) | u32::from(checked));
             source = checked;
             zero_extended = true;
@@ -601,7 +611,7 @@ pub(super) fn recognize<'a>(
     let base_reg = rn(word);
     let base = if let Some(base) = d.address(load, base_reg) {
         base
-    } else if cross_block && definition(ins, d.start, load, base_reg).is_none() {
+    } else if cross_block && definition(ins, start, load, base_reg).is_none() {
         let g = guard.as_mut()?;
         let tail = usize::try_from((g.branch - entry) / 4).ok()?;
         let (base, proof) = hoisted_base(ins, tail, base_reg)?;
@@ -725,6 +735,29 @@ mod tests {
             assert!((3..8).all(|i| sw.skip(i)));
             preserved(&build(&words, &[0, 2, 2])); // truncated
         }
+    }
+
+    #[test]
+    fn local_table_and_anchor_can_precede_the_selector_but_not_its_use() {
+        let mut words = WORDS;
+        words[..5].copy_from_slice(&[
+            0x10000868, // adr x8,table at 0x410c
+            0x100000e9, // adr x9,case0 at 0x4020
+            0xd503201f, 0x12000401, // and w1,w0,#3
+            0xd503201f,
+        ]);
+        let table = [0, 2, 2, 0];
+        let g = build(&words, &table);
+        let sw = g.blocks[0].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4020, vec![0, 3]), (0x4028, vec![1, 2])]);
+        assert!(sw.skip(0) && sw.skip(1) && !sw.skip(3));
+        for op in [0x94001000, 0xaa0003e8, 0xaa0003e9, 0xffffffff] {
+            let mut bad = words;
+            bad[2] = op;
+            preserved(&build(&bad, &table));
+        }
+        words.swap(3, 5); // a mask after the load does not constrain that memory read
+        preserved(&build(&words, &table));
     }
 
     #[test]

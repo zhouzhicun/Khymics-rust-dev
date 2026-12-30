@@ -50,22 +50,24 @@ impl Analysis {
         let ty = self.ty(a.root)?;
         let info = m.info(ty as u32)?;
         let d = m.md.types.get(info.definition? as usize)?;
-        if info.by_ref
-            || a.index.is_some()
-            || d.flags & 0x10 != 0
-            || !matches!(info.kind, 0x11 | 0x12 | 0x15)
-        {
+        if info.by_ref || d.flags & 0x10 != 0 || !matches!(info.kind, 0x11 | 0x12 | 0x15) {
             return None;
         }
+        let offset = self.member_offset(m, info, a)?;
         let start = if d.bitfield & 1 != 0 {
-            a.offset.checked_add(16)?
+            offset.checked_add(16)?
         } else {
-            a.offset
+            offset
         };
         if start < 16 {
             return None;
         }
         let (fields, delta) = coverage(fields(m, ty)?, start, bytes)?;
+        // Indexed loads narrower than one field are not proof of a
+        // typed access. Only extend coverage to complete packed fields.
+        if a.index.is_some() && fields.len() < 2 {
+            return None;
+        }
         Some(Span {
             root: a.root,
             fields,

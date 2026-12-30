@@ -17,20 +17,40 @@ impl Native<'_> {
     /// The same TypeDef token can denote different classes in different
     /// assemblies. Use the owning image and the module's sorted token ranges.
     pub(crate) fn context_class(&self, image: &str, token: u32, slot: u32) -> Option<u32> {
-        let index = self.class_entry(image, token, slot, 2)?;
+        let index = self.context_entry(image, token, 2, slot, 2)?;
         (index < self.type_count()).then_some(index)
     }
 
     /// IL2CPP_rgctx_data METHOD entries in these profiles hold a MethodSpec
     /// index. A CLASS entry is never interchangeable, even for the same index.
     pub(crate) fn context_method(&self, image: &str, token: u32, slot: u32) -> Option<u32> {
-        let index = self.class_entry(image, token, slot, 3)?;
+        let index = self.context_entry(image, token, 2, slot, 3)?;
         self.method_spec(index)?;
         Some(index)
     }
 
-    fn class_entry(&self, image: &str, token: u32, slot: u32, kind: u64) -> Option<u32> {
-        if token >> 24 != 2 || token & 0xffffff == 0 {
+    /// MethodInfo.rgctx_data uses MethodDef tokens, distinct from the
+    /// TypeDef ranges above even if their row numbers are the same.
+    pub(crate) fn method_context_spec(&self, image: &str, token: u32, slot: u32) -> Option<u32> {
+        let spec = self.context_entry(image, token, 6, slot, 3)?;
+        self.method_spec(spec)?;
+        Some(spec)
+    }
+
+    pub(crate) fn method_context_class(&self, image: &str, token: u32, slot: u32) -> Option<u32> {
+        let ty = self.context_entry(image, token, 6, slot, 2)?;
+        (ty < self.type_count()).then_some(ty)
+    }
+
+    fn context_entry(
+        &self,
+        image: &str,
+        token: u32,
+        table: u32,
+        slot: u32,
+        kind: u64,
+    ) -> Option<u32> {
+        if token >> 24 != table || token & 0xffffff == 0 {
             return None;
         }
         let module = self.modules.get(image)?.address;

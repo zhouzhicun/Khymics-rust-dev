@@ -84,6 +84,7 @@ pub struct Model<'a> {
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
+    pub(crate) fully_shared_methods: Vec<u16>,
     pub(crate) reference_owners: Vec<u8>,
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
@@ -319,9 +320,17 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn from_slices(elf: &'a [u8], metadata: &[u8]) -> Result<Self> {
-        let md = Metadata::parse(metadata)?;
+        // Only borrow capacity inside the caller's worker pool. A standalone
+        // load should neither start the global pool nor ignore a -j 1 limit.
+        let parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
+        let (md, image) = if parallel {
+            let (md, image) = rayon::join(|| Metadata::parse(metadata), || Native::read_image(elf));
+            (md?, image?)
+        } else {
+            (Metadata::parse(metadata)?, Native::read_image(elf)?)
+        };
         let images = md.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
-        let native = Native::parse(elf, &images)?;
+        let native = image.register(&images)?;
         let mut image_of_type = vec![usize::MAX; md.types.len()];
         for (i, image) in md.images.iter().enumerate() {
             if image.type_count == 0 {
@@ -360,37 +369,47 @@ impl<'a> Model<'a> {
             .map(|a| if a.is_some() { 0 } else { u8::MAX })
             .collect();
         let mut receivers = Vec::new();
-        native.link_generics(&mut addresses, &md.types, |addr, id, spec, arity| {
-            let method = &md.methods[id];
-            if method.flags & 16 == 0
-                && method.generic_container == -1
-                && md
-                    .types
-                    .get(method.declaring_type as usize)
-                    .is_some_and(|d| d.generic_container >= 0 && d.bitfield & 1 == 0)
-            {
-                receivers.push((addr, id as u32, arity));
-            }
-            if method.parameters.len() == 2
-                && method.name == ".ctor"
-                && let Some(owner) = md.types.get(method.declaring_type as usize)
-                && owner.bitfield & 3 == 1
-                && owner.flags & 0x18 == 0
-                && owner.field_count == 2
-                && method.generic_container == -1
-                && method.flags & 0x10 == 0
-                && owner.generic_container >= 0
-            {
-                layout_ctors
-                    .entry(method.declaring_type)
-                    .or_default()
-                    .push((spec, addr));
-            }
-            let existing = specializations.entry(addr).or_insert(id);
-            if *existing != id {
-                *existing = usize::MAX
-            }
-        });
+        // The helper scan only needs the registered image. Resolve
+        // address collisions once managed specializations are known.
+        let mut link = || {
+            native.link_generics(&mut addresses, &md.types, |addr, id, spec, arity| {
+                let method = &md.methods[id];
+                if method.flags & 16 == 0
+                    && method.generic_container == -1
+                    && md
+                        .types
+                        .get(method.declaring_type as usize)
+                        .is_some_and(|d| d.generic_container >= 0 && d.bitfield & 1 == 0)
+                {
+                    receivers.push((addr, id as u32, arity));
+                }
+                if method.parameters.len() == 2
+                    && method.name == ".ctor"
+                    && let Some(owner) = md.types.get(method.declaring_type as usize)
+                    && owner.bitfield & 3 == 1
+                    && owner.flags & 0x18 == 0
+                    && owner.field_count == 2
+                    && method.generic_container == -1
+                    && method.flags & 0x10 == 0
+                    && owner.generic_container >= 0
+                {
+                    layout_ctors
+                        .entry(method.declaring_type)
+                        .or_default()
+                        .push((spec, addr));
+                }
+                let existing = specializations.entry(addr).or_insert(id);
+                if *existing != id {
+                    *existing = usize::MAX
+                }
+            })
+        };
+        let scan = || crate::helpers::discover(elf, &native);
+        let (fully_shared_methods, mut helpers) = if parallel {
+            rayon::join(link, scan)
+        } else {
+            (link(), scan())
+        };
         for (addr, id, arity) in receivers {
             let i = id as usize;
             if addresses[i] == Some(addr) {
@@ -417,7 +436,6 @@ impl<'a> Model<'a> {
         boundaries.extend(specializations.keys().copied());
         boundaries.sort_unstable();
         boundaries.dedup();
-        let mut helpers = crate::helpers::discover(elf, &native);
         helpers.retain(|addr, _| {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
@@ -446,6 +464,7 @@ impl<'a> Model<'a> {
             image_of_type,
             boundaries,
             layout_ctors,
+            fully_shared_methods,
             reference_owners,
             specializations,
             helpers,

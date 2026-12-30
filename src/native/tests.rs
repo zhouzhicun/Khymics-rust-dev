@@ -587,3 +587,26 @@ fn guard_byte_requires_private_zero_fill() {
     write(&mut image, 120, &[0x700000001]);
     assert!(!Native::parse(&image, &[]).unwrap().bss_flag(0x900));
 }
+
+#[test]
+fn method_rgctx_is_disjoint_from_type_ranges_and_class_entries() {
+    let mut b = example();
+    write(&mut b, 0x418, &[0x700]);
+    write(&mut b, 0x700, &[0x480, 2, 0x4a0]);
+    write(&mut b, 0x740, &[2, 0x780, 3, 0x7a0]);
+    write(
+        &mut b,
+        0x780,
+        &[0x02000002, 0x06000002_00000001, 0x00000002_00000001],
+    );
+    write(&mut b, 0x7a0, &[2, 0x800, 3, 0x808, 2, 0x810]);
+    write(&mut b, 0x810, &[3]);
+    let n = Native::parse(&b, &["A.dll".into(), "B.dll".into()]).unwrap();
+    assert_eq!(n.method_context_spec("A.dll", 0x06000002, 0), Some(0));
+    assert_eq!(n.method_context_spec("A.dll", 0x06000002, 1), None);
+    assert_eq!(n.method_context_spec("B.dll", 0x06000002, 0), None);
+    assert_eq!(n.method_context_class("A.dll", 0x06000002, 1), Some(3));
+    assert_eq!(n.method_context_class("A.dll", 0x06000002, 0), None);
+    assert_eq!(n.method_context_class("A.dll", 0x02000002, 0), None);
+    assert_eq!(n.context_class("A.dll", 0x06000002, 1), None);
+}
