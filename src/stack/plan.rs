@@ -285,7 +285,22 @@ impl Scan {
                 // can be disjoint from an unknown outgoing argument window.
                 // Require a complete LR save in that area as an anchor.
                 let Some(r) = save else { break };
-                if slot.end != boundary || saved & (1u128 << r) != 0 {
+                if saved & (1u128 << r) != 0 {
+                    break;
+                }
+                // A solitary LR store can occupy the low half of an aligned
+                // 16-byte save unit. A real access in the high half (even a
+                // one-off store skipped above) precludes treating it as padding.
+                if slot.end != boundary
+                    && !(r == 30
+                        && start % 16 == 0
+                        && slot.end + 8 == boundary
+                        && self.slots.range(slot.end..boundary).next().is_none()
+                        && slot
+                            .sites
+                            .iter()
+                            .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1))))
+                {
                     break;
                 }
                 boundary = start;

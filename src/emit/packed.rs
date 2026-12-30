@@ -176,6 +176,7 @@ impl Writer<'_> {
         let (ret, moves) = rest.split_last()?;
         if ret.ins.flow != Flow::Return
             || ret.ins.word != 0xd65f03c0
+            || load.ins.memory.as_ref().is_some_and(|mem| mem.writeback)
             || !matches!(load.ins.mnemonic.as_str(), "ldp" | "ldnp")
             || crate::stack::layout(&load.ins) != (Some((8, 2)))
         {

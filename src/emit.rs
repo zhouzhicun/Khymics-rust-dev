@@ -1,5 +1,7 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
+mod barrier;
 mod packed;
+mod receiver;
 use crate::{
     arm64::{Flow, Op},
     graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, name, reg},
@@ -324,7 +326,9 @@ impl<'a> Writer<'a> {
                     c.exit = Some(ret);
                     break;
                 }
-                self.step(op, &mut c);
+                if !matches!(op.ins.flow, Flow::Call(_)) || !self.paired_barrier(b, i) {
+                    self.step(op, &mut c);
+                }
                 for &(r, id) in &op.outputs {
                     if self.values[id as usize].is_empty()
                         && r != MEM
@@ -526,6 +530,11 @@ impl<'a> Writer<'a> {
                     .delegate_receivers
                     .get(&s.ins.pc)
                     .map_or_else(|| guarded(&val), |&id| guarded(&self.values[id as usize]))
+            } else if self.analysis.calls.contains_key(&s.ins.pc)
+                && imm(&val).is_some()
+                && crate::infer::enum_storage(self.model, ty).is_some()
+            {
+                args.push(format!("unchecked(({}){val})", self.model.ty(ty)))
             } else {
                 args.push(val)
             }
@@ -535,7 +544,28 @@ impl<'a> Writer<'a> {
     }
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
-        let (receiver, args) = self.arguments(s, id);
+        let (mut receiver, mut args) = self.arguments(s, id);
+        if let Some(ty) = self.elided_receiver(s, id) {
+            if m.name == ".ctor" && !args.is_empty() {
+                for (param, arg) in m.parameters.iter().zip(&mut args) {
+                    if self
+                        .model
+                        .info(param.type_index as u32)
+                        .is_some_and(|t| t.kind == 2 && !t.by_ref)
+                    {
+                        match arg.as_str() {
+                            "0" => *arg = "false".into(),
+                            "1" => *arg = "true".into(),
+                            _ => {}
+                        }
+                    }
+                }
+                return format!("new {ty}({})", args.join(", "));
+            }
+            if s.read(0).and_then(|v| self.analysis.ty(v)).is_none() {
+                receiver = format!("default({ty})");
+            }
+        }
         if m.name == ".ctor" {
             format!(
                 "Native.Constructor({receiver}{})",

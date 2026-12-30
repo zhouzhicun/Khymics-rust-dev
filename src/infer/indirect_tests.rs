@@ -140,3 +140,70 @@ fn proven_adjacent_class_load_has_no_external_use() {
         2
     );
 }
+
+#[test]
+fn enum_abi_requires_one_integral_field_and_a_free_hidden_register() {
+    use crate::{
+        input::Inputs,
+        metadata::{FieldDef, Parameter},
+    };
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    let mut put = |p: usize, v: u64| elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+    put(0x530, 10);
+    put(0x538, 0x700);
+    put(0x6f0, 0);
+    for i in 0..10 {
+        put(0x700 + i * 8, 0x780 + i as u64 * 16);
+        put(0x780 + i * 16, 0);
+        put(
+            0x788 + i * 16,
+            match i {
+                0 => 0x80110000,
+                1 => 0x00080000,
+                2 => 0x000c0000,
+                3 => 0x00080010,
+                _ => 0x00010000,
+            },
+        );
+    }
+    let input = Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let mut m = Model::load(&input).unwrap();
+    let d = &mut m.md.types[0];
+    d.bitfield = 3;
+    d.field_count = 1;
+    d.field_start = 0;
+    d.generic_container = -1;
+    d.byval_type = 0;
+    m.md.fields = vec![FieldDef {
+        name: "value__".into(),
+        token: 0,
+        type_index: 1,
+    }];
+    let mut method = m.md.methods[0].clone();
+    method.name = "Apply".into();
+    method.flags = 64;
+    method.return_type = 0;
+    method.generic_container = -1;
+    let param = Parameter {
+        name: "mode".into(),
+        type_index: 0,
+        token: 0,
+    };
+    method.parameters = vec![param.clone()];
+    assert!(register_call(&m, &method));
+    for index in [2, 3] {
+        m.md.fields[0].type_index = index;
+        assert!(!register_call(&m, &method));
+    }
+    m.md.fields[0].type_index = 1;
+    m.md.fields.push(m.md.fields[0].clone());
+    m.md.types[0].field_count = 2;
+    assert!(!register_call(&m, &method));
+    m.md.types[0].field_count = 1;
+    method.parameters = vec![param; 7];
+    assert!(!register_call(&m, &method));
+}

@@ -181,3 +181,74 @@ fn tail_exit_and_return_must_both_restore_the_pair() {
         }
     }
 }
+
+#[test]
+fn an_aligned_single_lr_save_may_have_one_unused_word() {
+    let (g, p) = plan(
+        &[
+            0xf81e0ffe, // str lr,[sp,#-32]!
+            0xa9014ff4, // stp x20,x19,[sp,#16]
+            CALL, 0xa9414ff4, // ldp x20,x19,[sp,#16]
+            0xf84207fe, // ldr lr,[sp],#32
+            RET,
+        ],
+        None,
+    );
+    for (i, n) in [(0, 0), (1, 0), (1, 1), (3, 0), (3, 1), (4, 0)] {
+        assert_eq!(p.action(PC + i * 4, n), Drop, "{}", g.dump());
+    }
+    let (_, p) = plan(&[0xf81f0ffe, CALL, 0xf84107fe, RET], None);
+    assert_eq!(p.action(PC, 0), Drop);
+}
+
+#[test]
+fn padding_cannot_hide_a_real_slot_or_stack_escape() {
+    for mid in [
+        vec![0xf90007e0, CALL], // explicit outgoing argument
+        vec![CALL, 0xf90007e0], // store of the call result
+        vec![0x910023e0, CALL], // &padding escapes to the callee
+        vec![CALL, 0xf90003e0], // overwritten saved lr
+    ] {
+        let words = [
+            &[0xf81e0ffe, 0xa9014ff4][..],
+            &mid,
+            &[0xa9414ff4, 0xf84207fe, RET],
+        ]
+        .concat();
+        let (g, p) = plan(&words, None);
+        assert_eq!(p.action(PC, 0), Keep, "{}", g.dump());
+        assert_eq!(p.action(PC + 12, 0), Keep);
+    }
+    // An arbitrary larger hole does not prove adjacency of the save area.
+    let (_, p) = plan(
+        &[0xf81d0ffe, 0xa9024ff4, CALL, 0xa9424ff4, 0xf84307fe, RET],
+        None,
+    );
+    assert_eq!(p.action(PC, 0), Keep);
+}
+
+#[test]
+fn escaped_local_below_a_padded_save_is_still_observable_across_calls() {
+    let (g, p) = plan(
+        &[
+            0xd100c3ff, // sub sp,sp,#48
+            0xf9000bfe, // str lr,[sp,#16]
+            0xa9024ff4, // stp x20,x19,[sp,#32]
+            0xf90003e1, // str x1,[sp]
+            0x910003e0, // mov x0,sp
+            CALL, 0xf90003e0, // str x0,[sp]
+            GET, 0xa9424ff4, // ldp x20,x19,[sp,#32]
+            0xf9400bfe, // ldr lr,[sp,#16]
+            0x9100c3ff, // add sp,sp,#48
+            RET,
+        ],
+        None,
+    );
+    for i in [1, 2, 8, 9] {
+        assert_eq!(p.action(PC + 4 * i, 0), Drop, "{}", g.dump());
+    }
+    for i in [3, 6, 7] {
+        assert_eq!(p.action(PC + 4 * i, 0), Keep, "{}", g.dump());
+    }
+    assert_eq!(p.locals(), 0);
+}

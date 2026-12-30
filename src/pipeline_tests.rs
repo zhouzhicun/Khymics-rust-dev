@@ -337,3 +337,77 @@ fn float_bits_in_w_and_x_registers_have_distinct_extensions() {
         );
     }
 }
+
+#[test]
+fn absent_struct_receiver_requires_all_paths_to_discard_x0() {
+    // A call after a void call can have no usable x0. Its target is a
+    // non-generic empty value type. The two paths must both replace x0.
+    for (target, fields, expect) in [
+        (0x52800040u32, 0, true), // mov w0,#2
+        (0xb9400000, 0, false),   // ldr w0,[x0]
+        (0x94000003, 0, false),   // bl uses an unknown signature
+        (0x52800040, 1, false),
+    ] {
+        let mut input = example(&[0x34000061, 0x52800020, 0xd65f03c0, target, 0xd65f03c0]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        input.elf[0x838..0x840].copy_from_slice(&0x10000u64.to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.bitfield = 1;
+        d.field_count = fields;
+        d.generic_container = -1;
+        m.md.methods[0].generic_container = -1;
+        m.md.methods[0].return_type = 17;
+        m.helpers.insert(
+            0x5010,
+            crate::helpers::Helper {
+                name: "side_effect",
+                args: 0,
+                returns: false,
+            },
+        );
+        // bl 0x5010; mov w1,#1; bl 0x4100; ret
+        let code = [0x94000004u32, 0x52800021, 0x97fffc3e, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(0x5000, &code, |a| m.call_mask(a), 0).unwrap();
+        let f = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 0, &f);
+        let text = crate::emit::render(&m, &g, 0, f, a).unwrap().0;
+        assert_eq!(text.contains("default("), expect, "{text}");
+        assert_eq!(text.contains("Native.After("), !expect, "{text}");
+    }
+}
+
+#[test]
+fn structured_memory_keeps_the_pre_and_post_index_bases_distinct() {
+    // str w1,[x0,#16]! ; ldr w0,[x0]
+    let pre = run(&[0xb8010c01, 0xb9400000, 0xd65f03c0]);
+    assert_eq!(
+        pre.source.matches("this.Field").count(),
+        2,
+        "{}",
+        pre.source
+    );
+    // add x8,x0,#16 ; str w1,[x8],#4 ; ldur w0,[x8,#-4]
+    let post = run(&[0x91004008, 0xb8004501, 0xb85fc100, 0xd65f03c0]);
+    assert_eq!(
+        post.source.matches("this.Field").count(),
+        2,
+        "{}",
+        post.source
+    );
+    // A writeback overlapping the transfer register is constrained unpredictable.
+    let overlap = run(&[0xb8010c00, 0xd65f03c0]);
+    assert!(!overlap.source.contains("this.Field"), "{}", overlap.source);
+    // The post-increment address does not still denote the old field.
+    let after = run(&[0x91004008, 0xb8004501, 0xb9400100, 0xd65f03c0]);
+    assert_eq!(
+        after.source.matches("this.Field").count(),
+        1,
+        "{}",
+        after.source
+    );
+    assert!(after.source.contains("Native.ldr4"), "{}", after.source);
+}

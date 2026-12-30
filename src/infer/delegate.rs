@@ -37,7 +37,10 @@ fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::ops::Range<u
     let mid = d.method_start as usize + offset;
     let sig = if t.kind == 0x15 {
         specialize::class_signature(m, ty, mid)?
-    } else if t.kind == 0x12 && d.generic_container == -1 && specialize::register_call(m, method) {
+    } else if t.kind == 0x12
+        && d.generic_container == -1
+        && super::indirect::register_call(m, method)
+    {
         method.clone()
     } else {
         return None;

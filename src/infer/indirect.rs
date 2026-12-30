@@ -14,6 +14,50 @@ struct Interface {
     indexed: bool,
 }
 
+/// A managed enum uses the integer ABI of its sole underlying field. Check
+/// the metadata and physical layout independently before using that field
+/// in the register proof. The displayed signature keeps the declared type.
+pub(crate) fn enum_storage(m: &Model<'_>, index: i32) -> Option<i32> {
+    let info = m.info(index as u32)?;
+    let d = m.md.types.get(info.definition? as usize)?;
+    if info.kind != 0x11 || info.by_ref || d.bitfield & 3 != 3 || d.generic_container != -1 {
+        return None;
+    }
+    // layout::width verifies exactly one nonstatic integral field, no
+    // overlap and consistency with the registered size and member offsets.
+    let width = crate::layout::width(m, info)?;
+    let fields =
+        m.md.fields
+            .get(d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize)?;
+    let value = fields.iter().find(|f| f.name == "value__")?;
+    let data = m.info(value.type_index as u32)?;
+    (!data.by_ref
+        && data.attributes & 0x50 == 0
+        && matches!(data.kind, 4..=11)
+        && crate::layout::width(m, data) == Some(width))
+    .then_some(value.type_index)
+}
+
+pub(super) fn register_call(m: &Model<'_>, method: &crate::metadata::MethodDef) -> bool {
+    if crate::specialize::register_call(m, method) {
+        return true;
+    }
+    let mut lowered = method.clone();
+    let mut changed = false;
+    for t in std::iter::once(&mut lowered.return_type)
+        .chain(lowered.parameters.iter_mut().map(|p| &mut p.type_index))
+    {
+        if let Some(storage) = enum_storage(m, *t) {
+            *t = storage;
+            changed = true;
+        }
+    }
+    changed
+        && crate::specialize::register_call(m, &lowered)
+        && m.param_mask(&lowered) == m.param_mask(method)
+        && m.result_mask(&lowered) == m.result_mask(method)
+}
+
 impl Analysis {
     fn virtual_method(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
         let info = m.info(ty as u32)?;
@@ -264,7 +308,7 @@ impl Analysis {
         {
             let mid = lookup.method;
             let method = &m.md.methods[mid];
-            let specialized = if lookup.indexed && !crate::specialize::register_call(m, method) {
+            let specialized = if lookup.indexed && !register_call(m, method) {
                 Some(crate::specialize::interface_signature(m, lookup.ty, mid)?)
             } else {
                 None

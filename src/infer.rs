@@ -3,6 +3,7 @@
 mod delegate;
 mod generic;
 mod indirect;
+pub(crate) use indirect::enum_storage;
 mod span;
 use crate::layout::{fields, width};
 use crate::{
@@ -191,13 +192,36 @@ impl Analysis {
             .copied()
             .unwrap_or_else(|| Origin::plain(id))
     }
+    // The transfer and writeback use the old SSA base. Constrained
+    // unpredictable register overlap cannot establish either address.
+    fn writeback(&self, s: &Step) -> Option<(Id, Origin)> {
+        let mem = s.ins.memory.as_ref()?;
+        if !mem.writeback || mem.index.is_some() || !matches!(s.ins.op, Op::Load | Op::Store) {
+            return None;
+        }
+        let base = reg(&mem.base).filter(|&r| r < SP)?;
+        let (_, count) = stack::layout(&s.ins)?;
+        if s.ins
+            .operands
+            .get(..count)?
+            .iter()
+            .any(|r| reg(r) == Some(base))
+        {
+            return None;
+        }
+        Some((
+            s.written(base)?,
+            self.origin(s.read(base)?).plus(mem.offset)?,
+        ))
+    }
     fn memory(&self, s: &Step, n: usize, bytes: i64) -> Option<Origin> {
         let mem = s.ins.memory.as_ref()?;
         if mem.writeback {
-            return None;
+            self.writeback(s)?;
         }
         let base = s.read(reg(&mem.base)?)?;
-        let mut a = self.origin(base).plus(mem.offset + bytes * n as i64)?;
+        let offset = if mem.post_index { 0 } else { mem.offset };
+        let mut a = self.origin(base).plus(offset + bytes * n as i64)?;
         if let Some(r) = mem.index.as_deref() {
             a = a.indexed(
                 self.root(s.read(reg(r)?)?),
@@ -210,6 +234,9 @@ impl Analysis {
     fn track(&mut self, g: &Graph) {
         for s in &g.steps {
             let ops = &s.ins.operands;
+            if let Some((dst, updated)) = self.writeback(s) {
+                self.addresses.insert(dst, updated);
+            }
             if matches!(s.ins.mnemonic.as_str(), "scvtf" | "ucvtf")
                 && ops.len() == 2
                 && let Some(id) = op_id(s, 1)
