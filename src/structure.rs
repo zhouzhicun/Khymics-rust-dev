@@ -6,6 +6,7 @@ mod diamonds;
 mod edges;
 mod islands;
 mod schedule;
+mod skip;
 use crate::graph::{Block, Graph};
 use std::collections::HashMap;
 
@@ -195,12 +196,23 @@ fn measure_body(code: &Code) -> BodySize {
 #[derive(Clone, Copy)]
 enum Mark {
     Label(usize),
+    Skip {
+        owner: usize,
+        depth: u8,
+        reverse: bool,
+    },
     // End of a single-line test and start of its sole transfer. A guard
     // marker never spans a copy, a label, a loop transfer or a stop.
     // Absolute text positions and block indices stay full width.
     // Only indentation (bounded by the region depth) is stored inline.
-    Guard { target: usize, padding: u8 },
-    Body { index: usize, depth: u8 },
+    Guard {
+        target: usize,
+        padding: u8,
+    },
+    Body {
+        index: usize,
+        depth: u8,
+    },
 }
 struct Writer<'a> {
     graph: &'a View<'a>,
@@ -1077,6 +1089,7 @@ impl Writer<'_> {
                 let bare = arm.is_some_and(|j| {
                     !self.inline[j] && g.blocks[j].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 });
+                let start = self.out.len();
                 guard.emit(&mut self.out, d, None);
                 // Only join a guard to a single jump with no copies. Leave
                 // space for the longest label, indentation and negation.
@@ -1120,6 +1133,21 @@ impl Writer<'_> {
                     let split = self.out.len() - 1;
                     let depth = if compact { 0 } else { d + 1 };
                     let jump = self.local_edge(i, j, depth, None, r.enclosing);
+                    if jump
+                        && bare
+                        && cond.len() <= 100
+                        && !cond.contains(['\n', '\r'])
+                        && !cond.contains("//")
+                    {
+                        self.marks.push((
+                            start,
+                            Mark::Skip {
+                                owner: i,
+                                depth: d as u8,
+                                reverse,
+                            },
+                        ));
+                    }
                     if self.track_guards
                         && short
                         && jump
@@ -1200,6 +1228,7 @@ pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &Labels) -> Strin
         codes,
         values,
     )
+    .finish()
 }
 
 pub(crate) fn original(
@@ -1207,7 +1236,7 @@ pub(crate) fn original(
     codes: &[Code],
     values: &Labels,
     edge_values: &EdgeValues,
-) -> String {
+) -> skip::Scheduled {
     render(
         &View {
             blocks: &g.blocks,
@@ -1246,6 +1275,16 @@ pub(crate) fn projected(
     plan: &crate::infer::lookup::LookupPlan,
     edge_values: &EdgeValues,
 ) -> String {
+    prepare(g, codes, values, plan, edge_values).finish()
+}
+
+pub(crate) fn prepare(
+    g: &Graph,
+    codes: Vec<Code>,
+    values: &Labels,
+    plan: &crate::infer::lookup::LookupPlan,
+    edge_values: &EdgeValues,
+) -> skip::Scheduled {
     if plan.redirect.is_empty() && plan.fallthrough.is_empty() {
         return original(g, &codes, values, edge_values);
     }
@@ -1311,11 +1350,16 @@ fn bare_null_throw(code: &Code, b: &Block) -> bool {
         && b.phis.iter().all(|p| p.reg == crate::graph::MEM)
 }
 
-fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
+fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> skip::Scheduled {
     render_region(graph, codes, values, false)
 }
 
-fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: bool) -> String {
+fn render_region(
+    graph: &View<'_>,
+    codes: &[Code],
+    values: &Labels,
+    cleanup: bool,
+) -> skip::Scheduled {
     // Small regions often need just one layout. Avoid a second table
     // and an extra copy into the final buffer in this common case.
     render_layout(
@@ -1361,7 +1405,7 @@ fn render_layout(
     values: &Labels,
     cleanup: bool,
     defer: bool,
-) -> String {
+) -> skip::Scheduled {
     // A single terminal block has no transfers, labels or scheduling
     // decisions. Avoid constructing a writer and all per-block vectors.
     if let [b] = graph.blocks
@@ -1373,7 +1417,7 @@ fn render_layout(
     {
         let mut out = String::new();
         statements(&mut out, 1, &codes[0]);
-        return out;
+        return out.into();
     }
     let n = graph.blocks.len();
     let mut loop_ends = vec![0; n];

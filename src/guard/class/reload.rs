@@ -217,14 +217,20 @@ impl Addresses {
             (Source::Static(..) | Source::ReadOnly(..), [meta, storage]) => {
                 let (class, _, _) = pointer(meta)?;
                 let (area, parent, off) = pointer(storage)?;
-                let previous = self.storage.get(&prior)?;
+                // A previous diamond can merge the class and its static
+                // area together. The area then has no single SSA parent.
+                // Its incoming slots must agree and all uses must be
+                // accounted for before collapsing a second guard.
                 if !matches!(slot.location, Location::Fixed(_))
-                    || self.classes.get(previous) != Some(&slot)
+                    || self.area_slot(prior) != Some(slot)
+                    || self.joined_storage.contains_key(&prior) && !self.retired(g, prior)
                     || self.classes.get(&class) != Some(&slot)
                     || parent != class
                     || self.statics != Some(off)
                     || area != base
-                    || companion.is_some_and(|pair| pair != (*previous, class))
+                    || companion.is_some_and(|(prev, next)| {
+                        self.storage.get(&prior) != Some(&prev) || next != class
+                    })
                     || g.uses[class as usize] != 1 + u32::from(companion.is_some())
                     || g.uses[area as usize] != 1
                     || !self.retired(g, area)

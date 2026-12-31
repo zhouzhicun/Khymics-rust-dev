@@ -1,8 +1,9 @@
-//! Outlined copies of binary value-type operators with an X8 result pointer.
+//! Outlined binary operators with register or indirect aggregate results.
 //! Match a complete, straight-line, relocation-free SIMD expression.
 //! Operator identity comes from metadata. The arithmetic is never guessed.
 use super::*;
 use crate::graph::{MEM, V0, bit};
+mod hfa;
 
 fn operator(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -15,10 +16,10 @@ fn operator(name: &str) -> Option<&'static str> {
     })
 }
 
-fn frame<'a>(m: &Model<'a>, pc: u64) -> Option<&'a [u8]> {
+fn frame<'a>(m: &Model<'a>, pc: u64, min: usize) -> Option<&'a [u8]> {
     let f = m.native.function_frame(pc)?;
     let n = usize::try_from(f.end.checked_sub(pc)?).ok()?;
-    if f.start != pc || f.has_lsda() || !(48..=1024).contains(&n) || !n.is_multiple_of(4) {
+    if f.start != pc || f.has_lsda() || !(min..=1024).contains(&n) || !n.is_multiple_of(4) {
         return None;
     }
     m.native.bytes_at(pc, n)
@@ -84,8 +85,7 @@ fn expression(bytes: &[u8], size: u8) -> Option<()> {
     (compute && ranges == [(1u128 << size) - 1; 3]).then_some(())
 }
 
-fn resolve(m: &Model<'_>, target: u64) -> Option<(i32, &'static str, u8)> {
-    let code = frame(m, target)?;
+fn matching_operator(m: &Model<'_>, target: u64, code: &[u8]) -> Option<usize> {
     let mut hits = m
         .binary_operators
         .get_or_init(|| {
@@ -103,7 +103,7 @@ fn resolve(m: &Model<'_>, target: u64) -> Option<(i32, &'static str, u8)> {
                 .collect()
         })
         .iter()
-        .filter(|&&mid| m.addresses[mid].and_then(|pc| frame(m, pc)) == Some(code));
+        .filter(|&&mid| m.addresses[mid].and_then(|pc| frame(m, pc, code.len())) == Some(code));
     let &mid = hits.next()?;
     let addr = m.addresses[mid]?;
     if hits.next().is_some()
@@ -112,6 +112,12 @@ fn resolve(m: &Model<'_>, target: u64) -> Option<(i32, &'static str, u8)> {
     {
         return None;
     }
+    Some(mid)
+}
+
+fn resolve(m: &Model<'_>, target: u64) -> Option<(i32, &'static str, u8)> {
+    let code = frame(m, target, 48)?;
+    let mid = matching_operator(m, target, code)?;
     let f = &m.md.methods[mid];
     let d = m.md.types.get(f.declaring_type as usize)?;
     if d.generic_container != -1

@@ -136,7 +136,7 @@ impl<'a> Writer<'a> {
         bytes
     }
 
-    pub(super) fn finish(self, bytes: usize) -> String {
+    pub(super) fn finish(self, bytes: usize) -> skip::Scheduled {
         self.measured(bytes, false).0.render()
     }
 
@@ -260,7 +260,7 @@ impl<'a> Candidate<'a> {
         shape.lines -= removed + w.layout.as_ref().map_or(0, |layout| layout.removed_lines);
         shape
     }
-    pub(super) fn render(mut self) -> String {
+    pub(super) fn render(mut self) -> skip::Scheduled {
         // Reclaim address copies only in the winning layout. Raising
         // the budget earlier can invite longer, deeper alternatives.
         // Keep the same guarded exits and only expand more of them.
@@ -298,14 +298,22 @@ impl<'a> Candidate<'a> {
         {
             #[cfg(test)]
             assert_eq!(expected, Shape::text(&w.out));
-            return w.out;
+            return w.out.into();
         }
         let mut result = String::with_capacity(bytes);
+        let mut skips = skip::Plan::default();
         let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
             for &(pos, mark) in marks {
                 // A label at a removed jump now designates the continuation.
                 debug_assert!(pos <= end);
                 match mark {
+                    Mark::Skip {
+                        owner,
+                        depth,
+                        reverse,
+                    } => {
+                        skips.begin(result.len() + (pos - at), owner, depth, reverse);
+                    }
                     Mark::Guard { target, padding } if !expansions.is_empty() => {
                         result.push_str(&w.out[at..pos]);
                         result.push(' ');
@@ -328,7 +336,11 @@ impl<'a> Candidate<'a> {
                     }
                     Mark::Label(index) if w.labels[index] != 0 => {
                         result.push_str(&w.out[at..pos]);
+                        let end = result.len();
                         let _ = writeln!(result, "L_{:X}:", w.graph.blocks[index].start);
+                        if w.labels[index] == 1 {
+                            skips.label(&w, index, &result, end);
+                        }
                         at = pos;
                     }
                     Mark::Body { index, depth } => {
@@ -344,8 +356,13 @@ impl<'a> Candidate<'a> {
             }
             result.push_str(&w.out[at..end]);
         };
-        if let Some(plan) = w.layout {
-            for (i, end) in plan.order.into_iter().chain([(w.stops.len(), w.out.len())]) {
+        if let Some(plan) = &w.layout {
+            for (i, end) in plan
+                .order
+                .iter()
+                .copied()
+                .chain([(w.stops.len(), w.out.len())])
+            {
                 let start = if i == 0 { 0 } else { w.stops[i - 1].end };
                 let limit = plan.first.get(i + 1).copied().unwrap_or(w.marks.len());
                 append(start, end, &w.marks[plan.first[i]..limit]);
@@ -356,7 +373,10 @@ impl<'a> Candidate<'a> {
         debug_assert_eq!(result.len(), bytes);
         #[cfg(test)]
         assert_eq!(expected, Shape::text(&result));
-        result
+        skip::Scheduled {
+            text: result,
+            plan: skips,
+        }
     }
 }
 

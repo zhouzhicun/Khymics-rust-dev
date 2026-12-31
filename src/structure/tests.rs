@@ -112,7 +112,7 @@ fn check_copies(edges: &[&[usize]], copies: bool) -> String {
     };
     assert_eq!(
         source,
-        render_layout(&view, &codes, &values, false, g.blocks.len() < DEFER_BLOCKS)
+        render_layout(&view, &codes, &values, false, g.blocks.len() < DEFER_BLOCKS).finish()
     );
     let mut rows = Vec::new();
     for row in source.lines().map(str::trim) {
@@ -845,8 +845,8 @@ fn deferred_statement_sizes_match_multiline_text_and_reordered_labels() {
         index: &g.index,
         edge_values: &EdgeValues::new(),
     };
-    let eager = render_layout(&view, &c, &v, false, false);
-    let delayed = render_layout(&view, &c, &v, false, true);
+    let eager = render_layout(&view, &c, &v, false, false).finish();
+    let delayed = render_layout(&view, &c, &v, false, true).finish();
     assert_eq!(delayed, eager);
     assert!(delayed.contains("L_2:\n    B1;"));
     assert!(delayed.ends_with("goto L_2;\n    B4;\n"));
@@ -864,7 +864,7 @@ fn deferred_large_closed_cycle_keeps_entry_and_terminal_positions() {
     };
     assert_eq!(
         structure(&g, &c, &v),
-        render_layout(&view, &c, &v, false, false)
+        render_layout(&view, &c, &v, false, false).finish()
     );
 }
 
@@ -1675,7 +1675,7 @@ fn lazy_measurement_counts_multiline_bodies_and_internal_labels() {
     assert_eq!(shape.labels, 1);
     assert_eq!(shape.depth, 13);
     assert_eq!(shape, plan.shape());
-    assert_eq!(shape, Shape::text(&plan.render()));
+    assert_eq!(shape, Shape::text(&plan.render().text));
 }
 
 #[test]
@@ -1895,4 +1895,95 @@ fn retired_address_copies_can_shorten_a_guard_without_moving_its_block() {
         result.replace(ARRAY_THROW, "goto L_123456;"),
         original.replace(ARRAY_THROW, "goto L_123456;")
     );
+}
+
+#[test]
+fn conditional_fallthrough_skips_an_inlined_return() {
+    let (mut g, mut c, v) = graph(&[&[2, 1], &[], &[1]]);
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    c[1].body.clear();
+    let src = structure(&g, &c, &v);
+    assert!(!src.contains("goto"), "{src}");
+    assert_eq!(src.matches("return;").count(), 2, "{src}");
+    assert!(src.contains("if (!(C0)) return;"), "{src}");
+}
+
+#[test]
+fn scheduled_guards_require_an_exact_private_path_and_space_for_the_arm() {
+    let fold = |case| {
+        // A schedule has combined blocks 1 and 3 before the join at 4.
+        let (mut g, mut c, v) = graph(&[&[4, 1], &[3], &[], &[4], &[]]);
+        for b in &mut g.blocks {
+            b.phis.clear();
+        }
+        g.blocks[4].start = 0x1234567;
+        g.blocks[0].edges[0] = 0x1234567;
+        g.blocks[3].edges[0] = 0x1234567;
+        g.index.remove(&4);
+        g.index.insert(0x1234567, 4);
+        c[0].condition = Some("value < 0".into());
+        c[1].body = vec!["__a = read();".into(), "__b = __a.count;".into()];
+        c[3].body = vec!["__a.Apply(__b);".into()];
+        let mut text = String::from(
+            "    if (value < 0) goto L_1234567;\n    __a = read();\n    __b = __a.count;\n    __a.Apply(__b);\n",
+        );
+        match case {
+            1 => g.blocks[3].preds.push(2),
+            2 => g.blocks[3].edges[0] = 2,
+            3 => g.blocks[1].phis.push(Phi {
+                reg: 0,
+                id: 1,
+                args: vec![(Some(0), 3)],
+            }),
+            4 => text.push_str("    Extra();\n"),
+            5 => text = text.replace("read();", "read();\nL_A:"),
+            6 => c[3].metadata_guard = true,
+            7 => c[1].body[0] = "__a = read(); // keep".into(),
+            8 => g.blocks[3].edges[0] = 1,
+            _ => (),
+        }
+        let end = text.len();
+        text.push_str("L_1234567:\n");
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let w = detached_writer(&view, &c, &v);
+        let mut plan = skip::Plan::default();
+        plan.begin(0, 0, 1, false);
+        plan.label(&w, 4, &text, end);
+        if case != 9 {
+            text.push_str("    if (extra) {\n        Work();\n    }\n");
+        }
+        let out = plan.apply(text.clone());
+        if case == 0 {
+            assert!(out.starts_with("    if (!(value < 0)) {\n        __a = read();\n        __b = __a.count;\n        __a.Apply(__b);\n    }\n"),"{out}");
+            assert!(!out.contains("L_1234567"));
+            assert!(out.len() < text.len());
+        } else {
+            assert_eq!(out, text, "case {case}");
+        }
+    };
+    for case in 0..=9 {
+        fold(case);
+    }
+}
+
+#[test]
+fn array_layout_is_compared_before_the_last_return_fold() {
+    let (mut g, mut c, v) = graph(&[&[2, 1], &[], &[1]]);
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    c[1].body.clear();
+    let layout = original(&g, &c, &v, &EdgeValues::new());
+    assert!(layout.text.contains("goto L_2;"));
+    let plain = layout.text.clone();
+    let folded = layout.finish();
+    assert!(!folded.contains("goto"));
+    assert!(compact_body(&plain, &folded, 0));
+    assert!(!compact_body(&folded, &plain, 0));
 }

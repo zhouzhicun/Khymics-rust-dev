@@ -122,6 +122,7 @@ pub(crate) fn recover_member(
     let mut analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
     analysis.direct_pairs(&mut graph, model, id, &facts);
     analysis.bind_shared_results(&graph, model, &facts);
+    analysis.bind_register_operators(&graph, model, &facts, id);
     analysis.bind_aggregate_operators(&mut graph, model, &facts);
     let incoming = model.param_mask(&model.md.methods[id]);
     let unresolved = graph.refine_arguments(incoming, |s| {
@@ -631,6 +632,11 @@ impl<'a> Writer<'a> {
         } else {
             inline_static::Plan::default()
         };
+        // A published string selected between metadata slots can be
+        // scheduled between the class completion load and its test.
+        if guard.is_some() {
+            crate::guard::strings::resolve(self.g, &mut self.facts);
+        }
         let mut class_init = crate::guard::class::initializers(
             self.g,
             self.model,
@@ -643,9 +649,6 @@ impl<'a> Writer<'a> {
         class_init.heads.extend(inline.heads);
         class_init.retired_phis.extend(inline.phis);
         self.consumed.extend(inline.metadata);
-        if guard.is_some() {
-            crate::guard::strings::resolve(self.g, &mut self.facts);
-        }
         self.consumed
             .extend(self.analysis.consumed_delegate(self.g));
         let checked = self.analysis.project_casts(
@@ -1679,6 +1682,12 @@ impl<'a> Writer<'a> {
             return format!("{}.{name}", self.model.ty(m.return_type));
         }
         let (mut receiver, args) = self.arguments(s, id);
+        if let Some(op) = self.analysis.register_operators.get(&s.ins.pc)
+            && let [left, right] = args.as_slice()
+        {
+            let ty = self.model.ty(m.return_type);
+            return format!("(({ty})({left}) {op} ({ty})({right}))");
+        }
         if m.name == "GetTypeFromHandle"
             && let [arg] = args.as_slice()
             && self.is_type_token(s, id, arg)

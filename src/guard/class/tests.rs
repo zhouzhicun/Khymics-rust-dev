@@ -844,3 +844,83 @@ fn readonly_field_reload_can_carry_a_second_private_class_phi() {
         assert!(!p.consumed.contains(&g.steps[9].written(8).unwrap()));
     }
 }
+
+#[test]
+fn selected_published_strings_can_separate_a_completion_load_and_test() {
+    let check = |load, marked: bool| {
+        let g = graph(&[
+            0xf9400280, 0xb940e009, load, 0x35000049, 0x94000030, 0xaa1703e0, 0xaa1303fe,
+            0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        let cls = g.steps[0].written(0).unwrap();
+        f.classes.insert(cls, 7);
+        let literal = g.steps[2].written(23).unwrap();
+        if marked {
+            f.selected_strings.insert(literal);
+        }
+        let p = recognize(
+            &g,
+            &f,
+            Addresses::collect(&g, &f, HashMap::new(), Some(184)),
+            Some(224),
+            |_| true,
+            (|_| Some(7), |_: &Step, _| None),
+            |_, _| false,
+        );
+        assert!(!p.consumed.contains(&literal));
+        p.heads.contains(&0)
+    };
+    assert!(check(0xf9400117, true));
+    assert!(!check(0xf9400117, false));
+    assert!(!check(0xf9400517, true));
+    assert!(!check(0xb9400117, true));
+}
+
+#[test]
+fn guarded_field_after_a_storage_merge_requires_a_proven_private_area() {
+    for (area, extra, slot, count, ok) in [
+        (0xf9405c08, 0xd503201f, 88, 1, true),
+        (0xf9405808, 0xd503201f, 88, 1, false), // displacement differs
+        (0xf9405c08, 0xaa0803f8, 88, 1, false), // area escapes
+        (0xf9405c08, 0xd503201f, 96, 1, false), // class differs
+        (0xf9405c08, 0xd503201f, 88, 0, false), // area has no proof
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xf9405c08, 0xb940e009, 0x35000089, // class and area
+            0x94000030, 0xf9400280, area, // reload both after init
+            extra, 0xf9401908, 0xb4000128, // field or null exit
+            0xb940e009, 0x350000c9, 0x94000030, 0xf9400288, 0xf9405d08, 0xf9401908, 0xb4000048,
+            0xaa0803f5, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        for (i, r, s) in [(0, 0, 88), (5, 0, slot), (13, 8, 88)] {
+            let id = g.steps[i].written(r).unwrap();
+            f.classes.insert(id, 7);
+            f.class_slots.insert(id, s);
+        }
+        let join = g.steps[8].read(8).unwrap();
+        let used = HashMap::from([(join, count), (g.steps[15].read(8).unwrap(), 1)]);
+        let a = Addresses::collect(&g, &f, used, Some(184));
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (
+                |_| Some(7),
+                |_: &Step, _| Some(reload::Source::Static(7, 4)),
+            ),
+            |_, _| false,
+        );
+        assert_eq!(p.heads.contains(&3), ok, "{}", g.dump());
+        if ok {
+            assert!(p.heads.contains(&0));
+            assert!(p.retired_phis.contains(&join));
+        }
+        for i in [8, 15] {
+            assert!(!p.consumed.contains(&g.steps[i].written(8).unwrap()));
+        }
+    }
+}

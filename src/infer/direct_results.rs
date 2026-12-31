@@ -11,7 +11,7 @@ struct PairSignature {
     suffix: String,
 }
 
-fn fp_result_matches(
+pub(super) fn fp_result_matches(
     m: &Model<'_>,
     g: &Graph,
     call: &Step,

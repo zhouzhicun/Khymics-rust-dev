@@ -744,13 +744,7 @@ impl Scan {
             && !boxes_only
             && saved & (1 << 30) != 0
             && self.highest_escape.is_none_or(|p| p < boundary)
-            && let Some(start) = boundary.checked_sub(16)
-            && self.slots.get(&start).is_some_and(|slot| {
-                !slot.blocked
-                    && slot.end == start + 8
-                    && slot.view == b'x'
-                    && matches!(self.preserved(g, slot), Some(19..=29))
-            })
+            && self.padded_candidate(g, boundary)
             && let Some((m, a)) = managed
             && let Some(offsets) = frame.get_or_init(|| self.frame_offsets(g, m))
         {
@@ -891,6 +885,60 @@ impl Scan {
             floor = Some(start.min(floor.unwrap_or(0)));
         }
         floor
+    }
+
+    // A D8..D15 entry spill can share an aligned unit with application
+    // data. Require a bounded outgoing window before checking the entire
+    // unwind row, live stack arguments and overlap in padded_saves.
+    fn padded_candidate(&self, g: &Graph, boundary: i64) -> bool {
+        let Some(start) = boundary.checked_sub(16) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get(&start) else {
+            return false;
+        };
+        if slot.blocked || slot.end != start + 8 {
+            return false;
+        }
+        match (slot.view, self.preserved(g, slot)) {
+            (b'x', Some(19..=29)) => true,
+            (b'd', Some(40..=47)) if self.unbounded.is_empty() => {
+                self.fixed_frame(g) || self.vector_push(g, slot, start)
+            }
+            _ => false,
+        }
+    }
+
+    // A pre-indexed STR can reserve the entire frame. Require matching
+    // writeback by the corresponding LDR and no intermediate SP changes.
+    fn vector_push(&self, g: &Graph, slot: &Slot, start: i64) -> bool {
+        let [save, restore] = slot.sites.as_slice() else {
+            return false;
+        };
+        let [(pop, 0)] = self.pops.as_slice() else {
+            return false;
+        };
+        if save.i != 0
+            || pop.i != restore.i
+            || self.call_sp != Some(start)
+            || start >= 0
+            || start % 16 != 0
+            || !self.pointer_slots.is_empty()
+        {
+            return false;
+        }
+        let push = g.steps[save.i].ins.word;
+        let pull = g.steps[restore.i].ins.word;
+        let imm = |w: u32| i64::from((w as i32) << 11 >> 23);
+        push & 0xffe00fe0 == 0xfc000fe0
+            && pull & 0xffe00fe0 == 0xfc4007e0
+            && imm(push) == start
+            && imm(pull).checked_neg() == Some(start)
+            && g.steps
+                .iter()
+                .enumerate()
+                .skip(1)
+                .all(|(i, s)| i == restore.i || s.written(SP).is_none())
     }
 
     // Recognize a single entry-register store and one terminal restore in

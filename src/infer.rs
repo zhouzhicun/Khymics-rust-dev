@@ -224,6 +224,7 @@ pub(crate) struct Analysis {
     // values, on the other hand, must still be checked at the match site.
     pub(crate) has_registered_static: bool,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
+    pub(crate) register_operators: HashMap<u64, &'static str>,
     pub(crate) aggregate_operators: HashMap<u64, (i32, &'static str)>,
     pub(crate) static_accessors: HashMap<u64, usize>,
     pub(crate) field_getters: HashMap<u64, (String, usize)>,

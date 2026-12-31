@@ -496,6 +496,13 @@ bin=./target/release/khymics
 - [入口扫描](src/helpers/sites.rs)让辅助函数和跳板识别共享 BTI 后的指令视图。跳板验证仍需核对 PACIASP 与 AUTIASP 配对。段末的单条跳转可以独立识别，读取三条指令的候选必须有完整的文件映射。
 - [地址索引](src/model.rs)在现有工作线程池中并行构建。共享地址的定义保留声明顺序，边界集合还包含未选作代表的泛型实例。[元数据名称](src/metadata.rs)先在前 32 字节查找终止符，长名称继续从余下部分查找。每个名称仍需通过 UTF-8 校验，每次引用都计入展开上限。
 
+### 调用点、静态区与短分支
+
+- [同质浮点聚合运算符](src/infer/aggregate_operator/hfa.rs)参考 xdec 的 `callsite_facts.cpp` 和 zword 的 `callee_reads.rs`、`call_results.rs`。按 SSA 定义和字段顺序核对两组实参，允许同宽浮点寄存器复制。目标必须与唯一登记的运算符具有相同的完整叶函数指令，所有分量都参与运算，返回宽度符合签名。有额外内存访问、调用或未确认的合流值时保留原调用。
+- [类初始化检查](src/guard/class.rs)保留已发布字符串的选择和读取顺序。[静态区重载](src/guard/class/reload.rs)沿合流值逐条核对来源。只有所有路径都指向同一固定槽、使用范围和内存版本也符合要求，才能复用先前的读取。
+- [浮点寄存器保存区](src/stack/plan.rs)按 AAPCS64 只消除已验证的 D8 至 D15 保存与恢复。要求出参范围明确、帧大小固定、出口唯一，并逐个调用点核对展开规则。对带回写的保存和恢复，还要求同一寄存器对称调整 SP，且中间没有其他 SP 写入。保留相邻的应用数据。
+- [短分支](src/structure/skip.rs)借鉴 xdec 的 `trySplitSkipGoto`、zword 的分支合流处理和 C# 版的 `IfReturnInvertPass`。在[数组边界检查布局](src/emit/bounds.rs)选定后，按实际输出顺序核对跳转目标、单一引用的标签和完整直线路径。遇到边上的赋值或额外入口时保留跳转。反转条件时对整个表达式取反，保留浮点数与 NaN 比较的语义。新布局不能增加字节数、行数或最大缩进。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

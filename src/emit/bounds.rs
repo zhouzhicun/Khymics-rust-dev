@@ -334,17 +334,17 @@ impl Writer<'_> {
                 );
             }
         }
-        let next = projected(self.g, codes, &self.values, &self.lookup, edges);
+        let next = crate::structure::prepare(self.g, codes, &self.values, &self.lookup, edges);
         if let Some(old) = prior {
             let saved = self.decls.len() - decls.as_ref().map_or(self.decls.len(), String::len);
-            if !crate::structure::compact_body(&old, &next, saved) {
-                return old;
+            if !crate::structure::compact_body(&old.text, &next.text, saved) {
+                return old.finish();
             }
         }
         if let Some(d) = decls {
             self.decls = d;
         }
-        next
+        next.finish()
     }
 }
 #[cfg(test)]

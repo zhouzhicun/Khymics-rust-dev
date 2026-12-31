@@ -93,7 +93,7 @@ impl Writer<'_> {
 
     // A single invocation or local assignment may be used as an embedded
     // statement. Reject declarations, labels, directives and extra effects.
-    fn embedded(text: &str) -> bool {
+    pub(super) fn embedded(text: &str) -> bool {
         let Some(stmt) = text.strip_suffix(';') else {
             return false;
         };

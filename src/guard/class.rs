@@ -587,7 +587,7 @@ fn flag(
             && matches!(g.steps[parent.ops.end - 1].ins.flow, Flow::Conditional(_)))
         .then_some(p)
     });
-    let mut paired = false;
+    let mut expanded = false;
     for index in chain
         .take(8)
         .flat_map(|i| {
@@ -610,9 +610,14 @@ fn flag(
             }
             let distant = index < head.ops.start
                 && !head.preds.iter().any(|&p| g.blocks[p].ops.contains(&index));
-            return Some((index, s.read(reg(&m.base)?)?, id, paired || distant));
+            return Some((index, s.read(reg(&m.base)?)?, id, expanded || distant));
         }
-        paired |= matches!(s.ins.mnemonic.as_str(), "ldp" | "stp")
+        // Folding the guard can put the literal selection in the same
+        // arm as the call. Give that arm the usual expanded budget.
+        let load = pointer(s);
+        expanded |=
+            load.is_some_and(|(id, _, off)| off == 0 && facts.selected_strings.contains(&id));
+        expanded |= matches!(s.ins.mnemonic.as_str(), "ldp" | "stp")
             && s.ins.memory.as_ref().is_some_and(|m| m.base == "sp");
         // No call, barrier, or unproved memory alias may intervene.
         let pure = s.ins.flow == Flow::Next
@@ -639,8 +644,10 @@ fn flag(
                     | Op::BitManipulation
             );
         if !pure
-            && !pointer(s).is_some_and(|(id, _, _)| {
-                facts.slots.contains_key(&id) || facts.derefs.contains_key(&id)
+            && !load.is_some_and(|(id, _, off)| {
+                facts.slots.contains_key(&id)
+                    || facts.derefs.contains_key(&id)
+                    || off == 0 && facts.selected_strings.contains(&id)
             })
             && !(s.ins.op == Op::Load
                 && s.ins

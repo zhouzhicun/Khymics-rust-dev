@@ -547,3 +547,78 @@ fn shared_integer_cell_rejects_copied_addresses_and_moving_frames() {
         assert_eq!(p.action(PC + 16, 0), Keep);
     }
 }
+
+#[test]
+fn scalar_vector_save_may_share_an_aligned_unit_with_a_local() {
+    // Save D8 at -48, with an actual local in the high word.
+    let check = |save, restore, tail, write| {
+        let words = [
+            0xd10103ffu32,
+            save,
+            0xa9024ffe,
+            write,
+            0x910063e0, // pass &local in X0
+            CALL,
+            0xa9424ffe,
+            restore,
+            tail,
+            0x910103ff,
+            0xd65f03c0,
+        ];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(PC, &bytes, |_| 1, 0).unwrap();
+        let mut scan = Scan::default();
+        walk(&g, |block, i, s, e| {
+            scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| Some(0), None)
+        });
+        scan.mark_overlaps();
+        scan.padded_candidate(&g, -32)
+    };
+    let (store, load, nop, local) = (0xfd000be8, 0xfd400be8, 0xd503201f, 0xf9000fe0);
+    assert!(check(store, load, nop, local));
+    assert!(!check(store, load + 1, nop, local));
+    assert!(!check(store - 1, load - 1, nop, local));
+    assert!(!check(store, load, 0x1e604100, local));
+    assert!(!check(store, load, nop, 0xb90017e0));
+    assert!(!check(0x3d8007e8, 0x3dc007e8, nop, nop));
+}
+
+#[test]
+fn vector_writeback_requires_a_matching_frame_and_a_bounded_window() {
+    let check = |load, extra, outgoing| {
+        let words = [
+            0xfc1d0fe8u32,
+            0xa9014ffe,
+            0xa90257f4,
+            0xf90007e0,
+            0x910023e0,
+            CALL,
+            extra,
+            0xa94257f4,
+            0xa9414ffe,
+            load,
+            0xd65f03c0,
+        ];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(PC, &bytes, |_| 1, 0).unwrap();
+        let mut scan = Scan::default();
+        walk(&g, |block, i, s, e| {
+            scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, None)
+        });
+        scan.mark_overlaps();
+        !scan.invalid && scan.padded_candidate(&g, -32)
+    };
+    let (pop, nop) = (0xfc4307e8, 0xd503201f);
+    assert!(check(pop, nop, Some(0)));
+    assert!(!check(pop, nop, None));
+    assert!(!check(pop, nop, Some(8)));
+    assert!(!check(pop + 1, nop, Some(0)));
+    assert!(!check(0xfc4207e8, nop, Some(0)));
+    assert!(!check(pop, 0x910043ff, Some(0)));
+}

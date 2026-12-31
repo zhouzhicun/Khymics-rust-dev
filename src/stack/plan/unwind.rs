@@ -323,7 +323,7 @@ impl Scan {
 
     // A single fixed allocation followed by one balanced pop makes
     // each caller-relative displacement stable for the whole save area.
-    fn fixed_frame(&self, g: &Graph) -> bool {
+    pub(super) fn fixed_frame(&self, g: &Graph) -> bool {
         let [(pop, 0)] = self.pops.as_slice() else {
             return false;
         };

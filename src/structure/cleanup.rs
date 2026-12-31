@@ -199,14 +199,17 @@ fn part(
             }
         }
     }
-    Some(render_region(
-        &View {
-            blocks: &blocks,
-            index: &index,
-            edge_values,
-        },
-        codes,
-        values,
-        true,
-    ))
+    Some(
+        render_region(
+            &View {
+                blocks: &blocks,
+                index: &index,
+                edge_values,
+            },
+            codes,
+            values,
+            true,
+        )
+        .finish(),
+    )
 }
