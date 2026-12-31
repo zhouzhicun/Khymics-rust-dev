@@ -351,7 +351,16 @@ impl<'a> Writer<'a> {
             if let Some(slot) = argument_types.get_mut(r as usize) {
                 *slot = Some(t);
             }
-            if (V0..V0 + 8).contains(&r)
+            if r == 1
+                && let Some(pair) = &analysis.shared_pair
+                && (!analysis.current_tails.is_empty() || !analysis.equality_tails.is_empty())
+            {
+                for (i, (ty, name)) in pair.iter().enumerate() {
+                    argument_types[i + 1] = Some(*ty);
+                    values[i + 1] = format!("{label}.{name}");
+                    live_in[i + 1] = true;
+                }
+            } else if (V0..V0 + 8).contains(&r)
                 && let Some((_, count)) = model.hfa(t)
             {
                 let members = model.hfa_members(t);

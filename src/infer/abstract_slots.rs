@@ -226,6 +226,56 @@ pub(super) fn private_read(
     false
 }
 
+// A type test may branch many times before the class pointer is
+// used for dispatch. A direct, full-width SSA definition feeding the
+// vtable pair dominates that use. Retain the original class read and
+// require the same memory version on every path to the call.
+fn earlier_class(earlier: &[Step], call: &Step, class: Id) -> bool {
+    let Some(memory) = call.read(MEM) else {
+        return false;
+    };
+    earlier.iter().rev().any(|p| {
+        p.ins.word & 0xffff_fc00 == 0xf940_0000
+            && p.written((p.ins.word & 31) as u8) == Some(class)
+            && p.read(MEM) == Some(memory)
+    })
+}
+
+// Some compilers load the slot through the *other* input of an
+// exact class comparison. Only the equality edge proves that alias.
+// The caller must still verify both slot words in the destination.
+fn equal_class(g: &Graph, block: &crate::graph::Block, class: Id) -> Option<Id> {
+    let [pred] = *block.preds.as_slice() else {
+        return None;
+    };
+    let parent = g.blocks.get(pred)?;
+    let [taken, fall] = *parent.edges.as_slice() else {
+        return None;
+    };
+    let [.., cmp, branch] = &g.steps[parent.ops.clone()] else {
+        return None;
+    };
+    let equal_edge = match branch.ins.mnemonic.as_str() {
+        "b.eq" => taken,
+        "b.ne" => fall,
+        _ => return None,
+    };
+    if parent.ops.end > block.ops.start
+        || taken == fall
+        || equal_edge != block.start
+        || cmp.ins.word & 0xffe0_fc1f != 0xeb00_001f
+    {
+        return None;
+    }
+    let a = op_id(cmp, 0)?;
+    let b = op_id(cmp, 1)?;
+    match (a == class, b == class) {
+        (true, false) => Some(b),
+        (false, true) => Some(a),
+        _ => None,
+    }
+}
+
 impl Analysis {
     pub(super) fn rebind_virtuals(
         &mut self,
@@ -251,7 +301,7 @@ impl Analysis {
                 let Some(&load) = self.loads.get(&target) else {
                     continue;
                 };
-                let Some(base) = self.loads.get(&load.root) else {
+                let Some(rx) = s.read(0).map(|v| self.root(v)) else {
                     continue;
                 };
                 let Some(off) = load.offset.checked_sub(l.vtable) else {
@@ -260,21 +310,31 @@ impl Analysis {
                 let Ok(slot) = u32::try_from(off / 16) else {
                     continue;
                 };
-                if off < 0
-                    || off % 16 != 0
-                    || load.index.is_some()
-                    || base.offset != 0
-                    || base.index.is_some()
-                    || s.read(0).map(|v| self.root(v)) != Some(base.root)
-                {
+                if off < 0 || off % 16 != 0 || load.index.is_some() {
                     continue;
                 }
+                let is_class = |id| {
+                    self.loads.get(&id).is_some_and(|base| {
+                        base.offset == 0 && base.index.is_none() && base.root == rx
+                    })
+                };
+                let class = if is_class(load.root) {
+                    load.root
+                } else if let Some(alias) =
+                    equal_class(g, block, load.root).filter(|&id| is_class(id))
+                {
+                    alias
+                } else {
+                    continue;
+                };
                 candidates.push((
                     s,
                     load,
                     slot,
-                    base.root,
+                    rx,
+                    class,
                     &g.steps[block.ops.start.max(i.saturating_sub(24))..i],
+                    &g.steps[i.saturating_sub(96)..block.ops.start.max(i.saturating_sub(24))],
                 ));
             }
         }
@@ -283,7 +343,7 @@ impl Analysis {
         let frames = std::cell::OnceCell::new();
         for _ in 0..8 {
             let before = self.calls.len();
-            candidates.retain(|&(s, load, slot, rx, prior)| {
+            candidates.retain(|&(s, load, slot, rx, class, prior, earlier)| {
                 let Some(ty) = self.ty(rx) else { return true };
                 let caller = &m.md.methods[method];
                 let owner = (rx == 0 && caller.flags & 16 == 0).then_some(caller.declaring_type);
@@ -316,9 +376,15 @@ impl Analysis {
                 if hidden < 8
                     && (mask & 255) == (1u128 << hidden) - 1
                     && reg(&s.ins.operands[0]).is_some_and(|r| r > hidden)
-                    && read(load.root)
                     && read(target)
                     && read(self.root(info))
+                    && (read(class)
+                        || earlier_class(earlier, s, class)
+                            && s.inputs
+                                .iter()
+                                .fold(0u128, |bits, &(r, _)| bits | crate::graph::bit(r))
+                                & mask
+                                == mask)
                     && self.confirm_pair(s, load, hidden)
                 {
                     self.calls.insert(s.ins.pc, mid);
@@ -531,6 +597,49 @@ mod tests {
         assert_eq!(bind(0xf9400049, 0xa9538528, 0xd503201f), None);
         assert_eq!(bind(0xf9400009, 0xa9538928, 0xd503201f), None);
         assert_eq!(bind(0xf9400009, 0xa9538528, 0xf900013f), None);
+    }
+
+    #[test]
+    fn guarded_class_use_tracks_exact_comparison_and_memory_version() {
+        let data = input();
+        let m = hierarchy(&data);
+        let bind = |head: u32, cmp: u32, branch: u32, skip: u32, prior: u32, pair: u32| {
+            // Load the class from x0. Compare it with x10, then load the
+            // vtable pair through x9 (original) or x10 (equal edge only).
+            let bytes = [
+                head, 0xf9400009, cmp, branch, skip, prior, pair, 0xd63f0100, 0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.tags[0] = Tag::Value(1);
+            a.track(&g);
+            a.rebind_virtuals(&g, &m, 0, &Facts::default());
+            a.calls.get(&0x101c).copied()
+        };
+        let (nop, ret, cmp, eq, ne, same, alias) = (
+            0xd503201f, 0xd65f03c0, 0xeb0a013f, 0x54000040, 0x54000041, 0xa9538528, 0xa9538548,
+        );
+        assert_eq!(bind(nop, cmp, eq, ret, nop, same), Some(0));
+        assert_eq!(bind(nop, cmp, ne, ret, nop, same), Some(0));
+        assert_eq!(bind(nop, cmp, eq, ret, nop, alias), Some(0));
+        assert_eq!(bind(nop, 0xeb09015f, eq, ret, nop, alias), Some(0));
+        assert_eq!(bind(nop, cmp, ne, ret, nop, alias), None);
+        assert_eq!(bind(nop, cmp, eq, nop, nop, alias), None); // bypass
+        assert_eq!(bind(nop, 0x6b0a013f, eq, ret, nop, alias), None); // low word only
+        assert_eq!(bind(nop, cmp | 0x400, eq, ret, nop, alias), None); // shifted
+        for pair in [same, alias] {
+            assert_eq!(bind(nop, cmp, eq, ret, 0xf900013f, pair), None); // store
+            assert_eq!(bind(nop, cmp, eq, ret, 0xaa0203e0, pair), None); // different receiver
+            assert_eq!(bind(nop, cmp, eq, ret, nop, pair + 0x400), None); // wrong info register
+        }
+        // B.NE selects the other block; the equality path falls through.
+        assert_eq!(bind(nop, cmp, 0x540000a1, nop, nop, alias), Some(0));
     }
 
     #[test]

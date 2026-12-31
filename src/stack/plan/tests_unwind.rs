@@ -309,3 +309,27 @@ fn unwind_uses_separate_proofs_for_dead_reloads_and_observable_saves() {
         assert_eq!(q.action(PC + 28, 0), Keep);
     }
 }
+
+#[test]
+fn vector_alignment_gap_requires_matching_lr_and_d_register_unwind_rules() {
+    let mut rules = [None; 20];
+    rules[11] = Some(-48);
+    for r in 40..=47 {
+        rules[12 + usize::from(r - 40)] = Some(-64);
+        for (name, view, start, link, valid) in [
+            (r, b'd', -64, Some(-48), true),
+            (r, b'q', -64, Some(-48), false),
+            (r, b'd', -56, Some(-48), false),
+            (r, b'd', -64, Some(-40), false),
+            (r, b'd', -64, None, false),
+            (r - 1, b'd', -64, Some(-48), false),
+        ] {
+            assert_eq!(padded_vector_save(name, view, start, link, &rules), valid);
+        }
+        rules[12 + usize::from(r - 40)] = None;
+    }
+    assert!(!padded_vector_save(40, b'd', -64, Some(-48), &rules));
+    rules[11] = None;
+    rules[12] = Some(-64);
+    assert!(!padded_vector_save(40, b'd', -64, None, &rules));
+}

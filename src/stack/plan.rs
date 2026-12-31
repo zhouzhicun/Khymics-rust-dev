@@ -157,6 +157,22 @@ struct Scan {
     returns: usize,
 }
 
+// A single D8..D15 save can leave eight bytes of alignment padding.
+// Check both the exact register slot and the LR anchor against the
+// unwind information common to all calls, not just the entry prologue.
+fn padded_vector_save(
+    r: Reg,
+    view: u8,
+    start: i64,
+    link: Option<i64>,
+    row: &[Option<i64>; 20],
+) -> bool {
+    matches!((r, view), (40..=47, b'd'))
+        && link.is_some()
+        && row[11] == link
+        && row[12 + usize::from(r - 40)] == Some(start)
+}
+
 // A restored frame can also end in an external direct or indirect tail
 // branch. Conditional exits with an in-method successor are not epilogues.
 fn terminal(g: &Graph, b: usize) -> bool {
@@ -471,6 +487,8 @@ impl Scan {
         let mut views = None;
         let mut boundary = 0;
         let mut saved = 0u128;
+        let frame = std::cell::OnceCell::new();
+        let mut link = None;
         let private_only =
             borrowed.is_none() && (!self.unbounded.is_empty() || self.highest_escape.is_some());
         for (&start, slot) in self.slots.iter().rev() {
@@ -502,20 +520,35 @@ impl Scan {
                 if saved & (1u128 << r) != 0 {
                     break;
                 }
-                // A solitary LR store can occupy the low half of an aligned
+                // A solitary LR or D store can occupy the low half of an aligned
                 // 16-byte save unit. A real access in the high half (even a
                 // one-off store skipped above) precludes treating it as padding.
-                if slot.end != boundary
-                    && !(r == 30
-                        && start % 16 == 0
-                        && slot.end + 8 == boundary
-                        && self.slots.range(slot.end..boundary).next().is_none()
-                        && slot
+                if slot.end != boundary {
+                    if start % 16 != 0
+                        || slot.end + 8 != boundary
+                        || self.slots.range(slot.end..boundary).next().is_some()
+                        || !slot
                             .sites
                             .iter()
-                            .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1))))
-                {
-                    break;
+                            .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1)))
+                    {
+                        break;
+                    }
+                    if r != 30
+                        && (slot.view != b'd'
+                            || self.outgoing_end.is_some_and(|end| end > start)
+                            || !frame
+                                .get_or_init(|| self.frame_offsets(g, managed?.0))
+                                .as_ref()
+                                .is_some_and(|row| {
+                                    padded_vector_save(r, slot.view, start, link, row)
+                                }))
+                    {
+                        break;
+                    }
+                }
+                if r == 30 {
+                    link = Some(start);
                 }
                 boundary = start;
                 saved |= 1u128 << r;

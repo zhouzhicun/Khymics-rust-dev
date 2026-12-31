@@ -205,11 +205,24 @@ fn read_current(g: &Graph, create: Call, next: Call, dispose: Call) -> Option<us
     {
         return None;
     }
-    let load = g.steps.get(b.ops.start)?;
-    if load.ins.word & 0xffc0_03e0 != 0xf940_03e0 || load.read(MEM) != call.written(MEM) {
-        return None;
+    // Loads unrelated to the enumerator may be scheduled before Current.
+    // Leave them at their original PCs. Only the first SP read qualifies,
+    // and the memory version must still be the one produced by MoveNext.
+    let memory = call.written(MEM)?;
+    for i in b.ops.clone() {
+        let load = &g.steps[i];
+        if load.ins.op != Op::Load
+            || load.ins.flow != Flow::Next
+            || load.read(MEM) != Some(memory)
+            || load.written(MEM).is_some()
+        {
+            return None;
+        }
+        if load.read(SP).is_some() {
+            return (load.ins.word & 0xffc0_03e0 == 0xf940_03e0).then_some(i);
+        }
     }
-    Some(b.ops.start)
+    None
 }
 
 // Test dominance on the real graph, not on the order of instructions.
@@ -435,7 +448,11 @@ mod tests {
     // The loop header and the disposal path must both use the same
     // address-taken local. The X8 destination is a different 24-byte slot.
     fn candidate(changes: &[(usize, u32)]) -> Option<Box<Enumeration>> {
-        let mut words = [
+        scheduled(changes, None)
+    }
+
+    fn scheduled(changes: &[(usize, u32)], first: Option<u32>) -> Option<Box<Enumeration>> {
+        let mut words = vec![
             0xd10183ffu32,
             0xa9027fff,
             0xf9001bff,
@@ -461,6 +478,12 @@ mod tests {
         for &(index, word) in changes {
             words[index] = word;
         }
+        if let Some(op) = first {
+            words[3] = 0xb4000220;
+            words[14] = 0x36000080;
+            words[16] = 0x17fffffb;
+            words.insert(15, op);
+        }
         let bytes = words
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -473,7 +496,24 @@ mod tests {
             argument: 0,
             result: 0,
         };
-        promote(&g, 0, 0, site(1, 5), site(2, 13), site(4, 18))
+        promote(
+            &g,
+            0,
+            0,
+            site(1, 5),
+            site(2, 13),
+            site(4, 18 + usize::from(first.is_some())),
+        )
+    }
+
+    #[test]
+    fn scheduled_read_does_not_hide_earlier_memory_or_cross_a_store() {
+        let e = scheduled(&[], Some(0xf94002e0)).unwrap(); // ldr x0,[x23]
+        assert_eq!(e.read, 16);
+        assert!(!e.hidden.contains(&15));
+        for op in [0xf90002e0, 0xf9400fe2, 0xf9401be2, 0x94000400] {
+            assert!(scheduled(&[], Some(op)).is_none(), "{op:x}");
+        }
     }
 
     #[test]

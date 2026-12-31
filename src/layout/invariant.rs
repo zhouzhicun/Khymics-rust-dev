@@ -243,3 +243,84 @@ fn expressible(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<()> {
     }
     Some(())
 }
+
+/// For a shared reference body the generic environment, not the open
+/// definition, proves the size of the two fields. Do not cache this as a
+/// layout of the type index: a different specialization may pass it indirectly.
+pub(crate) fn shared_reference_pair(
+    m: &Model<'_>,
+    method: usize,
+    entry: u64,
+) -> Option<[(i32, String); 2]> {
+    let count = *m.reference_owners.get(method)?;
+    if !(1..=32).contains(&count) || m.addresses.get(method)? != &Some(entry) {
+        return None;
+    }
+    let f = m.md.methods.get(method)?;
+    let [p] = f.parameters.as_slice() else {
+        return None;
+    };
+    let owner = m.md.types.get(f.declaring_type as usize)?;
+    let context =
+        m.md.generic_containers
+            .get(owner.generic_container as usize)?;
+    if f.flags & 16 != 0
+        || f.generic_container != -1
+        || context.is_method
+        || context.owner != f.declaring_type
+        || context.parameter_count != u32::from(count)
+        || owner.bitfield & 1 != 0
+        || owner.flags & 0x20 != 0
+    {
+        return None;
+    }
+    let t = m.info(p.type_index as u32)?;
+    let id = t.definition?;
+    let d = m.md.types.get(id as usize)?;
+    if t.kind != 0x15
+        || t.by_ref
+        || d.bitfield & 3 != 1
+        || d.flags & 0x18 != 8
+        || d.field_count != 2
+        || d.bitfield & 0xc00 != 0xc00
+        || pack(d)? != 8
+    {
+        return None;
+    }
+    let bcl = d.namespace == "System.Collections.Generic"
+        && d.name == "KeyValuePair`2"
+        && matches!(
+            m.md.images
+                .get(*m.image_of_type.get(id as usize)?)?
+                .name
+                .as_str(),
+            "mscorlib.dll" | "System.Private.CoreLib.dll"
+        );
+    let args: [i32; 2] = arguments(m, t, d)?.try_into().ok()?;
+    let word = |i: usize| {
+        let f = m.md.fields.get((d.field_start as usize).checked_add(i)?)?;
+        let raw = m.info(f.type_index as u32)?;
+        // Field VAR[i] is substituted in the record's environment. The
+        // resulting VAR must belong to this method's declaring class.
+        let ordinal = usize::from(possible_reference(m, d, raw)?.number);
+        let arg = *args.get(ordinal)?;
+        possible_reference(m, owner, m.info(arg as u32)?)?;
+        let name = if bcl {
+            if raw.attributes & 0x77 != 0x21 || ordinal != i || f.name != ["key", "value"][i] {
+                return None;
+            }
+            ["Key", "Value"][i].to_owned()
+        } else {
+            if raw.attributes & 0x57 != 6
+                || f.name.is_empty()
+                || crate::model::ident(&f.name) != f.name
+            {
+                return None;
+            }
+            f.name.to_string()
+        };
+        Some((arg, name))
+    };
+    let pair = [word(0)?, word(1)?];
+    (pair[0].1 != pair[1].1).then_some(pair)
+}

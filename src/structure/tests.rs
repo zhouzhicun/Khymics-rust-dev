@@ -490,3 +490,64 @@ fn shared_null_exit_keeps_edge_copies_and_side_effects() {
         "{source}"
     );
 }
+
+// A table with different continuations and a private case at B4.
+// Moving B4 must keep the copy from B4 to B6, not a direct B1 -> B6.
+fn table_with_forward_stub() -> (Graph, Vec<Code>, Vec<String>) {
+    let (mut g, mut code, values) = graph(&[&[1], &[2, 4, 5], &[3], &[7], &[6], &[7], &[7], &[]]);
+    g.blocks[1].switch = separated_table().0.blocks[1].switch.take();
+    code[1].switch = Some("selector".into());
+    g.blocks[4].phis.clear();
+    (g, code, values)
+}
+
+#[test]
+fn private_table_stub_keeps_its_own_outgoing_copy_and_explicit_jump() {
+    let (g, code, values) = table_with_forward_stub();
+    let out = structure(&g, &code, &values);
+    let words = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("case 1: B4; p6 = v4; goto L_6; case 2:"),
+        "{out}"
+    );
+    assert!(
+        words.contains("L_6: B6;") && !words.contains("L_4"),
+        "{out}"
+    );
+    for i in 0..8 {
+        assert_eq!(out.matches(&format!("B{i};")).count(), 1, "{out}");
+    }
+}
+
+#[test]
+fn private_table_stub_stops_before_unsafe_or_costly_paths() {
+    for cause in 0..8 {
+        let (mut g, mut code, values) = table_with_forward_stub();
+        match cause {
+            0 => g.blocks[4].preds.push(3),
+            1 => g.blocks[4].edges = vec![5],
+            2 => g.blocks[4].edges = vec![1],
+            3 => code[4].body.extend(["A;".into(), "B;".into()]),
+            4 => code[4].condition = Some("flag".into()),
+            5 => g.blocks[1].switch.as_mut().unwrap().residual = true,
+            6 => g.blocks[4].phis = g.blocks[5].phis.clone(),
+            _ => {
+                g.blocks[6].edges.clear();
+                code[6].exit = Some("Native.Stop();".into());
+            }
+        }
+        code[1].switch_default = Some("throw new Exception();".into());
+        let out = structure(&g, &code, &values);
+        let arm = out
+            .split_once("case 1:")
+            .unwrap()
+            .1
+            .split_once("case 2:")
+            .unwrap()
+            .0;
+        assert!(
+            arm.contains("goto L_4;") && !arm.contains("B4;"),
+            "{cause}: {out}"
+        );
+    }
+}

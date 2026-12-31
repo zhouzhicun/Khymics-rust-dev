@@ -1539,3 +1539,116 @@ fn vector_projection_rejects_an_open_or_erased_interface_argument() {
     assert!(array_collection(&m, strings, m.info(5).unwrap()).is_none());
     assert!(array_collection(&m, open, m.info(7).unwrap()).is_none());
 }
+
+fn shared_pair_input() -> Inputs {
+    let mut input = ref_layout_fixture();
+    // Owner<A, B> accepts a core KeyValuePair<B, A>. Its two private
+    // fields have independent VAR ordinals in the record's own context.
+    for (at, x) in [
+        (0x790, 0_u64),
+        (0x798, 0x0013_0000),
+        (0x7a0, 1),
+        (0x7a8, 0x0013_0000),
+        (0x7b0, 2),
+        (0x7b8, 0x0013_0021),
+        (0x7c0, 3),
+        (0x7c8, 0x0013_0021),
+        (0x818, 0x8011_0000),
+        (0x820, 0x810),
+        (0x838, 2),
+        (0x848, 0x7a0),
+        (0x850, 0x790),
+    ] {
+        input.elf[at..at + 8].copy_from_slice(&x.to_le_bytes());
+    }
+    input
+}
+fn shared_pair_model(input: &Inputs) -> Model<'_> {
+    let mut m = shared_class(input);
+    m.reference_owners[0] = 2;
+    m.md.generic_containers[0].parameter_count = 2;
+    m.md.generic_containers.push(GenericContainer {
+        owner: 1,
+        parameter_start: 2,
+        parameter_count: 2,
+        is_method: false,
+    });
+    for i in 1..4 {
+        let mut p = m.md.generic_parameters[0].clone();
+        p.owner = i / 2;
+        p.number = (i % 2) as u16;
+        m.md.generic_parameters.push(p);
+    }
+    m.md.images[0].name = "mscorlib.dll".into();
+    m.image_of_type.push(0);
+    let t = &mut m.md.types[1];
+    t.namespace = "System.Collections.Generic".into();
+    t.name = "KeyValuePair`2".into();
+    t.flags = 9;
+    t.bitfield = 0xc01;
+    t.generic_container = 1;
+    t.field_start = 0;
+    t.field_count = 2;
+    for (i, f) in m.md.fields.iter_mut().enumerate() {
+        f.name = ["key", "value"][i].into();
+        f.type_index = 3 + i as i32;
+    }
+    m.md.methods[0].parameters = vec![crate::metadata::Parameter {
+        name: "entry".into(),
+        token: 0,
+        type_index: 5,
+    }];
+    m
+}
+#[test]
+fn shared_public_pair_tracks_layout_order_separately_from_generic_ordinals() {
+    let mut input = shared_pair_input();
+    for at in [0x7b8, 0x7c8] {
+        input.elf[at..at + 8].copy_from_slice(&0x0013_0026u64.to_le_bytes());
+    }
+    let mut m = shared_pair_model(&input);
+    m.md.types[1].name = "Entry`2".into();
+    m.md.types[1].namespace = "Collections".into();
+    m.md.images[0].name = "Example.dll".into();
+    m.md.fields[0].name = "First".into();
+    m.md.fields[1].name = "Second".into();
+    m.md.fields[0].type_index = 4;
+    m.md.fields[1].type_index = 3;
+    assert_eq!(
+        shared_reference_pair(&m, 0, 0x1800),
+        Some([(1, "First".into()), (2, "Second".into())])
+    );
+    m.md.fields[1].name = "First".into();
+    assert!(shared_reference_pair(&m, 0, 0x1800).is_none());
+    m.md.fields[1].name = "Second".into();
+    m.md.types[1].bitfield = 1;
+    assert!(shared_reference_pair(&m, 0, 0x1800).is_none());
+}
+#[test]
+fn shared_pair_requires_actual_generic_bindings_and_the_exact_body() {
+    let input = shared_pair_input();
+    let mut m = shared_pair_model(&input);
+    let find = |m: &Model<'_>| shared_reference_pair(m, 0, 0x1800).map(|p| p.map(|(ty, _)| ty));
+    assert_eq!(find(&m), Some([2, 1]));
+    assert_eq!(shared_reference_pair(&m, 0, 0x1804), None);
+    m.reference_owners[0] = 1;
+    assert_eq!(find(&m), None);
+    m.reference_owners[0] = 2;
+    m.md.generic_parameters[1].flags = 8;
+    assert_eq!(find(&m), None);
+    m.md.generic_parameters[1].flags = 0;
+    m.md.generic_parameters[3].owner = 0;
+    assert_eq!(find(&m), None);
+    m.md.generic_parameters[3].owner = 1;
+    m.md.fields[0].type_index = 4;
+    assert_eq!(find(&m), None);
+    m.md.fields[0].type_index = 3;
+    m.md.types[1].flags = 0x11;
+    assert_eq!(find(&m), None);
+    m.md.types[1].flags = 9;
+    assert_eq!(find(&m), Some([2, 1]));
+    m.md.images[0].name = "Shadow.dll".into();
+    assert_eq!(find(&m), None);
+    m.md.types[1].bitfield = 1;
+    assert_eq!(find(&m), None);
+}

@@ -217,7 +217,14 @@ impl Analysis {
                 continue;
             }
             let pc = s.ins.pc;
-            let unavailable = unknown.get_or_init(|| self.unavailable(g, m, caller));
+            let unavailable = unknown.get_or_init(|| {
+                self.shared_pair = g
+                    .blocks
+                    .first()
+                    .and_then(|b| crate::layout::shared_reference_pair(m, caller, b.start))
+                    .map(Box::new);
+                self.unavailable(g, m, caller)
+            });
             if let Some(tail) = generics.remove(&pc) {
                 if signature(m, caller, &tail.signature, s, |id| {
                     !unavailable.contains(&self.root(id))
@@ -252,13 +259,17 @@ impl Analysis {
                     .extend(prior.iter().filter(|s| restore(s, plan)).map(|s| s.ins.pc));
                 continue;
             }
+            // The high word is available only for the two forwarding
+            // rules below, which also check the projected field types.
+            let split = self.shared_pair.is_some();
+            let available = |id: Id| (split && id == 2) || !unavailable.contains(&id);
             if let Some((mid, receiver)) = self.equality_tail(g, m, b, s, caller) {
                 if self
                     .dispatch_reads
                     .get(&pc)
                     .is_some_and(|&ids| paired(self, g, prior, s, ids))
                     && signature(m, caller, &m.md.methods[mid], s, |id| {
-                        !unavailable.contains(&self.root(id))
+                        available(self.root(id))
                     })
                 {
                     self.calls.insert(pc, mid);
@@ -274,10 +285,8 @@ impl Analysis {
                     .dispatch_reads
                     .get(&pc)
                     .is_some_and(|&ids| paired(self, g, prior, s, ids))
-                    && (0..=m.md.methods[mid].parameters.len()).all(|n| {
-                        s.read(n as u8)
-                            .is_some_and(|v| !unavailable.contains(&self.root(v)))
-                    })
+                    && (0..=m.md.methods[mid].parameters.len())
+                        .all(|n| s.read(n as u8).is_some_and(|v| available(self.root(v))))
                 {
                     self.calls.insert(pc, mid);
                     self.current_tails.push(pc);

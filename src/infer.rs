@@ -211,6 +211,7 @@ pub(crate) struct Analysis {
     addressable_values: [bool; 8],
     pub equality_tails: Vec<(u64, Id)>,
     pub current_tails: Vec<u64>,
+    pub shared_pair: Option<Box<[(i32, String); 2]>>,
     pub calls: HashMap<u64, usize>,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub invokers: HashMap<u64, invoker::Invocation>,
@@ -1083,6 +1084,7 @@ impl Analysis {
         }
         a.track(g);
         a.track_offsets(g);
+        a.constructed_results(g, m, facts);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             a.returned_delegates = stack::returned_delegates(g, m);
             a.reference_spills = stack::reference_spills(g, m);

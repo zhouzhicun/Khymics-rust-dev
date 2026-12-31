@@ -14,7 +14,7 @@ mod closed;
 pub(crate) use closed::{ContextClass, context_type};
 mod invariant;
 use closed::Resolved;
-pub(crate) use invariant::{generic_reference_field, shared_fields};
+pub(crate) use invariant::{generic_reference_field, shared_fields, shared_reference_pair};
 
 const HEADER: i64 = 16;
 

@@ -254,6 +254,63 @@ impl Analysis {
         }
     }
 
+    // A constructed method result such as List<T> must be known before
+    // stack and enumerator recognition. Use only a registered closed type
+    // and a fixed MethodInfo for the exact direct target.
+    pub(super) fn constructed_results(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
+        if facts.fixed_specs.is_empty() {
+            return;
+        }
+        for block in &g.blocks {
+            let steps = &g.steps[block.ops.clone()];
+            for (i, step) in steps.iter().enumerate() {
+                let Flow::Call(pc) = step.ins.flow else {
+                    continue;
+                };
+                let Some(mid) = m.unique(pc) else { continue };
+                let f = &m.md.methods[mid];
+                if f.generic_container < 0
+                    || !step.written(0).is_some_and(|x| g.uses[x as usize] != 0)
+                    || !m.info(f.return_type as u32).is_some_and(|t| {
+                        !t.by_ref && matches!(t.kind, 0x15 | 0x1d) && reference(m, t)
+                    })
+                {
+                    continue;
+                }
+                let mask = m.param_mask(f);
+                let hidden = (mask & 255).count_ones() as u8;
+                let Some(id) = Self::local_definition(&steps[..i], hidden) else {
+                    continue;
+                };
+                let id = self.root(id);
+                if !facts.fixed_specs.contains(&id) {
+                    continue;
+                }
+                let Some(&spec) = facts.specs.get(&id) else {
+                    continue;
+                };
+                if m.native.method_spec(spec) != Some(mid as u32) {
+                    continue;
+                }
+                let Some((_, signature, suffix)) = crate::specialize::resolve_with(m, spec, true)
+                else {
+                    continue;
+                };
+                if signature.return_type != f.return_type
+                    && m.param_mask(&signature) == mask
+                    && m.abi_inputs(f)
+                        .map(|(r, _, _)| r)
+                        .eq(m.abi_inputs(&signature).map(|(r, _, _)| r))
+                    && m.result_mask(&signature) == 1
+                    && m.info(signature.return_type as u32)
+                        .is_some_and(|t| !t.by_ref && reference(m, t))
+                {
+                    self.specialized.insert(step.ins.pc, (signature, suffix));
+                }
+            }
+        }
+    }
+
     pub(super) fn direct_results(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
         // A shared direct call can feed a field access without any indirect
         // call in its caller. Prove the result from the local MethodInfo.
@@ -864,5 +921,100 @@ mod tests {
         }
         m.md.generic_parameters[0].owner = 1;
         assert!(!check(&m, 0xaa0103e1, 0x9400003e, 0)); // wrong MVAR owner
+    }
+
+    fn constructed_input() -> Inputs {
+        // Make the pair fixture a reference type. The registered types are
+        // Marker<long> (1), !!0 (2), long (3), Marker<!!0> (4), !!0[] (6)
+        // and long[] (7). Both wrappers have the same element but distinct
+        // runtime identities, and the MethodSpec itself binds !!0 to long.
+        let mut input = pair_fixture();
+        let mut put = |off: usize, value: u64| {
+            input.elf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        put(0x688, 0x120000);
+        put(0x698, 0x150000);
+        put(0x748, 0x150000);
+        put(0x530, 8);
+        put(0x830, 0x840);
+        put(0x838, 0x850);
+        put(0x840, 0x6a0);
+        put(0x848, 0x1d0000);
+        put(0x850, 0x6b0);
+        put(0x858, 0x1d0000);
+        put(0x860, 0xc000_0001); // MethodSpec 0
+        put(0x870, 0x860); // mutable pointer to the same usage slot
+        input
+    }
+
+    fn constructed_model(input: &Inputs) -> Model<'_> {
+        let mut m = pair_model(input);
+        m.md.types[0].bitfield = 0;
+        m.image_of_type.push(0);
+        m.md.methods[0].parameters[0].type_index = 2;
+        m.md.methods[1] = m.md.methods[0].clone();
+        m.address_map
+            .insert(0x4110, crate::model::AddressMethods::Single(1));
+        m
+    }
+
+    #[test]
+    fn constructed_results_require_the_local_fixed_spec_at_the_matching_call() {
+        let input = constructed_input();
+        let mut m = constructed_model(&input);
+        let run = |m: &Model<'_>, fixed: bool, between: u32, call: u32, live: bool| {
+            // adr x3,slot ; nop/ldr x3,[x3] ; ldr x1,[x3] ; ... ; bl ; ret
+            let slot: u32 = if fixed { 0x860 } else { 0x870 };
+            let addr = 0x1000_0003 | ((slot.wrapping_sub(0x4000) & 0x1f_fffc) << 3);
+            let bytes = [
+                addr,
+                if fixed { 0xd503201f } else { 0xf9400063 },
+                0xf9400061,
+                between,
+                call,
+                0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |pc| m.call_mask(pc), u128::from(live)).unwrap();
+            let facts = crate::usage::analyze(&g, m);
+            let info = g.steps[2].written(1).unwrap();
+            assert_eq!(facts.specs.get(&info), Some(&0));
+            assert_eq!(facts.fixed_specs.contains(&info), fixed);
+            let mut a = Analysis::default();
+            a.track(&g);
+            a.constructed_results(&g, m, &facts);
+            assert!(a.specialized.keys().all(|&pc| pc == 0x4010));
+            a.specialized.remove(&0x4010).map(|(sig, suffix)| {
+                assert_eq!(sig.parameters[0].type_index, 3);
+                assert_eq!(sig.generic_container, -1);
+                assert_eq!(suffix, "<long>");
+                sig.return_type
+            })
+        };
+        let nop = 0xd503201f;
+        let call = 0x9400003c; // 0x4100
+        for (open, closed) in [(4, 1), (6, 7)] {
+            m.md.methods[0].return_type = open;
+            m.md.methods[1].return_type = open;
+            assert_eq!(run(&m, true, nop, call, true), Some(closed));
+            assert_eq!(run(&m, false, nop, call, true), None);
+            assert_eq!(run(&m, true, 0xaa1f03e1, call, true), None); // overwrite x1
+            assert_eq!(run(&m, true, 0x94000020, call, true), None); // call clobber
+            assert_eq!(run(&m, true, 0x14000001, call, true), None); // new block
+            assert_eq!(run(&m, true, nop, 0x94000040, true), None); // different definition
+            assert_eq!(run(&m, true, nop, call, false), None);
+        }
+        // An array of long cannot supply Marker<long>, and vice versa.
+        // Leave each competing registration present while changing the
+        // requested wrapper's argument to an unresolved class variable.
+        for (open, offset) in [(4, 0x730), (6, 0x850)] {
+            let mut input = constructed_input();
+            input.elf[offset..offset + 8].copy_from_slice(&0x750u64.to_le_bytes());
+            let mut m = constructed_model(&input);
+            m.md.methods[0].return_type = open;
+            assert_eq!(run(&m, true, nop, call, true), None);
+        }
     }
 }

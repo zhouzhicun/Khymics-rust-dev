@@ -131,7 +131,15 @@ impl Writer<'_> {
             {
                 Some(format!("{receiver}.{name} = {value}"))
             }
-            (false, [index]) if name == "Item" && collection(self.model, id, d) => {
+            (false, [index])
+                if name == "Item"
+                    && (collection(self.model, id, d)
+                        || self.analysis.shared_pair.is_some()
+                            && !self.analysis.equality_tails.is_empty()
+                            && self.model.md.methods[self.id].declaring_type
+                                == m.declaring_type
+                            && s.read(0).is_some_and(|id| self.analysis.root(id) == 0)) =>
+            {
                 Some(format!("{discard}{receiver}[{index}]"))
             }
             _ => None,

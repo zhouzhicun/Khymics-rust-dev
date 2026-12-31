@@ -175,10 +175,11 @@ impl Analysis {
             || m.info(callee.return_type as u32)?.kind != 1
             || m.info(callee.return_type as u32)?.by_ref
             || m.param_mask(callee) != (1u128 << hidden) - 1
-            || f.parameters.iter().any(|p| {
-                !m.info(p.type_index as u32)
-                    .is_some_and(|t| referent(m, owner, t))
-            })
+            || self.shared_pair.is_none()
+                && f.parameters.iter().any(|p| {
+                    !m.info(p.type_index as u32)
+                        .is_some_and(|t| referent(m, owner, t))
+                })
         {
             return None;
         }
@@ -206,7 +207,11 @@ impl Analysis {
                 continue;
             }
             let id = if (1..8).contains(&root) {
-                f.parameters.get(root as usize - 1)?.type_index
+                if let Some(pair) = &self.shared_pair {
+                    pair.get(root as usize - 1)?.0
+                } else {
+                    f.parameters.get(root as usize - 1)?.type_index
+                }
             } else {
                 self.ty(root)?
             };
@@ -274,24 +279,51 @@ impl Analysis {
         }
         let getter = &m.md.methods[*self.calls.get(&get.ins.pc)?];
         let r = m.info(getter.return_type as u32)?;
-        let inst = m.info(self.ty(get.read(0)?)? as u32)?;
         if getter.flags & 0x857 != 0x846
-            || !getter.parameters.is_empty()
             || getter.generic_container != -1
-            || inst.kind != 0x15
-            || !reference(m, inst)
-            || inst.definition != Some(getter.declaring_type)
             || r.kind != 0x13
             || !referent(m, getter.declaring_type, r)
         {
             return None;
         }
-        let args = crate::layout::expression(m, inst)?;
-        let ix = m.md.generic_parameters.get(r.data as usize)?.number;
-        let expected = m.info(*args.get(ix as usize)? as u32)?;
-        let actual = m.info(self.ty(s.read(1)?)? as u32)?;
-        if !self.shared_variable(m, expected)
-            || !referent(m, from.declaring_type, expected)
+        let (expected, actual) = if let Some(pair) = &self.shared_pair {
+            let [param] = getter.parameters.as_slice() else {
+                return None;
+            };
+            let key = m.info(param.type_index as u32)?;
+            let arg = self.root(get.read(1)?);
+            let rhs = self.root(s.read(1)?);
+            let at = |id: Id| -> Option<TypeInfo> {
+                m.info(pair.get(id.checked_sub(1)? as usize)?.0 as u32)
+            };
+            let index = at(arg)?;
+            if getter.declaring_type != from.declaring_type
+                || self.root(get.read(0)?) != 0
+                || arg == rhs
+                || key.by_ref
+                || (key.kind, key.data) != (index.kind, index.data)
+            {
+                return None;
+            }
+            (r, at(rhs)?)
+        } else {
+            let inst = m.info(self.ty(get.read(0)?)? as u32)?;
+            if !getter.parameters.is_empty()
+                || inst.kind != 0x15
+                || !reference(m, inst)
+                || inst.definition != Some(getter.declaring_type)
+            {
+                return None;
+            }
+            let args = crate::layout::expression(m, inst)?;
+            let ix = m.md.generic_parameters.get(r.data as usize)?.number;
+            let expected = m.info(*args.get(ix as usize)? as u32)?;
+            if !self.shared_variable(m, expected) {
+                return None;
+            }
+            (expected, m.info(self.ty(s.read(1)?)? as u32)?)
+        };
+        if !referent(m, from.declaring_type, expected)
             || actual.by_ref
             || actual.kind != expected.kind
             || actual.data != expected.data

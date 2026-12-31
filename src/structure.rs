@@ -116,6 +116,7 @@ struct Writer<'a> {
     values: &'a Labels,
     loop_ends: Vec<usize>,
     inline: Vec<bool>,
+    compact_returns: bool,
     out: String,
     marks: Vec<(usize, usize)>,
     labels: Vec<bool>,
@@ -368,6 +369,61 @@ impl Writer<'_> {
         Some((join, arms))
     }
 
+    // A non-adjacent private case can be spliced into the switch even
+    // when other arms have different continuations. Keep its explicit
+    // outgoing jump and the copies from that exact predecessor. Do not
+    // claim fallthrough blocks or move anything across a region boundary.
+    fn private_case(&mut self, i: usize, pc: u64, r: Region) -> Option<()> {
+        let g = self.graph;
+        let a = *g.index.get(&pc)?;
+        if r.depth + 2 > MAX_DEPTH
+            || r.enclosing.is_some()
+            || a <= i + 1
+            || a >= r.end
+            || self.inline[a]
+            || self.labels[a]
+        {
+            return None;
+        }
+        let b = &g.blocks[a];
+        let code = &self.codes[a];
+        let &[target] = b.edges.as_slice() else {
+            return None;
+        };
+        let end = *g.index.get(&target)?;
+        if end <= a + 1
+            || end >= r.end
+            || self.inline[end]
+            || b.preds != [i]
+            || !b.phis.is_empty()
+            || b.switch.is_some()
+            || code.exit.is_some()
+            || code.condition.is_some()
+            || code.class_guard
+            || code.metadata_guard
+        {
+            return None;
+        }
+        // Each moved line gains two indents. The old goto and its
+        // sole label disappear; allow one line for a parallel copy.
+        let lines = code.body.len()
+            + 1
+            + usize::from(
+                g.blocks[end]
+                    .phis
+                    .iter()
+                    .any(|p| p.reg != crate::graph::MEM),
+            );
+        let digits = (u64::BITS - pc.leading_zeros()).div_ceil(4) as usize;
+        if 8 * lines > 4 * (r.depth + 2) + 13 + 2 * digits {
+            return None;
+        }
+        statements(&mut self.out, r.depth + 2, code);
+        self.edge(a, target, r.depth + 2, None, None);
+        self.inline[a] = true;
+        Some(())
+    }
+
     // The range test and dispatch can become a single switch only if
     // selecting the default never runs any part of the dispatch block.
     // Keep its predecessor identity for all default-side parallel copies.
@@ -514,6 +570,12 @@ impl Writer<'_> {
                         line(&mut self.out, d + 2, "break;");
                         continue;
                     }
+                    if arms.is_none()
+                        && !dispatch.residual
+                        && self.private_case(i, *pc, r).is_some()
+                    {
+                        continue;
+                    }
                     self.edge(i, *pc, d + 2, next, enclosing);
                     if let Some(j) = next
                         && g.blocks[j].start == *pc
@@ -586,9 +648,12 @@ impl Writer<'_> {
                 };
                 if let Some(&t) = g.index.get(&yes)
                     && self.inline[t]
-                    && bare_null_throw(&self.codes[t], &g.blocks[t])
+                    && let Some(exit) = self.codes[t].exit.as_deref()
+                    && (exit == NULL_THROW || self.compact_returns && exit == "return;")
+                    && self.codes[t].body.is_empty()
+                    && g.blocks[t].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 {
-                    line(&mut self.out, d, &format!("{guard} {NULL_THROW}"));
+                    line(&mut self.out, d, &format!("{guard} {exit}"));
                     self.edge(i, no, d, next, r.enclosing);
                     i += 1;
                     continue;
@@ -754,13 +819,14 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
-    let write = |loop_ends, inline| {
+    let write = |loop_ends, inline, compact_returns| {
         let mut writer = Writer {
             graph,
             codes,
             values,
             loop_ends,
             inline,
+            compact_returns,
             out: String::new(),
             labels: vec![false; n],
             marks: Vec::with_capacity(n),
@@ -777,16 +843,16 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
         writer.finish()
     };
     if throws.is_empty() {
-        return write(loop_ends, inline);
+        return write(loop_ends, inline, false);
     }
-    let plain = write(loop_ends.clone(), inline.clone());
+    let plain = write(loop_ends.clone(), inline.clone(), false);
     if !plain.contains("goto L_") {
         return plain;
     }
     for i in throws {
         inline[i] = true
     }
-    let guards = write(loop_ends, inline);
+    let guards = write(loop_ends, inline, true);
     if guards.len() <= plain.len()
         && guards.matches("goto L_").count() < plain.matches("goto L_").count()
     {
