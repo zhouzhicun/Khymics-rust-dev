@@ -2,6 +2,7 @@
 //! call on the original receiver. A derived allocation is stronger evidence
 //! only if its own constructor is a verified forwarding thunk.
 mod capture;
+mod copied;
 mod delegation;
 mod forwarded;
 mod initializers;
@@ -330,35 +331,46 @@ impl Writer<'_> {
     fn closed_parent(&self, child: u32, addr: u64, spec: u32) -> Option<()> {
         let m = self.model;
         let target = m.unique(addr)?;
+        let derived = m.typedef(child);
+        let parent = m.info(derived.parent_type as u32)?;
+        let ctor = self.closed_constructor(parent, target, spec)?;
+        if child == ctor.declaring_type || derived.bitfield & 1 != 0 || derived.flags & 0x20 != 0 {
+            return None;
+        }
+        visible_base(m, child, ctor)
+    }
+
+    fn closed_constructor(
+        &self,
+        actual: crate::native::TypeInfo,
+        target: usize,
+        spec: u32,
+    ) -> Option<&MethodDef<'_>> {
+        let m = self.model;
         if m.native.method_spec(spec)? as usize != target {
             return None;
         }
         let ctor = &m.md.methods[target];
-        let derived = m.typedef(child);
         let owner = m.typedef(ctor.declaring_type);
-        let parent = m.info(derived.parent_type as u32)?;
         let container =
             m.md.generic_containers
                 .get(owner.generic_container as usize)?;
         if !instance(m, ctor)
-            || child == ctor.declaring_type
-            || derived.bitfield & 1 != 0
-            || derived.flags & 0x20 != 0
             || owner.flags & 0x120 != 0
             || owner.bitfield & 1 != 0
-            || parent.by_ref
-            || parent.kind != 0x15
-            || parent.definition != Some(ctor.declaring_type)
+            || actual.by_ref
+            || actual.kind != 0x15
+            || actual.definition != Some(ctor.declaring_type)
             || container.is_method
             || container.owner != ctor.declaring_type
-            || !crate::layout::closed_element(m, parent)
+            || !crate::layout::closed_element(m, actual)
             || m.native.owner_arguments(spec, container.parameter_count)?
                 != m.native
-                    .class_arguments(parent, container.parameter_count)?
+                    .class_arguments(actual, container.parameter_count)?
         {
             return None;
         }
-        visible_base(m, child, ctor)
+        Some(ctor)
     }
 
     fn private_frame_transfer(&self, s: &Step) -> bool {

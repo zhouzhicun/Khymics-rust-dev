@@ -775,7 +775,7 @@ pub(crate) fn reference_offset(m: &Model<'_>, ty: i32, bytes: i64) -> Option<Opt
         }
         let mut members = Vec::new();
         if Walker::new(m).measure(t, Some(&mut members))?.bytes != bytes
-            || t.kind == 0x15 && d.flags & 0x18 != 8 && !auto::confirmed(m, t, &members, bytes)
+            || t.kind == 0x15 && d.flags & 0x18 != 8 && !auto::storage_order(m, t, &members, bytes)
         {
             return None;
         }

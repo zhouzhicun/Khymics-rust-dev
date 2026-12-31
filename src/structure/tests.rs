@@ -2253,3 +2253,27 @@ fn scheduled_null_tests_keep_the_assignment_on_the_short_circuit_edge() {
         }
     }
 }
+
+#[test]
+fn shared_null_checks_can_keep_their_assignment_inside_the_pattern_test() {
+    let (g, mut codes, values) = shared_null_exit(3);
+    codes[4].direct_throw = true;
+    for (i, code) in codes[..3].iter_mut().enumerate() {
+        let name = format!("__x{i}_12345");
+        code.condition = Some(format!("{name} is not null"));
+        code.body = vec![format!("{name} = Read({i});")];
+    }
+    let out = structure(&g, &codes, &values);
+    assert_eq!(out.matches(NULL_THROW).count(), 3, "{out}");
+    assert!(!out.contains("goto L_") && !out.contains("L_4:"), "{out}");
+    for i in 0..3 {
+        assert_eq!(
+            out.matches(&format!(
+                "if ((__x{i}_12345 = Read({i})) is null) {NULL_THROW}"
+            ))
+            .count(),
+            1,
+            "{out}"
+        );
+    }
+}

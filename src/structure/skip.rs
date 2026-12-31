@@ -5,6 +5,9 @@
 //! edge, without intervening labels or scope boundaries. Incoming
 //! assignments at the join must agree with each edge independently.
 use super::*;
+mod nulls;
+mod throws;
+pub(super) use nulls::NullChecks;
 
 #[derive(Clone, Copy)]
 struct GuardSite {
@@ -14,11 +17,15 @@ struct GuardSite {
     reverse: bool,
 }
 
+// Source byte range, replacement and minimum indentation budget.
+type Edit = (usize, usize, String, usize);
+
 #[derive(Default)]
 pub(super) struct Plan {
     previous: Option<GuardSite>,
     pending: Option<GuardSite>,
-    edits: Vec<(usize, usize, String, usize)>,
+    edits: Vec<Edit>,
+    pub(super) throws: throws::Throws,
 }
 impl Plan {
     pub fn begin(&mut self, start: usize, owner: usize, depth: u8, reverse: bool) {
@@ -401,8 +408,9 @@ pub(crate) struct Scheduled {
     pub(super) plan: Plan,
 }
 impl Scheduled {
-    pub(crate) fn finish(self) -> String {
-        self.plan.apply(self.text)
+    pub(crate) fn finish(mut self) -> String {
+        let throws = std::mem::take(&mut self.plan.throws);
+        throws.expand(self.plan.apply(self.text))
     }
 }
 impl From<String> for Scheduled {

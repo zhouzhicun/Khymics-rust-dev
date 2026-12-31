@@ -1,6 +1,7 @@
 //! A protected region with two distinct returns. Suspension restores the
 //! frame immediately. Both completion paths write the same state and call
 //! a method on the same embedded value, outside the protected region.
+mod guarded;
 use super::{PAIR, RET, saved};
 use crate::{
     arm64::Flow,
@@ -250,6 +251,7 @@ fn actions(
 struct Normal {
     block: usize,
     store: usize,
+    call: usize,
     target: u64,
     split: bool,
 }
@@ -294,6 +296,7 @@ fn normal(g: &Graph, ep: usize, common: [u32; 3]) -> Option<Normal> {
         found = Some(Normal {
             block,
             store: b.ops.start + prefix.len(),
+            call: b.ops.start + prefix.len() + 3,
             target,
             split: jump || prefix.len() != 1,
         });
@@ -361,7 +364,7 @@ fn checked_region(
                 }
                 held = s.written(car);
             }
-            if i < 2 || (i == normal.block && n >= normal.store) {
+            if i < 2 || (normal.store..=normal.call).contains(&n) {
                 continue;
             }
             match s.ins.flow {
@@ -407,29 +410,41 @@ impl Writer<'_> {
             return None;
         }
         w.call(pc + 4, "__cxa_end_catch")?;
-        let common = [word(2)?, word(3)?, word(4)?];
+        // Some builders require a runtime class-initialization guard on
+        // both exits. The accepted path and the normal path must identify
+        // the same concrete class and the same embedded receiver.
+        let (guard, delta) = if word(4)? & 0x9f00_001f == 0x9000_0000 {
+            let ty = w.initialized_type(pc + 16)?;
+            super::whole::initializer(&w, pc + 16, ty, pc + 52)?;
+            (Some(ty), 6)
+        } else {
+            (None, 0)
+        };
+        let common = [word(2)?, word(3)?, word(4 + delta)?];
         let slot = Completion::parse(common)?;
         if d.writes & (1 << slot.carrier) != 0
             || slot.carrier == a.saved
-            || word(5)? != 0xaa0003e1 | (a.saved << 16)
-            || word(6)? != 0xaa1f03e2
+            || word(5 + delta)? != 0xaa0003e1 | (a.saved << 16)
+            || word(6 + delta)? != 0xaa1f03e2
         {
             return None;
         }
-        let failure = destination(pc + 28, word(7)?, true)?;
-        if w.site(pc + 28)?.landing_pad.is_some() {
+        let tail = pc + delta * 4;
+        let failure = destination(tail + 28, word(7 + delta)?, true)?;
+        if w.site(tail + 28)?.landing_pad.is_some() {
             return None;
         }
-        let join = destination(pc + 32, word(8)?, false)?;
+        let join = destination(tail + 32, word(8 + delta)?, false)?;
         let ep = *g.index.get(&join)?;
         if !g.blocks[ep].edges.is_empty() {
             return None;
         }
-        let normal = normal(g, ep, common)?;
-        if w.site(g.steps[normal.store + 3].ins.pc)?
-            .landing_pad
-            .is_some()
-        {
+        let normal = if guard.is_some() {
+            guarded::normal(g, ep, common, self.model.class_init_offset?)?
+        } else {
+            normal(g, ep, common)?
+        };
+        if w.site(g.steps[normal.call].ins.pc)?.landing_pad.is_some() {
             return None;
         }
         let mask = checked_region(g, &self.stack, eh, &slot, &normal, ep)?;
@@ -439,7 +454,12 @@ impl Writer<'_> {
         let actions = actions(self.model, self.id, &slot, normal.target, failure, &w)?;
         let done = normal.block;
         let restore = &codes[ep].body;
-        let mut kept = if normal.split || !restore.is_empty() {
+        let mut initializer = None;
+        let mut kept = if let Some(ty) = guard {
+            let (body, invoke) = guarded::prefix(self, &normal, &w, &actions, codes, ty)?;
+            initializer = Some(invoke);
+            body
+        } else if normal.split || !restore.is_empty() {
             actions.prefix(&codes[done])?
         } else {
             Code::default()
@@ -450,8 +470,22 @@ impl Writer<'_> {
             }
             kept.body.push("__completed = true;".into());
         }
-        let (prefix, body) =
-            cleanup::completion(g, codes, &self.values, overrides, &self.lookup, done, &kept)?;
+        let tail = if guard.is_some() { done + 2 } else { done };
+        let (prefix, body) = cleanup::completion(
+            g,
+            codes,
+            &self.values,
+            overrides,
+            &self.lookup,
+            done..=tail,
+            &kept,
+        )?;
+        let setup = |indent: &str| {
+            initializer
+                .as_ref()
+                .map_or_else(String::new, |s| format!("{s}\n{indent}"))
+        };
+        let init = setup("        ");
         let Actions {
             state,
             success,
@@ -471,16 +505,17 @@ impl Writer<'_> {
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str(&format!("    }}\n    catch (global::System.Exception __caught)\n    {{\n        {state}\n        {failure}\n"));
+        out.push_str(&format!("    }}\n    catch (global::System.Exception __caught)\n    {{\n        {state}\n        {init}{failure}\n"));
         if restore.is_empty() {
+            let plain = setup("    ");
             out.push_str(&format!(
-                "        return;\n    }}\n    {state}\n    {success}\n"
+                "        return;\n    }}\n    {state}\n    {plain}{success}\n"
             ));
         } else {
             // Keep even an explicit ABI reload once, after suspension,
             // ordinary completion or handled failure, outside the try.
             out.push_str(&format!(
-                "    }}\n    if (__completed)\n    {{\n        {state}\n        {success}\n    }}\n"
+                "    }}\n    if (__completed)\n    {{\n        {state}\n        {init}{success}\n    }}\n"
             ));
             for line in restore {
                 out.push_str(&format!("    {line}\n"));
@@ -598,7 +633,7 @@ mod tests {
                 &values,
                 &EdgeValues::new(),
                 &Default::default(),
-                3,
+                3..=3,
                 &Code::default(),
             )
         };
@@ -686,7 +721,7 @@ mod tests {
                 &values,
                 &EdgeValues::new(),
                 &Default::default(),
-                3,
+                3..=3,
                 &kept,
             )
         };

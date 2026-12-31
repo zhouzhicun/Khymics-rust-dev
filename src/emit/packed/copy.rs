@@ -206,6 +206,47 @@ fn record_name(m: &Model<'_>, ty: i32) -> Option<String> {
 }
 
 impl Writer<'_> {
+    // A single Q store can also initialize a complete unboxed array
+    // element. Require registered identity, exact stride and field order.
+    // No reference is inferred from the vector register itself.
+    fn array_record(&self, s: &Step) -> Option<(String, i32)> {
+        let (base, offset) = self.analysis.fixed_location(s)?;
+        let bytes = offset.checked_sub(32)?;
+        if bytes < 0 || bytes % 16 != 0 {
+            return None;
+        }
+        let index = i32::try_from(bytes / 16).ok()?;
+        let m = self.model;
+        let address = self.analysis.array_element_address(m, base)?;
+        let ty = *m
+            .type_ids
+            .get_or_init(|| m.native.type_indices())
+            .get(&address)?;
+        let info = m.info(ty as u32)?;
+        let d = m.md.types.get(info.definition? as usize)?;
+        if d.flags & 7 != 1
+            || d.declaring_type >= 0
+            || !matches!(info.kind, 0x11 | 0x15)
+            || info.by_ref
+            || info.kind == 0x15
+                && crate::layout::expression(m, info)?.iter().any(|&arg| {
+                    !m.info(arg as u32)
+                        .is_some_and(|t| matches!(t.kind, 2..=14 | 0x1c))
+                })
+        {
+            return None;
+        }
+        crate::layout::reference_offset(m, ty, 16)?;
+        let value = self
+            .values
+            .get(base as usize)
+            .filter(|v| !v.is_empty() && !v.contains("Native."))?;
+        let name = record_name(m, ty)?;
+        Some((
+            format!("(({name}[])(object){})[{index}]", guarded(value)),
+            ty,
+        ))
+    }
     // A whole Q register may carry an aggregate without ever observing
     // its lanes. Keep the load at its original program point, even if a
     // subsequent instruction clears the field before the stack store.
@@ -252,12 +293,15 @@ impl Writer<'_> {
                     format!("this.{field}")
                 }
                 (Some(offset), None) => {
-                    let (field, ty) = self.whole_record(store, 16, true)?;
+                    let (destination, ty) = self
+                        .whole_record(store, 16, true)
+                        .map(|(field, ty)| (format!("this.{field}"), ty))
+                        .or_else(|| self.array_record(store))?;
                     let name = record_name(self.model, ty)?;
                     self.field_copies.insert(
                         (store.ins.pc, 0),
                         FieldCopy {
-                            text: format!("this.{field} = {};", ident_of(r, id)),
+                            text: format!("{destination} = {};", ident_of(r, id)),
                             record: Some(ty),
                         },
                     );

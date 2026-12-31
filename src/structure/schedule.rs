@@ -297,6 +297,7 @@ impl<'a> Candidate<'a> {
         }
         let mut result = String::with_capacity(bytes);
         let mut skips = skip::Plan::default();
+        let mut checks = skip::NullChecks::default();
         let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
             for &(pos, mark) in marks {
                 // A label at a removed jump now designates the continuation.
@@ -312,7 +313,9 @@ impl<'a> Candidate<'a> {
                             at = pos;
                             skips.combine(&w, &result);
                         }
-                        skips.begin(result.len() + (pos - at), owner, depth, reverse);
+                        let start = result.len() + (pos - at);
+                        skips.begin(start, owner, depth, reverse);
+                        checks.branch(&w, start, owner, depth, reverse);
                     }
                     Mark::Guard { target, padding } if !expansions.is_empty() => {
                         result.push_str(&w.out[at..pos]);
@@ -339,6 +342,7 @@ impl<'a> Candidate<'a> {
                         let end = result.len();
                         let _ = writeln!(result, "L_{:X}:", w.graph.blocks[index].start);
                         skips.label(&w, index, &result, end);
+                        skips.throws.label(&w, index);
                         at = pos;
                     }
                     Mark::Body { index, depth } => {
@@ -369,6 +373,7 @@ impl<'a> Candidate<'a> {
             append(0, w.out.len(), &w.marks);
         }
         skips.combine(&w, &result);
+        checks.fold(&w, &result, &mut skips);
         debug_assert_eq!(result.len(), bytes);
         #[cfg(test)]
         assert_eq!(expected, Shape::text(&result));

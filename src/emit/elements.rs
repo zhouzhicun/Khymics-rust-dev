@@ -34,7 +34,7 @@ impl Writer<'_> {
                 .filter(|v| !v.is_empty())
                 .map(|v| guarded(v))
         };
-        let r = reg(s.ins.operands.get(n)?)?;
+        let operand = s.ins.operands.get(n)?;
         let text = match self
             .analysis
             .scalar_path(self.model, s, n, bytes, product)?
@@ -82,8 +82,15 @@ impl Writer<'_> {
         if s.ins.op == Op::Load {
             Some(text)
         } else {
+            // A general-purpose store writes the IEEE bit pattern. Only
+            // fold a proven literal, including architectural zero. An
+            // unknown integer or NaN payload must retain the raw store.
+            if operand.starts_with(['w', 'x']) {
+                let literal = self.constants.stored_float(s, n, bytes)?;
+                return Some(format!("{text} = {literal};"));
+            }
             let width = if bytes == 4 { 32 } else { 64 };
-            let v = self.stored_scalar(s, r, width)?;
+            let v = self.stored_scalar(s, reg(operand)?, width)?;
             let ty = if bytes == 4 { "float" } else { "double" };
             Some(format!("{text} = ({ty})({v});"))
         }

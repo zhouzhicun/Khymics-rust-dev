@@ -97,7 +97,7 @@ fn check(
 
 // Inline a private exception only when the throw follows directly,
 // apart from clearing the hidden context. Never duplicate a factory.
-fn immediate_raise(g: &Graph, at: usize, raise: impl Fn(u64) -> bool) -> Option<Id> {
+pub(super) fn immediate_raise(g: &Graph, at: usize, raise: impl Fn(u64) -> bool) -> Option<Id> {
     let call = g.steps.get(at)?;
     let id = call.written(0)?;
     if g.uses[id as usize] != 1 {

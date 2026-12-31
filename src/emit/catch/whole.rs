@@ -356,7 +356,7 @@ fn restored(
 
 // The inlined initializer is observable even if the following call
 // throws. Require the flag test, exact class and three unprotected sites.
-fn initializer(w: &Wrapper<'_>, pc: u64, ty: u32, call: u64) -> Option<()> {
+pub(super) fn initializer(w: &Wrapper<'_>, pc: u64, ty: u32, call: u64) -> Option<()> {
     let op = |i: u64| w.code.word(pc + i * 4);
     if w.initialized_type(pc)? != ty {
         return None;

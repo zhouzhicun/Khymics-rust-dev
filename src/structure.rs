@@ -28,6 +28,9 @@ pub(crate) struct Code {
     /// Only for a proven metadata guard with a private initialization block
     /// and no live non-memory values escaping that block.
     pub metadata_guard: bool,
+    /// One verified runtime throw, including its optional private factory.
+    /// None of the component calls has a local handler.
+    pub direct_throw: bool,
     pub shared_publication: bool,
     pub class_guard: bool,
     pub reload_guard: bool,
@@ -1358,7 +1361,7 @@ pub(crate) fn prepare(
 }
 
 pub(crate) const RANGE_THROW: &str = "throw new System.IndexOutOfRangeException();";
-const ARRAY_THROW: &str = "throw new global::System.ArrayTypeMismatchException();";
+pub(crate) const ARRAY_THROW: &str = "throw new global::System.ArrayTypeMismatchException();";
 const NULL_THROW: &str = "throw new System.NullReferenceException();";
 fn bare_null_throw(code: &Code, b: &Block) -> bool {
     code.exit.as_deref() == Some(NULL_THROW)

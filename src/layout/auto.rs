@@ -10,11 +10,21 @@ pub(super) fn confirmed(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i6
     if members.len() == 3 {
         mixed_record(m, t, members, bytes).is_some()
     } else {
-        witness(m, t, members, bytes).is_some()
+        witness(m, t, members, bytes, false).is_some()
     }
 }
 
-fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> Option<()> {
+// A constructor can establish an integer/reference pair's field offsets
+// without extending the ABI rules for returning such an aggregate.
+pub(super) fn storage_order(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> bool {
+    if members.len() == 2 {
+        witness(m, t, members, bytes, true).is_some()
+    } else {
+        confirmed(m, t, members, bytes)
+    }
+}
+
+fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64, storage: bool) -> Option<()> {
     let [a, b] = members else { return None };
     let owner = t.definition?;
     let d = m.md.types.get(owner as usize)?;
@@ -30,7 +40,9 @@ fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> Option<
         || a.width > 8
         || b.width + 8 != bytes
         || pack(d)? != 8
-        || !(first.kind == 2 || reference(m, first))
+        || !(first.kind == 2
+            || reference(m, first)
+            || storage && matches!(first.kind, 8 | 9) && a.width == 4 && reference(m, second))
         || !(reference(m, second)
             || (second.kind == 0x11
                 && b.width > 16
@@ -425,6 +437,9 @@ fn writes(code: &[u8], pc: u64, left: i64, right: i64, barrier: impl Fn(u64) -> 
                     (0x3900_0000, Value::First) if left == 1 && offset == 0 && !first => {
                         first = true
                     }
+                    (0xb900_0000, Value::First) if left == 4 && offset == 0 && !first => {
+                        first = true
+                    }
                     (0xf900_0000, Value::First) if left == 8 && offset == 0 && !first => {
                         first = true
                     }
@@ -514,6 +529,14 @@ mod tests {
     fn order_requires_distinct_full_width_stores_and_verified_calls() {
         let pair = [0x39000001, 0xaa0203e1, 0xf8008c02, 0x140000fd];
         assert!(check(&pair, 1, 8));
+        let mut integer = pair;
+        integer[0] = 0xb9000001; // STR W1,[X0]
+        assert!(check(&integer, 4, 8));
+        assert!(!check(&integer, 1, 8));
+        for op in [0xb9000002, 0xb9000401, 0xf9000001, 0xbd000001, 0x39000001] {
+            integer[0] = op;
+            assert!(!check(&integer, 4, 8));
+        }
         for (i, w) in [
             (0, 0x39000002),
             (0, 0x39000401),

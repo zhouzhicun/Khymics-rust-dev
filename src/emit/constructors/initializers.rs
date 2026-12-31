@@ -6,6 +6,21 @@ use super::*;
 // Do not allow a general C# expression here. In particular an identifier
 // or cast could capture a parameter, a temporary or another instance.
 fn constant(kind: u8, value: &str) -> Option<String> {
+    // Keep the exact payload (including non-canonical NaNs). Only admit
+    // the emitter's fixed bit conversion on an unsigned hex literal.
+    if kind == 13
+        && let Some(hex) =
+            value.strip_prefix("System.BitConverter.Int64BitsToDouble(unchecked((long)(0x")
+    {
+        let raw = hex.strip_suffix(")))")?;
+        if raw.len() > 16 || !raw.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bits = u64::from_str_radix(raw, 16).ok()?;
+        return Some(format!(
+            "global::System.BitConverter.Int64BitsToDouble(unchecked((long)0x{bits:x}UL))"
+        ));
+    }
     match kind {
         2 if matches!(value, "true" | "false") => Some(value.to_owned()),
         14 if value
@@ -99,7 +114,85 @@ pub(super) fn has_empty_forwarder(m: &Model<'_>, child: u32, target: usize, addr
     }
 }
 
+fn literal_argument(ty: &str, value: &str) -> Option<u32> {
+    let arg = value
+        .strip_prefix("new ")?
+        .strip_prefix(ty)?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let n = if let Some(hex) = arg.strip_prefix("0x") {
+        if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        if !arg.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        arg.parse().ok()?
+    };
+    (n <= i32::MAX as u32).then_some(n)
+}
+
 impl Writer<'_> {
+    // Reuse the already bound allocation expression, with no references
+    // that could escape the constructor scope. Check against the actual
+    // Int32 argument in SSA, not just the printed literal.
+    pub(super) fn literal_allocation(
+        &self,
+        steps: &mut &[Step],
+        allocated: Id,
+        info: crate::native::TypeInfo,
+        ty: &str,
+        value: &str,
+    ) -> Option<()> {
+        let n = literal_argument(ty, value)?;
+        let m = self.model;
+        // Consume the block in store order. MethodInfo (X2) must be
+        // established after allocation with no intervening clobber.
+        let allocation = steps.iter().position(|s| s.written(0) == Some(allocated))?;
+        let rest = &steps[allocation + 1..];
+        let i = rest
+            .iter()
+            .position(|s| matches!(s.ins.flow, Flow::Call(_) | Flow::CallIndirect))?;
+        let call = &rest[i];
+        *steps = &rest[i + 1..];
+        let Flow::Call(pc) = call.ins.flow else {
+            return None;
+        };
+        if self.analysis.root(call.read(0)?) != allocated {
+            return None;
+        }
+        let target = m.unique(pc)?;
+        let context = rest[..i].iter().rev().find(|s| s.written(2).is_some())?;
+        let f = if info.kind == 0x15 {
+            let id = context.written(2)?;
+            if !self.facts.fixed_specs.contains(&id) {
+                return None;
+            }
+            self.closed_constructor(info, target, *self.facts.specs.get(&id)?)?
+        } else {
+            if info.kind != 0x12
+                || !null_context((context.ins.word & !31) | 1)
+                || m.addresses[target] != Some(pc)
+            {
+                return None;
+            }
+            m.md.methods.get(target)?
+        };
+        let [p] = f.parameters.as_slice() else {
+            return None;
+        };
+        let t = m.info(p.type_index as u32)?;
+        (instance(m, f)
+            && f.flags & 7 == 6
+            && info.definition == Some(f.declaring_type)
+            && !t.by_ref
+            && t.kind == 8
+            && self.constants.bits(call.read(1)?)? == u128::from(n))
+        .then_some(())
+    }
+
     pub(in crate::emit) fn pre_base_initializers(&self, codes: &[Code]) -> Option<Initializers> {
         let m = self.model;
         let ctor = m.md.methods.get(self.id)?;
@@ -184,6 +277,7 @@ impl Writer<'_> {
         let mut stores = self.g.steps[block.ops.clone()].iter().filter(|s| {
             s.ins.op == Op::Store && s.ins.memory.as_ref().is_none_or(|mem| mem.base != "sp")
         });
+        let mut steps = &self.g.steps[block.ops.clone()];
         let mut remaining = 0;
         let mut values = Initializers::new();
         let mut declarations = self.decls.lines();
@@ -228,7 +322,12 @@ impl Writer<'_> {
                     return None;
                 }
                 let ty = m.ty(f.type_index);
-                if self.constructed.contains(&id) && value == format!("new {ty}()") {
+                if self.constructed.contains(&id)
+                    && (value == format!("new {ty}()")
+                        || self
+                            .literal_allocation(&mut steps, id, actual, &ty, value)
+                            .is_some())
+                {
                     value.to_owned()
                 } else {
                     let element = ty.strip_suffix("[]")?;
@@ -288,7 +387,38 @@ impl Writer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StoreOrder, constant};
+    use super::{StoreOrder, constant, literal_argument};
+
+    #[test]
+    fn staged_allocations_require_one_closed_int32_literal() {
+        assert_eq!(literal_argument("A<int>", "new A<int>(14)"), Some(14));
+        assert_eq!(literal_argument("A", "new A(0x100)"), Some(256));
+        for bad in [
+            "new A(0x80000000)",
+            "new A(-1)",
+            "new A(+1)",
+            "new A(0x+1)",
+            "new A(arg)",
+            "new A(1,2)",
+            "new B(1)",
+            "new A(1) + f(2)",
+        ] {
+            assert_eq!(literal_argument("A", bad), None);
+        }
+    }
+    #[test]
+    fn staged_conversions_preserve_float_bits_without_capturing_any_locals() {
+        let make =
+            |s: &str| format!("System.BitConverter.Int64BitsToDouble(unchecked((long)(0x{s})))");
+        assert_eq!(
+            constant(13, &make("fff8123456789abc")).unwrap(),
+            "global::System.BitConverter.Int64BitsToDouble(unchecked((long)0xfff8123456789abcUL))"
+        );
+        assert!(constant(12, &make("0")).is_none());
+        for bad in ["+1", "11111111111111111", "1 + x", "2) + f(3", ""] {
+            assert!(constant(13, &make(bad)).is_none());
+        }
+    }
 
     #[test]
     fn reordered_scalars_cannot_cross_effects_or_overlap() {

@@ -1496,3 +1496,106 @@ fn delegating_tail_preserves_parameters_and_typed_constants() {
     m.md.methods[1].parameters.pop();
     assert!(!source(&m, &[0xaa1f03e2, THUNK[1]], false).contains(" : this("));
 }
+
+#[test]
+fn copied_parent_effects_require_the_entire_body_and_original_receiver() {
+    // Example writes -1 before jumping to Parent. Child was compiled with
+    // the entire Example constructor inlined, including its one field write.
+    let parent = [0x12800008, THUNK[0], 0xb9001008, 0x1400002d];
+    let child = [parent[0], parent[1], parent[2], 0x14000015];
+    let run = |p: &[u32], c: &[u32], private: bool| {
+        let mut data = extended(p);
+        data.elf[0x550..0x558].copy_from_slice(&3u64.to_le_bytes());
+        data.elf[0x560..0x568].copy_from_slice(&3u64.to_le_bytes());
+        let mut m = model(&data);
+        m.md.types[0].method_count = 1;
+        let mut t = m.md.types[0].clone();
+        t.name = "Child".into();
+        t.parent_type = 16;
+        t.method_start = 2;
+        m.md.types.push(t);
+        m.image_of_type.push(0);
+        let mut method = m.md.methods[0].clone();
+        method.declaring_type = 2;
+        m.md.methods.push(method);
+        if private {
+            m.md.methods[0].flags = 0x1881;
+        }
+        m.addresses.push(Some(0x4160));
+        m.address_map
+            .insert(0x4160, crate::model::AddressMethods::Single(2));
+        let bytes = c.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let g = Graph::build(0x4160, &bytes, |a| m.call_mask(a), 0).unwrap();
+        let facts = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 2, &facts);
+        crate::emit::render(&m, &g, 2, facts, a).unwrap().0
+    };
+    let ok = run(&parent, &child, false);
+    assert!(
+        ok.contains("Child() : base()") && !ok.contains("Native."),
+        "{ok}"
+    );
+    assert!(!run(&parent, &child, true).contains(" : base()"));
+    let mut longer = parent.to_vec();
+    longer.push(0xd503201f);
+    assert!(!run(&longer, &child, false).contains(" : base()"));
+    for (i, w) in [
+        (0, 0x12800028),
+        (1, 0xd503201f),
+        (2, 0xb9001408),
+        (3, 0x1400002e),
+    ] {
+        let mut altered = parent;
+        altered[i] = w;
+        assert!(!run(&altered, &child, false).contains(" : base()"));
+    }
+    for (i, w) in [
+        (0, 0x12800000),
+        (0, 0x10000008),
+        (1, 0xaa0003e1),
+        (2, 0xb9001048),
+        (2, 0xb9001001),
+    ] {
+        let (mut a, mut b) = (parent, child);
+        a[i] = w;
+        b[i] = w;
+        assert!(!run(&a, &b, false).contains(" : base()"), "{w:08x}");
+    }
+}
+
+#[test]
+fn declaration_allocation_preserves_receiver_argument_and_hidden_method() {
+    let data = image(THUNK);
+    let m = with_int(&data);
+    let run = |context: u32, receiver: u32, literal: &str| {
+        // object_new, mov w1,#7, method context, receiver, Example::.ctor
+        let words = [
+            0x97ffffe1, 0x528000e1, context, receiver, 0x97ffffbc, 0xd65f03c0,
+        ];
+        let bytes = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x4200, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let f = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 0, &f);
+        let mut writer = Writer::new(&m, &g, 0, f, a);
+        writer.constants.literal(g.steps[1].written(1).unwrap(), 7);
+        let allocated = g.steps[0].written(0).unwrap();
+        let mut block = g.steps.as_slice();
+        writer
+            .literal_allocation(
+                &mut block,
+                allocated,
+                m.info(16).unwrap(),
+                "Example",
+                literal,
+            )
+            .is_some()
+    };
+    assert!(run(0xaa1f03e2, 0xaa0003f3, "new Example(7)"));
+    assert!(!run(0xaa1f03e2, 0xaa0003f3, "new Example(6)"));
+    assert!(!run(0xaa0003e2, 0xaa0003f3, "new Example(7)"));
+    assert!(!run(0xaa1f03e2, 0xaa1303e0, "new Example(7)"));
+    assert!(!run(0xaa1f03e2, 0x9400001e, "new Example(7)"));
+}

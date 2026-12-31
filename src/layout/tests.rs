@@ -1078,6 +1078,30 @@ fn scalar_array_field_requires_complete_storage_and_real_element_stride() {
             "{text}"
         );
     }
+    // Integer stores initialize the storage bits, not the numeric value.
+    let ret = 0xd65f03c0;
+    let zero = 0xb900241f;
+    let store_bits = 0xb9002409;
+    for (words, literal) in [
+        ([0xd503201f, zero, ret], "0.0F"),
+        ([0x52a7f009, store_bits, ret], "1.0F"),
+        ([0x52b00009, store_bits, ret], "-0.0F"),
+    ] {
+        let text = access_source(&mut m, 10, &words);
+        assert!(
+            text.contains(&format!("[0].Reading = {literal};")),
+            "{text}"
+        );
+    }
+    for bad in [
+        [0xd503201f, store_bits, ret], // unknown source
+        [0x52aff809, store_bits, ret], // NaN with a nontrivial payload
+        [0xd503201f, 0x79004c1f, ret], // upper half only
+        [0xd503201f, 0xb900201f, ret], // bool and padding
+        [0xd503201f, 0xb802501f, ret], // misaligned at +37
+    ] {
+        assert!(!access_source(&mut m, 10, &bad).contains("].Reading"));
+    }
     let indexed = [0x8b010c08, 0xbd402500, 0xd65f03c0]; // add x8,x0,x1,lsl #3
     let text = access_source(&mut m, 10, &indexed);
     assert!(text.contains("].Reading"), "{text}");
@@ -1097,6 +1121,7 @@ fn scalar_array_field_requires_complete_storage_and_real_element_stride() {
     let mut m = build(&input);
     assert!(access_source(&mut m, 10, &read).contains(".Reading"));
     assert!(!access_source(&mut m, 10, &store).contains(".Reading"));
+    assert!(!access_source(&mut m, 10, &[zero, ret]).contains(".Reading"));
     input.elf[0x798] = 1;
     assert!(!access_source(&mut build(&input), 10, &read).contains(".Reading"));
 }
@@ -1840,6 +1865,79 @@ fn saved_word_carries_only_an_untruncated_enum() {
         assert_eq!(word.contains("(int)(__x0_"), kind <= 9, "{word}");
         let high = enum_test_source(kind, "value__", 0x2a0003f3, 0xf100167f);
         assert!(!high.contains("(long)(__x0_"), "{high}");
+    }
+}
+
+#[test]
+fn array_copy_checks_record_identity_stride_and_exact_barrier_slot() {
+    const DIRTY: &str = "il2cpp_codegen_write_barrier_dirty";
+    let build = |kind: u8, element: u64, store: u32, add: u32, registered: bool| {
+        let mut input = collection_input();
+        input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+        input.elf[0x8e0..0x8e8].copy_from_slice(&element.to_le_bytes());
+        input.elf[0x7ba] = kind;
+        if !registered {
+            input.elf[0x728..0x730].copy_from_slice(&0x7c0u64.to_le_bytes());
+        }
+        let mut m = model(&input, &[2, 1]);
+        m.md.types[0].flags = 9;
+        m.md.types[0].name = "Marker`1".into();
+        m.md.types[0].namespace = "Example".into();
+        let method = &mut m.md.methods[0];
+        method.flags |= 16;
+        method.parameters[0].type_index = 10;
+        method.return_type = 2;
+        let words = [
+            0xaa1e03f3u32,
+            0xd10043ff,
+            0x3dc003e0,
+            store,
+            add,
+            0x94000100,
+            0x52800000,
+            0x910043ff,
+            0xaa1303fe,
+            0xd65f03c0,
+        ];
+        m.helpers
+            .insert(0x2414, crate::helpers::Helper::new(DIRTY, 1, false));
+        let data = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(0x2000, &data, |a| m.call_mask(a), 1).unwrap();
+        let facts = crate::usage::analyze(&g, &m);
+        let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+    };
+    let emit = |kind, element, store, add| build(kind, element, store, add, true);
+    const STORE: u32 = 0x3d800c00; // str q0,[x0,#48]
+    const SLOT: u32 = 0x9100e000; // add x0,x0,#56
+    let text = emit(14, 0x7d0, STORE, SLOT);
+    assert!(
+        text.contains("[1] = ")
+            && text.contains("Native.StackRead16<global::Example.Marker<string>>")
+            && !text.contains(DIRTY),
+        "{text}"
+    );
+    for text in [
+        emit(14, 0x7d0, STORE, 0x9100c000), // element start
+        emit(14, 0x7d0, STORE, 0x9100e020), // wrong base
+    ] {
+        assert!(text.contains("[1] = ") && text.contains(DIRTY), "{text}");
+    }
+    for text in [
+        build(14, 0x7d0, STORE, SLOT, false), // missing closed type identity
+        emit(8, 0x7d0, STORE, SLOT),          // 8-byte element
+        emit(14, 0x800, STORE, SLOT),         // recursive type
+        emit(14, 0x7d0, 0x3d800400, SLOT),    // array header
+        emit(14, 0x7d0, 0x3c838000, SLOT),    // unaligned stur q0,[x0,#56]
+        emit(14, 0x7d0, 0xfd001800, SLOT),    // partial str d0,[x0,#48]
+    ] {
+        assert!(
+            !text.contains("Native.StackRead16<") && text.contains(DIRTY),
+            "{text}"
+        );
     }
 }
 

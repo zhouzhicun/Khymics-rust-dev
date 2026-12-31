@@ -507,16 +507,42 @@ impl Analysis {
                     }
                     continue;
                 }
-                let (signature, suffix) = if ret.kind == 0x1e {
-                    let Some((_, signature, suffix)) = crate::specialize::resolve(m, index) else {
-                        continue;
-                    };
-                    (signature, suffix)
-                } else {
-                    let Some(signature) = self.class_result(m, step, index, mid, false) else {
-                        continue;
-                    };
-                    (signature, String::new())
+                let resolve = |wrappers| {
+                    if ret.kind == 0x1e {
+                        let (_, signature, suffix) =
+                            crate::specialize::resolve_with(m, index, wrappers)?;
+                        Some((signature, suffix))
+                    } else {
+                        Some((
+                            self.class_result(m, step, index, mid, wrappers)?,
+                            String::new(),
+                        ))
+                    }
+                };
+                // A method returning T can also take e.g. Predicate<T>.
+                // Close the wrapped arguments only at a fixed, direct site.
+                // ABI-compatible parameters are required individually: an
+                // unchanged mask alone does not rule out a bank permutation.
+                let Some((signature, suffix)) = resolve(false).or_else(|| {
+                    if !facts.fixed_specs.contains(&arg) || m.helpers.contains_key(&pc) || !live(0)
+                    {
+                        return None;
+                    }
+                    let (sig, suffix) = resolve(true).or_else(|| {
+                        if ret.kind != 0x1e {
+                            return None;
+                        }
+                        let (_, sig, suffix) = crate::specialize::reference_projection(m, index)?;
+                        Some((sig, suffix))
+                    })?;
+                    (m.result_mask(&sig) == 1
+                        && reference(m, m.info(sig.return_type as u32)?)
+                        && m.abi_inputs(method)
+                            .map(|v| v.0)
+                            .eq(m.abi_inputs(&sig).map(|v| v.0)))
+                    .then_some((sig, suffix))
+                }) else {
+                    continue;
                 };
                 // The high word can be the only live result. Propagate it
                 // before retrying virtual calls, using the exact same fixed
@@ -1455,12 +1481,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stripped_interface_needs_one_shared_variable_and_a_closed_result() {
+    fn stripped_input() -> Inputs {
         let mut input = constructed_input();
         input.metadata = crate::metadata::tests::fixture_with_value_type();
-        // Type 6 is I<!!0>, with no I<long> registration. Type 4 is
-        // Marker<!!0> and its closed Marker<long> is still registered.
+        // The closed Marker<T> is registered, but I<T> only has an open
+        // registration. T comes from the fixed method descriptor.
         for (at, value) in [
             (0x550, 2),
             (0x560, 2),
@@ -1473,7 +1498,11 @@ mod tests {
         ] {
             input.elf[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
-        let mut m = constructed_model(&input);
+        input
+    }
+
+    fn stripped_model(input: &Inputs) -> Model<'_> {
+        let mut m = constructed_model(input);
         let mut d = m.md.types[0].clone();
         d.flags = 0x20;
         d.generic_container = 2;
@@ -1494,6 +1523,39 @@ mod tests {
             flags: 0,
         });
         m.md.methods[0].parameters[0].type_index = 6;
+        m
+    }
+
+    #[test]
+    fn stripped_interface_variable_only_accepts_registered_reference_arguments() {
+        let mut input = stripped_input();
+        input.elf[0x6b8..0x6c0].copy_from_slice(&0xe0000u64.to_le_bytes());
+        let mut m = stripped_model(&input);
+        m.md.methods[0].return_type = 2;
+        let check = |m: &Model<'_>| {
+            crate::specialize::reference_projection(m, 0)
+                .map(|(_, f, _)| (f.return_type, f.parameters.last().unwrap().type_index))
+        };
+        assert_eq!(check(&m), Some((3, 6)));
+        let mut arg = m.md.methods[0].parameters[0].clone();
+        arg.type_index = 4;
+        m.md.methods[0].parameters.push(arg);
+        assert_eq!(check(&m), Some((3, 1)));
+        m.md.methods[0].parameters[1].type_index = 6;
+        assert_eq!(check(&m), None);
+        m.md.methods[0].parameters[1].type_index = 3;
+        assert_eq!(check(&m), None);
+        m.md.methods[0].parameters[1].type_index = 4;
+        m.md.methods[0].flags = 0;
+        assert_eq!(check(&m), None);
+        m.md.methods[0].flags = 16;
+        m.md.generic_parameters[0].owner = 1;
+        assert_eq!(check(&m), None);
+    }
+    #[test]
+    fn stripped_interface_needs_one_shared_variable_and_a_closed_result() {
+        let input = stripped_input();
+        let mut m = stripped_model(&input);
         let check = |m: &Model<'_>| {
             crate::specialize::reference_projection(m, 0)
                 .map(|(id, f, s)| (id, f.parameters[0].type_index, f.return_type, s))
@@ -1511,5 +1573,48 @@ mod tests {
         m.md.methods[0].return_type = 4;
         m.md.generic_parameters[0].owner = 1;
         assert!(check(&m).is_none());
+    }
+
+    #[test]
+    fn variable_return_with_reference_wrapper_requires_an_exact_call() {
+        // F<T>(Marker<T>) -> T with Marker<string> and Marker<!!0> registered.
+        let mut input = constructed_input();
+        input.elf[0x6b8..0x6c0].copy_from_slice(&0x0e0000u64.to_le_bytes());
+        let mut m = constructed_model(&input);
+        for method in &mut m.md.methods[..2] {
+            method.parameters[0].type_index = 4;
+            method.return_type = 2;
+        }
+        let run = |m: &Model<'_>, fixed: bool, between: u32, target: u32, live: bool| {
+            let addr = 0x1000_0003 | ((0x860u32.wrapping_sub(0x4000) & 0x1f_fffc) << 3);
+            let bytes = [addr, 0xf9400061, between, target, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |pc| m.call_mask(pc), u128::from(live)).unwrap();
+            let mut facts = crate::usage::analyze(&g, m);
+            let id = g.steps[1].written(1).unwrap();
+            assert!(facts.fixed_specs.contains(&id));
+            if !fixed {
+                facts.fixed_specs.clear();
+            }
+            let mut a = Analysis::default();
+            a.track(&g);
+            a.direct_results(&g, m, &facts);
+            a.specialized
+                .remove(&0x400c)
+                .map(|(f, _)| (f.parameters[0].type_index, f.return_type))
+        };
+        let nop = 0xd503201f;
+        let call = 0x9400003d;
+        assert_eq!(run(&m, true, nop, call, true), Some((1, 3)));
+        assert_eq!(run(&m, false, nop, call, true), None);
+        assert_eq!(run(&m, true, nop, call, false), None);
+        assert_eq!(run(&m, true, nop, call + 4, true), None);
+        for op in [0xaa1f03e1, 0x94000020, 0x14000001] {
+            assert_eq!(run(&m, true, op, call, true), None);
+        }
+        m.md.generic_parameters[0].owner = 1;
+        assert_eq!(run(&m, true, nop, call, true), None);
     }
 }

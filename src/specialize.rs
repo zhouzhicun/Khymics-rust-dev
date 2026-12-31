@@ -472,8 +472,8 @@ pub(crate) fn direct_vector(
     Some((signature, suffix, element))
 }
 
-// A static projection I<T> -> C<T> sometimes has no TypeIndex for its
-// interface input. A fixed method descriptor proves T for both wrappers.
+// A static projection from I<T> to C<T> or T sometimes has no TypeIndex for its
+// interface input. A fixed method descriptor proves T for the entire signature.
 // Retain the declared input solely for the one-register reference ABI.
 // Require an actual closed registration for the result.
 pub(crate) fn reference_projection(
@@ -485,7 +485,7 @@ pub(crate) fn reference_projection(
         return None;
     };
     let f = m.md.methods.get(id as usize)?;
-    let [arg] = f.parameters.as_slice() else {
+    let [arg, rest @ ..] = f.parameters.as_slice() else {
         return None;
     };
     let owner = u32::try_from(f.generic_container).ok()?;
@@ -507,7 +507,19 @@ pub(crate) fn reference_projection(
             .then_some(ty)
     };
     let source = wrapper(arg.type_index)?;
-    let result = wrapper(f.return_type)?;
+    let result = m.info(f.return_type as u32)?;
+    let expected = if result.kind == 0x1e {
+        if argument(result, owner, c, &m.md.generic_parameters, &args)? != element || rest.len() > 1
+        {
+            return None;
+        }
+        m.info(element as u32)?
+    } else {
+        if !rest.is_empty() {
+            return None;
+        }
+        wrapper(f.return_type)?
+    };
     if f.flags & 0x50 != 0x10
         || m.md.types.get(source.definition? as usize)?.flags & 0x20 == 0
         || crate::layout::constructed_type(m, source.definition, &args).is_some()
@@ -516,12 +528,32 @@ pub(crate) fn reference_projection(
         return None;
     }
     let mut signature = f.owned_signature();
+    // An optional companion (e.g. a predicate) must be a closed,
+    // registered generic reference after substituting the same T.
+    if let [companion] = rest {
+        let ty = m.info(companion.type_index as u32)?;
+        if ty.kind != 0x15
+            || !crate::infer::reference(m, ty)
+            || !crate::layout::expression(m, ty)?.iter().any(|&i| {
+                m.info(i as u32).is_some_and(|t| {
+                    argument(t, owner, c, &m.md.generic_parameters, &args) == Some(element)
+                })
+            })
+        {
+            return None;
+        }
+        let actual = substitute(m, companion.type_index, false, owner, c, &args, true)?;
+        if !crate::infer::reference(m, m.info(actual as u32)?) {
+            return None;
+        }
+        signature.parameters[1].type_index = actual;
+    }
     signature.return_type = substitute(m, f.return_type, true, owner, c, &args, true)?;
     signature.generic_container = -1;
     let closed = m.info(signature.return_type as u32)?;
-    (closed.definition == result.definition
+    (closed.definition == expected.definition
         && crate::infer::reference(m, closed)
-        && m.param_mask(&signature) == 1
+        && m.param_mask(&signature) == (1u128 << f.parameters.len()) - 1
         && m.result_mask(&signature) == 1)
         .then(|| (id as usize, signature, format!("<{}>", m.ty(element))))
 }

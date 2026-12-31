@@ -223,10 +223,18 @@ pub(crate) fn completion(
     values: &Labels,
     overrides: &EdgeValues,
     plan: &LookupPlan,
-    done: usize,
+    completion: std::ops::RangeInclusive<usize>,
     kept: &Code,
 ) -> Option<(String, String)> {
-    let [join] = g.blocks.get(done)?.edges.as_slice() else {
+    // A verified class guard and its callback can form a private
+    // three-block completion. Replace that diamond with its sole entry
+    // and preserve only the protected prefix in this view.
+    let (done, tail) = completion.into_inner();
+    if tail != done && (tail != done + 2 || !codes.get(done)?.class_guard) {
+        return None;
+    }
+    let removed = |i: usize| i > done && i <= tail;
+    let [join] = g.blocks.get(tail)?.edges.as_slice() else {
         return None;
     };
     let ep = *g.index.get(join)?;
@@ -249,7 +257,8 @@ pub(crate) fn completion(
         || entry.preds != [0, 1]
         || exit.phis.iter().any(|p| p.reg != crate::graph::MEM)
         || codes[ep].exit.as_deref() != Some("return;")
-        || ep <= done
+        || ep <= tail
+        || (done..=tail).any(skip)
         || codes[ep].class_guard
         || codes[ep].metadata_guard
         || codes[ep].condition.is_some()
@@ -260,10 +269,11 @@ pub(crate) fn completion(
             .any(|p| p.reg != crate::graph::MEM)
         || [0, 1, 2, done, ep].into_iter().any(skip)
         || plan.fallthrough.iter().any(|&v| v)
-        || plan
-            .redirect
-            .iter()
-            .any(|(&a, &b)| [a, b].into_iter().any(|i| i <= 2 || i == done || i == ep))
+        || plan.redirect.iter().any(|(&a, &b)| {
+            [a, b]
+                .into_iter()
+                .any(|i| i <= 2 || (done..=tail).contains(&i) || i == ep)
+        })
     {
         return None;
     }
@@ -320,23 +330,41 @@ pub(crate) fn completion(
             cut = i;
         }
     }
+    // Keep a range-checked switch adjacent to its default path. Split
+    // the chain instead at a two-way branch to the first suspension.
+    // The renderer inverts that guard, including edge-specific copies.
+    if tail > done
+        && !shared
+        && tail + 1 < ep
+        && cut < sink_index
+        && entry.edges.first() == Some(&g.blocks[cut].start)
+        && g.blocks[3].switch.is_some()
+        && !skip(tail + 1)
+        && let Some(j) = (cut..sink_index).find(|&j| {
+            codes[j].condition.is_some()
+                && g.blocks[j].edges == [g.blocks[tail + 1].start, g.blocks[j + 1].start]
+                && !skip(j)
+                && !skip(j + 1)
+                && (j - 1..=j).all(|k| !codes[k].metadata_guard && !codes[k].class_guard)
+                && plan.redirect.iter().all(|(&h, &t)| {
+                    (j + 1..sink_index).contains(&h) == (j + 1..sink_index).contains(&t)
+                })
+        })
+    {
+        cut = j + 1;
+    }
     // The restore has no successors. Parking it behind the other
     // blocks lets a conditional branch fall through to its taken edge.
     let park = !shared
-        && ep == done + 1
+        && ep == tail + 1
         && cut == sink_index
         && g.blocks.get(ep + 1).is_some_and(|next| {
             g.blocks[sink_index - 1].edges == [next.start, g.blocks[sink_index].start]
                 && !skip(ep + 1)
         });
-    let after = sink_index + 1 + usize::from(park);
-    for i in (2..cut)
-        .chain(after..g.blocks.len())
-        .chain(park.then_some(ep))
-        .chain(cut..sink_index)
-    {
+    for i in completion_order(cut, sink_index, tail, ep, park, g.blocks.len()) {
         let b = &g.blocks[i];
-        if skip(i) {
+        if skip(i) || removed(i) {
             continue;
         }
         let mut b = b.clone();
@@ -344,8 +372,11 @@ pub(crate) fn completion(
             b.preds.clear();
             b.phis.clear();
         }
+        if i == done && tail != done {
+            b.edges = vec![exit.start];
+        }
         if i == ep {
-            b.preds.retain(|&p| p != done);
+            b.preds.retain(|&p| p != tail);
             b.phis.clear();
         }
         blocks.push(b);
@@ -357,6 +388,14 @@ pub(crate) fn completion(
     }
     let mut sink = g.blocks[sink_index].clone();
     let label = format!("L_{:X}:", sink.start);
+    if shared && tail != done {
+        sink.phis.clear();
+        for p in &mut sink.preds {
+            if *p == tail {
+                *p = done;
+            }
+        }
+    }
     sink.edges.clear();
     sink.switch = None;
     blocks.push(sink);
@@ -454,4 +493,33 @@ fn projected_guard_skips_private_throws_but_keeps_the_phi_copy() {
     assert!(!out.contains("goto"), "{out}");
     assert_eq!(out.matches(super::NULL_THROW).count(), 2, "{out}");
     assert!(out.contains("dst = src;\n    Finish(dst);"), "{out}");
+}
+
+// When parking the restore behind a cold branch, advance past the entire
+// callback region. Its last block may differ from the new sink.
+fn completion_order(
+    cut: usize,
+    sink: usize,
+    tail: usize,
+    ep: usize,
+    park: bool,
+    len: usize,
+) -> impl Iterator<Item = usize> {
+    let after = sink.max(tail) + 1 + usize::from(park);
+    (2..cut)
+        .chain(after..len)
+        .chain(park.then_some(ep))
+        .chain(cut..sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion_order;
+
+    #[test]
+    fn parked_restore_occurs_once_after_a_guarded_callback() {
+        // Three completion blocks at 4..=6, restore at 7, cold exit at 8.
+        let order = completion_order(4, 4, 6, 7, true, 9).collect::<Vec<_>>();
+        assert_eq!(order, [2, 3, 8, 7]);
+    }
 }

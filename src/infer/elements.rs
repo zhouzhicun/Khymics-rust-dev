@@ -93,9 +93,13 @@ impl Analysis {
             string_length(m, t)?;
             return Some(ScalarPath::StringLength(a.root));
         }
+        let integer_bits = s.ins.op == Op::Store
+            && (bytes == 4 && op.starts_with('w') || bytes == 8 && op.starts_with('x'));
         if t.kind != 0x1d
             || a.offset < 32
-            || !(bytes == 4 && op.starts_with('s') || bytes == 8 && op.starts_with('d'))
+            || !(integer_bits
+                || bytes == 4 && op.starts_with('s')
+                || bytes == 8 && op.starts_with('d'))
         {
             return None;
         }
@@ -147,6 +151,13 @@ impl Analysis {
         }
         let payload = a.offset.checked_sub(32)?;
         let offset = payload % stride;
+        if integer_bits
+            && (offset % bytes != 0
+                || stride % bytes != 0
+                || !crate::layout::complete_value(m, elem, stride))
+        {
+            return None;
+        }
         if offset.checked_add(bytes)? > stride {
             return None;
         }

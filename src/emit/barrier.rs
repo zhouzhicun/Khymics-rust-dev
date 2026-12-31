@@ -466,7 +466,9 @@ impl Writer<'_> {
             let mem = store.ins.memory.as_ref()?;
             let r = reg(&mem.base).filter(|&r| r < crate::graph::SP)?;
             let delta = crate::layout::reference_offset(self.model, ty, 16)??;
-            if self.analysis.receiver_offset(store)?.checked_add(delta)? % 8 != 0 {
+            // The matched assignment may be an array element or a receiver field.
+            let (_, start) = self.analysis.fixed_location(store)?;
+            if start.checked_add(delta)? % 8 != 0 {
                 return None;
             }
             let offset = mem.offset.checked_add(delta)?;

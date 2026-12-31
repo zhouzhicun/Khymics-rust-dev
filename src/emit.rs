@@ -13,6 +13,7 @@ mod constructors;
 mod cursors;
 mod elements;
 mod exact;
+mod exits;
 mod finally;
 mod inline_static;
 mod lane;
@@ -600,6 +601,17 @@ impl<'a> Writer<'a> {
         fields: Option<&mut Initializers>,
         exception: Option<(&[u8], &mut crate::graph::exception::ExceptionGraph)>,
     ) -> Result<(String, usize, usize)> {
+        if exception
+            .as_ref()
+            .is_none_or(|(_, eh)| eh.edges().is_empty())
+            && self.copied_parent().is_some()
+        {
+            return Ok((
+                format!("{} : base()\n{{\n}}\n", self.model.signature(self.id)),
+                0,
+                0,
+            ));
+        }
         if !self.facts.indexed_data.is_empty()
             && let Some(source) = self.guarded_word_table()
         {
@@ -1071,6 +1083,9 @@ impl<'a> Writer<'a> {
             }
         }
         self.array_interval(&mut codes);
+        if let Some((_, eh)) = exception.as_ref() {
+            exits::authorize(self.g, eh, &self.model.helpers, &mut codes);
+        }
         if let Some(fields) = fields
             && !initialized
             && phis.is_empty()
