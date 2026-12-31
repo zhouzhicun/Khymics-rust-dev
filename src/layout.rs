@@ -80,9 +80,13 @@ pub(crate) fn fields<'a>(m: &'a Model<'_>, ty: i32) -> Option<&'a [Field]> {
             .get_or_init(|| {
                 let mut result = Vec::new();
                 Walker::new(m).measure(t, Some(&mut result))?;
-                Some(result.into_boxed_slice())
+                Some(Instance {
+                    fields: result.into_boxed_slice(),
+                    arrays: Box::default(),
+                })
             })
-            .as_deref();
+            .as_ref()
+            .map(|i| i.fields.as_ref());
     }
     let registered = m.fields.get(id as usize)?.get_or_init(|| {
         (0..d.field_count)
@@ -113,7 +117,8 @@ pub(crate) fn fields<'a>(m: &'a Model<'_>, ty: i32) -> Option<&'a [Field]> {
             m.instantiated_fields
                 .get(ty as usize)?
                 .get_or_init(|| closed::class_fields(m, t, registered))
-                .as_deref()
+                .as_ref()
+                .map(|i| i.fields.as_ref())
                 .unwrap_or(registered),
         );
     }
@@ -161,7 +166,29 @@ struct Candidates {
     indices: Vec<i32>,
     by_arguments: std::sync::OnceLock<std::collections::HashMap<Vec<i32>, i32>>,
 }
-pub(crate) type FieldCache = std::sync::OnceLock<Option<Box<[Field]>>>;
+
+/// A stripped SZARRAY registration does not invalidate the element of
+/// a closed T[] declaration. Keep the shape outside the type-indexed
+/// field list: callers needing the actual array type still fail closed.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct ArrayField {
+    pub number: usize,
+    pub element: i32,
+    offset: i64,
+}
+pub(crate) struct Instance {
+    fields: Box<[Field]>,
+    arrays: Box<[ArrayField]>,
+}
+pub(crate) type FieldCache = std::sync::OnceLock<Option<Instance>>;
+pub(crate) fn array_field(m: &Model<'_>, ty: i32, offset: i64) -> Option<ArrayField> {
+    if offset < HEADER || offset % 8 != 0 || m.info(ty as u32)?.kind != 0x15 {
+        return None;
+    }
+    fields(m, ty)?;
+    let instance = m.instantiated_fields.get(ty as usize)?.get()?.as_ref()?;
+    instance.arrays.iter().find(|a| a.offset == offset).copied()
+}
 
 pub(crate) fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
     match t.kind {
@@ -383,6 +410,7 @@ struct Walker<'m, 'a> {
     path: Vec<(u8, u64)>,
     remaining: u32,
     bound_auto_size: bool,
+    arrays: Vec<ArrayField>,
 }
 
 impl<'m, 'a> Walker<'m, 'a> {
@@ -392,6 +420,7 @@ impl<'m, 'a> Walker<'m, 'a> {
             path: Vec::new(),
             remaining: 4096,
             bound_auto_size: false,
+            arrays: Vec::new(),
         }
     }
 
@@ -492,6 +521,31 @@ impl<'m, 'a> Walker<'m, 'a> {
             end = offset.checked_add(s.bytes)?;
             align = align.max(alignment);
             count += 1;
+            // Only the outermost measured class can publish shapes.
+            // substitute already verified the variable owner, ordinal
+            // and closed argument. Discard the whole cache on any later
+            // offset, size or parent disagreement.
+            if class
+                && out.is_some()
+                && ty.is_none()
+                && raw.kind == 0x1d
+                && !raw.by_ref
+                && let Some(param) = m.native.type_at(raw.data)
+                && param.kind == 0x13
+                && !param.by_ref
+                && let Some(p) = m.md.generic_parameters.get(param.data as usize)
+                && let Some(&element) = args.get(p.number as usize)
+                && let Some(e) = m.info(element as u32)
+                && !e.by_ref
+                && (reference(m, e) || matches!(e.kind, 2..=13))
+                && closed_element(m, e)
+            {
+                self.arrays.push(ArrayField {
+                    number,
+                    element,
+                    offset,
+                });
+            }
             if let Some(fields) = &mut out
                 && let Some(ty) = ty
             {

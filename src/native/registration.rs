@@ -107,9 +107,12 @@ impl<'a> Native<'a> {
         (size != 0 && self.word(address)? == size.checked_add(16)?).then_some(size)
     }
 
+    pub(crate) fn type_address(&self, index: u32) -> Option<u64> {
+        self.pointer(self.metadata.as_ref()?.types.slot(index)?)
+            .filter(|&p| p != 0)
+    }
     pub fn type_info(&self, index: u32) -> Option<TypeInfo> {
-        let slot = self.metadata.as_ref()?.types.slot(index)?;
-        self.type_at(self.pointer(slot)?)
+        self.type_at(self.type_address(index)?)
     }
 
     pub fn type_at(&self, address: u64) -> Option<TypeInfo> {

@@ -503,6 +503,14 @@ bin=./target/release/khymics
 - [浮点寄存器保存区](src/stack/plan.rs)按 AAPCS64 只消除已验证的 D8 至 D15 保存与恢复。要求出参范围明确、帧大小固定、出口唯一，并逐个调用点核对展开规则。对带回写的保存和恢复，还要求同一寄存器对称调整 SP，且中间没有其他 SP 写入。保留相邻的应用数据。
 - [短分支](src/structure/skip.rs)借鉴 xdec 的 `trySplitSkipGoto`、zword 的分支合流处理和 C# 版的 `IfReturnInvertPass`。在[数组边界检查布局](src/emit/bounds.rs)选定后，按实际输出顺序核对跳转目标、单一引用的标签和完整直线路径。遇到边上的赋值或额外入口时保留跳转。反转条件时对整个表达式取反，保留浮点数与 NaN 比较的语义。新布局不能增加字节数、行数或最大缩进。
 
+### 泛型数组、条件字段和浮点合流
+
+- [泛型数组字段](src/layout/closed.rs)在类的实际类型参数、父类和全部实例字段布局核对通过后，单独缓存缺少闭合数组注册的 `T[]` 的字段偏移和元素类型。参考 C# 版的 `FactDbSemanticAdapters.GenericLayout.cs`、xdec 的 `hl_types.cpp` 和 zword 的 `scaled_index_of`。[类型传播](src/infer.rs)将元素类型与数组本身的类型索引分开，仅使用经验证的元素宽度解释长度和下标。需要完整闭合类型的场合仍然要求真实注册。
+- [数组写入](src/emit/barrier.rs)必须核对写入地址和随后写屏障的参数。对于已证明由托管赋值覆盖的写屏障，[布局选择](src/structure.rs)在限定块数内比较两种展开短出口的时机。只在跳转更少、行数和最大缩进不增，且多出的字节不超过已省去的固定调用文本时采纳备选方案。
+- [静态引用参数](src/emit/runtime.rs)对已经绑定到静态字段的原子比较交换或直接静态调用的第一个 ref/out 参数计入一次地址使用。仅在所有使用都有对应表达式时消除地址临时量。原子操作的值、比较对象、返回值和调用位置保持不变。
+- [条件字段读取](src/emit/packed/selected.rs)允许条件指令选择两个偏移，或同一接收者的两个字段地址。分别检查字段的准确类型和范围，在原读取点只访问选中的字段。
+- [浮点栈槽](src/stack/plan/views.rs)迭代合并相关的 SSA φ 输入和读取者，处理循环回边。只有组内全部来源和实际用途都能证明同一标量宽度时才还原为浮点局部变量。混用单精度和双精度、出现未知来源或未证明用途时保留原始栈访问。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

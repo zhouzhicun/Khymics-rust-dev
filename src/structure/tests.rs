@@ -1160,6 +1160,7 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         cleanup: false,
         style: Style::Diamonds,
         track_guards: false,
+        early_vectors: false,
         out: String::new(),
         marks: vec![],
         sizes: &[],
@@ -1986,4 +1987,20 @@ fn array_layout_is_compared_before_the_last_return_fold() {
     assert!(!folded.contains("goto"));
     assert!(compact_body(&plain, &folded, 0));
     assert!(!compact_body(&folded, &plain, 0));
+}
+
+#[test]
+fn recovered_vector_savings_cannot_pay_for_a_deeper_or_longer_path() {
+    let late = "    if (b) goto L_A;\nL_A:\n    return;\n";
+    let early = "    if (b) throw new System.NullReferenceException();\n    return;\n";
+    let saved = early.len() - late.len();
+    assert!(prefer_vector_layout(late, early, saved));
+    assert!(!prefer_vector_layout(late, early, saved - 1));
+    assert!(!prefer_vector_layout(late, "        return;\n", saved));
+    assert!(!prefer_vector_layout(
+        late,
+        "    f();\n    f();\n    f();\n    return;\n",
+        saved
+    ));
+    assert!(!prefer_vector_layout(late, late, saved));
 }

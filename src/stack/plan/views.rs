@@ -109,6 +109,84 @@ fn call(m: &Model<'_>, target: u64) -> Option<([u8; 8], [u8; 8])> {
     Some((arguments(m, method), result(m, method)))
 }
 
+// Connect scalar phi results to their incoming values, including shared
+// sources and loop backedges. A reload can use its scalar view only if
+// *every* concrete source and consumer in the component agrees. Keep
+// the existing forward store proof independent of this stricter check.
+fn join_uses(g: &Graph, views: &mut [View]) {
+    use crate::graph::Id;
+    #[derive(Clone, Copy)]
+    struct Group {
+        parent: usize,
+        input: u8,
+        used: u8,
+    }
+    fn merge(a: u8, b: u8) -> u8 {
+        match (a, b) {
+            (0, x) | (x, 0) => x,
+            _ if a == b => a,
+            _ => b'?',
+        }
+    }
+    fn root(groups: &mut [Group], mut n: usize) -> usize {
+        while groups[n].parent != n {
+            let next = groups[groups[n].parent].parent;
+            groups[n].parent = next;
+            n = next;
+        }
+        n
+    }
+    let phis = || {
+        g.blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .filter(|p| (V0..FLAGS).contains(&p.reg))
+    };
+    let mut membership = std::collections::HashMap::<Id, usize>::new();
+    let mut groups = Vec::new();
+    for p in phis() {
+        let index = groups.len();
+        membership.insert(p.id, index);
+        groups.push(Group {
+            parent: index,
+            input: 0,
+            used: views[p.id as usize].consumed,
+        });
+    }
+    for (index, p) in phis().enumerate() {
+        let mut group = root(&mut groups, index);
+        for &(_, id) in &p.args {
+            let other = membership.entry(id).or_insert_with(|| {
+                let v = views[id as usize];
+                let defined = match v.produced {
+                    w @ (b's' | b'd') => w,
+                    _ => b'?',
+                };
+                groups[group].input = merge(groups[group].input, defined);
+                groups[group].used = merge(groups[group].used, v.consumed);
+                group
+            });
+            let peer = root(&mut groups, *other);
+            if group != peer {
+                let (left, right) = (group.min(peer), group.max(peer));
+                groups[right].parent = left;
+                groups[left].input = merge(groups[left].input, groups[right].input);
+                groups[left].used = merge(groups[left].used, groups[right].used);
+                group = left;
+            }
+        }
+    }
+    for (id, n) in membership {
+        let group = root(&mut groups, n);
+        let proof = groups[group];
+        views[id as usize].consumed = if proof.input == proof.used && proof.used != 0 {
+            proof.input
+        } else {
+            b'?'
+        };
+    }
+}
+
 impl Views {
     pub(super) fn collect(g: &Graph, m: Option<&Model<'_>>, id: Option<usize>) -> Self {
         let mut views = vec![View::default(); g.uses.len()];
@@ -212,8 +290,7 @@ impl Views {
         for phi in g.blocks.iter().flat_map(|b| &b.phis) {
             // A joined scalar can be stored only when every incoming
             // definition already proves that same full width. Unresolved
-            // cycles stay unknown. A load feeding a phi still needs a
-            // separate proof about all users, so leave it in memory.
+            // cycles stay unknown for this forward store proof.
             if (V0..FLAGS).contains(&phi.reg)
                 && let Some(&(_, first)) = phi.args.first()
                 && let width @ (b's' | b'd') = views[first as usize].produced
@@ -224,10 +301,8 @@ impl Views {
             {
                 views[phi.id as usize].produced = width;
             }
-            for &(_, id) in &phi.args {
-                views[id as usize].consumed = b'?';
-            }
         }
+        join_uses(g, &mut views);
         Self(views)
     }
 

@@ -2464,6 +2464,12 @@ impl<'a> Writer<'a> {
         };
         let field = |index: usize| ident(&self.model.md.fields[index].name);
         Some(match access {
+            Access::VectorField(root, f) => {
+                if reference {
+                    return None;
+                }
+                (format!("{}.{}", value(root)?, field(f.number)), -1)
+            }
             Access::Member(root, f) => (format!("{}.{}", value(root)?, field(f.number)), f.ty),
             Access::Nested(root, outer, f) => (
                 format!("{}.{}.{}", value(root)?, field(outer), field(f.number)),
@@ -2993,7 +2999,7 @@ impl<'a> Writer<'a> {
                 }
             } else {
                 if load
-                    && mem.index.is_some()
+                    && n == 0
                     && let Some((dst, expr)) = self.selected_member(s, bytes)
                 {
                     self.assign(s, dst, expr, true, c);
@@ -3337,11 +3343,12 @@ impl<'a> Writer<'a> {
                         return;
                     }
                     if ins.operands[0].starts_with('x')
-                        && (self
-                            .analysis
-                            .equality_tails
-                            .iter()
-                            .any(|&(_, receiver)| receiver == id)
+                        && (self.analysis.inferred_vector(id)
+                            || self
+                                .analysis
+                                .equality_tails
+                                .iter()
+                                .any(|&(_, receiver)| receiver == id)
                             || !self.analysis.current_tails.is_empty()
                                 && self
                                     .argument_types

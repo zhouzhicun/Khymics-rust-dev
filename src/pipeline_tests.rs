@@ -2838,3 +2838,94 @@ fn floating_stack_argument_uses_the_typed_snapshot_once() {
         assert!(text.contains("Native.StackArg()"), "{text}");
     }
 }
+
+#[test]
+fn atomic_static_field_consumes_only_the_bound_address() {
+    let render = |offset: u32, attrs: u64, helper, extra| {
+        // ldr class; ldr statics; add x0, area, #offset; optional escape;
+        // mov x2,xzr; bl helper; ret
+        let code = [
+            0xf9400009,
+            0xf9405d28,
+            0x91000100 | (offset << 10),
+            extra,
+            0xaa1f03e2,
+            0x9400003b,
+            0xd65f03c0,
+        ];
+        let mut data = example(&code);
+        for (at, word) in [(0x7c8, 0x830u64), (0x838, 0x120010 | attrs)] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        m.md.fields[0].type_index = 17;
+        m.md.methods[0].parameters[0].type_index = 16;
+        m.md.methods[0].return_type = 16;
+        m.helpers.insert(0x4200, helper);
+        let g = crate::graph::Graph::build(0x4100, &data.elf[0x100..0x11c], |_| 7, 1).unwrap();
+        let mut facts = crate::usage::Facts::default();
+        facts.classes.insert(g.steps[0].written(9).unwrap(), 16);
+        let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+    };
+    use crate::helpers::memory::{CAS, STORE};
+    let nop = 0xd503201f;
+    let good = render(16, 0, CAS, nop);
+    assert!(
+        good.contains("CompareExchange<") && good.contains(".Field,"),
+        "{good}"
+    );
+    assert!(!good.contains("Native.ldr8"), "{good}");
+    for bad in [
+        render(8, 0, CAS, nop),
+        render(16, 0x20, CAS, nop),
+        render(16, 0, STORE, nop),
+        render(16, 0, CAS, 0xaa0003e1),
+        render(16, 0, CAS, 0xaa0803e1),
+    ] {
+        assert!(bad.contains("Native.ldr8"), "{bad}");
+    }
+}
+
+#[test]
+fn static_reference_arguments_require_a_matching_byref_and_bound_target() {
+    let render = |formal: u64, target, attrs: u64| {
+        // Pass a static Int32 field to a managed ref parameter in x0.
+        let mut data = example(&[0xf9400009, 0xf9405d28, 0x91004100, target, 0xd65f03c0]);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x838, formal),
+            (0x7d0, 0x840),
+            (0x848, 0x80010 | attrs),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].flags |= 16;
+        m.md.fields[0].type_index = 18;
+        m.md.methods[0].parameters[0].type_index = 17;
+        m.md.methods[0].return_type = 19;
+        let g = crate::graph::Graph::build(0x4100, &data.elf[0x100..0x114], |_| 3, 1).unwrap();
+        let mut facts = crate::usage::Facts::default();
+        facts.classes.insert(g.steps[0].written(9).unwrap(), 16);
+        let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+    };
+    let call = 0x9400002d;
+    for good in [
+        render(0x20080000, call, 0),
+        render(0x20080002, call, 0),
+        render(0x20080000, 0x1400002d, 0),
+    ] {
+        assert!(good.contains("Example.Field"), "{good}");
+        assert!(!good.contains("Native.ldr8"), "{good}");
+    }
+    for bad in [
+        render(0x00080000, call, 0),
+        render(0x200c0000, call, 0),
+        render(0x20080000, call + 4, 0),
+        render(0x20080000, call, 0x20),
+    ] {
+        assert!(bad.contains("Native.ldr8"), "{bad}");
+    }
+}

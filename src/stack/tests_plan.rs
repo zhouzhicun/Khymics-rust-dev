@@ -578,7 +578,9 @@ fn fp_spills_refuse_truncation_inactive_lanes_and_implicit_consumers() {
         vec![DEF_S, PUT_S, GET_S, 0x6e0c0443], // mov v3.s[1],v2.s[0]
         vec![PUT_S, GET_S, USE_S],             // unknown entry register
         vec![DEF_S, CALL, PUT_S, GET_S, USE_S], // clobbered source
-        vec![DEF_S, PUT_S, GET_S, 0xb4000040, 0xbd400122, USE_S], // phi use
+        vec![DEF_S, PUT_S, GET_S, 0xb4000040, 0xfd400122, USE_S], // mixed source phi
+        vec![DEF_S, PUT_S, GET_S, 0xb4000040, 0xbd400122, USE_S, USE_D],
+        vec![DEF_S, PUT_S, GET_S, 0xb4000040, 0xbd400122, USE_Q],
     ] {
         let words = [&[ALLOC][..], &seq, &[FREE, RET]].concat();
         let (g, p) = plan(&words, Some(0));
@@ -785,5 +787,39 @@ fn private_fp_spill_at_join_requires_all_incoming_definitions_to_match() {
             Some(0),
         );
         assert_eq!(p.locals(), usize::from(expected), "{}", g.dump());
+    }
+}
+
+#[test]
+fn scalar_spills_require_matching_views_through_every_join_and_backedge() {
+    // Both a diamond and a loop with mutually dependent joins on V2.
+    for (src, put, get, alt, use_) in [
+        (DEF_S, PUT_S, GET_S, 0xbd400122, USE_S),
+        (0xfd400121, 0xfd0003e1, 0xfd4003e2, 0xfd400122, USE_D),
+    ] {
+        for back in [0xd503201f, 0xb5ffffa2] {
+            let (g, p) = plan(
+                &[ALLOC, src, put, get, 0xb4000040, alt, use_, back, FREE, RET],
+                Some(0),
+            );
+            assert_eq!(p.action(PC + 8, 0), Save(0), "{}", g.dump());
+            assert_eq!(p.action(PC + 12, 0), Load(0));
+        }
+    }
+    // The whole loop is unsafe when another edge provides a wider
+    // value, or one of the users observes upper bits of the reload.
+    for (alt, consumer) in [
+        (0xfd400122, USE_S),
+        (0xbd400122, USE_D),
+        (0xbd400122, USE_Q),
+        (0xbd400122, 0x6e0c0443),
+    ] {
+        let (g, p) = plan(
+            &[
+                ALLOC, DEF_S, PUT_S, GET_S, 0xb4000040, alt, USE_S, 0xb5ffffa2, consumer, FREE, RET,
+            ],
+            Some(0),
+        );
+        assert_eq!(p.locals(), 0, "{}", g.dump());
     }
 }

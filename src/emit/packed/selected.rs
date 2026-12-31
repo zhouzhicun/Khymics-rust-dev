@@ -1,4 +1,4 @@
-//! Preserve the load at its original site. CSEL chooses a byte offset,
+//! Preserve the load at its original site. CSEL chooses a byte offset or address,
 //! so exactly one member must be read, even when both are references.
 use super::*;
 
@@ -11,20 +11,32 @@ impl Writer<'_> {
         let ins = &load.ins;
         let mem = ins.memory.as_ref()?;
         let base = reg(&mem.base)?;
-        let ix = reg(mem.index.as_deref()?)?;
-        // Unscaled LDR W/X/S/D, [Xn, Xm]. Exclude sign/zero extension
-        // modes as well as shifted, pre/post-index and pair accesses.
-        if !matches!(
-            ins.word & 0xffe0_fc00,
-            0xb860_6800 | 0xf860_6800 | 0xbc60_6800 | 0xfc60_6800
-        ) || base >= 31
-            || ix >= 31
-            || self.analysis.root(load.read(base)?) != 0
-        {
+        // The offset can be selected before address formation or
+        // LLVM may distribute the same base over both CSEL inputs.
+        // Exclude sign/zero extension, shifted, pre/post and pair modes.
+        let ix = if let Some(index) = &mem.index {
+            if !matches!(
+                ins.word & 0xffe0_fc00,
+                0xb860_6800 | 0xf860_6800 | 0xbc60_6800 | 0xfc60_6800
+            ) || base >= 31
+                || self.analysis.root(load.read(base)?) != 0
+            {
+                return None;
+            }
+            reg(index)?
+        } else if matches!(
+            ins.word & 0xffc0_0000,
+            0xb940_0000 | 0xf940_0000 | 0xbd40_0000 | 0xfd40_0000
+        ) {
+            base
+        } else {
+            return None;
+        };
+        if ix >= 31 {
             return None;
         }
         let id = load.read(ix)?;
-        if self.g.uses[id as usize] != 1 || self.values[id as usize] == ident_of(ix, id) {
+        if self.g.uses[id as usize] != 1 {
             return None;
         }
         // No call, store or branch between the select and its one use.
@@ -35,12 +47,18 @@ impl Writer<'_> {
             .iter()
             .rev()
             .take(8)
-            .take_while(|p| matches!(p.ins.mnemonic.as_str(), "csel" | "ldr" | "movz" | "mov"))
+            .take_while(|p| {
+                matches!(p.ins.mnemonic.as_str(), "csel" | "ldr" | "movz" | "mov")
+                    // An offset-mode LDP Xt,Xt2,[SP,#imm] cannot modify
+                    // flags or SP. SSA identity still excludes index clobbers.
+                    || p.ins.word & 0xffc0_03e0 == 0xa940_03e0
+            })
             .find(|p| p.written(ix) == Some(id))?;
         if select.ins.mnemonic != "csel"
             || !select.ins.operands.first()?.starts_with('x')
             || select.ins.condition? as u8 >= 14
             || !self.comparisons.contains_key(&select.read(FLAGS)?)
+            || self.values[id as usize] == ident_of(ix, id)
         {
             return None;
         }
@@ -58,13 +76,68 @@ impl Writer<'_> {
             m.md.fields
                 .get(d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize)?;
         let resolve = |i| {
-            let offset = i64::try_from(self.constants.stored_bits(select, i)?).ok()?;
-            let f = self.analysis.selected_field(m, offset, bytes)?;
+            let offset = if mem.index.is_some() {
+                i64::try_from(self.constants.stored_bits(select, i)?).ok()?
+            } else {
+                let input = reg(select.ins.operands.get(i)?)?;
+                let source = select.read(input)?;
+                if self.g.uses[source as usize] != 1
+                    || self.values[source as usize] == ident_of(input, source)
+                {
+                    return None;
+                }
+                // Only an exact ADD Xd, Xn, #imm from the receiver.
+                // Using the SSA identity rules out aliases and phis.
+                let p = self.g.steps[..self.at]
+                    .iter()
+                    .rev()
+                    .take(32)
+                    .find(|p| p.written(input) == Some(source))?;
+                if p.ins.word & 0xffc0_0000 != 0x9100_0000
+                    || self.analysis.root(p.read(((p.ins.word >> 5) & 31) as u8)?) != 0
+                {
+                    return None;
+                }
+                i64::from((p.ins.word >> 10) & 4095).checked_add(mem.offset)?
+            };
+            let (f, nested) = self.analysis.selected_field(m, offset, bytes)?;
             let field = declared.get(f.number.checked_sub(d.field_start as usize)?)?;
-            let t = m.info(f.ty as u32)?;
+            if field.type_index != f.ty || m.info(f.ty as u32)?.attributes & 0x50 != 0 {
+                return None;
+            }
+            let mut name = ident(&field.name);
+            if declared.iter().filter(|f| ident(&f.name) == name).count() != 1 {
+                return None;
+            }
+            let t = if let Some(leaf) = nested {
+                let record = m.md.types.get(m.info(f.ty as u32)?.definition? as usize)?;
+                let fields = m.md.fields.get(
+                    record.field_start as usize
+                        ..record.field_start.checked_add(record.field_count)? as usize,
+                )?;
+                let member = fields.get(leaf.number.checked_sub(record.field_start as usize)?)?;
+                let t = m.info(leaf.ty as u32)?;
+                let suffix = ident(&member.name);
+                if record.flags & 0x18 != 8
+                    || record.generic_container >= 0
+                    || member.type_index != leaf.ty
+                    || t.attributes & 0x57 != 6
+                    || fields
+                        .iter()
+                        .filter(|other| ident(&other.name) == suffix)
+                        .count()
+                        != 1
+                {
+                    return None;
+                }
+                name.push('.');
+                name.push_str(&suffix);
+                t
+            } else {
+                m.info(f.ty as u32)?
+            };
             if t.by_ref
                 || t.attributes & 0x50 != 0
-                || field.type_index != f.ty
                 || !match ins.operands.first()?.as_bytes().first()? {
                     b'x' => matches!(t.kind, 10 | 11) || crate::infer::reference(m, t),
                     b'w' => matches!(t.kind, 8 | 9),
@@ -73,10 +146,6 @@ impl Writer<'_> {
                     _ => false,
                 }
             {
-                return None;
-            }
-            let name = ident(&field.name);
-            if declared.iter().filter(|f| ident(&f.name) == name).count() != 1 {
                 return None;
             }
             Some((name, (t.kind, t.data)))
@@ -172,6 +241,58 @@ mod tests {
             bad[i] = w;
             let text = example(&bad, 8, 1, 20);
             assert!(text.contains("Native.ldr4"), "{text}");
+        }
+    }
+
+    #[test]
+    fn selected_offsets_survive_independent_pair_restores() {
+        // cmp w1,#0; mov w8,#16; mov w9,#20; csel x8,x9,x8,eq;
+        // ldp x21,x22,[sp,#16]; ldr w0,[x0,x8]; ret
+        let words = [
+            0x7100003f, 0x52800208, 0x52800289, 0x9a880128, 0xa9415bf5, 0xb8686800, 0xd65f03c0,
+        ];
+        let ok = example(&words, 8, 1, 20);
+        assert!(
+            ok.contains("? this.b : this.a") && !ok.contains("Native.ldr4"),
+            "{ok}"
+        );
+        for word in [0xa9415be8, 0xa9015bf5, 0xa9415a95, 0xa8c15bf5] {
+            let mut bad = words;
+            bad[4] = word;
+            let text = example(&bad, 8, 1, 20);
+            assert!(!text.contains("? this.b : this.a"), "{text}");
+        }
+    }
+
+    #[test]
+    fn selected_addresses_need_same_receiver_and_exact_field_offset() {
+        // cmp w1,#0; add x8,x0,#16; add x9,x0,#20; csel x8,x9,x8,eq;
+        // ldr w0,[x8]; ret
+        let words = [
+            0x7100003f, 0x91004008, 0x91005009, 0x9a880128, 0xb9400100, 0xd65f03c0,
+        ];
+        let ok = example(&words, 8, 1, 20);
+        assert!(
+            ok.contains("? this.b : this.a") && !ok.contains("Native."),
+            "{ok}"
+        );
+        // Both selected addresses can have an additional common displacement.
+        let mut more = words;
+        more[1] = 0x91003008;
+        more[2] = 0x91004009;
+        more[4] = 0xb9400500;
+        assert!(example(&more, 8, 1, 20).contains("? this.b : this.a"));
+        for (i, word) in [
+            (1, 0x91004028),
+            (2, 0x11005009),
+            (2, 0x91004809),
+            (3, 0x1a880128),
+            (4, 0xb9400500),
+        ] {
+            let mut bad = words;
+            bad[i] = word;
+            let text = example(&bad, 8, 1, 20);
+            assert!(!text.contains("? this.b : this.a"), "{text}");
         }
     }
 }

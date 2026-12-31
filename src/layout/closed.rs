@@ -84,23 +84,23 @@ impl Walker<'_, '_> {
 /// Derive instance offsets only for a class with a known object-header base.
 /// Other parents can carry state or reuse tail padding. Keep their original
 /// registered fields until a complete base layout has been established.
-pub(super) fn class_fields(
-    m: &Model<'_>,
-    t: TypeInfo,
-    registered: &[Field],
-) -> Option<Box<[Field]>> {
+pub(super) fn class_fields(m: &Model<'_>, t: TypeInfo, registered: &[Field]) -> Option<Instance> {
     let d = m.md.types.get(t.definition? as usize)?;
     let parent = m.info(d.parent_type as u32)?;
     if parent.kind != 0x1c || parent.by_ref || d.flags & 0x30 != 0 || !closed_element(m, t) {
         return None;
     }
     let mut result = Vec::new();
-    let measured = Walker::new(m).measure(t, Some(&mut result))?;
+    let mut walker = Walker::new(m);
+    let measured = walker.measure(t, Some(&mut result))?;
     if registered_size(m, t.definition?).is_some_and(|size| size != measured.bytes) {
         return None;
     }
     result.extend(registered.iter().filter(|f| f.is_static).copied());
-    Some(result.into_boxed_slice())
+    Some(Instance {
+        fields: result.into_boxed_slice(),
+        arrays: walker.arrays.into_boxed_slice(),
+    })
 }
 
 /// Identity of the declaring interface and its independently resolved

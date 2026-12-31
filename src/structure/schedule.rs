@@ -269,7 +269,14 @@ impl<'a> Candidate<'a> {
                 .w
                 .codes
                 .iter()
-                .map(|c| usize::from(c.area_copies))
+                .map(|c| {
+                    usize::from(c.area_copies)
+                        + if self.w.early_vectors {
+                            0
+                        } else {
+                            usize::from(c.vector_savings)
+                        }
+                })
                 .sum::<usize>();
             if credit != 0 {
                 let (bytes, plans) = self.w.compact_guards(self.w.cost().1, self.bytes + credit);
@@ -411,6 +418,11 @@ impl Writer<'_> {
                 n + usize::from(c.reload_guard || c.shared_publication) * 2 * NULL_THROW.len()
                     + usize::from(c.indexed_marks) * mark
                     + usize::from(c.folded_bytes)
+                    + if self.early_vectors {
+                        usize::from(c.vector_savings)
+                    } else {
+                        0
+                    }
             })
         } else {
             limit

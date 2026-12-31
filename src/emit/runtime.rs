@@ -127,6 +127,76 @@ impl Writer<'_> {
         self.assign(s, (w & 31) as Reg, rhs, true, c);
     }
 
+    // A managed ref/out expression names a static field directly. Credit
+    // only the specific SSA input replaced at this call, not the address
+    // base or any other argument. The normal address pass walks back over
+    // exact copies and offsets once all their users have been accounted for.
+    pub(super) fn static_arguments(
+        &self,
+        s: &Step,
+        covered: &mut std::collections::HashMap<Id, u32>,
+    ) {
+        let (target, tail) = match s.ins.flow {
+            Flow::Call(t) => (t, false),
+            Flow::Jump(t) if !self.g.index.contains_key(&t) => (t, true),
+            _ => return,
+        };
+        let pc = &s.ins.pc;
+        if self.stack.boxed_arguments.contains_key(pc)
+            || self.analysis.aggregate_operators.contains_key(pc)
+            || self.analysis.field_getters.contains_key(pc)
+            || self.analysis.predicates.contains_key(pc)
+            || self.analysis.shared_results.contains_key(pc)
+            || self.analysis.shared_refs.contains_key(pc)
+            || self.analysis.static_accessors.contains_key(pc)
+        {
+            return;
+        }
+        if let Some(helper) = self.model.helpers.get(&target) {
+            // runtime() renders the CAS helper's first argument via
+            // atomic_field. The value and comparand remain plain inputs.
+            if !tail
+                && *helper == CAS
+                && let Some(addr) = s.read(0)
+                && matches!(
+                    self.analysis.atomic_field(self.model, addr, self.id),
+                    Some((crate::infer::Access::Static(..), _))
+                )
+            {
+                *covered.entry(addr).or_default() += 1;
+            }
+            return;
+        }
+        let Some(id) = self.model.unique(target) else {
+            return;
+        };
+        let method = &self.model.md.methods[id];
+        // Use an ordinary static signature with a leading ref/out
+        // parameter. It is evaluated first and cannot be a receiver.
+        // A stack borrow, forwarded parameter or cursor uses a different
+        // expression in arguments() and cannot retire this address.
+        if method.flags & 16 != 0
+            && let Some(parameter) = method.parameters.first()
+            && let Some(info) = self.model.info(parameter.type_index as u32)
+            && info.by_ref
+            && let Some(addr) = s.read(0)
+            && self.analysis.root(addr) >= 8
+            && !self.analysis.specialized.contains_key(pc)
+            && !self.facts.init.contains(&target)
+            && !matches!(method.name.as_ref(), ".ctor" | "InitializeArray")
+            && (!tail || self.model.return_reg(self.id).is_none() || self.tail_result(s, id))
+            && !matches!(self.stack.action(*pc, 0), crate::stack::Action::Borrow(_))
+            && !self.cursors.contains_key(&self.analysis.root(addr))
+            && crate::layout::closed_element(self.model, info)
+            && matches!(
+                self.analysis.reference_access(self.model, addr, info),
+                Some(crate::infer::Access::Static(..))
+            )
+        {
+            *covered.entry(addr).or_default() += 1;
+        }
+    }
+
     pub(super) fn runtime(&self, s: &Step, h: Helper, args: &[String]) -> Option<String> {
         match h {
             FENCE => Some("System.Threading.Thread.MemoryBarrier()".into()),

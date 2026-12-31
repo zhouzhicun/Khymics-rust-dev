@@ -2062,3 +2062,63 @@ fn unboxed_integer_array_load_checks_scale_offset_and_register_bank() {
     input.elf[0x798] = 1;
     assert!(!access_source(&mut build(&input), 10, &read).contains("].Word"));
 }
+
+#[test]
+fn unregistered_vector_load_tracks_the_closed_element_separately() {
+    let input = collection_input();
+    let m = collection(&input);
+    for (owner, elem) in [(5, 3), (6, 2)] {
+        let shape = array_field(&m, owner, 16).unwrap();
+        assert_eq!((shape.number, shape.element), (0, elem));
+        assert!(fields(&m, owner).unwrap().iter().all(|f| f.number != 0));
+        for off in [0, 12, 17, 24] {
+            assert!(array_field(&m, owner, off).is_none());
+        }
+    }
+    let mut m = collection(&input);
+    m.md.generic_parameters[0].owner += 1;
+    assert!(array_field(&m, 5, 16).is_none());
+    let mut m = collection(&input);
+    m.md.types[0].flags |= 0x10;
+    assert!(array_field(&m, 5, 16).is_none());
+    let mut m = collection(&input);
+    m.md.types[0].parent_type = 0;
+    assert!(array_field(&m, 5, 16).is_none());
+}
+
+#[test]
+fn stripped_generic_array_access_needs_real_element_width_and_a_reference_load() {
+    let input = collection_input();
+    let mut m = collection(&input);
+    m.md.fields[0].name = "payload".into();
+    let load = 0xf9400808; // ldr x8,[x0,#16]
+    let ret = 0xd65f03c0;
+    for (access, expression) in [
+        (0xb9401900, ".Length"),
+        (0xb9402100, "[0]"),
+        (0xb9002501, "[1] = "),
+    ] {
+        let text = access_source(&mut m, 5, &[load, access, ret]);
+        assert!(
+            text.contains(".payload") && text.contains(expression) && !text.contains("Native.ldr"),
+            "{text}"
+        );
+    }
+    let null = access_source(&mut m, 5, &[load, 0xb4000048, 0xb9401900, ret]);
+    assert!(
+        null.contains(" is null") || null.contains(" is not null"),
+        "{null}"
+    );
+    for words in [
+        vec![load, 0xf9401100, ret],             // 8-byte read of 4-byte elements
+        vec![load, 0x8b010d08, 0xb9402100, ret], // stride 8
+        vec![0xb9401008, 0xb9402100, ret],       // partial reference read
+        vec![0xfd400808, 0x9e660108, 0xb9402100, ret], // D register
+    ] {
+        let text = access_source(&mut m, 5, &words);
+        assert!(
+            text.contains("Native.ldr") && !text.contains("[0]"),
+            "{text}"
+        );
+    }
+}

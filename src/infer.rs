@@ -110,6 +110,8 @@ enum Tag {
     Unknown,
     Null,
     Value(i32),
+    // Known closed T[] element, without an array TypeIndex.
+    Vector(i32),
     Class(i32),
     Statics(i32),
 }
@@ -118,6 +120,7 @@ fn merge(a: Tag, b: Tag, m: &Model<'_>) -> Tag {
     match (a, b) {
         (Pending, x) | (x, Pending) => x,
         (a, b) if a == b => a,
+        (Vector(t), Null) | (Null, Vector(t)) => Vector(t),
         (Null, Value(t)) | (Value(t), Null)
             if m.info(t as u32).is_some_and(|v| reference(m, v)) =>
         {
@@ -139,6 +142,7 @@ fn merge(a: Tag, b: Tag, m: &Model<'_>) -> Tag {
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum Access {
     Member(Id, Field),
+    VectorField(Id, crate::layout::ArrayField),
     Nested(Id, usize, Field),
     Static(i32, Field),
     Length(Id),
@@ -465,57 +469,79 @@ impl Analysis {
         a.offset.checked_add(index.checked_mul(1i64 << shift)?)
     }
 
+    pub(crate) fn inferred_vector(&self, id: Id) -> bool {
+        matches!(self.tags[id as usize], Tag::Vector(_))
+    }
+    pub(crate) fn array_element_address(&self, m: &Model<'_>, id: Id) -> Option<u64> {
+        match self.tags[id as usize] {
+            Tag::Value(t) => {
+                let info = m.info(t as u32)?;
+                (info.kind == 0x1d && !info.by_ref).then_some(info.data)
+            }
+            Tag::Vector(elem) => m.native.type_address(elem as u32),
+            _ => None,
+        }
+    }
+    fn array_access(
+        &self,
+        m: &Model<'_>,
+        a: Origin,
+        bytes: i64,
+        load: bool,
+        address: u64,
+    ) -> Option<Access> {
+        if a.offset == 24 && a.index.is_none() && load && matches!(bytes, 4 | 8) {
+            return Some(Access::Length(a.root));
+        }
+        let elem = m.native.type_at(address)?;
+        let mut a = a;
+        if a.offset == 0
+            && bytes == 8
+            && let Some((cursor, 0, None)) = a.index
+            && let Some(&counter) = self.offsets.get(&cursor)
+            && reference(m, elem)
+            && crate::layout::closed_element(m, elem)
+        {
+            a.offset = 32;
+            a.index = Some((counter, 3, None));
+        }
+        if a.offset < 32 {
+            return None;
+        }
+        let stride = width(m, elem)?;
+        if load && matches!(bytes, 4 | 8) && stride > bytes && matches!(elem.kind, 0x11 | 0x15) {
+            return elements::record_slot(m, address, elem, a, stride, bytes);
+        }
+        if stride != bytes || (a.offset - 32) % bytes != 0 {
+            return None;
+        }
+        if let Some((_, scale, _)) = a.index
+            && 1i64.checked_shl(scale.into())? != bytes
+        {
+            return None;
+        }
+        let element = crate::layout::array_element(m, address, elem);
+        Some(Access::Index {
+            base: a.root,
+            subscript: a.index.map(|v| v.0),
+            extend: a.index.and_then(|v| v.2),
+            delta: (a.offset - 32) / bytes,
+            element,
+            member: None,
+        })
+    }
     fn classify(&self, m: &Model<'_>, a: Origin, bytes: i64, load: bool) -> Option<Access> {
         match self.tags[a.root as usize] {
+            Tag::Vector(elem) => {
+                self.array_access(m, a, bytes, load, m.native.type_address(elem as u32)?)
+            }
             Tag::Statics(t) if a.index.is_none() => {
                 Some(Access::Static(t, field(m, t, a.offset, bytes, true)?))
             }
             Tag::Value(t) => {
                 let info = m.info(t as u32)?;
                 if info.kind == 0x1d && !info.by_ref {
-                    if a.offset == 24 && a.index.is_none() && load && matches!(bytes, 4 | 8) {
-                        return Some(Access::Length(a.root));
-                    }
-                    let elem = m.native.type_at(info.data)?;
-                    let mut a = a;
-                    if a.offset == 0
-                        && bytes == 8
-                        && let Some((cursor, 0, None)) = a.index
-                        && let Some(&counter) = self.offsets.get(&cursor)
-                        && reference(m, elem)
-                        && crate::layout::closed_element(m, elem)
-                    {
-                        a.offset = 32;
-                        a.index = Some((counter, 3, None));
-                    }
-                    if a.offset < 32 {
-                        return None;
-                    }
-                    let stride = width(m, elem)?;
-                    if load
-                        && matches!(bytes, 4 | 8)
-                        && stride > bytes
-                        && matches!(elem.kind, 0x11 | 0x15)
-                    {
-                        return elements::record_slot(m, info.data, elem, a, stride, bytes);
-                    }
-                    if stride != bytes || (a.offset - 32) % bytes != 0 {
-                        return None;
-                    }
-                    if let Some((_, scale, _)) = a.index
-                        && 1i64.checked_shl(scale.into())? != bytes
-                    {
-                        return None;
-                    }
-                    let element = crate::layout::array_element(m, info.data, elem);
-                    Some(Access::Index {
-                        base: a.root,
-                        subscript: a.index.map(|v| v.0),
-                        extend: a.index.and_then(|v| v.2),
-                        delta: (a.offset - 32) / bytes,
-                        element,
-                        member: None,
-                    })
+                    self.array_access(m, a, bytes, load, info.data)
                 } else if !info.by_ref {
                     let offset = self.member_offset(m, info, a)?;
                     if let Some(f) = field(m, t, offset, bytes, false).or_else(|| {
@@ -529,6 +555,14 @@ impl Analysis {
                         })
                     }) {
                         return Some(Access::Member(a.root, f));
+                    }
+                    if load
+                        && bytes == 8
+                        && info.kind == 0x15
+                        && !self.spilled_values.contains(&a.root)
+                        && let Some(f) = crate::layout::array_field(m, t, offset)
+                    {
+                        return Some(Access::VectorField(a.root, f));
                     }
                     if a.root == 0
                         && let Some(&f) = self
@@ -606,7 +640,7 @@ impl Analysis {
                 m.info(f.ty as u32)?
             }
             Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
-            Access::Length(_) => return None,
+            Access::VectorField(..) | Access::Length(_) => return None,
         };
         (!actual.by_ref && element.kind == actual.kind && element.data == actual.data)
             .then_some(access)
@@ -684,7 +718,8 @@ impl Analysis {
                 element: Some(ty),
                 ..
             } => m.info(ty as u32)?,
-            Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
+            Access::Index { base, .. } => m.native.type_at(self.array_element_address(m, base)?)?,
+            Access::VectorField(..) => return (load && operand.starts_with('x')).then_some(access),
             Access::Length(_) => {
                 return (!fp || self.converted_length(s, n, bytes)).then_some(access);
             }
@@ -843,6 +878,7 @@ impl Analysis {
             _ => {}
         }
         match self.classify(m, a, bytes, true) {
+            Some(Access::VectorField(_, f)) => Vector(f.element),
             Some(Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f)) => {
                 Value(f.ty)
             }

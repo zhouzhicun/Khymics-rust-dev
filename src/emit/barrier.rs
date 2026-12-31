@@ -105,10 +105,8 @@ impl Writer<'_> {
 
     pub(super) fn reference_array(&self, base: Id) -> bool {
         self.analysis
-            .ty(base)
-            .and_then(|i| self.model.info(i as u32))
-            .filter(|a| a.kind == 0x1d && !a.by_ref)
-            .and_then(|a| self.model.native.type_at(a.data))
+            .array_element_address(self.model, base)
+            .and_then(|address| self.model.native.type_at(address))
             .is_some_and(|t| {
                 crate::infer::reference(self.model, t)
                     && crate::layout::closed_element(self.model, t)
@@ -288,6 +286,7 @@ impl Writer<'_> {
         }
         for b in &self.g.blocks {
             for i in b.ops.clone() {
+                self.static_arguments(&self.g.steps[i], covered);
                 let Some((slot, tail)) = self.dirty(b, i) else {
                     continue;
                 };
@@ -323,13 +322,21 @@ impl Writer<'_> {
         let Some((slot, tail)) = self.dirty(block, index) else {
             return false;
         };
-        let Some((_, scaled)) = self.paired_store(block, index, slot, tail) else {
+        let Some((store, scaled)) = self.paired_store(block, index, slot, tail) else {
             return false;
         };
         if scaled {
             // The pointer expression itself may be large. Only count
             // the fixed helper text, once per elided array card mark.
-            c.indexed_marks = c.indexed_marks.saturating_add(1);
+            if matches!(self.analysis.access(self.model,store,0,8),
+                Some(Access::Index{base,..}) if self.analysis.inferred_vector(base))
+            {
+                c.vector_savings = c
+                    .vector_savings
+                    .saturating_add("Native.il2cpp_codegen_write_barrier_dirty();".len() as u16);
+            } else {
+                c.indexed_marks = c.indexed_marks.saturating_add(1);
+            }
         }
         true
     }
@@ -529,7 +536,12 @@ impl Writer<'_> {
         if same_slot(&self.g.steps[..index], (base, offset), (slot, 0), |id| {
             self.analysis.root(id)
         }) {
-            return Some((store, false));
+            // A pre-index writeback can itself supply the exact card
+            // address for an inferred T[] element. Reuse the same fixed
+            // helper allowance as for a separately scaled address.
+            let indexed = matches!(self.analysis.access(self.model,store,0,8),
+                Some(Access::Index{base,..}) if self.analysis.inferred_vector(base));
+            return Some((store, indexed));
         }
         (self.analysis.indexed_element_address(store, slot) && self.reference_array_store(store, 0))
             .then_some((store, true))

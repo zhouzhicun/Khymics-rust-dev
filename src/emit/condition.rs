@@ -279,7 +279,9 @@ impl Writer<'_> {
         if self.managed_bools.contains(&root) || info.is_some_and(|t| t.kind == 2 && !t.by_ref) {
             return Some(format!("({value} ? 1 : 0)"));
         }
-        if info.is_some_and(|t| t.by_ref || crate::infer::reference(self.model, t)) {
+        if self.analysis.inferred_vector(id)
+            || info.is_some_and(|t| t.by_ref || crate::infer::reference(self.model, t))
+        {
             return None;
         }
         Some(self.compare_value(s, n, value))
@@ -371,17 +373,18 @@ impl Writer<'_> {
             && lhs.starts_with('x')
             && (imm(rhs) == Some(0) || rhs == "xzr")
             && let Some(input) = reg(lhs).and_then(|r| s.read(r))
-            && self
-                .analysis
-                .ty(input)
-                .or_else(|| {
-                    self.argument_types
-                        .get(self.analysis.root(input) as usize)
-                        .copied()
-                        .flatten()
-                })
-                .and_then(|ty| self.model.info(ty as u32))
-                .is_some_and(|t| crate::infer::reference(self.model, t))
+            && (self.analysis.inferred_vector(input)
+                || self
+                    .analysis
+                    .ty(input)
+                    .or_else(|| {
+                        self.argument_types
+                            .get(self.analysis.root(input) as usize)
+                            .copied()
+                            .flatten()
+                    })
+                    .and_then(|ty| self.model.info(ty as u32))
+                    .is_some_and(|t| crate::infer::reference(self.model, t)))
         {
             let test = format!(
                 "{} is {}null",
@@ -399,11 +402,14 @@ impl Writer<'_> {
             && s.ins.operands.len() == n + 2
             && s.ins.operands[n..].iter().all(|arg| {
                 arg.starts_with('x')
-                    && reg(arg)
-                        .and_then(|r| s.read(r))
-                        .and_then(|id| self.analysis.ty(id))
-                        .and_then(|ty| self.model.info(ty as u32))
-                        .is_some_and(|t| crate::infer::reference(self.model, t))
+                    && reg(arg).and_then(|r| s.read(r)).is_some_and(|id| {
+                        self.analysis.inferred_vector(id)
+                            || self
+                                .analysis
+                                .ty(id)
+                                .and_then(|ty| self.model.info(ty as u32))
+                                .is_some_and(|t| crate::infer::reference(self.model, t))
+                    })
             })
         {
             let test = format!("object.ReferenceEquals((object)({a}), (object)({b}))");

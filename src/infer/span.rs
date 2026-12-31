@@ -47,7 +47,12 @@ fn coverage(fields: &[Field], start: i64, len: i64) -> Option<(Vec<Field>, i64)>
 impl Analysis {
     /// An unboxed value receiver omits the 16-byte object header.
     /// A conditional access must cover exactly one field on each arm.
-    pub(crate) fn selected_field(&self, m: &Model<'_>, offset: i64, bytes: i64) -> Option<Field> {
+    pub(crate) fn selected_field(
+        &self,
+        m: &Model<'_>,
+        offset: i64,
+        bytes: i64,
+    ) -> Option<(Field, Option<Field>)> {
         let ty = self.ty(0)?;
         let info = m.info(ty as u32)?;
         let d = m.md.types.get(info.definition? as usize)?;
@@ -72,7 +77,24 @@ impl Analysis {
         let [f] = hit.as_slice() else {
             return None;
         };
-        (delta == 0 && f.width == bytes).then_some(*f)
+        if delta == 0 && f.width == bytes {
+            return Some((*f, None));
+        }
+        // Use the same field-offset witness as an ordinary nested load.
+        // A managed object owns a sequential, inline, closed value.
+        if info.kind != 0x12 || d.bitfield & 1 != 0 {
+            return None;
+        }
+        let inner = m.info(f.ty as u32)?;
+        if inner.kind != 0x11 || !crate::layout::complete_value(m, inner, f.width) {
+            return None;
+        }
+        let Access::Nested(0, outer, leaf) =
+            super::nested::member(m, 0, ty, offset, bytes, true, false)?
+        else {
+            return None;
+        };
+        (outer == f.number).then_some((*f, Some(leaf)))
     }
 
     pub fn span(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Span> {

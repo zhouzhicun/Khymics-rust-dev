@@ -32,6 +32,8 @@ pub(crate) struct Code {
     pub class_guard: bool,
     pub reload_guard: bool,
     pub indexed_marks: u8,
+    /// Bytes removed by a reference store through an inferred array field.
+    pub vector_savings: u16,
     /// Lower bound on removed text available for spelling out short exits.
     pub folded_bytes: u16,
     /// Bytes freed by eliminating proven static-area address copies.
@@ -224,6 +226,7 @@ struct Writer<'a> {
     cleanup: bool,
     style: Style,
     track_guards: bool,
+    early_vectors: bool,
     out: String,
     marks: Vec<(usize, Mark)>,
     sizes: &'a [BodySize],
@@ -1406,6 +1409,40 @@ fn render_layout(
     cleanup: bool,
     defer: bool,
 ) -> skip::Scheduled {
+    // Start by allowing expansion only after the layout is fixed.
+    // A pre-index array store can remove a whole call. Consider spending
+    // those same bytes during selection instead, but never allow the
+    // retry to duplicate unrelated regions or grow beyond the saving.
+    let late = render_with_vectors(graph, codes, values, cleanup, defer, false);
+    if graph.blocks.len() < 2
+        || graph.blocks.len() > MAX_RETRY_BLOCKS
+        || !codes.iter().any(|c| c.vector_savings != 0)
+        || !late.text.contains("goto L_")
+    {
+        return late;
+    }
+    let saved = codes.iter().map(|c| usize::from(c.vector_savings)).sum();
+    let early = render_with_vectors(graph, codes, values, cleanup, defer, true);
+    if prefer_vector_layout(&late.text, &early.text, saved) {
+        early
+    } else {
+        late
+    }
+}
+
+fn prefer_vector_layout(late: &str, early: &str, saved: usize) -> bool {
+    early.matches("goto L_").count() < late.matches("goto L_").count()
+        && compact_body(late, early, saved)
+}
+
+fn render_with_vectors(
+    graph: &View<'_>,
+    codes: &[Code],
+    values: &Labels,
+    cleanup: bool,
+    defer: bool,
+    early_vectors: bool,
+) -> skip::Scheduled {
     // A single terminal block has no transfers, labels or scheduling
     // decisions. Avoid constructing a writer and all per-block vectors.
     if let [b] = graph.blocks
@@ -1506,6 +1543,7 @@ fn render_layout(
             cleanup,
             style,
             track_guards,
+            early_vectors,
             out: String::with_capacity(if defer {
                 capacity.min(n * 64)
             } else {
