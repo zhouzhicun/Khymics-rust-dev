@@ -23,6 +23,9 @@ fn boolean_use(g: &Graph, s: &Step, next: &Step) -> bool {
 }
 
 fn getter(m: &Model<'_>, mid: usize) -> Option<usize> {
+    declared_getter(m, mid, 2)
+}
+pub(super) fn declared_getter(m: &Model<'_>, mid: usize, kind: u8) -> Option<usize> {
     let f = m.md.methods.get(mid)?;
     let d = m.md.types.get(f.declaring_type as usize)?;
     let t = m.info(f.return_type as u32)?;
@@ -31,7 +34,7 @@ fn getter(m: &Model<'_>, mid: usize) -> Option<usize> {
         || f.generic_container != -1
         || !f.parameters.is_empty()
         || t.by_ref
-        || t.kind != 2
+        || t.kind != kind
         || d.generic_container < 0
         || d.bitfield & 3 != 1
     {

@@ -4,6 +4,7 @@ mod constructor;
 mod dynamic;
 mod forward;
 mod locals;
+mod math;
 mod outgoing;
 mod record;
 mod results;
@@ -29,6 +30,11 @@ pub(crate) enum Action {
     SaveWord(usize),
     BoxInput(&'static str),
     SaveScalar(usize),
+    MathCall,
+    MathLoad {
+        pc: u64,
+        role: &'static str,
+    },
     Load(usize),
     Result {
         local: usize,
@@ -439,6 +445,9 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if let Some((m, _)) = managed {
+            self.math_outputs(g, plan, m);
+        }
         if let (Some((m, a)), Some(id)) = (managed, id)
             && self.constructed_return(g, plan, m, a, id).is_some()
         {
@@ -814,27 +823,42 @@ struct Events {
 /// subsequent paths and never assume a loop executes. A post-index load reads
 /// before the pop, which invalidates even a later reallocation at the same SP.
 fn uninitialized(g: &Graph, slots: &[(i64, &Slot, bool)], pops: &[(Site, i64)]) -> u128 {
+    missing_definitions::<false>(g, slots, pops)
+}
+
+// For a private scalar receiver we can run the same definite-assignment
+// query with every pure zero treated as a kill. Merely ignoring zero stores
+// would miss a late zero that overwrites a nonzero definition.
+fn missing_definitions<const KILL_ZEROS: bool>(
+    g: &Graph,
+    slots: &[(i64, &Slot, bool)],
+    pops: &[(Site, i64)],
+) -> u128 {
     // Summarize only real transfers, in machine order. Loop backedges
     // recompute masks, never rescan all instructions in the block.
     let mut events = Vec::new();
     for (n, (_, slot, _)) in slots.iter().enumerate() {
         let bit = 1u128 << n;
         for &site in &slot.sites {
-            let (loads, stores) = if site.load(g) || site.borrowed(g) {
-                (bit, 0)
-            } else {
-                (0, bit)
-            };
-            events.push((
-                site.i,
-                false,
-                site.block,
+            let event = if site.load(g) || site.borrowed(g) {
                 Events {
-                    loads,
-                    stores,
-                    kills: 0,
-                },
-            ));
+                    loads: bit,
+                    ..Events::default()
+                }
+            } else if KILL_ZEROS
+                && matches!(g.steps[site.i].ins.operands[site.n].as_str(), "wzr" | "xzr")
+            {
+                Events {
+                    kills: bit,
+                    ..Events::default()
+                }
+            } else {
+                Events {
+                    stores: bit,
+                    ..Events::default()
+                }
+            };
+            events.push((site.i, false, site.block, event));
         }
     }
     for &(site, sp) in pops {

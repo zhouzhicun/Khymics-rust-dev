@@ -149,7 +149,7 @@ impl Writer<'_> {
         mut self,
         bytes: usize,
         count: bool,
-        bounds: Option<(usize, usize)>,
+        bounds: Option<(usize, usize, bool)>,
     ) -> Option<(String, usize)> {
         let limit = bounds.map_or(0, |b| b.0);
         let bytes = self.actual_size(bytes);
@@ -167,7 +167,9 @@ impl Writer<'_> {
         // Labels, scheduled fallthroughs and guarded throws have
         // reached their final sizes. Avoid copying deferred statements
         // for a layout that can no longer win either comparison.
-        if bounds.is_some_and(|(budget, current)| bytes > budget || jumps >= current) {
+        if bounds.is_some_and(|(budget, current, ties)| {
+            bytes > budget || jumps > current || jumps == current && (!ties || bytes == budget)
+        }) {
             return None;
         }
         let mut result = String::with_capacity(bytes);

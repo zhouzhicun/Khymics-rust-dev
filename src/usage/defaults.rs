@@ -49,6 +49,10 @@ impl Table {
         })
     }
 
+    pub(crate) fn object_slot(&self, base: u64, offset: u64) -> bool {
+        base == self.base && base.checked_add(offset) == Some(self.first_class)
+    }
+
     // Only the stable public classes in the checked 64-bit layout prefix.
     pub(super) fn class(&self, slot: u64) -> Option<&'static str> {
         let offset = slot.checked_sub(self.first_class)?;
@@ -171,6 +175,9 @@ mod tests {
     fn versioned_defaults_are_aligned_and_bounded() {
         for (version, off) in [(24, 32), (27, 32), (29, 40), (31, 40), (39, 40)] {
             let t = Table::new(0x2000, version).unwrap();
+            assert!(t.object_slot(0x2000, off - 24));
+            assert!(!t.object_slot(0x2008, off - 32));
+            assert!(!t.object_slot(0x2000, off));
             assert_eq!(t.class(0x2000 + off), Some("Boolean"));
             assert_eq!(t.class(0x2000 + off + 184), Some("Type"));
             for o in [0, off - 8, off + 1, off + 192, off + 208] {

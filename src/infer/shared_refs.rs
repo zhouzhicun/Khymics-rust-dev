@@ -2,6 +2,7 @@
 //! Require the exact registered body plus a fixed, local MethodSpec operand.
 //! For shared byref calls, the receiver and the final byref both refer to the current unboxed value.
 use super::*;
+mod field_getter;
 mod property;
 mod results;
 pub(crate) use property::Predicate;
@@ -72,7 +73,7 @@ fn same_code(a: u64, b: u64, left: &[u8], right: &[u8], tails: bool) -> bool {
             || (x >> 24 == 0x54 || x & 0x7e00_0000 == 0x3400_0000)
                 && !local(i64::from((x << 8) as i32 >> 11))
             || x & 0x7e00_0000 == 0x3600_0000 && !local(i64::from((x << 13) as i32 >> 16))
-            || x & 0xffff_fc1f == 0xd61f_0000
+            || x & 0xffff_fc1f == 0xd61f_0000 && !(tails && field_getter::dispatch_tail(left, i))
         {
             return false;
         }

@@ -116,6 +116,64 @@ impl Writer<'_> {
                     })
                 })
     }
+    // The true or false arm can consist solely of a parallel assignment
+    // on one edge. Inspect actual copies including per-edge overrides.
+    pub(super) fn copy_arm(&mut self, owner: usize, start: usize, end: usize, r: Region) -> bool {
+        if end != start + 1
+            || !self.codes[start].body.is_empty()
+            || self.graph.blocks[start].preds != [owner]
+        {
+            return false;
+        }
+        let Some(join) = self.straight(start) else {
+            return false;
+        };
+        if r.then != Some(join) || self.inline[join] {
+            return false;
+        }
+        let body = self.out.len();
+        copies(
+            &mut self.out,
+            r.depth + 1,
+            owner,
+            start,
+            self.graph,
+            self.values,
+        );
+        copies(
+            &mut self.out,
+            r.depth + 1,
+            start,
+            join,
+            self.graph,
+            self.values,
+        );
+        if self.join_copy(body, r.depth + 1) {
+            true
+        } else {
+            self.out.truncate(body);
+            false
+        }
+    }
+    pub(super) fn join_copy(&mut self, body: usize, depth: usize) -> bool {
+        let Some(copy) = self.out[body..].strip_suffix(";\n") else {
+            return false;
+        };
+        if copy.contains([';', '\r', '\n', '#']) || copy.contains("//") || copy.contains("/*") {
+            return false;
+        }
+        if !self.fits_guard(body, copy.len() + 1 - 4 * depth) {
+            return false;
+        }
+        self.out.replace_range(body - 1..body + 4 * depth, " ");
+        true
+    }
+    pub(super) fn fits_guard(&self, body: usize, width: usize) -> bool {
+        self.out[..body]
+            .strip_suffix('\n')
+            .and_then(|s| s.lines().next_back())
+            .is_some_and(|head| !head.contains("//") && head.len() + 1 + width <= 120)
+    }
     pub(super) fn embedded_arm(&self, owner: usize, start: usize, end: usize, r: Region) -> bool {
         if self.style < Style::Diamonds
             || end != start + 1

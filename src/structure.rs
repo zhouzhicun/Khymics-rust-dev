@@ -190,6 +190,7 @@ enum Style {
     Forward, // Tight guards and private arms, with cold blocks shared.
     Diamonds,
     Cascade,
+    Brief, // A single guarded operation can share the test line.
 }
 
 // Only the first line of each statement gets the layout indentation.
@@ -397,15 +398,31 @@ impl Writer<'_> {
     // Return whether a closing brace can be joined to a following else.
     fn arm(&mut self, owner: usize, start: usize, end: usize, region: Region) -> bool {
         let d = region.depth;
+        if self.style == Style::Brief && self.copy_arm(owner, start, end, region) {
+            return false;
+        }
         if self.embedded_arm(owner, start, end, region) {
-            self.write_block(start, d + 1);
+            let mut depth = d + 1;
+            if self.style == Style::Brief
+                && self.fits_guard(self.out.len(), self.codes[start].body[0].len())
+            {
+                self.out.pop();
+                self.out.push(' ');
+                depth = 0;
+            }
+            self.write_block(start, depth);
             return false;
         }
         // arm() always immediately follows its own guard or else.
         // Join their opening brace without touching user statements.
         if matches!(
             self.style,
-            Style::CompactArms | Style::Forward | Style::Guarded | Style::Diamonds | Style::Cascade
+            Style::CompactArms
+                | Style::Forward
+                | Style::Guarded
+                | Style::Diamonds
+                | Style::Cascade
+                | Style::Brief
         ) {
             let newline = self.out.pop();
             debug_assert_eq!(newline, Some('\n'));
@@ -429,7 +446,7 @@ impl Writer<'_> {
     fn branch(&mut self, i: usize, cond: &str, t: usize, fall: u64, r: Region) -> Option<usize> {
         let g = self.graph;
         let taken = g.blocks[t].start;
-        if self.style == Style::Cascade
+        if self.style >= Style::Cascade
             && let Some(k) = self.cascade(i, cond, t, fall, r)
         {
             return Some(k);
@@ -457,10 +474,10 @@ impl Writer<'_> {
         // Longer arms can enclose an entire sequence of independent checks.
         // Try a flatter alternative before spending those indentation bytes
         // on the actual throw sites. The measured method remains the gate.
-        let span = if self.style == Style::Cascade && self.track_guards {
-            MAX_ARM / 3
-        } else {
-            MAX_ARM
+        let span = match (self.style, self.track_guards) {
+            (Style::Cascade, true) => MAX_ARM / 3,
+            (Style::Brief, true) => MAX_ARM * 2 / 3,
+            _ => MAX_ARM,
         };
         let a = i + 1;
         if r.depth >= MAX_DEPTH
@@ -499,7 +516,11 @@ impl Writer<'_> {
             if braced
                 && matches!(
                     self.style,
-                    Style::Forward | Style::Guarded | Style::Diamonds | Style::Cascade
+                    Style::Forward
+                        | Style::Guarded
+                        | Style::Diamonds
+                        | Style::Cascade
+                        | Style::Brief
                 )
             {
                 self.out.pop();
@@ -527,6 +548,9 @@ impl Writer<'_> {
             let body = self.out.len();
             copies(&mut self.out, d + 1, i, t, g, self.values);
             if self.out.len() != body {
+                if self.style == Style::Brief {
+                    self.join_copy(body, d + 1);
+                }
                 line(&mut self.out, d, "else");
                 self.arm(i, a, t, arm);
                 return Some(t);
@@ -680,7 +704,7 @@ impl Writer<'_> {
         let a = *g.index.get(&pc)?;
         let compact = matches!(
             self.style,
-            Style::Cases | Style::Forward | Style::Diamonds | Style::Cascade
+            Style::Cases | Style::Forward | Style::Diamonds | Style::Cascade | Style::Brief
         );
         let depth = r.depth + if compact { 1 } else { 2 };
         if depth > MAX_DEPTH
@@ -732,7 +756,7 @@ impl Writer<'_> {
             (8, 4 * depth)
         };
         if cost * lines > credit + 13 + 2 * digits
-            && !(self.style == Style::Cascade
+            && !(self.style >= Style::Cascade
                 && lines <= 16
                 && g.blocks[i]
                     .switch
@@ -821,7 +845,10 @@ impl Writer<'_> {
                     while after < r.end && self.inline[after] {
                         after += 1;
                     }
-                    if matches!(self.style, Style::Guarded | Style::Forward | Style::Cascade) {
+                    if matches!(
+                        self.style,
+                        Style::Guarded | Style::Forward | Style::Cascade | Style::Brief
+                    ) {
                         line(&mut self.out, d, "while (true) {");
                     } else {
                         line(&mut self.out, d, "while (true)");
@@ -873,19 +900,24 @@ impl Writer<'_> {
             } else if let Some(dispatch) = &g.blocks[i].switch {
                 let value = code.switch.as_deref().expect("missing jump table selector");
                 indent(&mut self.out, d);
-                let _ = writeln!(self.out, "switch (unchecked((uint)({value})))");
-                line(&mut self.out, d, "{");
+                if self.style == Style::Brief {
+                    let _ = writeln!(self.out, "switch (unchecked((uint)({value}))) {{");
+                } else {
+                    let _ = writeln!(self.out, "switch (unchecked((uint)({value})))");
+                    line(&mut self.out, d, "{");
+                }
                 let contiguous = self.switch_arms(i, r);
                 let scattered = contiguous.is_none();
                 let arms = contiguous.or_else(|| self.scattered_arms(i, r));
                 let next = arms.as_ref().map(|(j, _)| *j).or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
-                let label_depth = if arms.is_none()
-                    && matches!(
-                        self.style,
-                        Style::Cases | Style::Forward | Style::Diamonds | Style::Cascade
-                    ) {
+                let label_depth = if self.style == Style::Brief
+                    || arms.is_none()
+                        && matches!(
+                            self.style,
+                            Style::Cases | Style::Forward | Style::Diamonds | Style::Cascade
+                        ) {
                     d
                 } else {
                     d + 1
@@ -919,6 +951,20 @@ impl Writer<'_> {
                         && !dispatch.residual
                         && self.private_case(i, *pc, r).is_some()
                     {
+                        continue;
+                    }
+                    // Keep a case containing only a transfer on one line.
+                    // The switch still owns break, even inside a loop.
+                    if self.style == Style::Brief
+                        && !labels.is_empty()
+                        && let Some(&j) = g.index.get(pc)
+                        && !self.inline[j]
+                        && Some(j) != next
+                        && g.blocks[j].phis.iter().all(|p| p.reg == crate::graph::MEM)
+                    {
+                        self.out.pop();
+                        self.out.push(' ');
+                        self.local_edge(i, j, 0, None, enclosing);
                         continue;
                     }
                     self.edge(i, *pc, body_depth, next, enclosing);
@@ -1004,6 +1050,11 @@ impl Writer<'_> {
                     && let Some(exit) = self.codes[t].exit.as_deref()
                     && (exit == NULL_THROW
                         || self.style >= Style::Returns && exit == "return;"
+                        || self.style == Style::Brief
+                            && !cond.contains("//")
+                            && !cond.contains('\n')
+                            && d * 4 + cond.len() + 10 + exit.len() <= 120
+                            && plain_return(exit)
                         || self.style >= Style::Relocate
                             && matches!(exit, RANGE_THROW | ARRAY_THROW))
                     && self.codes[t].body.is_empty()
@@ -1036,7 +1087,11 @@ impl Writer<'_> {
                 if !bare {
                     if matches!(
                         self.style,
-                        Style::Forward | Style::Guarded | Style::Diamonds | Style::Cascade
+                        Style::Forward
+                            | Style::Guarded
+                            | Style::Diamonds
+                            | Style::Cascade
+                            | Style::Brief
                     ) {
                         self.out.pop();
                         self.out.push_str(" {\n");
@@ -1491,6 +1546,9 @@ fn render_layout(
         if let Some(selection) = retry
             && winner.1 > 0
         {
+            // Keep a tie separate: spending bytes on a shorter source too
+            // soon could disqualify a later layout with fewer jumps.
+            let mut tie = None;
             let mut compare = |blocks, style| {
                 if winner.1 == 0 {
                     return;
@@ -1499,11 +1557,21 @@ fn render_layout(
                 let mut next = write(blocks, style, limit);
                 next.schedule();
                 let (_, cost) = next.cost();
-                if let Some(other) = next.with_limit(cost, true, Some((limit, winner.1)))
-                    && better(&winner, &other, false)
-                    && (style != Style::Cascade || label_count(&other.0) <= label_count(&winner.0))
+                let allow_tie = matches!(style, Style::Guarded | Style::Brief);
+                if let Some(other) = next.with_limit(cost, true, Some((limit, winner.1, allow_tie)))
                 {
-                    winner = other;
+                    if better(&winner, &other, false)
+                        && (style < Style::Cascade
+                            || label_count(&other.0) <= label_count(&winner.0))
+                    {
+                        winner = other;
+                        tie = None;
+                    } else if allow_tie
+                        && other.1 == winner.1
+                        && shorter(tie.as_ref().unwrap_or(&winner), &other)
+                    {
+                        tie = Some(other);
+                    }
                 }
             };
             if let Some(expand) = &guards {
@@ -1517,7 +1585,13 @@ fn render_layout(
             if let Some(expand) = guards {
                 compare(expand, Style::Diamonds);
             }
-            compare(selection, Style::Cascade);
+            compare(selection.clone(), Style::Cascade);
+            if conditions > 1 || cases {
+                compare(selection, Style::Brief);
+            }
+            if let Some(other) = tie {
+                winner = other;
+            }
         }
         winner.0
     };
@@ -1597,6 +1671,15 @@ fn label_count(text: &str) -> usize {
     text.lines()
         .filter(|s| s.starts_with("L_") && s.ends_with(':'))
         .count()
+}
+// Tied jump counts should buy both fewer lines and fewer bytes.
+fn shorter((current, jumps): &(String, usize), (other, left): &(String, usize)) -> bool {
+    let depth = |s: &str| s.lines().map(indent_width).max().unwrap_or(0);
+    jumps == left
+        && other.len() < current.len()
+        && other.lines().count() < current.lines().count()
+        && depth(other) <= depth(current)
+        && label_count(other) <= label_count(current)
 }
 fn better(
     (current, jumps): &(String, usize),

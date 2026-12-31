@@ -160,6 +160,7 @@ pub(crate) fn recover_member(
     // Prove the exclusive boolean use only after pruning those inputs.
     if !unresolved.is_empty() {
         analysis.bind_predicates(&graph, model, &facts);
+        analysis.bind_field_getters(&mut graph, model, &facts);
     }
     let mut exceptions =
         crate::graph::exception::ExceptionGraph::build(&model.native, start, bytes, frame, &graph);
@@ -507,7 +508,11 @@ impl<'a> Writer<'a> {
             let _ = writeln!(decls, "    {ty} __stack{n};");
         }
         // Three uses amortize the ref-return helper declaration.
-        let slot_helper = if analysis.predicates.len() + 2 * analysis.shared_results.len() >= 3 {
+        let slot_helper = if analysis.predicates.len()
+            + analysis.field_getters.len()
+            + 2 * analysis.shared_results.len()
+            >= 3
+        {
             let sig = model.signature(id);
             let mut name = String::from("__slot");
             while sig.contains(&name) {
@@ -1695,27 +1700,30 @@ impl<'a> Writer<'a> {
         c.body[lines - 1] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
         true
     }
-    fn math_call(&self, s: &Step, h: crate::helpers::Helper) -> Option<String> {
-        use crate::helpers::libm::Operation::*;
-        let fp = h.math?;
+    fn math_operand(&self, s: &Step, fp: crate::helpers::libm::Math, r: Reg) -> Option<String> {
         let (ty, width, lane) = if fp.single {
             ("float", 32, "s")
         } else {
             ("double", 64, "d")
         };
-        let arg = |r| {
-            let id = s.read(r)?;
-            let value = if let Some(k) = self.constants.scalar_float(id, width) {
-                k
-            } else if let Some(value) = self.raw_lane(s, r, lane, 0) {
-                value
-            } else if self.vector_defs.contains(&id) {
-                format!("Native.Lane_{lane}({}, 0)", self.get(s, r))
-            } else {
-                self.get(s, r)
-            };
-            Some(format!("({ty})({value})"))
+        let id = s.read(r)?;
+        let value = if let Some(k) = self.constants.scalar_float(id, width) {
+            k
+        } else if let Some(value) = self.raw_lane(s, r, lane, 0) {
+            value
+        } else if self.vector_defs.contains(&id) {
+            format!("Native.Lane_{lane}({}, 0)", self.get(s, r))
+        } else {
+            self.get(s, r)
         };
+        Some(format!("({ty})({value})"))
+    }
+
+    fn math_call(&self, s: &Step, h: crate::helpers::Helper) -> Option<String> {
+        use crate::helpers::libm::Operation::*;
+        let fp = h.math?;
+        let ty = if fp.single { "float" } else { "double" };
+        let arg = |r| self.math_operand(s, fp, r);
         let a = arg(V0)?;
         Some(match fp.op {
             Unary(name) => format!("{ty}.{name}({a})"),
@@ -1915,6 +1923,18 @@ impl<'a> Writer<'a> {
                 ),
             }
         };
+        if let Some((ty, prop)) = self.analysis.field_getters.get(&s.ins.pc) {
+            let prop = &self.model.md.properties[*prop].name;
+            let receiver = ptr(0, ty);
+            let before = c.body.len();
+            self.assign(s, 0, format!("(int){receiver}.{prop}"), true, c);
+            if self.slot_helper.is_none()
+                && let Some(statement) = c.body.get_mut(before)
+            {
+                *statement = format!("unsafe {{ {statement} }}");
+            }
+            return;
+        }
         if let Some(binding) = self.analysis.predicates.get(&s.ins.pc) {
             let prop = &self.model.md.properties[binding.property].name;
             let receiver = ptr(0, &binding.owner);
@@ -1991,6 +2011,34 @@ impl<'a> Writer<'a> {
                     .join(", ");
                 format!("Native.{}({args}); // does not return", h.name)
             });
+            return;
+        }
+        if let Some(fp) = addr.and_then(|a| self.model.helpers.get(&a)?.math)
+            && self.stack.action(s.ins.pc, 0) == crate::stack::Action::MathCall
+            && let Some(arg) = self.math_operand(s, fp, V0)
+        {
+            let ty = if fp.single { "float" } else { "double" };
+            let pc = s.ins.pc;
+            // Evaluate the argument once at the original call. Keep the
+            // register return distinct from any pointer outputs.
+            if fp.op == crate::helpers::libm::Operation::Split {
+                let _ = writeln!(self.decls, "    {ty} __arg_{pc:X};");
+                c.body.push(format!("__arg_{pc:X} = {arg};"));
+                let _ = writeln!(self.decls, "    {ty} __whole_{pc:X};");
+                c.body
+                    .push(format!("__whole_{pc:X} = {ty}.Truncate(__arg_{pc:X});"));
+                // Infinity has a signed zero fraction. A negative integer
+                // (including negative zero) must keep its sign too.
+                let expr = format!(
+                    "{ty}.CopySign({ty}.IsInfinity(__arg_{pc:X}) ? 0 : __arg_{pc:X} - __whole_{pc:X}, __arg_{pc:X})"
+                );
+                self.assign(s, V0, expr, true, c);
+            } else {
+                let _ = writeln!(self.decls, "    {ty} __sin_{pc:X}, __cos_{pc:X};");
+                c.body.push(format!(
+                    "(__sin_{pc:X}, __cos_{pc:X}) = {ty}.SinCos({arg});"
+                ));
+            }
             return;
         }
         if let Some(&h) = addr.and_then(|a| self.model.helpers.get(&a))
@@ -2502,6 +2550,13 @@ impl<'a> Writer<'a> {
                                 continue;
                             }
                         }
+                    }
+                    Action::MathLoad { pc, role } if target.is_some() => {
+                        if let Some(r) = target {
+                            // The helper has already captured this SSA version.
+                            self.assign(s, r, format!("__{role}_{pc:X}"), false, c);
+                        }
+                        continue;
                     }
                     Action::SaveScalar(k) => {
                         let ty = self.model.ty(self.stack.typed[&k]);

@@ -14,12 +14,20 @@ pub(crate) struct Wrapper<'a> {
     pub sites: &'a [ExceptionSite],
 }
 
+/// First instruction on the accepted path. Neither end_catch nor any
+/// user code on that path has been consumed yet.
+pub(crate) struct Accepted {
+    pub pc: u64,
+    pub saved: u32,
+    pub object: bool,
+}
+
 impl Wrapper<'_> {
-    pub(super) fn call(&self, pc: u64, name: &str) -> Option<()> {
+    pub(crate) fn call(&self, pc: u64, name: &str) -> Option<()> {
         let t = destination(pc, self.code.word(pc)?, true)?;
         (self.model.helpers.get(&t)?.name == name).then_some(())
     }
-    pub(super) fn site(&self, pc: u64) -> Option<&ExceptionSite> {
+    pub(crate) fn site(&self, pc: u64) -> Option<&ExceptionSite> {
         self.sites
             .get(self.sites.partition_point(|s| s.end <= pc))
             .filter(|s| s.covers(pc))
@@ -27,18 +35,18 @@ impl Wrapper<'_> {
 
     // Resolve the actual Class* from a read-only relocation to a writable
     // TypeInfo usage slot. The display name "Exception" is ambiguous.
-    fn system_exception(&self, pc: u64) -> Option<()> {
+    pub(crate) fn initialized_type(&self, pc: u64) -> Option<u32> {
         let adrp = self.code.word(pc)?;
         let ldr = self.code.word(pc + 4)?;
         if adrp & 0x9f00_001f != 0x9000_0000 || ldr & 0xffc0_03ff != 0xf940_0000 {
             return None;
         }
         let slot = page(pc, adrp)?.checked_add(u64::from(ldr >> 10 & 4095) * 8)?;
-        self.exception_slot(slot)?;
-        self.call(pc + 8, "il2cpp_codegen_initialize_runtime_metadata_inline")
+        self.call(pc + 8, "il2cpp_codegen_initialize_runtime_metadata_inline")?;
+        self.slot_type(slot)
     }
 
-    fn exception_slot(&self, slot: u64) -> Option<()> {
+    fn slot_type(&self, slot: u64) -> Option<u32> {
         let n = &self.model.native;
         let va = n.pointer(slot)?;
         if !n.fixed_pointer(slot) || !n.writable_slot(va) {
@@ -47,6 +55,10 @@ impl Wrapper<'_> {
         let (1, idx) = unpack(n.pointer(va)?, self.model.md.version)? else {
             return None;
         };
+        Some(idx)
+    }
+
+    pub(crate) fn system_exception(&self, idx: u32) -> Option<()> {
         let t = self.model.info(idx)?;
         let def = t.definition? as usize;
         let d = self.model.md.types.get(def)?;
@@ -108,6 +120,20 @@ impl Wrapper<'_> {
         actions: &[ExceptionAction],
         held: impl FnOnce(u32) -> Option<u64>,
     ) -> Option<u64> {
+        let a = self.accepted(d, actions, held)?;
+        if a.object || self.site(a.pc)?.landing_pad.is_some() {
+            return None;
+        }
+        self.call(a.pc, "__cxa_end_catch")?;
+        Some(a.pc + 4)
+    }
+
+    pub(crate) fn accepted(
+        &self,
+        d: &Dispatch,
+        actions: &[ExceptionAction],
+        held: impl FnOnce(u32) -> Option<u64>,
+    ) -> Option<Accepted> {
         let n = &self.model.native;
         let [
             ExceptionAction::Catch {
@@ -126,43 +152,54 @@ impl Wrapper<'_> {
         let w = |i: u64| self.code.word(p + i * 4);
         let saved = w(0)? >> 16 & 31;
         let restore = 0xaa0003e0 | (saved << 16);
-        if !(19..=28).contains(&saved)
-            || d.exception_regs & (1 << saved) == 0
-            || w(0)? != restore
-            || w(2)? != 0xaa0003e0 | saved
-        {
+        if !(19..=28).contains(&saved) || d.exception_regs & (1 << saved) == 0 || w(0)? != restore {
             return None;
         }
         self.call(p + 4, "__cxa_begin_catch")?;
-        let init = if w(3)? & 0xffe0ffff == 0xaa0003e0 {
-            let reg = w(3)? >> 16 & 31;
-            if !(19..=28).contains(&reg) || reg == saved || d.writes & (1 << reg) != 0 {
+        let object = w(2)? != 0xaa0003e0 | saved;
+        let (test_call, init) = if object {
+            let (slot, offset) = object_load(p, saved, w)?;
+            if !n.fixed_pointer(slot)
+                || !self
+                    .model
+                    .defaults
+                    .as_ref()?
+                    .object_slot(n.pointer(slot)?, offset)
+            {
                 return None;
             }
-            self.exception_slot(held(reg)?)?;
-            self.call(p + 16, "il2cpp_codegen_initialize_runtime_metadata_inline")?;
-            p + 16
+            (p + 32, None)
         } else {
-            self.system_exception(p + 12)?;
-            p + 20
+            let init = if w(3)? & 0xffe0ffff == 0xaa0003e0 {
+                let reg = w(3)? >> 16 & 31;
+                if !(19..=28).contains(&reg) || reg == saved || d.writes & (1 << reg) != 0 {
+                    return None;
+                }
+                self.system_exception(self.slot_type(held(reg)?)?)?;
+                self.call(p + 16, "il2cpp_codegen_initialize_runtime_metadata_inline")?;
+                p + 16
+            } else {
+                self.system_exception(self.initialized_type(p + 12)?)?;
+                p + 20
+            };
+            let load = self.code.word(init + 4)?;
+            let object = load & 31;
+            if !(1..=17).contains(&object)
+                || load != 0xf9400000 | (saved << 5) | object
+                || self.code.word(init + 8)? != 0xf9400001 | (object << 5)
+            {
+                return None;
+            }
+            (init + 12, Some(init))
         };
-        let load = self.code.word(init + 4)?;
-        let object = load & 31;
-        if !(1..=17).contains(&object)
-            || load != 0xf9400000 | (saved << 5) | object
-            || self.code.word(init + 8)? != 0xf9400001 | (object << 5)
-        {
-            return None;
-        }
-        self.call(init + 12, "il2cpp_class_is_assignable_from")?;
-        let test = self.code.word(init + 16)?;
+        self.call(test_call, "il2cpp_class_is_assignable_from")?;
+        let test = self.code.word(test_call + 4)?;
         if test & 0xfff8_001f != 0x3600_0000 {
             return None;
         } // TBZ W0,#0
-        let reject = (init + 16).checked_add_signed(i64::from(((test << 13) as i32) >> 16))?;
+        let reject = (test_call + 4).checked_add_signed(i64::from(((test << 13) as i32) >> 16))?;
         self.rethrows(reject, saved, *info)?;
-        self.call(init + 20, "__cxa_end_catch")?;
-        for pc in [p + 4, init + 20, reject + 4, d.unmatched + 4] {
+        for pc in [p + 4, reject + 4, d.unmatched + 4] {
             if self.site(pc)?.landing_pad.is_some() {
                 return None;
             }
@@ -171,7 +208,7 @@ impl Wrapper<'_> {
         // Both the test and throw can unwind through a cleanup for this
         // catch. It must end the catch and resume the *new* exception.
         let cleanup = d.unmatched.checked_sub(8)?;
-        for pc in [init, init + 12, reject + 28] {
+        for pc in init.into_iter().chain([test_call, reject + 28]) {
             let s = self.site(pc)?;
             let pad = s.landing_pad?;
             if !s.cleanup_only()
@@ -199,6 +236,61 @@ impl Wrapper<'_> {
         self.call(terminate.landing_pad?, "cxa_terminate_caught")?;
         let tail = d.unmatched + 4;
         let resume = destination(tail, self.code.word(tail)?, true)?;
-        unwind_resume(n, &self.model.helpers, resume).then_some(init + 24)
+        unwind_resume(n, &self.model.helpers, resume).then_some(Accepted {
+            pc: test_call + 8,
+            saved,
+            object,
+        })
+    }
+}
+
+// The scheduler can move ADRP across the save of the wrapped exception.
+// Keep the two scratch registers distinct until both loads have consumed
+// their bases. Only a checked defaults-table slot can denote System.Object.
+fn object_load(p: u64, saved: u32, word: impl Fn(u64) -> Option<u32>) -> Option<(u64, u64)> {
+    let adrp = word(2)?;
+    let base = adrp & 31;
+    let ldr = word(4)?;
+    let obj = word(5)? & 31;
+    if !(2..=17).contains(&base)
+        || !(2..=17).contains(&obj)
+        || base == obj
+        || adrp & 0x9f00_0000 != 0x9000_0000
+        || word(3)? != 0xaa00_03e0 | saved
+        || ldr & 0xffc0_03ff != 0xf940_0000 | base << 5 | base
+        || word(5)? != 0xf940_0000 | obj
+        || word(6)? & 0xffc0_03ff != 0xf940_0000 | base << 5
+        || word(7)? != 0xf940_0001 | obj << 5
+    {
+        return None;
+    }
+    let slot = page(p + 8, adrp)?.checked_add(u64::from(ldr >> 10 & 4095) * 8)?;
+    Some((slot, u64::from(word(6)? >> 10 & 4095) * 8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_object_must_reach_separate_type_operands() {
+        let words = [
+            0, 0, 0x9000000a, 0xaa0003f4, 0xf940214a, 0xf9400009, 0xf9400940, 0xf9400121,
+        ];
+        let load = |w: [u32; 8]| object_load(0xffc, 20, |i| w.get(i as usize).copied());
+        assert_eq!(load(words), Some((0x1040, 16)));
+        for (i, w) in [
+            (2, 0x90000009),
+            (3, 0xaa0003f3),
+            (4, 0xf940212a),
+            (5, 0xf940000a),
+            (5, 0xf9400409),
+            (6, 0xf9400920),
+            (7, 0xf9400141),
+        ] {
+            let mut bad = words;
+            bad[i] = w;
+            assert_eq!(load(bad), None);
+        }
     }
 }

@@ -41,6 +41,10 @@ impl Initializers {
 
     // MethodInfo.klass -> Il2CppClass.rgctx_data -> Il2CppRGCTXData[slot].
     pub(super) fn source(&self, a: &Analysis, f: &Facts, class: Id) -> Option<(u32, u32)> {
+        let (id, slot) = self.origin(a, class)?;
+        Some((*f.specs.get(&id)?, slot))
+    }
+    pub(super) fn origin(&self, a: &Analysis, class: Id) -> Option<(Id, u32)> {
         let load = |id| a.loads.get(&id).filter(|x| x.index.is_none());
         let entry = load(self.identity(a.root(class)))?;
         let table = load(entry.root)?;
@@ -49,7 +53,7 @@ impl Initializers {
         if owner.offset != 32 || table.offset != 192 || !offset.is_multiple_of(8) {
             return None;
         }
-        Some((*f.specs.get(&owner.root)?, offset / 8))
+        Some((owner.root, offset / 8))
     }
 }
 

@@ -1,6 +1,7 @@
 //! Local protected calls (local) and complete-method catches with a shared, side-effect-free return tail.
 //! Exception values and the normal result of a call never share SSA ids.
 mod local;
+mod whole;
 use crate::{
     arm64::Flow,
     graph::{
@@ -91,22 +92,57 @@ fn incoming(ops: &[Step], saved: u32) -> Option<([Value; 32], usize)> {
     Some((at_call?, suffix))
 }
 
+pub(super) enum Clause {
+    Exception(String),
+    All,
+    Report {
+        class: String,
+        method: String,
+        result: String,
+    },
+}
+
+// The first protected call may throw before it assigns an out parameter.
+// A return from the catch would then violate definite assignment.
+fn assigned_on_entry(info: Option<crate::native::TypeInfo>) -> bool {
+    info.is_some_and(|ty| !ty.by_ref || ty.attributes & 3 != 2)
+}
+
 pub(super) fn recover(
     model: &Model<'_>,
     id: usize,
     g: &Graph,
     bytes: &[u8],
     eh: &ExceptionGraph,
+) -> Option<Clause> {
+    let method = &model.md.methods[id];
+    if method.name.starts_with('.')
+        || method
+            .parameters
+            .iter()
+            .any(|p| !assigned_on_entry(model.info(p.type_index as u32)))
+    {
+        return None;
+    }
+    let dispatch = eh.shared_dispatch()?;
+    reference_result(model, id, g, bytes, eh, &dispatch)
+        .map(Clause::Exception)
+        .or_else(|| whole::recover(model, id, g, bytes, eh, &dispatch))
+}
+
+fn reference_result(
+    model: &Model<'_>,
+    id: usize,
+    g: &Graph,
+    bytes: &[u8],
+    eh: &ExceptionGraph,
+    d: &crate::graph::exception::Dispatch,
 ) -> Option<String> {
     let ExceptionGraph::Decoded { edges, sites, .. } = eh else {
         return None;
     };
-    let d = eh.shared_dispatch()?;
     let method = &model.md.methods[id];
-    if g.blocks.len() != 1
-        || method.name.starts_with('.')
-        || !reference(model, model.info(method.return_type as u32)?)
-    {
+    if g.blocks.len() != 1 || !reference(model, model.info(method.return_type as u32)?) {
         return None;
     }
     let ops = &g.steps;
@@ -145,7 +181,7 @@ pub(super) fn recover(
         code: &code,
         sites,
     }
-    .system_catch(&d, actions)?;
+    .system_catch(d, actions)?;
     for (r, v) in regs.iter_mut().enumerate() {
         if written & (1 << r) != 0 {
             *v = Value::Unknown;
@@ -175,15 +211,37 @@ pub(super) fn recover(
     }
 }
 
-pub(super) fn wrap(body: &str, result: &str) -> String {
+pub(super) fn wrap(body: &str, clause: &Clause) -> String {
     let mut s = String::from("    try\n    {\n");
     for line in body.trim_end().lines() {
         s.push_str("    ");
         s.push_str(line);
         s.push('\n');
     }
-    s.push_str("    }\n    catch (global::System.Exception)\n    {\n        return ");
-    s.push_str(result);
+    s.push_str("    }\n    catch");
+    let result = match clause {
+        Clause::All => {
+            s.push_str("\n    {");
+            ""
+        }
+        Clause::Exception(result) => {
+            s.push_str(" (global::System.Exception)\n    {");
+            result.as_str()
+        }
+        Clause::Report {
+            class,
+            method,
+            result,
+        } => {
+            s.push_str(&format!(" (global::System.Exception __caught)\n    {{\n        global::System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({class}).TypeHandle);\n        {class}.{method}(__caught);"));
+            result.as_str()
+        }
+    };
+    s.push_str("\n        return");
+    if !result.is_empty() {
+        s.push(' ');
+        s.push_str(result);
+    }
     s.push_str(";\n    }");
     s
 }
@@ -192,6 +250,26 @@ pub(super) fn wrap(body: &str, result: &str) -> String {
 mod tests {
     use super::*;
     const CALL: u32 = 0x94001000;
+    #[test]
+    fn early_catch_returns_require_assigned_parameters() {
+        let ty = crate::native::TypeInfo {
+            kind: 8,
+            attributes: 2,
+            by_ref: true,
+            definition: None,
+            data: 0,
+        };
+        assert!(!assigned_on_entry(Some(ty)));
+        assert!(!assigned_on_entry(None));
+        assert!(assigned_on_entry(Some(crate::native::TypeInfo {
+            by_ref: false,
+            ..ty
+        })));
+        assert!(assigned_on_entry(Some(crate::native::TypeInfo {
+            attributes: 3,
+            ..ty
+        })));
+    }
     fn graph(words: &[u32]) -> Graph {
         let bytes = words
             .iter()

@@ -1,0 +1,313 @@
+//! A whole-method try with forward branches. Every effect in the body must
+//! be a protected call. The landing pad can return through a shared epilogue
+//! or restore the very same frame and tail-call end_catch.
+use super::{Clause, PAIR, RET, saved};
+use crate::{
+    arm64::Flow,
+    graph::{
+        Graph, Step,
+        exception::{Detached, Dispatch, ExceptionGraph, Wrapper},
+    },
+    helpers::destination,
+    infer::reference,
+    model::Model,
+};
+
+struct Exit {
+    mask: u32,
+    pop: u32,
+    join: u64,
+}
+
+fn pure(w: u32, mask: u32) -> bool {
+    // MOV (register) and MOVZ/MOVN; never SP, LR or unsaved registers.
+    let dst = w & 31;
+    (dst < 18 || mask & (1 << dst) != 0 && dst < 29)
+        && (w & 0x7fe0_ffe0 == 0x2a00_03e0
+            || (w & 0x3f80_0000 == 0x1280_0000 && (w >> 31 != 0 || w & (1 << 22) == 0)))
+}
+
+fn protected(
+    ops: &[Step],
+    calls: impl Iterator<Item = u64>,
+    known: impl Fn(u64) -> Option<bool>,
+) -> Option<Exit> {
+    let first = &ops.first()?.ins;
+    let mask = saved(first.word)?;
+    if first.word & !PAIR != 0xa9bf03e0 || mask & (1 << 30) == 0 {
+        return None;
+    }
+    let pop = 0xa8c103e0 | (first.word & PAIR);
+    let mut join = None;
+    let mut calls = calls;
+    let mut terminal = false;
+    for (i, s) in ops.iter().enumerate().skip(1) {
+        let ins = &s.ins;
+        if ins.pc != first.pc + i as u64 * 4 {
+            return None;
+        }
+        terminal = false;
+        match ins.flow {
+            Flow::Call(t) if calls.next()? == ins.pc => terminal = known(t)?,
+            Flow::Next if ins.word == pop && ops.get(i + 1)?.ins.word == RET => {
+                if join.replace(ins.pc).is_some() {
+                    return None;
+                }
+            }
+            Flow::Return if ins.word == RET && ops[i - 1].ins.word == pop => terminal = true,
+            Flow::Jump(t) | Flow::Conditional(t) if t > ins.pc => {
+                // A branch straight to RET would bypass the frame restore.
+                let k = usize::try_from((t - first.pc) / 4).ok()?;
+                let target = &ops.get(k)?.ins;
+                if target.pc != t || target.word == RET {
+                    return None;
+                }
+            }
+            Flow::Next if pure(ins.word, mask) => {}
+            _ => return None,
+        }
+    }
+    (terminal && calls.next().is_none()).then_some(Exit {
+        mask,
+        pop,
+        join: join?,
+    })
+}
+
+fn constant(w: u32, kind: u8, is_ref: bool) -> Option<String> {
+    if is_ref {
+        return matches!(w, 0xaa1f03e0 | 0x2a1f03e0 | 0xd2800000 | 0x52800000)
+            .then(|| "null".to_owned());
+    }
+    let imm = w >> 5 & 0xffff;
+    let value = match w & 0xffe0_001f {
+        0x5280_0000 => imm as i32,
+        0x1280_0000 => !(imm as i32),
+        _ if w == 0x2a1f03e0 => 0,
+        _ => return None,
+    };
+    match kind {
+        2 if value == 0 || value == 1 => Some((value == 1).to_string()),
+        8 => Some(value.to_string()),
+        9 => Some(format!("{}u", value as u32)),
+        _ => None,
+    }
+}
+
+pub(super) fn recover(
+    model: &Model<'_>,
+    id: usize,
+    g: &Graph,
+    bytes: &[u8],
+    eh: &ExceptionGraph,
+    d: &Dispatch,
+) -> Option<Clause> {
+    let ExceptionGraph::Decoded { edges, sites, .. } = eh else {
+        return None;
+    };
+    let method = &model.md.methods[id];
+    let ret = model.info(method.return_type as u32)?;
+    if ret.by_ref {
+        return None;
+    }
+    let exit = protected(&g.steps, edges.iter().map(|e| e.call), |t| {
+        if model.unique(t).is_some() {
+            return Some(false);
+        }
+        (model.helpers.get(&t)?.name == "il2cpp_codegen_throw_null_reference_exception")
+            .then_some(true)
+    })?;
+    if d.writes & !(exit.mask | 0x3ffff) != 0 {
+        return None;
+    }
+    let code = Detached::new(g.steps[0].ins.pc, bytes, g);
+    let wrapper = Wrapper {
+        model,
+        code: &code,
+        sites,
+    };
+    let a = wrapper.accepted(d, &sites[edges.first()?.site].actions, |_| None)?;
+    if exit.mask & (1 << a.saved) == 0 {
+        return None;
+    }
+    let pc = a.pc;
+    if ret.kind == 1 && code.word(pc)? == exit.pop {
+        let t = destination(pc + 4, code.word(pc + 4)?, false)?;
+        if model.helpers.get(&t)?.name != "__cxa_end_catch"
+            || wrapper.site(pc + 4)?.landing_pad.is_some()
+        {
+            return None;
+        }
+        return Some(if a.object {
+            Clause::All
+        } else {
+            Clause::Exception(String::new())
+        });
+    }
+    if a.object {
+        return None;
+    }
+    let mut p = pc;
+    let report = code.word(p)? == 0xf9400000 | (a.saved << 5) | a.saved;
+    if report {
+        p += 4;
+    }
+    wrapper.call(p, "__cxa_end_catch")?;
+    if wrapper.site(p)?.landing_pad.is_some() {
+        return None;
+    }
+    p += 4;
+    let effect = if report {
+        let (class, reporter, next) = reporter(&wrapper, p, a.saved)?;
+        if model.signature(id).contains("__caught") {
+            return None;
+        }
+        p = next;
+        Some((class, reporter))
+    } else {
+        None
+    };
+    let result = if ret.kind == 1 {
+        String::new()
+    } else {
+        let value = constant(code.word(p)?, ret.kind, reference(model, ret))?;
+        p += 4;
+        value
+    };
+    if destination(p, code.word(p)?, false)? != exit.join {
+        return None;
+    }
+    Some(if let Some((class, method)) = effect {
+        Clause::Report {
+            class,
+            method,
+            result,
+        }
+    } else {
+        Clause::Exception(result)
+    })
+}
+
+// An accepted exception may be passed to a public static void method.
+// Require its exact parameter type and the declaring class as the target
+// of the preceding initialization. Fail closed on any other side effect.
+fn reporter(w: &Wrapper<'_>, pc: u64, saved: u32) -> Option<(String, String, u64)> {
+    use crate::model::ident;
+    let m = w.model;
+    let op = |k: u64| w.code.word(pc + k * 4);
+    let target = destination(pc + 32, op(8)?, true)?;
+    let method = &m.md.methods[m.unique(target)?];
+    let [param] = method.parameters.as_slice() else {
+        return None;
+    };
+    w.system_exception(param.type_index as u32)?;
+    let ret = m.info(method.return_type as u32)?;
+    let class = m.typedef(method.declaring_type);
+    if method.flags & 0x817 != 0x16
+        || method.generic_container != -1
+        || ret.kind != 1
+        || ret.by_ref
+        || class.flags & 7 != 1
+        || class.declaring_type != -1
+        || class.generic_container != -1
+        || class.namespace.is_empty()
+        || ident(&method.name) != method.name
+        || ident(&class.name) != class.name
+        || class.namespace.split('.').any(|n| ident(n) != n)
+    {
+        return None;
+    }
+    if w.initialized_type(pc)? != class.byval_type as u32 {
+        return None;
+    }
+    w.call(pc + 20, "il2cpp_runtime_class_init")?;
+    let load = op(3)?;
+    let tmp = load & 31;
+    if !(1..=17).contains(&tmp)
+        || load & 0xffc0_03e0 != 0xb940_0000
+        || i64::from(load >> 10 & 4095) * 4 != m.class_init_offset?
+        || op(4)? != 0x35000040 | tmp
+        || op(6)? != 0xaa0003e0 | saved << 16
+        || op(7)? != 0xaa1f03e1
+    {
+        return None;
+    }
+    for k in [8, 20, 32] {
+        if w.site(pc + k)?.landing_pad.is_some() {
+            return None;
+        }
+    }
+    Some((
+        format!("global::{}.{}", class.namespace, class.name),
+        method.name.to_string(),
+        pc + 36,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BODY: [u32; 7] = [
+        0xa9bf4ffe, 0x94000100, 0x36000060, 0x52800021, 0x94000200, 0xa8c14ffe, RET,
+    ];
+    fn check(words: &[u32], calls: &[u64]) -> Option<Exit> {
+        let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 1).ok()?;
+        protected(&g.steps, calls.iter().copied(), |_| Some(false))
+    }
+
+    #[test]
+    fn every_effect_must_be_a_protected_call() {
+        assert!(!pure(0x52c00000, 0));
+        assert!(!pure(0x12e00000, 0));
+        assert!(pure(0xd2c00000, 0));
+        let calls = [0x1004, 0x1010];
+        assert_eq!(check(&BODY, &calls).unwrap().join, 0x1014);
+        for list in [&calls[..1], &calls[1..], &[0x1004, 0x100c, 0x1010]] {
+            assert!(check(&BODY, list).is_none());
+        }
+        for op in [
+            0xf9000020, 0xf9400020, 0xd63f0100, 0xaa0103fe, 0xaa0003f6, 0x910043ff,
+        ] {
+            let mut words = BODY;
+            words[3] = op;
+            assert!(check(&words, &calls).is_none());
+        }
+    }
+
+    #[test]
+    fn no_bypassed_restore_or_changed_frame() {
+        for (i, w) in [
+            (0, 0xa9be4ffe),
+            (2, 0x36000080),
+            (2, 0x36ffffe0),
+            (5, 0xa8c153fe),
+            (5, 0xa8c24ffe),
+        ] {
+            let mut words = BODY;
+            words[i] = w;
+            assert!(check(&words, &[0x1004, 0x1010]).is_none());
+        }
+    }
+
+    #[test]
+    fn exception_result_respects_return_abi() {
+        assert_eq!(constant(0x12800000, 8, false).as_deref(), Some("-1"));
+        assert_eq!(
+            constant(0x12800000, 9, false).as_deref(),
+            Some("4294967295u")
+        );
+        assert_eq!(constant(0x52800020, 2, false).as_deref(), Some("true"));
+        assert_eq!(constant(0xaa1f03e0, 0x12, true).as_deref(), Some("null"));
+        for (w, t, r) in [
+            (0x52800040, 2, false),
+            (0x52800021, 8, false),
+            (0x52800020, 0x12, true),
+            (0x52800020, 10, false),
+            (0x52800020, 12, false),
+            (0x52a00020, 8, false),
+        ] {
+            assert!(constant(w, t, r).is_none());
+        }
+    }
+}

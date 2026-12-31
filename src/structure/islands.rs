@@ -68,7 +68,7 @@ impl Writer<'_> {
         }
         let d = r.depth;
         guard.emit(&mut self.out, d, None);
-        if self.style == Style::Cascade {
+        if self.style >= Style::Cascade {
             self.out.pop();
             self.out.push_str(" {\n");
         } else {

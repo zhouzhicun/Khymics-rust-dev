@@ -465,9 +465,17 @@ impl Scan {
         p.locals += 1;
         p.typed.insert(local, ty);
         p.silent.insert(addr);
+        let dead_zeros = slot.sites.len() > 1
+            && missing_definitions::<true>(g, &[(start, &observed, false)], &self.pops) == 0;
         for store in &slot.sites {
-            p.actions
-                .insert((g.steps[store.i].ins.pc, 0), Action::SaveScalar(local));
+            let step = &g.steps[store.i];
+            let dead = dead_zeros && matches!(step.ins.operands[0].as_str(), "wzr" | "xzr");
+            let action = if dead {
+                Action::Drop
+            } else {
+                Action::SaveScalar(local)
+            };
+            p.actions.insert((step.ins.pc, 0), action);
         }
         p.actions.insert((call.ins.pc, 0), Action::Borrow(local));
         Some(())
@@ -585,8 +593,8 @@ mod tests {
             .insert(0x4100, crate::model::AddressMethods::Single(0));
         let prove = |store, extra, stack| {
             let bytes = [
-                0xd10083ff, 0xf9000bfe, store, 0x94000040, 0x910033e0, 0x9400003b, extra,
-                0xf9400bfe, 0x910083ff, 0xd65f03c0,
+                0xd10083ff, 0xf9000bfe, 0xb9000fff, store, 0x94000040, 0x910033e0, 0x9400003a,
+                extra, 0xf9400bfe, 0x910083ff, 0xd65f03c0,
             ]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -606,7 +614,11 @@ mod tests {
             scan.mark_overlaps();
             let mut p = Plan::default();
             scan.scalar_receiver(&g, &mut p, &m, &Analysis::default(), index);
-            p.action(0x4014, 0)
+            if p.action(0x4018, 0) == Action::Borrow(0) {
+                assert_eq!(p.action(0x4008, 0), Action::Drop); // pure zero overwritten before use
+                assert_eq!(p.action(0x400c, 0), Action::SaveScalar(0));
+            }
+            p.action(0x4018, 0)
         };
         let store = 0xb9000fe0; // str w0, [sp,#12]
         let nop = 0xd503201f;
@@ -620,5 +632,43 @@ mod tests {
         ] {
             assert_eq!(rejected, Action::Keep);
         }
+    }
+}
+
+#[cfg(test)]
+mod definitions {
+    use super::*;
+    #[test]
+    fn initialized_zero_is_dead_only_with_a_full_overwrite_on_every_path() {
+        let check = |skip: u32, final_store| {
+            let words = [
+                0xd10083ff,
+                0xb9000fe0,
+                0xb9000fff,
+                skip,
+                final_store,
+                0x910033e0,
+                0x94000030,
+                0x910083ff,
+                0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |_| 1, 1).unwrap();
+            let mut scan = Scan::default();
+            walk(&g, |block, i, state, e| {
+                scan.observe(&g, Site { block, i, n: 0 }, state, e, &|_| Some(0), None)
+            });
+            let slot = scan.slots.get_mut(&-20).unwrap();
+            slot.sites.push(scan.arguments[0].0);
+            let slots = [(-20, &*slot, false)];
+            assert_eq!(uninitialized(&g, &slots, &scan.pops), 0);
+            missing_definitions::<true>(&g, &slots, &scan.pops) == 0
+        };
+        assert!(check(0xd503201f, 0xb9000fe0));
+        assert!(!check(0x34000040, 0xb9000fe0)); // CBZ bypasses the new value
+        assert!(!check(0xd503201f, 0xb9000fff)); // a final zero is observable
     }
 }

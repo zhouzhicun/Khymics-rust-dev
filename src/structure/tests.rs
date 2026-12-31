@@ -125,11 +125,19 @@ fn check_copies(edges: &[&[usize]], copies: bool) -> String {
             rows.extend([head, "{"]);
             continue;
         }
-        // The compact layout may put a bare transfer on the guard line.
+        // Split the fixture's single SSA assignment exactly as we split
+        // bare transfers. All edge identifiers are still checked below.
         if row.starts_with("if (")
             && let Some((cond, transfer)) = row.rsplit_once(") ")
         {
-            assert!(transfer.starts_with("goto ") || matches!(transfer, "continue;" | "break;"));
+            let copy = transfer
+                .strip_prefix('p')
+                .and_then(|s| s.strip_suffix(';'))
+                .and_then(|s| s.split_once(" = v"))
+                .is_some_and(|(p, v)| p.parse::<usize>().is_ok() && v.parse::<usize>().is_ok());
+            assert!(
+                copy || transfer.starts_with("goto ") || matches!(transfer, "continue;" | "break;")
+            );
             rows.push(&row[..cond.len() + 1]);
             rows.push(transfer);
         } else {
@@ -1486,5 +1494,144 @@ fn moved_arm_keeps_newline_without_else_and_copies_with_else() {
         assert_eq!(w.out.contains("else\n"), keep);
         assert_eq!(w.out.contains("p1 = v0;"), keep);
         assert_eq!(w.out.contains("p1 = v3;"), keep);
+    }
+}
+
+#[test]
+fn compact_copy_requires_one_assignment_and_an_exclusive_arm() {
+    for shape in 0..8 {
+        let (mut g, mut c, v) = graph(&[&[2, 1], &[2], &[]]);
+        c[1].body.clear();
+        if shape != 1 {
+            g.blocks[1].phis.clear();
+        }
+        let mut overrides = EdgeValues::from([((1, 2), "FromEdge()".to_owned())]);
+        match shape {
+            2 => g.blocks[1].preds.push(2),
+            3 => c[1].body.push("work();".into()),
+            4 => {
+                overrides.insert((1, 2), "long".repeat(40));
+            }
+            5 => {
+                overrides.insert((1, 2), "value /* annotated */".into());
+            }
+            6 => {
+                overrides.insert((1, 2), "x; y = z".into());
+            }
+            7 => {
+                overrides.insert((1, 2), "x\n+y".into());
+            }
+            _ => {}
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &overrides,
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Brief;
+        w.out.push_str("    if (test)\n");
+        let r = Region {
+            end: 2,
+            then: Some(2),
+            enclosing: None,
+            depth: 1,
+        };
+        let done = w.copy_arm(0, 1, 2, r);
+        assert_eq!(done, shape == 0);
+        assert_eq!(
+            w.out,
+            if done {
+                "    if (test) p2 = FromEdge();\n"
+            } else {
+                "    if (test)\n"
+            }
+        );
+    }
+}
+
+#[test]
+fn a_tuple_copy_is_still_a_single_parallel_assignment() {
+    let (mut g, mut c, v) = graph(&[&[2, 1], &[2], &[]]);
+    c[1].body.clear();
+    g.blocks[1].phis.clear();
+    g.blocks[2].phis.push(Phi {
+        reg: 1,
+        id: 1,
+        args: vec![(Some(1), 2)],
+    });
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let mut w = detached_writer(&view, &c, &v);
+    w.style = Style::Brief;
+    w.out.push_str("    else\n");
+    let r = Region {
+        end: 2,
+        then: Some(2),
+        enclosing: None,
+        depth: 1,
+    };
+    assert!(w.copy_arm(0, 1, 2, r));
+    assert_eq!(w.out, "    else (p2, p1) = (v1, p2);\n");
+}
+
+#[test]
+fn transfer_tie_requires_a_strict_saving_without_extra_labels() {
+    let old = (
+        "    if (flag)\n        goto L_DEAD;\nL_DEAD:\n    return;\n".into(),
+        1,
+    );
+    let compact = (
+        "    if (flag) goto L_DEAD;\nL_DEAD:\n    return;\n".into(),
+        1,
+    );
+    assert!(shorter(&old, &compact));
+    assert!(!shorter(&compact, &compact));
+    assert!(!shorter(&old, &("L_A:\nL_B:\nreturn;\n".into(), 1)));
+    assert!(!shorter(&old, &("         return;\n".into(), 1)));
+    assert!(!shorter(&old, &(compact.0.clone(), 2)));
+}
+
+#[test]
+fn a_switch_transfer_stays_separate_when_the_case_owns_an_assignment() {
+    for copies in [false, true] {
+        let (mut g, c, v) = table_with_forward_stub();
+        g.blocks[4].preds.push(3);
+        if copies {
+            g.blocks[4].phis.push(Phi {
+                reg: 0,
+                id: 4,
+                args: vec![(Some(1), 9), (Some(3), 11)],
+            });
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Brief;
+        w.region(
+            1,
+            Region {
+                end: 8,
+                then: None,
+                enclosing: None,
+                depth: 1,
+            },
+        );
+        let arm = w
+            .out
+            .split_once("case 1:")
+            .unwrap()
+            .1
+            .split_once("case 2:")
+            .unwrap()
+            .0;
+        assert_eq!(arm.starts_with(" goto L_4;\n"), !copies);
+        assert_eq!(arm.contains("p4 = v1;"), copies);
     }
 }
