@@ -7,6 +7,8 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod defaults;
+
 pub(crate) fn unpack(word: u64, version: u32) -> Option<(u32, u32)> {
     let token = u32::try_from(word).ok()?;
     if version < 27 || token & 1 == 0 {
@@ -74,6 +76,7 @@ fn usage(model: &Model<'_>, va: u64) -> Option<(u32, u32, String)> {
 
 #[derive(Default)]
 pub(crate) struct Facts {
+    pub default_classes: Vec<(Id, Option<Id>, &'static str)>,
     // labels consumed by the emitter, keyed by the exact definition
     pub slots: HashMap<Id, String>,
     // A slot address fetched via a fixed, read-only relocation. The
@@ -195,7 +198,12 @@ fn address(s: &Step, values: &Addresses, model: &Model<'_>) -> Option<(Reg, Addr
             let base = values.get(&base)?;
             let slot = base.va.checked_add_signed(m.offset)?;
             let pointer = model.native.pointer(slot)?;
-            if !model.native.writable_slot(pointer) {
+            if !model.native.writable_slot(pointer)
+                && !(model.defaults.as_ref().is_some_and(|t| t.base == pointer)
+                    && i.word & 0xffc0_0000 == 0xf940_0000
+                    && base.fixed
+                    && model.native.fixed_pointer(slot))
+            {
                 return None;
             }
             Address {
@@ -433,6 +441,14 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                         f.derefs.insert(dst, value);
                     }
                 }
+                continue;
+            }
+            if (addr.fixed || addr.via_relro)
+                && s.ins.word & 0xffc0_0000 == 0xf940_0000
+                && let Some(ty) = model.defaults.as_ref().and_then(|t| t.class(va))
+            {
+                f.default_classes
+                    .push((dst, addr.via_relro.then_some(src), ty));
                 continue;
             }
             let Some((kind, idx, label)) = usage(model, va) else {

@@ -388,3 +388,61 @@ fn a_following_mutable_reload_keeps_its_own_guard_and_the_class_merge() {
         assert!(p.retired_phis.is_empty());
     }
 }
+
+#[test]
+fn default_class_covers_only_private_reads_and_confirmed_initializers() {
+    use crate::helpers::Helper;
+    let init = Helper::new("il2cpp_codegen_runtime_class_init_guarded", 1, false);
+    for (extra, helper, cover_class, cover_base) in [
+        (0xd503201f, init, true, true),
+        (0xaa0003f4, init, false, false), // class escapes in x20
+        (0xaa1303f4, init, true, false),  // table escapes in x20
+        (0xd503201f, Helper::new(init.name, 2, false), false, false),
+        (0xd503201f, Helper::new(init.name, 1, true), false, false),
+        (
+            0xd503201f,
+            Helper::new("il2cpp_codegen_initialize_runtime_metadata", 1, false),
+            false,
+            false,
+        ),
+    ] {
+        let g = graph(&[
+            0xf9400293, 0xf9401660, extra, 0xb940e008, 0x35000048, 0x94000030, 0xaa1503fe,
+            0xd65f03c0,
+        ]);
+        let base = g.steps[0].written(19).unwrap();
+        let class = g.steps[1].written(0).unwrap();
+        let mut facts = Facts::default();
+        facts.default_classes.push((class, Some(base), "Boolean"));
+        let mut plan = Initializers::default();
+        plan.wrappers(&g, &HashMap::from([((0xd4, 0xb940e000), 0x200)]));
+        assert_eq!(plan.guarded.get(&5), Some(&0x200));
+        plan.defaults(&g, &facts, &HashMap::from([(0x200, helper)]));
+        assert_eq!(
+            plan.defaults.get(&5).copied(),
+            cover_class.then_some("Boolean")
+        );
+        assert_eq!(plan.consumed.contains(&class), cover_class);
+        assert_eq!(plan.consumed.contains(&base), cover_base);
+    }
+}
+
+#[test]
+fn default_classes_sharing_one_table_require_complete_coverage() {
+    use crate::helpers::Helper;
+    let g = graph(&[
+        0xf9400293, 0xf9401660, 0x94000030, 0xf9404660, 0x94000030, 0xaa1503fe, 0xd65f03c0,
+    ]);
+    let base = g.steps[0].written(19).unwrap();
+    let init = Helper::new("il2cpp_runtime_class_init", 1, false);
+    let mut facts = Facts::default();
+    for (i, ty) in [(1, "Boolean"), (3, "Char")] {
+        facts
+            .default_classes
+            .push((g.steps[i].written(0).unwrap(), Some(base), ty));
+        let mut plan = Initializers::default();
+        plan.defaults(&g, &facts, &HashMap::from([(0xc8, init), (0xd0, init)]));
+        assert_eq!(plan.defaults.len(), facts.default_classes.len());
+        assert_eq!(plan.consumed.contains(&base), i == 3);
+    }
+}

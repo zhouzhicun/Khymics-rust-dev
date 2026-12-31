@@ -2,6 +2,7 @@
 //! call on the original receiver. A derived allocation is stronger evidence
 //! only if its own constructor is a verified forwarding thunk.
 mod capture;
+mod forwarded;
 mod initializers;
 mod inline;
 mod reference;
@@ -100,10 +101,58 @@ fn inlined_parent(m: &Model<'_>, child: u32, target: &MethodDef, addr: u64) -> O
     empty_thunk(m, start + index, addr)
 }
 
+// A sequence of register-only tail thunks ending in RET has no
+// externally observable constructor effects. Prove every link against
+// its immediate parent, including the exact method registration. Read
+// at most three instructions per method. Return the number of forwarding
+// jumps so declaration staging can distinguish a chain from a bare RET.
+fn empty_chain(m: &Model<'_>, mut id: usize, mut addr: u64) -> Option<usize> {
+    const RET: u32 = 0xd65f03c0;
+    for depth in 0..8 {
+        let f = m.md.methods.get(id)?;
+        if m.unique(addr) != Some(id)
+            || m.addresses.get(id)? != &Some(addr)
+            || !instance(m, f)
+            || !f.parameters.is_empty()
+        {
+            return None;
+        }
+        let read = |pc| {
+            Some(u32::from_le_bytes(
+                m.native.bytes_at(pc, 4)?.try_into().ok()?,
+            ))
+        };
+        let mut pc = addr;
+        let mut word = read(pc)?;
+        if matches!(word, 0xd503245f | 0xd50324df) {
+            pc = pc.checked_add(4)?;
+            word = read(pc)?;
+        }
+        if word == RET {
+            return Some(depth);
+        }
+        if null_context(word) {
+            pc = pc.checked_add(4)?;
+            word = read(pc)?;
+        }
+        let Flow::Jump(parent) = crate::arm64::decode(word, pc).flow else {
+            return None;
+        };
+        let (start, body) = m.body(id, 3).ok()?;
+        if start != addr || body.len() as u64 != pc - addr + 4 {
+            return None;
+        }
+        id = m.unique(parent)?;
+        direct_base(m, f.declaring_type, m.md.methods.get(id)?)?;
+        addr = parent;
+    }
+    None
+}
+
 impl Writer<'_> {
     // A constructor may contain field initializers *before* its base
     // call. Do not hoist them or move an effectful call into the header.
-    // With a verified immediate RET as the entire executable path, C#'s
+    // When a complete parent chain has no effects, C#'s
     // implicit base() is sufficient. No hidden argument is consumed.
     pub(super) fn empty_base(&self, s: &Step, addr: u64, target: usize) -> bool {
         let m = self.model;
@@ -122,15 +171,7 @@ impl Writer<'_> {
         {
             return false;
         }
-        let read = |pc| {
-            m.native
-                .bytes_at(pc, 4)
-                .and_then(|b| Some(u32::from_le_bytes(b.try_into().ok()?)))
-        };
-        const RET: u32 = 0xd65f03c0;
-        matches!(read(addr), Some(RET))
-            || (matches!(read(addr), Some(0xd503245f | 0xd50324df))
-                && addr.checked_add(4).and_then(read) == Some(RET))
+        empty_chain(m, target, addr).is_some()
     }
 
     // Match the original SSA definitions, including through X-register
@@ -401,10 +442,10 @@ impl Writer<'_> {
             return None;
         }
         let parent = m.md.methods.get(target_id)?;
-        if !parent.parameters.is_empty() {
-            return None;
-        }
         direct_base(m, owner, parent)?;
+        if !parent.parameters.is_empty() {
+            return self.forwarded_allocation(s, allocated, owner, addr, parent);
+        }
         // The original sequence must pass a null hidden argument just as
         // the thunk does. No intervening effects, escaping stores or calls.
         let mut allocated_here = false;

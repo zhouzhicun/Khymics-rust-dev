@@ -284,6 +284,7 @@ impl Scan {
                 g,
                 plan,
                 &offsets,
+                Some(m),
                 |t| indirect_prefix(m, t),
                 |site| argument_bytes(g, m, site).or_else(|| managed_bytes(g, m, a, facts?, site)),
             );
@@ -295,6 +296,7 @@ impl Scan {
         g: &Graph,
         plan: &mut Plan,
         offsets: &[Option<i64>; 20],
+        model: Option<&Model<'_>>,
         prefix: impl Fn(u64) -> Option<i64>,
         bytes: impl Fn(Site) -> Option<i64>,
     ) {
@@ -302,7 +304,10 @@ impl Scan {
             self.terminal_pair(g, plan, offsets);
             return;
         }
-        if self.try_area(g, plan, offsets, &prefix, &bytes).is_some() {
+        if self
+            .try_area(g, plan, offsets, model, &prefix, &bytes)
+            .is_some()
+        {
             return;
         }
         // Even if an escaped pointer can observe a save, it cannot
@@ -317,7 +322,7 @@ impl Scan {
             && simd.iter().any(Option::is_some)
             && simd.iter().flatten().all(|&d| d % 8 == 0 && d < base)
         {
-            self.try_area(g, plan, gpr, &prefix, &bytes);
+            self.try_area(g, plan, gpr, model, &prefix, &bytes);
         }
     }
 
@@ -407,16 +412,132 @@ impl Scan {
         }
     }
 
+    // SSA does not include hidden call arguments, and RET alone need not
+    // clobber X0. Require the actual register to be overwritten, or dead
+    // through the method return, on every path. Bound the search and
+    // reject indirect control transfers and unresolved exits.
+    fn retired(g: &Graph, block: usize, first: usize, r: Reg, model: Option<&Model<'_>>) -> bool {
+        let mut pending = vec![(block, first)];
+        let mut seen = HashSet::new();
+        let mut budget = 160;
+        'walk: while let Some((block, from)) = pending.pop() {
+            if !seen.insert((block, from)) {
+                continue;
+            }
+            let b = &g.blocks[block];
+            for step in &g.steps[from..b.ops.end] {
+                // On a cold terminal edge a known runtime throw does not
+                // consume the indirect-result register, nor can it return.
+                if r == 8
+                    && b.edges.is_empty()
+                    && step.ins.pc == g.steps[b.ops.end - 1].ins.pc
+                    && let Flow::Call(t) = step.ins.flow
+                    && step.read(8).is_none()
+                    && model.is_some_and(|m| m.helpers.get(&t).is_some_and(|h| h.noreturn()))
+                {
+                    continue 'walk;
+                }
+                if budget == 0
+                    || step.read(r).is_some()
+                    || matches!(
+                        step.ins.flow,
+                        Flow::Call(_) | Flow::CallIndirect | Flow::JumpIndirect
+                    )
+                    || step.ins.mnemonic == ".word"
+                {
+                    return false;
+                }
+                budget -= 1;
+                if step.written(r).is_some() || step.ins.flow == Flow::Return {
+                    continue 'walk;
+                }
+            }
+            if b.edges.is_empty() {
+                return false;
+            }
+            for target in &b.edges {
+                let Some(&next) = g.index.get(target) else {
+                    return false;
+                };
+                pending.push((next, g.blocks[next].ops.start));
+            }
+        }
+        true
+    }
+
+    // A compiler may reload a private pointer just to read a scalar or
+    // call an empty function. Keep all of those operations. Only relax
+    // the veto on removal of *other*, disjoint unwind-backed spills.
+    fn private_read(
+        g: &Graph,
+        site: Site,
+        payload: Option<(i64, i64)>,
+        model: Option<&Model<'_>>,
+    ) -> bool {
+        let Some(r) = site.reg(g).filter(|r| *r < 30) else {
+            return false;
+        };
+        let op = &g.steps[site.i];
+        if !op.ins.operands[site.n].starts_with('x')
+            || op
+                .ins
+                .memory
+                .as_ref()
+                .is_none_or(|m| m.writeback || m.base != "sp")
+        {
+            return false;
+        }
+        let Some(id) = op.written(r) else {
+            return false;
+        };
+        if g.uses[id as usize] != 1 {
+            return false;
+        }
+        let end = g.blocks[site.block].ops.end.min(site.i + 9);
+        for i in site.i + 1..end {
+            let s = &g.steps[i];
+            if s.read(r) == Some(id) {
+                if r == 0
+                    && let Flow::Call(target) = s.ins.flow
+                    && let Some(m) = model
+                {
+                    return m.unique(target).is_some()
+                        && !m.helpers.contains_key(&target)
+                        && m.native.bytes_at(target, 4) == Some(&0xd65f03c0u32.to_le_bytes()[..])
+                        && Self::retired(g, site.block, i + 1, r, model);
+                }
+                let width = match s.ins.word & !0x3ff {
+                    0xf9400000 => 8,
+                    0xb9400000 => 4,
+                    0x79400000 => 2,
+                    0x39400000 => 1,
+                    _ => return false,
+                };
+                return payload.is_some_and(|(ptr, base)| ptr % width == 0 && ptr <= base - width)
+                    && (s.ins.word >> 5) & 31 == u32::from(r)
+                    && (s.written(r).is_some() || Self::retired(g, site.block, i + 1, r, model));
+            }
+            if s.ins.flow != Flow::Next
+                || s.ins.mnemonic == ".word"
+                || s.written(SP).is_some()
+                || s.written(crate::graph::MEM).is_some()
+            {
+                return false;
+            }
+        }
+        false
+    }
+
     // A temporary can reuse storage that was previously read as an
     // overlapping aggregate. Keep every application operation. Only the
-    // unwind-backed save area may be elided, and only if no later path
-    // can recover even a single byte of this pointer from the frame.
+    // unwind-backed save area may be elided. A read of a live pointer
+    // needs a complete disjoint-use proof; partial observations still fail.
     fn isolated_copy(
         &self,
         g: &Graph,
-        p: i64,
-        store: Site,
+        (p, ptr, store): (i64, i64, Site),
         base: i64,
+        model: Option<&Model<'_>>,
         prefix: &impl Fn(u64) -> Option<i64>,
     ) -> Option<()> {
         if self.pointer_slots.len() > 32 || self.outgoing_end.is_some_and(|end| end > p) {
@@ -429,6 +550,19 @@ impl Scan {
         // path. Unknown or partial writes cannot retire the old pointer.
         // Start inside the store block, then use whole-block effects for
         // successors (including any loop back through the store block).
+        let full = self.arguments.iter().all(|(_, a)| *a >= p + 8)
+            && self
+                .slots
+                .range(p.saturating_sub(15)..p + 8)
+                .all(|(&start, slot)| {
+                    slot.sites.iter().all(|s| {
+                        s.load(g)
+                            || layout(&g.steps[s.i].ins).is_some_and(|(width, _)| {
+                                let end = start + width;
+                                end <= p || start <= p && end >= p + 8
+                            })
+                    })
+                });
         let mut effects = HashMap::new();
         let mut tail = (usize::MAX, true);
         let mut record = |site: Site, kills: bool| {
@@ -451,6 +585,13 @@ impl Scan {
                 }
                 let kills = !site.load(g);
                 if kills && !(start <= p && end >= p + 8) {
+                    continue;
+                }
+                if !kills
+                    && start == p
+                    && width == 8
+                    && Self::private_read(g, site, full.then_some((ptr, base)), model)
+                {
                     continue;
                 }
                 record(site, kills);
@@ -506,6 +647,7 @@ impl Scan {
         g: &Graph,
         plan: &mut Plan,
         offsets: &[Option<i64>],
+        model: Option<&Model<'_>>,
         prefix: &impl Fn(u64) -> Option<i64>,
         bytes: &impl Fn(Site) -> Option<i64>,
     ) -> Option<()> {
@@ -554,7 +696,7 @@ impl Scan {
                 return None;
             }
             if slot.blocked || slot.sites.iter().any(|s| s.load(g)) {
-                self.isolated_copy(g, p, store, base, prefix)?;
+                self.isolated_copy(g, (p, ptr, store), base, model, prefix)?;
             }
             copied.insert(p);
         }
@@ -763,4 +905,81 @@ fn indirect_result_needs_a_non_hfa_payload_without_prefix_padding() {
     assert_eq!(indirect_prefix(&m, 0x1000), None);
     assert_eq!(indirect_prefix(&model(&make(10, 32)), 0x1000), None);
     assert_eq!(indirect_prefix(&model(&make(13, 24)), 0x1000), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_noop_receiver_must_be_dead_even_after_its_call() {
+    use crate::{input::Inputs, model::AddressMethods};
+    const RET: u32 = 0xd65f03c0;
+    const NOP: u32 = 0xd503201f;
+    let accepted = |word: u32, after: u32| {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x100..0x104].copy_from_slice(&word.to_le_bytes());
+        let data = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&data).unwrap();
+        m.address_map.insert(0x4100, AddressMethods::Single(0));
+        let bytes = [0xf94007e0, 0x9400003f, after, RET]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x4000, &bytes, |_| 1, 0).unwrap();
+        Scan::private_read(
+            &g,
+            Site {
+                block: 0,
+                i: 0,
+                n: 0,
+            },
+            None,
+            Some(&m),
+        )
+    };
+    assert!(accepted(RET, NOP));
+    assert!(!accepted(NOP, NOP));
+    assert!(!accepted(RET, 0xaa0003e2)); // mov x2,x0
+    assert!(!accepted(RET, 0x9400003e)); // another call
+}
+
+#[cfg(test)]
+#[test]
+fn a_throw_must_be_terminal_and_must_not_consume_the_hidden_result() {
+    use crate::{helpers::Helper, input::Inputs};
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    let data = Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let mut model = Model::load(&data).unwrap();
+    let accepted = |m: &Model, terminal: bool, args: u128| {
+        let bytes = [0xf94007e8u32, 0xf9400103, 0x9400003e, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g =
+            Graph::build_with_islands(0x4000, &bytes, |_| args, 0, |_| terminal, |_| None).unwrap();
+        Scan::private_read(
+            &g,
+            Site {
+                block: 0,
+                i: 0,
+                n: 0,
+            },
+            Some((-64, -32)),
+            Some(m),
+        )
+    };
+    assert!(!accepted(&model, true, 0));
+    model.helpers.insert(
+        0x4100,
+        Helper::new("il2cpp_codegen_throw_null_reference_exception", 0, false),
+    );
+    assert!(accepted(&model, true, 0));
+    assert!(!accepted(&model, false, 0));
+    assert!(!accepted(&model, true, 1 << 8));
 }

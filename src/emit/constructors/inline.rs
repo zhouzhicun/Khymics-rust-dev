@@ -5,6 +5,7 @@ use super::*;
 
 pub(in crate::emit) enum Forward {
     Empty,
+    Arguments(Vec<String>),
     // The exact caller steps accounted for by the inlined constructor.
     // Unused indices are outside every instruction range.
     Inline { argument: String, steps: [usize; 4] },
@@ -114,6 +115,64 @@ pub(super) fn visible(m: &Model<'_>, mut owner: u32, caller: u32) -> Option<()> 
 }
 
 impl Writer<'_> {
+    fn separate_receiver_read(&self, op: &Step) -> bool {
+        // An ordinary LDR from this, never a writeback, volatile
+        // acquire, or the newly allocated constructor receiver.
+        let m = self.model;
+        if m.md.methods[self.id].flags & 16 != 0
+            || m.typedef(m.md.methods[self.id].declaring_type).bitfield & 1 != 0
+            || op.ins.word & 0xffc0_0000 != 0xf940_0000
+            || !matches!(
+                self.analysis.access(m, op, 0, 8),
+                Some(crate::infer::Access::Member(0, _))
+            )
+            || self.managed_access(op, 0, 8).is_none()
+        {
+            return false;
+        }
+        // Require a prior successful instance field read on every
+        // incoming path. Bound the predecessor walk and reject back edges.
+        let current = self.g.blocks.partition_point(|b| b.ops.end <= self.at);
+        let mut pending = vec![current];
+        let mut seen = std::collections::HashSet::new();
+        let mut budget = 128;
+        while let Some(i) = pending.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let b = &self.g.blocks[i];
+            let mut proven = false;
+            for s in &self.g.steps[b.ops.start..b.ops.end.min(self.at)] {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                if matches!(s.ins.word & 0xffc0_0000, 0xb940_0000 | 0xf940_0000)
+                    && matches!(
+                        self.analysis
+                            .access(m, s, 0, if s.ins.word >> 30 == 3 { 8 } else { 4 }),
+                        Some(crate::infer::Access::Member(0, _))
+                    )
+                {
+                    proven = true;
+                    break;
+                }
+            }
+            if !proven {
+                if i == 0
+                    || b.preds.is_empty()
+                    || b.preds.len() > budget
+                    || b.preds.iter().any(|&p| p >= i)
+                {
+                    return false;
+                }
+                budget -= b.preds.len();
+                pending.extend(b.preds.iter().copied());
+            }
+        }
+        true
+    }
+
     pub(super) fn integer_initializer(
         &self,
         allocated: Id,
@@ -230,6 +289,18 @@ impl Writer<'_> {
                         }
                         steps[3] = j;
                         break;
+                    }
+                    // The scheduler can insert a load from the original
+                    // (already dereferenced) receiver before the final
+                    // store to the fresh, unescaped object. Keep the load
+                    // after the static call, in its original memory epoch.
+                    if op.ins.op == Op::Load
+                        && j == index + 2
+                        && op.read(MEM) == call.written(MEM)
+                        && empty_chain(m, m.unique(parent)?, parent).is_some()
+                        && self.separate_receiver_read(op)
+                    {
+                        continue;
                     }
                     let word = op.ins.word;
                     if !copy(word) {

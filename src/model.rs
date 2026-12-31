@@ -99,6 +99,7 @@ pub struct Model<'a> {
     pub keep_fallthrough: bool,
     pub disable_jump_tables: bool,
     pub(crate) interface_count_offset: Option<i64>,
+    pub(crate) defaults: Option<crate::usage::defaults::Table>,
     pub(crate) class_init_offset: Option<i64>,
     pub(crate) guarded_initializers: HashMap<(u64, u32), u64>,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
@@ -447,6 +448,7 @@ impl<'a> Model<'a> {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
         let interface_count_offset = crate::helpers::interface_count_offset(&native, &helpers);
+        let defaults = crate::usage::defaults::Table::find(elf, &native, md.version);
         let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
         let guarded_initializers = crate::helpers::guarded_initializers(&native, &helpers);
         Ok(Self {
@@ -485,6 +487,7 @@ impl<'a> Model<'a> {
             keep_fallthrough: false,
             disable_jump_tables: false,
             interface_count_offset,
+            defaults,
             class_init_offset,
             guarded_initializers,
         })

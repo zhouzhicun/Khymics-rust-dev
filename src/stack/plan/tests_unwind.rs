@@ -54,7 +54,7 @@ fn with_prefix(
     edit(&mut offsets);
     assert!(!scan.invalid, "{}", g.dump());
     scan.mark_overlaps();
-    scan.saved_area(&g, &mut plan, &offsets, prefix, size);
+    scan.saved_area(&g, &mut plan, &offsets, None, prefix, size);
     (g, plan)
 }
 
@@ -183,7 +183,7 @@ fn private_terminal_pair_needs_the_entire_unwind_proof() {
         offsets[0] = other;
         let mut plan = Plan::default();
         scan.mark_overlaps();
-        scan.saved_area(&g, &mut plan, &offsets, |_| None, |_| None);
+        scan.saved_area(&g, &mut plan, &offsets, None, |_| None, |_| None);
         plan.action(PC, 1)
     };
     let save = 0xa9bf4ffe; // stp x30,x19,[sp,#-16]!
@@ -293,7 +293,7 @@ fn unwind_at_sp_requires_zero_outgoing_bytes() {
         offsets[1] = Some(-16);
         offsets[11] = Some(-32);
         let mut plan = Plan::default();
-        scan.saved_area(&g, &mut plan, &offsets, |_| None, |_| Some(8));
+        scan.saved_area(&g, &mut plan, &offsets, None, |_| None, |_| Some(8));
         assert_eq!(
             plan.action(PC + 4, 0),
             if outgoing == Some(0) { Drop } else { Keep }
@@ -369,4 +369,34 @@ fn indirect_return_only_hides_the_abi_saves_after_dominating_full_overwrite() {
     assert_eq!(check(&[PTR, COPY, READ, X8, CALL], Some(16)), Keep);
     assert_eq!(check(&[PTR, COPY, 0x910003e7, CALL, READ], Some(16)), Keep);
     assert_eq!(check(&[PTR, COPY, X8, 0xd63f0000, READ], Some(16)), Keep);
+}
+
+#[test]
+fn copied_address_has_to_stay_private_on_every_register_and_memory_path() {
+    const LOAD: u32 = 0xf94007e8; // ldr x8,[sp,#8]
+    const DEREF: u32 = 0xf9400108; // ldr x8,[x8]
+    const OTHER: u32 = 0xf9400103; // ldr x3,[x8]
+    const KILL: u32 = 0xaa1f03e8; // mov x8,xzr
+    for middle in [
+        vec![PTR, COPY, LOAD, DEREF, CALL],
+        vec![PTR, COPY, LOAD, OTHER, KILL, CALL],
+        vec![PTR, COPY, CALL, LOAD, OTHER, 0xb4000040, KILL],
+    ] {
+        let (g, p) = check(&middle, None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Drop, "{}", g.dump());
+        for i in 4..4 + middle.len() {
+            assert_eq!(p.action(PC + 4 * i as u64, 0), Keep);
+        }
+    }
+    for middle in [
+        vec![PTR, COPY, LOAD, OTHER, CALL], // possible hidden result address
+        vec![PTR, COPY, LOAD, OTHER, 0xb4000040, KILL, CALL], // bypasses kill
+        vec![PTR, COPY, LOAD, 0xf9400508, CALL], // offset dereference
+        vec![PTR, COPY, LOAD, DEREF, 0x39403fe3, CALL], // later partial read
+        vec![PTR, COPY, 0x390023e4, LOAD, DEREF, CALL], // partially changed pointer
+        vec![PTR, COPY, LOAD, 0xaa0803e1, DEREF, CALL], // second register use
+    ] {
+        let (g, p) = check(&middle, None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
+    }
 }

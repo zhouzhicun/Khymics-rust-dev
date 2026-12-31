@@ -809,7 +809,9 @@ impl<'a> Writer<'a> {
                 {
                     continue;
                 }
-                if let Some(&entry) = class_init.guarded.get(&i) {
+                if let Some(ty) = class_init.defaults.get(&i) {
+                    c.body.push(format!("System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(global::System.{ty}).TypeHandle);"));
+                } else if let Some(&entry) = class_init.guarded.get(&i) {
                     self.call(op, Some(entry), &mut c);
                 } else if !matches!(op.ins.flow, Flow::Call(_))
                     || !(barriers.contains(&i) || self.paired_barrier(b, i))
@@ -1570,6 +1572,8 @@ impl<'a> Writer<'a> {
         if let constructors::Forward::Inline { argument, steps } = forward {
             self.constructor_steps = Some(steps);
             args.push(argument);
+        } else if let constructors::Forward::Arguments(forwarded) = forward {
+            args = forwarded;
         } else if args.len() == 2
             && let Some(group) = self.delegate_group(s, ty, method, &args)
         {

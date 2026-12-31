@@ -84,7 +84,11 @@ impl Writer<'_> {
             return None;
         };
         let last = self.g.steps.last()?;
-        if tail != "Native.Constructor(this); return;"
+        let target_id = m.unique(*addr)?;
+        // Prefer verified field declarations even when a parent's
+        // entire forwarding chain has already been reduced to RET.
+        if !(tail == "Native.Constructor(this); return;"
+            || tail == "return;" && empty_chain(m, target_id, *addr)? > 0)
             || last.ins.flow != Flow::Jump(*addr)
             || last.read(0).map(|v| self.analysis.root(v)) != Some(0)
             || code.exit.is_some()
@@ -93,7 +97,7 @@ impl Writer<'_> {
         {
             return None;
         }
-        let target = m.md.methods.get(m.unique(*addr)?)?;
+        let target = m.md.methods.get(target_id)?;
         if !target.parameters.is_empty() {
             return None;
         }

@@ -60,11 +60,13 @@ impl Writer<'_> {
         let mut targets = vec![None; self.labels.len()];
         for i in 0..count {
             first.push(at);
-            while let Some(&(pos, target)) = self.marks.get(at) {
+            while let Some(&(pos, mark)) = self.marks.get(at) {
                 if pos >= self.stops[i].end {
                     break;
                 }
-                if pos == start(i) {
+                if pos == start(i)
+                    && let Mark::Label(target) = mark
+                {
                     // Sequence zero is the entry and can never be appended.
                     targets[target] = NonZeroUsize::new(i);
                 }
@@ -115,25 +117,42 @@ impl Writer<'_> {
         }
     }
 
-    pub(super) fn finish(mut self, mut bytes: usize) -> String {
+    // Resolve temporary break costs once the baseline has been chosen.
+    pub(super) fn actual_size(&mut self, mut bytes: usize) -> usize {
         if !self.breaks.is_empty() {
             for i in std::mem::take(&mut self.breaks) {
                 self.labels[i] -= 1;
             }
             bytes = self.cost().1;
         }
-        if self.layout.is_none() && bytes == self.out.len() {
+        bytes
+    }
+
+    pub(super) fn finish(mut self, bytes: usize) -> String {
+        let bytes = self.actual_size(bytes);
+        if self.layout.is_none() && self.extra_bytes == 0 && bytes == self.out.len() {
             return self.out;
         }
         let mut result = String::with_capacity(bytes);
-        let mut append = |mut at: usize, end: usize, marks: &[(usize, usize)]| {
-            for &(pos, index) in marks {
+        let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
+            for &(pos, mark) in marks {
                 // A label at a removed jump now designates the continuation.
                 debug_assert!(pos <= end);
-                if self.labels[index] != 0 {
-                    result.push_str(&self.out[at..pos]);
-                    let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
-                    at = pos;
+                match mark {
+                    Mark::Label(index) if self.labels[index] != 0 => {
+                        result.push_str(&self.out[at..pos]);
+                        let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
+                        at = pos;
+                    }
+                    Mark::Body { index, depth } => {
+                        debug_assert!(pos < end && self.out.as_bytes()[pos] == b'\n');
+                        result.push_str(&self.out[at..pos]);
+                        for s in &self.codes[index].body {
+                            line(&mut result, depth, s);
+                        }
+                        at = pos + 1;
+                    }
+                    _ => {}
                 }
             }
             result.push_str(&self.out[at..end]);

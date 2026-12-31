@@ -102,6 +102,14 @@ fn check_copies(edges: &[&[usize]], copies: bool) -> String {
         }
     }
     let source = structure(&g, &codes, &values);
+    // Exercise deferred emission on every generated graph too, with
+    // and without edge copies, even below the normal size threshold.
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    assert_eq!(source, render_layout(&view, &codes, &values, false, true));
     let mut rows = Vec::new();
     for row in source.lines().map(str::trim) {
         // The compact layout may put a bare transfer on the guard line.
@@ -788,4 +796,49 @@ fn short_transfers_allow_only_the_cheaper_shared_exit_to_expand() {
         );
     }
     assert!(!text.contains("L_E"));
+}
+
+#[test]
+fn deferred_statement_sizes_match_multiline_text_and_reordered_labels() {
+    let (mut g, mut c, v) = graph(&[&[2], &[3], &[1], &[2], &[]]);
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    c[0].body = vec![
+        "  Call(\"Δ goto L_2;\");\n               Next();\r\n".into(),
+        String::new(),
+    ];
+    c[2].body.clear();
+    c[4].exit = None;
+    let size = measure_body(&c[0]);
+    assert_eq!(size.leading, 2);
+    assert_eq!(size.continued, 15);
+    assert_eq!(size.lines, 4);
+    assert_eq!(size.bytes, c[0].body[0].len() + 2);
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let eager = render_layout(&view, &c, &v, false, false);
+    let delayed = render_layout(&view, &c, &v, false, true);
+    assert_eq!(delayed, eager);
+    assert!(delayed.contains("L_2:\n    B1;"));
+    assert!(delayed.ends_with("goto L_2;\n    B4;\n"));
+}
+
+#[test]
+fn deferred_large_closed_cycle_keeps_entry_and_terminal_positions() {
+    let mut edges = (0..97).map(|i| vec![(i + 7) % 97]).collect::<Vec<_>>();
+    edges[42].clear();
+    let (g, c, v) = graph(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    assert_eq!(
+        structure(&g, &c, &v),
+        render_layout(&view, &c, &v, false, false)
+    );
 }

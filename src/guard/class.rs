@@ -16,6 +16,7 @@ pub(crate) struct Initializers {
     pub(crate) heads: HashSet<usize>,
     pub(crate) consumed: HashSet<Id>,
     pub(crate) retired_phis: Vec<Id>,
+    pub(crate) defaults: HashMap<usize, &'static str>,
     pub(crate) guarded: HashMap<usize, u64>,
 }
 pub(crate) fn initializers(
@@ -58,10 +59,75 @@ pub(crate) fn initializers(
         },
     );
     plan.wrappers(g, &m.guarded_initializers);
+    plan.defaults(g, facts, &m.helpers);
     plan
 }
 
 impl Initializers {
+    // A class argument may also feed an inlined cctor flag test. Count
+    // that use only for an already validated wrapper. Retain both pointer
+    // reads on any escape, including phi inputs and shared table bases.
+    fn defaults(
+        &mut self,
+        g: &Graph,
+        facts: &Facts,
+        helpers: &HashMap<u64, crate::helpers::Helper>,
+    ) {
+        if facts.default_classes.is_empty() {
+            return;
+        }
+        let mut pending: HashMap<_, _> = facts
+            .default_classes
+            .iter()
+            .map(|&(id, base, ty)| (id, (base, ty, 0u32)))
+            .collect();
+        let mut calls = Vec::new();
+        for (i, s) in g.steps.iter().enumerate() {
+            let Flow::Call(t) = s.ins.flow else {
+                continue;
+            };
+            let Some(arg) = s.read(0) else {
+                continue;
+            };
+            let Some((_, _, uses)) = pending.get_mut(&arg) else {
+                continue;
+            };
+            let guarded = self.guarded.get(&i);
+            let Some(h) = helpers.get(guarded.unwrap_or(&t)) else {
+                continue;
+            };
+            if h.args != 1
+                || h.returns
+                || !matches!(
+                    h.name,
+                    "il2cpp_runtime_class_init" | "il2cpp_codegen_runtime_class_init_guarded"
+                )
+            {
+                continue;
+            }
+            *uses += 1 + u32::from(guarded.is_some());
+            calls.push((i, arg));
+        }
+        let mut bases = HashMap::<Id, u32>::new();
+        for (i, id) in calls {
+            let (base, ty, uses) = pending[&id];
+            if g.uses[id as usize] != uses {
+                continue;
+            }
+            self.defaults.insert(i, ty);
+            if self.consumed.insert(id)
+                && let Some(src) = base
+            {
+                *bases.entry(src).or_default() += 1;
+            }
+        }
+        self.consumed.extend(
+            bases
+                .into_iter()
+                .filter_map(|(src, count)| (g.uses[src as usize] == count).then_some(src)),
+        );
+    }
+
     /// Reconstruct a validated guarded helper from its inlined fast path.
     /// No managed type is guessed and the slow call is not unconditional:
     /// the replacement invokes the exact wrapper with the same class or

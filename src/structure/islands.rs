@@ -4,9 +4,9 @@
 use super::*;
 
 impl Writer<'_> {
-    fn island(&self, owner: usize, pc: u64, region: Region) -> Option<(usize, u64)> {
+    fn island(&self, owner: usize, at: usize, region: Region) -> Option<(usize, u64)> {
         let g = self.graph;
-        let at = *g.index.get(&pc)?;
+        let pc = g.blocks[at].start;
         if self.style < Style::Relocate
             || at <= owner + 1
             || at >= region.end
@@ -47,7 +47,7 @@ impl Writer<'_> {
         &mut self,
         owner: usize,
         guard: Guard<'_>,
-        yes: u64,
+        yes: usize,
         no: u64,
         r: Region,
     ) -> Option<()> {
@@ -65,7 +65,7 @@ impl Writer<'_> {
         guard.emit(&mut self.out, d, None);
         line(&mut self.out, d, "{");
         copies(&mut self.out, d + 1, owner, at, g, self.values);
-        statements(&mut self.out, d + 1, &self.codes[at]);
+        self.write_block(at, d + 1);
         self.edge(at, out, d + 1, next, r.enclosing);
         line(&mut self.out, d, "}");
         self.inline[at] = true;
@@ -87,9 +87,9 @@ impl Writer<'_> {
     }
 
     pub(super) fn move_jump(&mut self, owner: usize, target: u64, r: Region) -> Option<()> {
-        let (at, out) = self.island(owner, target, r)?;
+        let (at, out) = self.island(owner, *self.graph.index.get(&target)?, r)?;
         copies(&mut self.out, r.depth, owner, at, self.graph, self.values);
-        statements(&mut self.out, r.depth, &self.codes[at]);
+        self.write_block(at, r.depth);
         self.inline[at] = true;
         self.edge(at, out, r.depth, r.next(owner + 1), r.enclosing);
         Some(())

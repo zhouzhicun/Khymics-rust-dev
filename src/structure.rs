@@ -174,6 +174,41 @@ enum Style {
     Tight,
 }
 
+// Only the first line of each statement gets the layout indentation.
+// A pre-rendered nested region can contain additional lines of its own.
+#[derive(Default)]
+struct BodySize {
+    bytes: usize,
+    lines: usize,
+    leading: usize,
+    continued: usize,
+}
+
+fn indent_width(line: &str) -> usize {
+    line.as_bytes().iter().take_while(|&&c| c == b' ').count()
+}
+
+fn measure_body(code: &Code) -> BodySize {
+    let mut size = BodySize::default();
+    for line in &code.body {
+        size.bytes += line.len() + 1;
+        size.lines += 1;
+        size.leading = size.leading.max(indent_width(line));
+        if line.as_bytes().contains(&b'\n') {
+            for part in line.split('\n').skip(1) {
+                size.lines += 1;
+                size.continued = size.continued.max(indent_width(part));
+            }
+        }
+    }
+    size
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    Label(usize),
+    Body { index: usize, depth: usize },
+}
 struct Writer<'a> {
     graph: &'a View<'a>,
     codes: &'a [Code],
@@ -183,7 +218,11 @@ struct Writer<'a> {
     cleanup: bool,
     style: Style,
     out: String,
-    marks: Vec<(usize, usize)>,
+    marks: Vec<(usize, Mark)>,
+    sizes: &'a [BodySize],
+    extra_bytes: usize,
+    extra_lines: usize,
+    deepest: usize,
     labels: Vec<usize>,
     stops: Vec<schedule::Stop>,
     layout: Option<schedule::Layout>,
@@ -193,6 +232,41 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    // Keep a nonempty body as one newline in the layout buffer. Its
+    // position is identified by a typed mark, never by parsing text.
+    // This preserves both ordering and equality of all offsets used by
+    // the scheduler, including labels next to a removable jump. The
+    // actual statements are copied only when the winning layout is known.
+    fn write_block(&mut self, i: usize, depth: usize) {
+        let code = &self.codes[i];
+        if self.sizes.is_empty() || code.body.is_empty() {
+            statements(&mut self.out, depth, code);
+            return;
+        }
+        let size = &self.sizes[i];
+        self.extra_bytes += size.bytes + 4 * depth * code.body.len() - 1;
+        self.extra_lines += size.lines - 1;
+        self.deepest = self
+            .deepest
+            .max(size.leading + 4 * depth)
+            .max(size.continued);
+        self.marks
+            .push((self.out.len(), Mark::Body { index: i, depth }));
+        self.out.push('\n');
+        if let Some(s) = &code.exit {
+            line(&mut self.out, depth, s);
+        }
+    }
+
+    fn indentation(&self) -> usize {
+        self.out
+            .split_terminator('\n')
+            .map(indent_width)
+            .max()
+            .unwrap_or_default()
+            .max(self.deepest)
+    }
+
     // Only allow incoming edges from the owning branch and the region itself.
     // For a loop, the header is outside this check and may have many entries.
     fn closed(&self, owner: usize, start: usize, end: usize) -> bool {
@@ -236,18 +310,32 @@ impl Writer<'_> {
         next: Option<usize>,
         enclosing: Option<Loop>,
     ) {
-        let Some(&index) = self.graph.index.get(&to) else {
+        if let Some(index) = next
+            .filter(|&i| self.graph.blocks[i].start == to)
+            .or_else(|| self.graph.index.get(&to).copied())
+        {
+            self.local_edge(from, index, depth, next, enclosing);
+        } else {
             let exit = self.codes[from]
                 .external
                 .iter()
                 .find(|(pc, _)| *pc == to)
                 .expect("missing external transfer");
             line(&mut self.out, depth, &exit.1);
-            return;
-        };
+        }
+    }
+
+    fn local_edge(
+        &mut self,
+        from: usize,
+        index: usize,
+        depth: usize,
+        next: Option<usize>,
+        enclosing: Option<Loop>,
+    ) {
         copies(&mut self.out, depth, from, index, self.graph, self.values);
         if self.inline[index] {
-            statements(&mut self.out, depth, &self.codes[index]);
+            self.write_block(index, depth);
             self.exit(depth, self.codes[index].exit.as_deref());
         } else if next != Some(index) {
             match enclosing {
@@ -282,9 +370,9 @@ impl Writer<'_> {
         line(&mut self.out, d, "}");
     }
 
-    fn branch(&mut self, i: usize, cond: &str, taken: u64, fall: u64, r: Region) -> Option<usize> {
+    fn branch(&mut self, i: usize, cond: &str, t: usize, fall: u64, r: Region) -> Option<usize> {
         let g = self.graph;
-        let t = *g.index.get(&taken)?;
+        let taken = g.blocks[t].start;
         let a = i + 1;
         if r.depth >= MAX_DEPTH
             || t <= a
@@ -531,7 +619,7 @@ impl Writer<'_> {
         if 8 * lines > 4 * (r.depth + 2) + 13 + 2 * digits {
             return None;
         }
-        statements(&mut self.out, r.depth + 2, code);
+        self.write_block(a, r.depth + 2);
         self.edge(a, target, r.depth + 2, None, None);
         self.inline[a] = true;
         Some(())
@@ -595,7 +683,7 @@ impl Writer<'_> {
                 continue;
             }
             if !r.enclosing.is_some_and(|l| l.header == i) {
-                self.marks.push((self.out.len(), i));
+                self.marks.push((self.out.len(), Mark::Label(i)));
                 if d < MAX_DEPTH
                     && let Some(end) = self.loop_end(i, r.end)
                 {
@@ -627,7 +715,7 @@ impl Writer<'_> {
                 }
             }
             let code = &self.codes[i];
-            statements(&mut self.out, d, code);
+            self.write_block(i, d);
             self.exit(d, code.exit.as_deref());
             if code.metadata_guard {
                 // Preserve the original block distances for region selection.
@@ -745,7 +833,12 @@ impl Writer<'_> {
             } else if let (Some(cond), [taken, fall]) =
                 (&code.condition, g.blocks[i].edges.as_slice())
             {
-                if let Some(end) = self.branch(i, cond, *taken, *fall, r) {
+                // Reuse this lookup for region discovery, motion, compact
+                // guards and edge copies. A reversed guard uses the other arm.
+                let target = g.index.get(taken).copied();
+                if let Some(t) = target
+                    && let Some(end) = self.branch(i, cond, t, *fall, r)
+                {
                     i = end;
                     continue;
                 }
@@ -753,17 +846,19 @@ impl Writer<'_> {
                 // brace. Test the exit first, keeping each set of copies local.
                 let reverse = next.is_some_and(|n| g.blocks[n].start == *taken);
                 let guard = Guard { cond, reverse };
-                let (yes, no) = if reverse {
-                    (*fall, *taken)
+                let (yes, no, arm) = if reverse {
+                    (*fall, *taken, g.index.get(fall).copied())
                 } else {
-                    (*taken, *fall)
+                    (*taken, *fall, target)
                 };
-                if self.style >= Style::Relocate && self.move_guard(i, guard, yes, no, r).is_some()
+                if self.style >= Style::Relocate
+                    && let Some(t) = arm
+                    && self.move_guard(i, guard, t, no, r).is_some()
                 {
                     i += 1;
                     continue;
                 }
-                if let Some(&t) = g.index.get(&yes)
+                if let Some(t) = arm
                     && self.inline[t]
                     && let Some(exit) = self.codes[t].exit.as_deref()
                     && (exit == NULL_THROW
@@ -780,7 +875,7 @@ impl Writer<'_> {
                 // A bare local transfer is one statement. Keep braces around
                 // copies, external tails, and moved terminals (possibly many
                 // statements even when their text occupies a single line).
-                let bare = g.index.get(&yes).is_some_and(|&j| {
+                let bare = arm.is_some_and(|j| {
                     !self.inline[j] && g.blocks[j].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 });
                 guard.emit(&mut self.out, d, None);
@@ -798,7 +893,11 @@ impl Writer<'_> {
                 if !bare {
                     line(&mut self.out, d, "{");
                 }
-                self.edge(i, yes, if compact { 0 } else { d + 1 }, None, r.enclosing);
+                if let Some(j) = arm {
+                    self.local_edge(i, j, if compact { 0 } else { d + 1 }, None, r.enclosing);
+                } else {
+                    self.edge(i, yes, d + 1, None, r.enclosing);
+                }
                 if !bare {
                     line(&mut self.out, d, "}");
                 }
@@ -824,7 +923,8 @@ impl Writer<'_> {
 
     fn cost(&self) -> (usize, usize) {
         // Use control-flow events, not substrings in arbitrary literals.
-        let mut bytes = self.out.len() - self.layout.as_ref().map_or(0, |p| p.removed_bytes);
+        let mut bytes =
+            self.out.len() + self.extra_bytes - self.layout.as_ref().map_or(0, |p| p.removed_bytes);
         for &i in &self.breaks {
             let digits = (u64::BITS - self.graph.blocks[i].start.leading_zeros())
                 .div_ceil(4)
@@ -843,7 +943,7 @@ impl Writer<'_> {
     }
 
     fn lines(&self) -> usize {
-        self.out.bytes().filter(|&b| b == b'\n').count()
+        self.extra_lines + self.out.bytes().filter(|&b| b == b'\n').count()
             - self.layout.as_ref().map_or(0, |p| p.removed_lines)
             + self.labels.iter().filter(|&&n| n > 0).count()
     }
@@ -937,6 +1037,18 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
 }
 
 fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: bool) -> String {
+    // Small regions often need just one layout. Avoid a second table
+    // and an extra copy into the final buffer in this common case.
+    render_layout(graph, codes, values, cleanup, graph.blocks.len() >= 64)
+}
+
+fn render_layout(
+    graph: &View<'_>,
+    codes: &[Code],
+    values: &Labels,
+    cleanup: bool,
+    defer: bool,
+) -> String {
     // A single terminal block has no transfers, labels or scheduling
     // decisions. Avoid constructing a writer and all per-block vectors.
     if let [b] = graph.blocks
@@ -1003,7 +1115,12 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
-    let write = |inline, style, capacity| {
+    let sizes = if defer {
+        codes.iter().map(measure_body).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let write = |inline, style, capacity: usize| {
         let mut writer = Writer {
             graph,
             codes,
@@ -1012,12 +1129,20 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
             inline,
             cleanup,
             style,
-            out: String::with_capacity(capacity),
+            out: String::with_capacity(if defer {
+                capacity.min(n * 64)
+            } else {
+                capacity
+            }),
             layout: None,
             breaks: Vec::new(),
             labels: vec![0; n],
             stops: Vec::new(),
-            marks: Vec::with_capacity(n),
+            marks: Vec::with_capacity(if defer { 2 * n } else { n }),
+            sizes: &sizes,
+            extra_bytes: 0,
+            extra_lines: 0,
+            deepest: 0,
         };
         writer.region(
             0,
@@ -1039,7 +1164,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
     let mut best = write(inline.clone(), Style::Original, n.saturating_mul(64));
     let (mut count, mut budget) = best.cost();
     if count == 0 {
-        return best.out;
+        return best.finish(budget);
     }
     if !throws.is_empty() {
         let mut subset = inline.clone();
@@ -1055,7 +1180,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
         }
     }
     if count == 0 {
-        return best.out;
+        return best.finish(budget);
     }
     best.schedule();
     let (count, size) = best.cost();
@@ -1072,6 +1197,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
         return best.finish(size);
     }
     let mut baseline_bytes = size;
+    let mut baseline_jumps = count;
     if may_relocate || !shared.is_empty() {
         let mut moved = inline.clone();
         for &i in &shared {
@@ -1084,22 +1210,27 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
         // If every remaining jump disappears, spend at most three of
         // these saved spaces per line on making the guards explicit. Compare
         // with the scheduled baseline, including its remaining labels.
-        let complete = jumps == 0
-            && best.breaks.is_empty()
-            && bytes.saturating_sub(size) <= 3 * best.lines().saturating_sub(alt.lines());
-        if jumps < count
-            && (fits(bytes, budget, count - jumps) || complete)
-            && alt.lines() <= best.lines()
-        {
-            best = alt;
-            baseline_bytes = bytes;
+        if jumps < count {
+            let fits_budget = fits(bytes, budget, count - jumps);
+            let complete = jumps == 0 && best.breaks.is_empty();
+            if fits_budget || complete {
+                let before = best.lines();
+                let after = alt.lines();
+                if after <= before
+                    && (fits_budget || bytes.saturating_sub(size) <= 3 * (before - after))
+                {
+                    best = alt;
+                    baseline_bytes = bytes;
+                    baseline_jumps = jumps;
+                }
+            }
         }
     }
     // Only one additional render. Give preference to low fanout
     // exceptions. The saved label and shared exit usually pay for two
     // throws. A further copy costs roughly three saved indents on short
     // transfers. This heuristic chooses a subset, not the winning layout.
-    let count = best.cost().0 - best.breaks.len();
+    let count = baseline_jumps - best.breaks.len();
     if count == 0 || !may_relocate && shared.is_empty() && !loop_ends.iter().any(|&v| v != 0) {
         return best.finish(baseline_bytes);
     }
@@ -1123,19 +1254,16 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
         drop(alt);
         return best.finish(baseline_bytes);
     }
-    let old = best.finish(baseline_bytes);
-    if bytes > old.len() || alt.lines() > old.lines().count() {
-        return old;
+    let actual = best.actual_size(baseline_bytes);
+    // A label starts at column zero. Scheduling removes only outer
+    // goto lines at depth one. The incumbent still has a real transfer,
+    // hence depth >= 1, so its maximum indentation cannot have changed.
+    // There is no need to materialize the incumbent just to compare it.
+    if bytes > actual || alt.lines() > best.lines() || alt.indentation() > best.indentation() {
+        drop(alt);
+        return best.finish(actual);
     }
-    let indent = |s: &str| {
-        s.lines()
-            .map(|t| t.len() - t.trim_start_matches(' ').len())
-            .max()
-    };
-    if indent(&alt.out) > indent(&old) {
-        return old;
-    }
-    drop(old);
+    drop(best);
     alt.finish(bytes)
 }
 

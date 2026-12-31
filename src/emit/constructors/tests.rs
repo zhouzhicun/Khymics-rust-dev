@@ -877,3 +877,165 @@ fn reference_constructor_checks_complete_template_and_declared_type() {
     wrong.helpers.remove(&0x4400);
     assert!(source(&wrong, &REFERENCE_SITE, true).contains("Native.Constructor"));
 }
+
+#[test]
+fn no_effect_chain_must_reach_a_real_return_via_exact_parent_entries() {
+    for (words, leaf, ok) in [
+        (THUNK, 0xd65f03c0u32, true),
+        (THUNK, 0xb900101f, false),
+        ([0xaa0203e1, THUNK[1]], 0xd65f03c0, false),
+        ([THUNK[0], 0x9400002f], 0xd65f03c0, false),
+        ([THUNK[0], 0x1400002e], 0xd65f03c0, false),
+        ([THUNK[0], 0x17ffffff], 0xd65f03c0, false),
+    ] {
+        let mut data = image(words);
+        data.elf[0x1c0..0x1c4].copy_from_slice(&leaf.to_le_bytes());
+        let mut m = model(&data);
+        assert_eq!(empty_chain(&m, 0, 0x4100).is_some(), ok);
+        m.md.types[0].parent_type = -1;
+        assert!(empty_chain(&m, 0, 0x4100).is_none());
+    }
+}
+
+#[test]
+fn an_inlined_reference_forwarder_must_copy_all_arguments_and_clear_context() {
+    let site = [
+        0xf81f0ffe, 0xaa0103f3, 0xf9400000, 0x9400001e, 0xaa1303e1, 0xaa1f03e2, 0xaa0003f4,
+        0x94000029, 0xaa1403e0, 0xf84107fe, 0xd65f03c0,
+    ];
+    let body = [0xaa1f03e2, THUNK[1]];
+    let data = image(body);
+    fn make(d: &Inputs) -> Model<'_> {
+        let mut m = with_reference(d);
+        m.md.methods[1].parameters = m.md.methods[0].parameters.clone();
+        m
+    }
+    let m = make(&data);
+    let valid = source(&m, &site, true);
+    assert!(
+        valid.contains("new Example((Example)(object)arg)")
+            && !valid.contains("Native.Constructor"),
+        "{valid}"
+    );
+    let mut null = site;
+    null[4] = THUNK[0];
+    let src = source(&m, &null, true);
+    assert!(src.contains("new Example((Example)null)"), "{src}");
+    for (at, w) in [
+        (1, 0xaa0203f3),
+        (4, 0x2a1303e1),
+        (5, 0xaa0103e2),
+        (6, 0xb900101f),
+        (7, 0x94000028),
+    ] {
+        let mut bad = site;
+        bad[at] = w;
+        assert!(source(&m, &bad, true).contains("Native.Allocate"), "{at}");
+    }
+    for words in [THUNK, [body[0], 0x1400002e], [body[0], 0x9400002f]] {
+        let bad = image(words);
+        assert!(source(&make(&bad), &site, true).contains("Native.Allocate"));
+    }
+    // An overloaded constructor may narrow a reference forwarded to
+    // its parent. The reverse conversion must never be inferred.
+    let mut derived = image(body);
+    derived.elf[0x550..0x558].copy_from_slice(&2u64.to_le_bytes());
+    derived.elf[0x560..0x568].copy_from_slice(&2u64.to_le_bytes());
+    derived.elf[0x7b8..0x7c0].copy_from_slice(&0x880u64.to_le_bytes());
+    derived.elf[0x880..0x888].copy_from_slice(&1u64.to_le_bytes());
+    derived.elf[0x888..0x890].copy_from_slice(&0x120000u64.to_le_bytes());
+    let mut hierarchy = make(&derived);
+    hierarchy.md.types[0].parent_type = 15;
+    hierarchy.md.types[1].byval_type = 15;
+    hierarchy.md.methods[1].parameters[0].type_index = 15;
+    let up = source(&hierarchy, &site, true);
+    assert!(up.contains("new Example((Example)(object)arg)"), "{up}");
+    hierarchy.md.methods[1].parameters[0].type_index = 16;
+    hierarchy.md.methods[0].parameters[0].type_index = 15;
+    assert!(source(&hierarchy, &site, true).contains("Native.Allocate"));
+    let mut wrong = make(&data);
+    wrong.md.methods[1].parameters[0].type_index = 18;
+    assert!(source(&wrong, &site, true).contains("Native.Allocate"));
+}
+
+#[test]
+fn scheduled_capture_read_needs_a_proven_receiver_and_unpublished_destination() {
+    // Parent(); this.a = arg; this.b = Read();  The call at 0x4120 targets 0x4300.
+    let body = [
+        INT_CTOR[0],
+        INT_CTOR[1],
+        INT_CTOR[2],
+        INT_CTOR[3],
+        INT_CTOR[4],
+        INT_CTOR[5],
+        0xaa1f03e0,
+        INT_CTOR[6],
+        0x94000078,
+        0xb9001680,
+        INT_CTOR[7],
+        INT_CTOR[8],
+        INT_CTOR[9],
+    ];
+    let mut input = extended(&body);
+    input.elf[0x6f4..0x6f8].copy_from_slice(&20u32.to_le_bytes());
+    input.elf[0x1c0..0x1c4].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+    input.elf[0x6f8..0x6fc].copy_from_slice(&24u32.to_le_bytes());
+    let mut m = with_int(&input);
+    let mut field = m.md.fields[0].clone();
+    field.name = "Other".into();
+    m.md.fields.push(field);
+    let mut field = m.md.fields[0].clone();
+    field.name = "Capture".into();
+    field.type_index = 16;
+    m.md.fields.push(field);
+    m.md.types[0].field_count = 3;
+    let mut read = m.md.methods[0].clone();
+    read.name = "Read".into();
+    read.flags = 0x16;
+    read.parameters.clear();
+    read.return_type = 19;
+    m.md.methods.push(read);
+    m.addresses.push(Some(0x4300));
+    m.address_map
+        .insert(0x4300, crate::model::AddressMethods::Single(2));
+
+    let site = [
+        0xaa0003f5, // x21 = this
+        0xb94012a8, // successful read of this.Field
+        ZERO_SITE[0],
+        ZERO_SITE[1],
+        0x9400001d,
+        ZERO_SITE[3],
+        ZERO_SITE[4],
+        0x94000029,
+        0xaa1f03e0,
+        0xb900127f,
+        0x94000076,
+        0xf9400ea1, // read this.Capture before the final result store
+        0xb9001660,
+        0xaa1303e0,
+        ZERO_SITE[8],
+        ZERO_SITE[9],
+    ];
+    let good = source(&m, &site, true);
+    assert!(
+        good.contains("new Example(0)")
+            && good.contains("this.Capture")
+            && !good.contains("Native.Constructor"),
+        "{good}"
+    );
+    for (at, word) in [
+        (1, 0xd503201f),
+        (11, 0xf9400e61),
+        (11, 0xf9400e81),
+        (11, 0xf9000ea1),
+        (11, 0xf9400ea0),
+    ] {
+        let mut bad = site;
+        bad[at] = word;
+        assert!(
+            source(&m, &bad, true).contains("Native.Constructor"),
+            "{at} {word:x}"
+        );
+    }
+}
