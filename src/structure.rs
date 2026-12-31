@@ -1138,7 +1138,6 @@ impl Writer<'_> {
                     let depth = if compact { 0 } else { d + 1 };
                     let jump = self.local_edge(i, j, depth, None, r.enclosing);
                     if jump
-                        && bare
                         && cond.len() <= 100
                         && !cond.contains(['\n', '\r'])
                         && !cond.contains("//")

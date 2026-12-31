@@ -249,6 +249,7 @@ pub(crate) struct Analysis {
     pub forwarded_interfaces: HashMap<u64, Option<i32>>,
     pub auto_pairs: std::collections::HashSet<u64>,
     pub indirect_values: HashMap<u64, Indirect>,
+    vector_results: HashMap<u64, i32>,
     pub specialized: HashMap<u64, (crate::metadata::MethodDef<'static>, String)>,
 }
 fn op_id(s: &Step, n: usize) -> Option<Id> {
@@ -987,6 +988,12 @@ impl Analysis {
                         continue;
                     }
                     if let Some(id) = target {
+                        if !self.vector_results.is_empty()
+                            && let Some(&element) = self.vector_results.get(&s.ins.pc)
+                        {
+                            self.tags[out as usize] = Vector(element);
+                            continue;
+                        }
                         let ty = self
                             .specialized
                             .get(&s.ins.pc)

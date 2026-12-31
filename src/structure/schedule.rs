@@ -333,9 +333,7 @@ impl<'a> Candidate<'a> {
                         result.push_str(&w.out[at..pos]);
                         let end = result.len();
                         let _ = writeln!(result, "L_{:X}:", w.graph.blocks[index].start);
-                        if w.labels[index] == 1 {
-                            skips.label(&w, index, &result, end);
-                        }
+                        skips.label(&w, index, &result, end);
                         at = pos;
                     }
                     Mark::Body { index, depth } => {

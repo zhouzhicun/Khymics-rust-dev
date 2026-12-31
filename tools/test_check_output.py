@@ -9,13 +9,14 @@ import unittest
 
 
 class CheckOutputTests(unittest.TestCase):
-    def check(self, code, expected):
+    def check(self, code, expected, gotos=0):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "method.cs").write_text(code, encoding="utf-8")
             row = dict(package="test", method_index=1, status="emitted", source="method.cs")
             row.update(dict.fromkeys("instructions blocks edges phis invalid skipped_words "
                                      "opaque unresolved_calls gotos native_references".split(), 0))
+            row["gotos"] = gotos
             with (root / "results.csv").open("w", newline="", encoding="utf-8") as out:
                 writer = csv.DictWriter(out, fieldnames=row)
                 writer.writeheader()
@@ -26,6 +27,15 @@ class CheckOutputTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, int(bool(expected)), result.stderr)
             self.assertEqual([issue[1] for issue in json.loads(result.stdout)["issues"]], expected)
+
+    def test_indented_labels_in_try(self):
+        body = "try {\n    goto L_AF;\n    L_AF: return;\n} catch { throw; }"
+        self.check(body, [], gotos=1)
+        self.check(body.replace("    L_AF:", "    L_AC:"), ["labels"], gotos=1)
+        self.check(body.replace("    L_AF:", "L_AF:\n    L_AF:"), ["labels"], gotos=1)
+        self.check(body.replace("    L_AF:", "//  L_AF:"), ["labels"], gotos=1)
+        self.check(body.replace("    goto L_AF;", ""), ["labels"])
+        self.check(body, ["labels"])
 
     def test_delimiters_in_character_literals_and_comments(self):
         self.check(r"""F('(', '}', '[', ',', '"', '\'', '\\', '\uD800', '\n', '\0');

@@ -444,7 +444,7 @@ impl Analysis {
                 let Some(ret) = m.info(method.return_type as u32) else {
                     continue;
                 };
-                if !matches!(ret.kind, 0x13 | 0x1e)
+                if !matches!(ret.kind, 0x13 | 0x1e | 0x1d)
                     || ret.by_ref
                     || !step.written(0).is_some_and(|out| g.uses[out as usize] > 0)
                 {
@@ -452,10 +452,39 @@ impl Analysis {
                 }
                 let mask = m.param_mask(method);
                 let hidden = (mask & 255).count_ones() as u8;
-                let Some(index) = self.local_method_spec(&steps[..i], hidden, facts) else {
+                let Some(arg) = Self::local_definition(&steps[..i], hidden) else {
+                    continue;
+                };
+                let arg = self.root(arg);
+                let Some(&index) = facts.specs.get(&arg) else {
                     continue;
                 };
                 if m.native.method_spec(index).map(|n| n as usize) != Some(mid) {
+                    continue;
+                }
+                if ret.kind == 0x1d {
+                    // Prefer an exact, already constructed array TypeIndex.
+                    if self.specialized.contains_key(&step.ins.pc)
+                        || m.helpers.contains_key(&pc)
+                        || !facts.fixed_specs.contains(&arg)
+                    {
+                        continue;
+                    }
+                    let receiver = step.read(0).and_then(|r| self.ty(r));
+                    let Some((sig, suffix, element)) =
+                        crate::specialize::direct_vector(m, index, receiver)
+                    else {
+                        continue;
+                    };
+                    if m.param_mask(&sig) == mask
+                        && m.result_mask(&sig) == 1
+                        && m.abi_inputs(method)
+                            .map(|(r, _, _)| r)
+                            .eq(m.abi_inputs(&sig).map(|(r, _, _)| r))
+                    {
+                        self.vector_results.insert(step.ins.pc, element);
+                        self.specialized.insert(step.ins.pc, (sig, suffix));
+                    }
                     continue;
                 }
                 let (signature, suffix) = if ret.kind == 0x1e {
@@ -1219,6 +1248,82 @@ mod tests {
             let mut m = constructed_model(&input);
             m.md.methods[0].return_type = open;
             assert_eq!(run(&m, true, nop, call, true), None);
+        }
+    }
+
+    #[test]
+    fn stripped_reference_array_uses_the_actual_spec_but_not_an_array_identity() {
+        let setup = |class: bool, wrong_owner: bool, byref: bool, fixed: bool, call: u32| {
+            let mut input = constructed_input();
+            let mut put = |p: usize, v: u64| input.elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+            put(0x530, 7); // no closed SZARRAY in the registration
+            put(0x6b8, 0x1c0000); // object
+            if class {
+                put(0x640, 0);
+                put(0x648, 0xffff_ffff);
+                put(0x840, 0x750); // !0[]
+            }
+            if byref {
+                put(0x848, 0x201d0000); // fixture has no value-type rows, byref bit 29
+            }
+            let mut m = constructed_model(&input);
+            assert_eq!(m.info(6).unwrap().by_ref, byref);
+            let f = &mut m.md.methods[0];
+            f.return_type = 6;
+            if class {
+                f.generic_container = -1;
+                f.declaring_type = 0;
+                f.flags = 6;
+                f.parameters.clear();
+            }
+            if wrong_owner {
+                m.md.generic_parameters[usize::from(class)].owner = 9;
+            }
+            m.md.methods[1].parameters[0].type_index = if class { 1 } else { 3 };
+            let slot: u32 = if fixed { 0x860 } else { 0x870 };
+            let adr = 0x10000003 | ((slot.wrapping_sub(0x4000) & 0x1f_fffc) << 3);
+            let bytes = [
+                adr,
+                if fixed { 0xd503201f } else { 0xf9400063 },
+                0xf9400061,
+                call,
+                0xf9401000,
+                0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |pc| m.call_mask(pc), 1).unwrap();
+            let facts = crate::usage::analyze(&g, &m);
+            let a = Analysis::new(&g, &m, 1, &facts);
+            let out = g.steps[3].written(0).unwrap();
+            if !a.inferred_vector(out) {
+                return false;
+            }
+            assert_eq!(a.ty(out), None);
+            assert_eq!(a.array_element_address(&m, out), Some(0x6b0));
+            assert!(matches!(
+                a.access(&m, &g.steps[4], 0, 8),
+                Some(Access::Index {
+                    element: Some(3),
+                    delta: 0,
+                    ..
+                })
+            ));
+            assert!(a.access(&m, &g.steps[4], 0, 4).is_none());
+            if !class {
+                assert_eq!(a.specialized[&0x400c].1, "<object>");
+                assert!(crate::specialize::resolve_with(&m, 0, true).is_none());
+            }
+            true
+        };
+        for class in [false, true] {
+            let bl = 0x9400003d;
+            assert!(setup(class, false, false, true, bl), "class={class}");
+            assert!(!setup(class, true, false, true, bl));
+            assert!(!setup(class, false, true, true, bl));
+            assert!(!setup(class, false, false, false, bl));
+            assert!(!setup(class, false, false, true, bl + 4));
         }
     }
 }

@@ -64,9 +64,10 @@ fn copy(word: u32) -> bool {
     word == 0xd503201f || word & 0x7fe0_ffe0 == 0x2a00_03e0 || null_context(word)
 }
 
-// An inlined immediate parent is admissible only when its complete
-// implementation is an unconditional call to this exact ancestor.
-fn empty_thunk(m: &Model<'_>, id: usize, addr: u64) -> Option<()> {
+// A skipped constructor must consist entirely of a null MethodInfo
+// assignment and an unconditional transfer. Keep the actual destination
+// so each intermediate method can be checked against the next parent.
+fn forwarding_target(m: &Model<'_>, id: usize) -> Option<u64> {
     let (pc, body) = m.body(id, 2).ok()?;
     if m.unique(pc) != Some(id)
         || body.len() != 8
@@ -75,31 +76,52 @@ fn empty_thunk(m: &Model<'_>, id: usize, addr: u64) -> Option<()> {
         return None;
     }
     let tail = u32::from_le_bytes(body[4..].try_into().ok()?);
-    (crate::arm64::decode(tail, pc + 4).flow == Flow::Jump(addr)).then_some(())
+    match crate::arm64::decode(tail, pc + 4).flow {
+        Flow::Jump(addr) => Some(addr),
+        _ => None,
+    }
 }
 
-fn inlined_parent(m: &Model<'_>, child: u32, target: &MethodDef, addr: u64) -> Option<()> {
-    let derived = m.md.types.get(child as usize)?;
-    let owner = m.info(derived.parent_type as u32)?.definition?;
-    direct_base(m, owner, target)?;
-    let d = m.md.types.get(owner as usize)?;
-    if d.method_count > 512 {
-        return None;
+fn empty_thunk(m: &Model<'_>, id: usize, addr: u64) -> Option<()> {
+    (forwarding_target(m, id)? == addr).then_some(())
+}
+
+fn inlined_parent(m: &Model<'_>, mut child: u32, target: &MethodDef, addr: u64) -> Option<()> {
+    let mut expected = None;
+    for _ in 0..8 {
+        let derived = m.md.types.get(child as usize)?;
+        let owner = m.info(derived.parent_type as u32)?.definition?;
+        let d = m.md.types.get(owner as usize)?;
+        if d.method_count > 512 {
+            return None;
+        }
+        let start = d.method_start as usize;
+        let end = d.method_start.checked_add(d.method_count)? as usize;
+        let mut matches =
+            m.md.methods
+                .get(start..end)?
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name == ".ctor" && f.parameters.is_empty());
+        let (index, f) = matches.next()?;
+        if matches.next().is_some() || f.declaring_type != owner {
+            return None;
+        }
+        direct_base(m, child, f)?;
+        let id = start + index;
+        if expected.is_some_and(|pc| m.unique(pc) != Some(id) || m.addresses[id] != Some(pc)) {
+            return None;
+        }
+        let next = forwarding_target(m, id)?;
+        // Optimizers can thread several tail jumps to the same final
+        // ancestor. Still check each skipped constructor independently.
+        if next == addr && direct_base(m, owner, target).is_some() {
+            return Some(());
+        }
+        expected = (next != addr).then_some(next);
+        child = owner;
     }
-    let start = d.method_start as usize;
-    let end = d.method_start.checked_add(d.method_count)? as usize;
-    let mut matches =
-        m.md.methods
-            .get(start..end)?
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.name == ".ctor" && f.parameters.is_empty());
-    let (index, f) = matches.next()?;
-    if matches.next().is_some() || f.declaring_type != owner {
-        return None;
-    }
-    direct_base(m, child, f)?;
-    empty_thunk(m, start + index, addr)
+    None
 }
 
 // A sequence of register-only tail thunks ending in RET has no

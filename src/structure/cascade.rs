@@ -4,7 +4,7 @@ use super::*;
 
 // A dynamic operand could select an overloaded ||. Only accept built-in
 // null patterns or primitive integer comparisons of locals and literals.
-fn predicate(cond: &str, extended: bool) -> bool {
+pub(super) fn predicate(cond: &str, extended: bool) -> bool {
     let id = |s: &str| {
         if !extended {
             return s.starts_with("__")

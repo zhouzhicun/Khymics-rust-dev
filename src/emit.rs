@@ -1095,6 +1095,9 @@ impl<'a> Writer<'a> {
                 );
                 body = Some(catch::wrap(&plain, &result));
                 Some(Handler::Catch)
+            } else if let Some(text) = self.completion_catch(bytes, eh, &codes, &edge_values) {
+                body = Some(text);
+                Some(Handler::Catch)
             } else if self.terminal_catch(bytes, eh, &mut codes).is_some()
                 || self.local_catch(bytes, eh, &mut codes).is_some()
             {

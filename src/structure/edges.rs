@@ -65,6 +65,14 @@ impl Plan {
 }
 
 impl Writer<'_> {
+    // Resolve the same incoming tuple as copies(), including overrides
+    // after projection. Requested only for a bounded post-layout match.
+    pub(super) fn assignment(&self, from: usize, to: usize) -> String {
+        let mut text = String::new();
+        Copies::new(self.graph, self.values).write(&mut text, 0, from, to, None);
+        text
+    }
+
     pub(super) fn first_target(&self, from: usize) -> Option<usize> {
         if let Some(plan) = self.edges {
             plan.rows[from + 1].first.map(|t| t.get() - 1)

@@ -213,3 +213,146 @@ fn part(
         .finish(),
     )
 }
+
+// Keep the entry diamond and the completion call outside a protected
+// region. A suspension returns from the try. The normal completion
+// becomes the unique fallthrough; its call must never catch itself.
+pub(crate) fn completion(
+    g: &Graph,
+    codes: &[Code],
+    values: &Labels,
+    overrides: &EdgeValues,
+    plan: &LookupPlan,
+    done: usize,
+) -> Option<(String, String)> {
+    let ep = done + 1;
+    let [head, init, entry, ..] = g.blocks.as_slice() else {
+        return None;
+    };
+    let exit = g.blocks.get(ep)?;
+    let skip = |i: usize| plan.skip.get(i).copied().unwrap_or(false);
+    if codes[1].metadata_guard
+        || codes[1].class_guard
+        || done <= 2
+        || head.edges != [entry.start, init.start]
+        || init.edges != [entry.start]
+        || !head.preds.is_empty()
+        || init.preds != [0]
+        || entry.preds != [0, 1]
+        || exit.phis.iter().any(|p| p.reg != crate::graph::MEM)
+        || codes[ep].exit.as_deref() != Some("return;")
+        || !codes[ep].body.is_empty()
+        || g.blocks[done]
+            .phis
+            .iter()
+            .any(|p| p.reg != crate::graph::MEM)
+        || [0, 1, 2, done, ep].into_iter().any(skip)
+        || plan.fallthrough.iter().any(|&v| v)
+        || plan
+            .redirect
+            .iter()
+            .any(|(&a, &b)| [a, b].into_iter().any(|i| i <= 2 || i == done || i == ep))
+    {
+        return None;
+    }
+    for (i, b) in g.blocks.iter().enumerate() {
+        if !codes[i].external.is_empty()
+            || i >= 2
+                && b.edges
+                    .iter()
+                    .any(|pc| g.index.get(pc).is_none_or(|&j| j <= 2))
+            || i != ep
+                && b.edges.is_empty()
+                && !codes[i]
+                    .exit
+                    .as_deref()
+                    .is_some_and(|x| x.starts_with("throw "))
+            || i != 0
+                && (codes[i].metadata_guard || codes[i].class_guard)
+                && (i + 1 == done || i + 2 == done)
+        {
+            return None;
+        }
+    }
+    let mut front = g.blocks[..3].to_vec();
+    front[2].edges.clear();
+    front[2].switch = None;
+    let mut pre = codes[..3].to_vec();
+    pre[2] = Code::default();
+    let prefix = part(g, front, &pre, values, overrides, plan)?;
+    let mut blocks = Vec::new();
+    let mut inner = Vec::new();
+    // Keep the last ordinary predecessor next to the new fallthrough.
+    // Move the chain of blocks connected by fallthrough. Its preceding
+    // block has no fallthrough to it. External branches use block IDs.
+    let mut cut = done;
+    if g.blocks[done - 1].edges.contains(&g.blocks[done].start) {
+        let mut i = done - 1;
+        while i > 2 && g.blocks[i - 1].edges.contains(&g.blocks[i].start) {
+            i -= 1;
+        }
+        if i > 2
+            && !g.blocks[i - 1].edges.contains(&g.blocks[i].start)
+            && !skip(i)
+            && !skip(i - 1)
+            && !skip(done - 1)
+            && plan
+                .redirect
+                .iter()
+                .all(|(&h, &j)| (i..done).contains(&h) == (i..done).contains(&j))
+            && (i.saturating_sub(2)..i).all(|j| !codes[j].metadata_guard && !codes[j].class_guard)
+        {
+            cut = i;
+        }
+    }
+    // The restore has no successors. Parking it behind the other
+    // blocks lets a conditional branch fall through to its taken edge.
+    let park = cut == done
+        && g.blocks.get(ep + 1).is_some_and(|next| {
+            g.blocks[done - 1].edges == [next.start, g.blocks[done].start] && !skip(ep + 1)
+        });
+    let after = ep + usize::from(park);
+    for i in (2..cut)
+        .chain(after..g.blocks.len())
+        .chain(park.then_some(ep))
+        .chain(cut..done)
+    {
+        let b = &g.blocks[i];
+        if skip(i) {
+            continue;
+        }
+        let mut b = b.clone();
+        if i == 2 {
+            b.preds.clear();
+            b.phis.clear();
+        }
+        if i == ep {
+            b.preds.retain(|&p| p != done);
+            b.phis.clear();
+        }
+        blocks.push(b);
+        inner.push(codes[i].clone());
+    }
+    let mut sink = g.blocks[done].clone();
+    let label = format!("L_{:X}:", sink.start);
+    sink.edges.clear();
+    sink.switch = None;
+    blocks.push(sink);
+    inner.push(Code::default());
+    // A metadata guard skips the next block by its position. A
+    // projected or relocated region must preserve that adjacency.
+    for (i, code) in inner.iter().enumerate() {
+        if code.metadata_guard
+            && (blocks[i].edges.first() != Some(&blocks.get(i + 2)?.start)
+                || blocks[i].edges.get(1) != Some(&blocks.get(i + 1)?.start))
+        {
+            return None;
+        }
+    }
+    let mut body = part(g, blocks, &inner, values, overrides, plan)?;
+    if body.trim_end().ends_with(&label) {
+        body.truncate(body.trim_end().len());
+        body.push_str(" ;");
+    }
+    Some((prefix, body))
+}

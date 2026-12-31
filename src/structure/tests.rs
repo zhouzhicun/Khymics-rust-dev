@@ -2037,3 +2037,126 @@ fn vector_credit_moves_only_when_a_throw_can_be_shared() {
     assert!(!budget.may_retry(true, MAX_RETRY_BLOCKS + 1));
     assert!(!GuardBudget::default().may_retry(true, 5));
 }
+
+#[test]
+fn scheduled_copy_guard_keeps_both_edges_and_shared_labels() {
+    for case in 0..10 {
+        let (mut g, mut codes, values) = graph(&[&[3, 1], &[3], &[3], &[]]);
+        g.blocks[1].phis.clear();
+        codes[0].condition = Some("IsReady()".into());
+        codes[1].body = vec!["__a.Read();".into()];
+        let mut edge_values = EdgeValues::new();
+        edge_values.insert((1, 3), "__a.result".to_owned());
+        let mut text = String::from(
+            "    if (IsReady()) {\n        p3 = v0;\n        goto L_3;\n    }\n    __a.Read();\n    p3 = __a.result;\n",
+        );
+        match case {
+            1 => g.blocks[1].preds.push(2),
+            2 => g.blocks[1].edges[0] = 2,
+            3 => text = text.replace("v0;", "v1;"),
+            4 => text = text.replace("__a.result;", "__b.result;"),
+            5 => text.push_str("    More();\n"),
+            6 => codes[1].body[0] = "__b.Read();".into(),
+            7 => codes[1].metadata_guard = true,
+            8 => text = text.replace("    __a.Read();", "L_1:\n    __a.Read();"),
+            9 => text = text.replace(") {", ")\n    {"),
+            _ => (),
+        }
+        let end = text.len();
+        text.push_str("L_3:\n");
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &edge_values,
+        };
+        let mut w = detached_writer(&view, &codes, &values);
+        w.labels[3] = 2;
+        let mut plan = skip::Plan::default();
+        plan.begin(0, 0, 1, false);
+        plan.label(&w, 3, &text, end);
+        text.push_str("    Consume(p3);\n");
+        let result = plan.apply(text.clone());
+        if case == 0 || case == 9 {
+            assert_eq!(
+                result,
+                "    if (IsReady()) p3 = v0;\n    else {\n        __a.Read();\n        p3 = __a.result;\n    }\nL_3:\n    Consume(p3);\n"
+            );
+        } else {
+            assert_eq!(result, text, "case {case}");
+        }
+    }
+}
+
+#[test]
+fn skip_keeps_other_callers_of_shared_targets_and_avoids_dynamic_negation() {
+    for (cond, fold) in [
+        ("__r is null", true),
+        ("Predicate()", false),
+        ("__r == 0", false),
+    ] {
+        let (mut g, mut code, v) = graph(&[&[3, 1], &[3], &[3], &[]]);
+        for b in &mut g.blocks {
+            b.phis.clear();
+        }
+        code[0].condition = Some(cond.into());
+        code[1].body = vec!["__a.Read();".into()];
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &code, &v);
+        w.labels[3] = 2;
+        let mut plan = skip::Plan::default();
+        let mut src = format!("    if ({cond}) goto L_3;\n    __a.Read();\n");
+        let end = src.len();
+        src.push_str("L_3:\n");
+        plan.begin(0, 0, 1, false);
+        plan.label(&w, 3, &src, end);
+        src.push_str("    More();\n");
+        let out = plan.apply(src.clone());
+        if fold {
+            assert_eq!(
+                out,
+                "    if (!(__r is null)) __a.Read();\nL_3:\n    More();\n"
+            );
+        } else {
+            assert_eq!(out, src);
+        }
+    }
+}
+
+#[test]
+fn reversed_skip_preserves_crossed_parallel_copies_and_last_use_label() {
+    let (mut g, mut code, mut values) = graph(&[&[1, 2], &[2], &[]]);
+    g.blocks[1].phis.clear();
+    g.blocks[2].phis.push(Phi {
+        reg: 1,
+        id: 1,
+        args: vec![(Some(0), 2), (Some(1), 5)],
+    });
+    g.blocks[2].phis[0].args = vec![(Some(0), 1), (Some(1), 4)];
+    code[0].condition = Some("Observe()".into());
+    code[1].body.clear();
+    values[4] = "fresh()".to_owned();
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let mut w = detached_writer(&view, &code, &values);
+    w.labels[2] = 1;
+    let mut plan = skip::Plan::default();
+    let mut src = String::from(
+        "    if (!(Observe())) {\n        (p2, p1) = (p1, p2);\n        goto L_2;\n    }\n    (p2, p1) = (fresh(), v2);\n",
+    );
+    let end = src.len();
+    src.push_str("L_2:\n");
+    plan.begin(0, 0, 1, true);
+    plan.label(&w, 2, &src, end);
+    src.push_str("    Consume(p2, p1);\n");
+    assert_eq!(
+        plan.apply(src),
+        "    if (!(Observe())) (p2, p1) = (p1, p2);\n    else {\n        (p2, p1) = (fresh(), v2);\n    }\n    Consume(p2, p1);\n"
+    );
+}

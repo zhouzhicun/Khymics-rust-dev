@@ -101,16 +101,23 @@ impl Writer<'_> {
         if !target.parameters.is_empty() {
             return None;
         }
-        direct_base(m, ctor.declaring_type, target)
-            .or_else(|| inlined_parent(m, ctor.declaring_type, target, *addr))?;
-        // Null MethodInfo must reach the branch on every path.
+        // The same hidden argument must reach the branch on every path.
         let block = self.g.blocks.last()?;
         let x1 = self.g.steps[block.ops.start..block.ops.end - 1]
             .iter()
             .rev()
             .find(|s| s.written(1).is_some())?;
-        if !null_context(x1.ins.word) {
-            return None;
+        if null_context(x1.ins.word) {
+            direct_base(m, ctor.declaring_type, target)
+                .or_else(|| inlined_parent(m, ctor.declaring_type, target, *addr))?;
+        } else {
+            // A generic constructor may be shared by unrelated classes.
+            // Match both its method and the full closed parent arguments.
+            let id = x1.written(1)?;
+            if !self.facts.fixed_specs.contains(&id) || self.g.uses[id as usize] != 0 {
+                return None;
+            }
+            self.closed_parent(ctor.declaring_type, *addr, *self.facts.specs.get(&id)?)?;
         }
 
         let ty = m.typedef(ctor.declaring_type);

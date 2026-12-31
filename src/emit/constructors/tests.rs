@@ -1238,3 +1238,61 @@ fn direct_ctor_preserves_a_private_float_literal_spill() {
         assert!(text.contains("Native.Constructor"), "{i} {w:x} {text}");
     }
 }
+
+#[test]
+fn forwarding_chain_requires_every_intermediate_constructor() {
+    // Child -> Middle -> Example -> Parent, with a native tail call directly to Parent.
+    let run = |middle: u32, first: u32, private: bool, dest: u32| {
+        let mut data = image([first, THUNK[1]]);
+        for (p, v) in [
+            (0x550, 4),
+            (0x560, 4),
+            (0x7b8, 0x840u64),
+            (0x840, 2),
+            (0x848, 0x120000),
+            (0xf8, u64::from(middle) | (u64::from(dest) << 32)),
+        ] {
+            data.elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut m = model(&data);
+        for (i, parent, name, addr) in [(2, 16, "Middle", 0x40f8), (3, 15, "Child", 0x4160)] {
+            let mut t = m.md.types[0].clone();
+            t.name = name.into();
+            t.parent_type = parent;
+            t.byval_type = 15;
+            t.method_start = i;
+            t.method_count = 1;
+            m.md.types.push(t);
+            m.image_of_type.push(0);
+            let mut f = m.md.methods[0].clone();
+            f.declaring_type = i;
+            m.md.methods.push(f);
+            m.addresses.push(Some(addr));
+            m.address_map
+                .insert(addr, crate::model::AddressMethods::Single(i as usize));
+        }
+        if private {
+            m.md.methods[0].flags = 0x1881;
+        }
+        let bytes: Vec<_> = [THUNK[0], 0x14000017]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let g = Graph::build(0x4160, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let f = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 3, &f);
+        crate::emit::render(&m, &g, 3, f, a).unwrap().0
+    };
+    let ok = run(THUNK[0], THUNK[0], false, 0x14000001);
+    assert!(ok.contains(" : base()"), "{ok}");
+    assert!(run(THUNK[0], THUNK[0], false, 0x14000031).contains(" : base()"));
+    for bad in [
+        run(THUNK[0], THUNK[0], false, 0x14000002),
+        run(THUNK[0], 0xb9001001, false, 0x14000031),
+        run(0xb9001001, THUNK[0], false, 0x14000001),
+        run(THUNK[0], 0xb9001001, false, 0x14000001),
+        run(THUNK[0], THUNK[0], true, 0x14000001),
+    ] {
+        assert!(bad.contains("Native.Constructor"), "{bad}");
+    }
+}

@@ -374,11 +374,7 @@ pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef<'sta
     resolve_with(m, spec, false)
 }
 
-pub(crate) fn resolve_with(
-    m: &Model<'_>,
-    spec: u32,
-    wrappers: bool,
-) -> Option<(usize, MethodDef<'static>, String)> {
+fn method_arguments(m: &Model<'_>, spec: u32) -> Option<(u32, Vec<i32>)> {
     let id = m.native.method_spec(spec)?;
     let original = m.md.methods.get(id as usize)?;
     let owner = u32::try_from(original.generic_container).ok()?;
@@ -403,6 +399,88 @@ pub(crate) fn resolve_with(
         }
         args.push(index);
     }
+    Some((id, args))
+}
+
+// A fixed MethodInfo can prove a reference element even when the player
+// does not register a TypeIndex for T[]. Keep the actual SZARRAY return
+// type in the signature for the ABI only. Never substitute the element
+// type itself for the return type, or expose this to indirect calls.
+pub(crate) fn direct_vector(
+    m: &Model<'_>,
+    spec: u32,
+    receiver: Option<i32>,
+) -> Option<(MethodDef<'static>, String, i32)> {
+    let id = m.native.method_spec(spec)? as usize;
+    let f = m.md.methods.get(id)?;
+    let result = m.info(f.return_type as u32)?;
+    if result.by_ref || result.kind != 0x1d {
+        return None;
+    }
+    let variable = m.native.type_at(result.data)?;
+    let (owner, args) = if f.generic_container >= 0 {
+        let (_, args) = method_arguments(m, spec)?;
+        (f.generic_container as u32, args)
+    } else {
+        // The first register belongs to the original closed receiver.
+        // A matching class definition alone cannot distinguish G<A> from G<B>.
+        let actual = m.info(receiver? as u32)?;
+        let d = m.md.types.get(f.declaring_type as usize)?;
+        let owner = u32::try_from(d.generic_container).ok()?;
+        let c = m.md.generic_containers.get(owner as usize)?;
+        if f.flags & 16 != 0
+            || !f.parameters.is_empty()
+            || f.generic_container != -1
+            || actual.kind != 0x15
+            || actual.by_ref
+            || !crate::infer::reference(m, actual)
+            || actual.definition != Some(f.declaring_type)
+            || c.is_method
+            || c.owner != f.declaring_type
+            || !(1..=32).contains(&c.parameter_count)
+            || m.native.class_arguments(actual, c.parameter_count)?
+                != m.native.owner_arguments(spec, c.parameter_count)?
+        {
+            return None;
+        }
+        (owner, crate::layout::arguments(m, actual, d)?)
+    };
+    let c = m.md.generic_containers.get(owner as usize)?;
+    let element = argument(variable, owner, c, &m.md.generic_parameters, &args)?;
+    let ty = m.info(element as u32)?;
+    if ty.by_ref
+        || !crate::infer::reference(m, ty)
+        || !crate::layout::closed_element(m, ty)
+        || !supported(m, element, ty, false)
+    {
+        return None;
+    }
+    let mut signature = f.owned_signature();
+    for p in &mut signature.parameters {
+        p.type_index = substitute(m, p.type_index, false, owner, c, &args, true)?;
+    }
+    signature.generic_container = -1;
+    if !register_call(m, &signature) {
+        return None;
+    }
+    let suffix = if c.is_method {
+        let names = args.into_iter().map(|i| m.ty(i)).collect::<Vec<_>>();
+        format!("<{}>", names.join(", "))
+    } else {
+        String::new()
+    };
+    Some((signature, suffix, element))
+}
+
+pub(crate) fn resolve_with(
+    m: &Model<'_>,
+    spec: u32,
+    wrappers: bool,
+) -> Option<(usize, MethodDef<'static>, String)> {
+    let (id, args) = method_arguments(m, spec)?;
+    let original = m.md.methods.get(id as usize)?;
+    let owner = original.generic_container as u32;
+    let c = m.md.generic_containers.get(owner as usize)?;
     let replace = |index, result| substitute(m, index, result, owner, c, &args, wrappers);
     let mut signature = original.owned_signature();
     for p in &mut signature.parameters {

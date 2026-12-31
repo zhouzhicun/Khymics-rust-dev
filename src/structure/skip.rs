@@ -1,7 +1,8 @@
 //! A guard can skip a short straight-line arm after layout. Only
 //! consider genuine branch and label events in final schedule order.
 //! The scheduled interval must still be the complete arm on the other
-//! edge, without intervening labels, phi copies or scope boundaries.
+//! edge, without intervening labels or scope boundaries. Incoming
+//! assignments at the join must agree with each edge independently.
 use super::*;
 
 #[derive(Default)]
@@ -30,7 +31,22 @@ impl Plan {
         // Tail scheduling and a projected lookup can place short pieces
         // from different address ranges next to each other. Follow the
         // actual CFG, and require a single predecessor at every piece.
-        let mut items = [""; 3];
+        let join = &g.blocks[index];
+        let braced = join.phis.iter().any(|phi| phi.reg != crate::graph::MEM);
+        let cond = w.codes[owner].condition.as_deref().unwrap();
+        let shared = w.labels[index] > 1;
+        // Reversing a bare guard must not introduce an overloaded !
+        // on a newly eligible shared target. Copy guards retain polarity.
+        if braced && (join.phis.len() > 64 || join.preds.len() > 64)
+            || !braced && shared && !cascade::predicate(cond, true)
+        {
+            return;
+        }
+        // Keep a shared label in its old scope, immediately after the
+        // new arm. Last-use labels can be consumed with the jump.
+        let stop = if shared { end } else { src.len() };
+        let mut storage = [""; 6];
+        let items = &mut storage[..if braced { 6 } else { 3 }];
         let mut len = 0;
         let mut prev = owner;
         let mut at = a;
@@ -50,7 +66,8 @@ impl Plan {
                 return;
             }
             if let Some(exit) = arm.exit.as_deref() {
-                if !block.edges.is_empty()
+                if braced
+                    || !block.edges.is_empty()
                     || !arm.body.is_empty()
                     || !plain_return(exit)
                     || len == items.len()
@@ -84,15 +101,28 @@ impl Plan {
                 break;
             }
         }
-        if at != index || len == 0 {
+        if at != index || !braced && len == 0 {
             return;
         }
         let items = &items[..len];
-        let cond = w.codes[owner].condition.as_deref().unwrap();
         let head = Guard { cond, reverse };
         let span = &src[start..end];
         let mut check = String::new();
         let jump = format!("goto L_{to:X};");
+        if braced {
+            if let Some(replacement) = copy_guard(
+                head,
+                depth,
+                &jump,
+                span,
+                [w.assignment(owner, index), w.assignment(prev, index)],
+                items,
+            ) && replacement.len() <= stop - start
+            {
+                self.edits.push((start, stop, replacement, (depth + 1) * 4));
+            }
+            return;
+        }
         head.emit(&mut check, depth, Some(&jump));
         if !span.starts_with(&check) {
             check.clear();
@@ -125,10 +155,10 @@ impl Plan {
             line(&mut replacement, depth, "}");
             (depth + 1) * 4
         };
-        if replacement.len() <= src.len() - start
-            && replacement.lines().count() <= span.lines().count() + 1
+        if replacement.len() <= stop - start
+            && replacement.lines().count() <= span.lines().count() + usize::from(!shared)
         {
-            self.edits.push((start, src.len(), replacement, needed));
+            self.edits.push((start, stop, replacement, needed));
         }
     }
     pub fn apply(self, src: String) -> String {
@@ -155,6 +185,61 @@ impl Plan {
         out.push_str(&src[at..]);
         out
     }
+}
+
+// Keep the condition and its polarity, and execute each incoming
+// assignment only on the original path. The second tuple (if any)
+// must still follow every statement of the private arm.
+fn copy_guard(
+    head: Guard<'_>,
+    depth: usize,
+    jump: &str,
+    span: &str,
+    [direct, via]: [String; 2],
+    items: &[&str],
+) -> Option<String> {
+    let first = direct.strip_suffix('\n')?;
+    let rhs = first.strip_suffix(';')?;
+    if rhs.contains([';', '\n', '\r']) || rhs.contains("//") || rhs.contains("/*") {
+        return None;
+    }
+    let second = via.strip_suffix('\n');
+    if items.is_empty() && second.is_none() || second.is_some_and(|s| s.contains(['\n', '\r'])) {
+        return None;
+    }
+
+    let mut check = String::new();
+    head.emit(&mut check, depth, None);
+    if span.starts_with(&check) {
+        line(&mut check, depth, "{");
+    } else {
+        check.pop();
+        check.push_str(" {\n");
+    }
+    line(&mut check, depth + 1, first);
+    line(&mut check, depth + 1, jump);
+    line(&mut check, depth, "}");
+    let path = |dst: &mut String, d| {
+        for stmt in items.iter().copied().chain(second) {
+            line(dst, d, stmt);
+        }
+    };
+    path(&mut check, depth);
+    if check != span {
+        return None;
+    }
+
+    let mut replacement = String::new();
+    if depth * 4 + 10 + head.cond.len() + first.len() <= 120 {
+        head.emit(&mut replacement, depth, Some(first));
+    } else {
+        head.emit(&mut replacement, depth, None);
+        line(&mut replacement, depth + 1, first);
+    }
+    line(&mut replacement, depth, "else {");
+    path(&mut replacement, depth + 1);
+    line(&mut replacement, depth, "}");
+    Some(replacement)
 }
 
 // Array pruning compares two alternative CFGs and their declaration

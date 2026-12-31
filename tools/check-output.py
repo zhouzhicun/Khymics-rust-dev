@@ -43,7 +43,8 @@ for r in rows:
     if not text.strip() or text.count('Native.') != int(r['native_references']):
         issues.append([key, "empty body or Native count mismatch"])
     code = strings.sub('""', text)
-    labels = re.findall(r'^L_([0-9A-F]+):', code, re.M)
+    # Labels move with their block when a try region wraps existing code.
+    labels = re.findall(r'^[ \t]*L_([0-9A-F]+):', code, re.M)
     targets = re.findall(r'goto L_([0-9A-F]+);', code)
     if set(targets) != set(labels) or len(labels) != len(set(labels)) or len(targets) != int(r['gotos']):
         issues.append([key, "labels"])
