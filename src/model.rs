@@ -75,6 +75,43 @@ impl std::ops::Deref for AddressMethods {
     }
 }
 
+// One immutable image and one lifting convention per cache. Keep a small
+// number of complete short bodies, never a slot per registered MethodSpec.
+// Callers still prove their own join edges, operand uses and live outputs.
+type Getter = (crate::graph::Graph, String);
+const GETTER_SLOTS: usize = 16;
+struct GetterEntry {
+    key: (u32, usize),
+    body: Option<Getter>,
+}
+
+#[derive(Default)]
+pub(crate) struct GetterCache {
+    slots: OnceLock<Box<[OnceLock<GetterEntry>; GETTER_SLOTS]>>,
+}
+
+impl GetterCache {
+    pub(crate) fn lookup<'a>(
+        &'a self,
+        local: &'a mut HashMap<(u32, usize), Option<Getter>>,
+        key: (u32, usize),
+        mut build: impl FnMut() -> Option<Getter>,
+    ) -> Option<&'a Getter> {
+        let slots = self
+            .slots
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        let entry =
+            slots[key.0 as usize % GETTER_SLOTS].get_or_init(|| GetterEntry { key, body: build() });
+        if entry.key == key {
+            entry.body.as_ref()
+        } else {
+            // A colliding MethodSpec uses the caller's original local cache.
+            // Thread scheduling can affect reuse, never the selected body.
+            local.entry(key).or_insert_with(build).as_ref()
+        }
+    }
+}
+
 pub struct Model<'a> {
     pub md: Metadata<'a>,
     pub native: Native<'a>,
@@ -96,6 +133,7 @@ pub struct Model<'a> {
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
     static_sources: HashMap<u32, u64>,
+    pub(crate) getter_cache: GetterCache,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
     pub disable_jump_tables: bool,
@@ -501,6 +539,7 @@ impl<'a> Model<'a> {
             reference_owners,
             specializations,
             static_sources,
+            getter_cache: GetterCache::default(),
             helpers,
             keep_fallthrough: false,
             disable_jump_tables: false,
@@ -1174,6 +1213,78 @@ impl<'a> Model<'a> {
 mod abi_tests {
     use super::*;
     use crate::metadata::{FieldDef, Parameter};
+
+    #[test]
+    fn getter_cache_is_lazy_and_does_not_alias_specs_or_models() {
+        fn value(name: &str) -> Getter {
+            let g =
+                crate::graph::Graph::build(0x1000, &0xd65f03c0u32.to_le_bytes(), |_| 1, 1).unwrap();
+            (g, name.to_owned())
+        }
+        let cache = GetterCache::default();
+        assert!(cache.slots.get().is_none());
+        let mut local = HashMap::new();
+        let first = (3, 7);
+        assert_eq!(
+            cache
+                .lookup(&mut local, first, || Some(value("first")))
+                .unwrap()
+                .1,
+            "first"
+        );
+        assert!(local.is_empty());
+        for key in [(3 + GETTER_SLOTS as u32, 7), (3, 8)] {
+            assert_eq!(
+                cache
+                    .lookup(&mut local, key, || Some(value("other")))
+                    .unwrap()
+                    .1,
+                "other"
+            );
+            assert_eq!(
+                cache.lookup(&mut local, key, || panic!()).unwrap().1,
+                "other"
+            );
+        }
+        assert_eq!(
+            cache
+                .lookup(&mut HashMap::new(), first, || panic!())
+                .unwrap()
+                .1,
+            "first"
+        );
+        let other = GetterCache::default();
+        assert!(other.lookup(&mut HashMap::new(), first, || None).is_none());
+        assert!(
+            other
+                .lookup(&mut HashMap::new(), first, || panic!())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn getter_cache_initializes_the_same_spec_once_across_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = GetterCache::default();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut local = HashMap::new();
+                    assert!(
+                        cache
+                            .lookup(&mut local, (2, 4), || {
+                                calls.fetch_add(1, Ordering::Relaxed);
+                                None
+                            })
+                            .is_none()
+                    );
+                    assert!(local.is_empty());
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn static_copy_source_excludes_ambiguous_and_registered_addresses() {

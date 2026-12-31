@@ -218,8 +218,10 @@ enum Mark {
     Label(usize),
     // End of a single-line test and start of its sole transfer. A guard
     // marker never spans a copy, a label, a loop transfer or a stop.
-    Guard { target: usize, jump: usize },
-    Body { index: usize, depth: usize },
+    // Absolute text positions and block indices stay full width.
+    // Only indentation (bounded by the region depth) is stored inline.
+    Guard { target: usize, padding: u8 },
+    Body { index: usize, depth: u8 },
 }
 struct Writer<'a> {
     graph: &'a View<'a>,
@@ -229,6 +231,7 @@ struct Writer<'a> {
     inline: Vec<bool>,
     cleanup: bool,
     style: Style,
+    track_guards: bool,
     out: String,
     marks: Vec<(usize, Mark)>,
     sizes: &'a [BodySize],
@@ -262,8 +265,13 @@ impl Writer<'_> {
             .deepest
             .max(size.leading + 4 * depth)
             .max(size.continued);
-        self.marks
-            .push((self.out.len(), Mark::Body { index: i, depth }));
+        self.marks.push((
+            self.out.len(),
+            Mark::Body {
+                index: i,
+                depth: u8::try_from(depth).expect("bounded region depth"),
+            },
+        ));
         self.out.push('\n');
         if let Some(s) = &code.exit {
             line(&mut self.out, depth, s);
@@ -337,6 +345,7 @@ impl Writer<'_> {
         }
     }
 
+    // True only for a real goto, never a provisional break charge.
     fn local_edge(
         &mut self,
         from: usize,
@@ -344,7 +353,7 @@ impl Writer<'_> {
         depth: usize,
         next: Option<usize>,
         enclosing: Option<Loop>,
-    ) {
+    ) -> bool {
         copies(&mut self.out, depth, from, index, self.graph, self.values);
         if self.inline[index] {
             self.write_block(index, depth);
@@ -362,9 +371,11 @@ impl Writer<'_> {
                 }
                 _ => {
                     self.jump(depth, index);
+                    return true;
                 }
             }
         }
+        false
     }
 
     fn arm(&mut self, owner: usize, start: usize, end: usize, region: Region) {
@@ -894,7 +905,8 @@ impl Writer<'_> {
                 guard.emit(&mut self.out, d, None);
                 // Only join a guard to a single jump with no copies. Leave
                 // space for the longest label, indentation and negation.
-                let short = bare
+                let short = (self.style == Style::Tight || self.track_guards)
+                    && bare
                     && d * 4 + cond.len() <= 86
                     && !cond.contains('\n')
                     && !cond.contains("//");
@@ -908,12 +920,11 @@ impl Writer<'_> {
                 }
                 if let Some(j) = arm {
                     let split = self.out.len() - 1;
-                    let labels = self.labels[j];
-                    let breaks = self.breaks.len();
-                    self.local_edge(i, j, if compact { 0 } else { d + 1 }, None, r.enclosing);
-                    if short
-                        && self.labels[j] > labels
-                        && self.breaks.len() == breaks
+                    let depth = if compact { 0 } else { d + 1 };
+                    let jump = self.local_edge(i, j, depth, None, r.enclosing);
+                    if self.track_guards
+                        && short
+                        && jump
                         && self.codes[j]
                             .exit
                             .as_ref()
@@ -923,7 +934,7 @@ impl Writer<'_> {
                             split,
                             Mark::Guard {
                                 target: j,
-                                jump: split + 1 + if compact { 0 } else { (d + 1) * 4 },
+                                padding: u8::try_from(depth * 4).expect("bounded guard padding"),
                             },
                         ));
                     }
@@ -1128,7 +1139,25 @@ fn render_layout(
     let mut throws = Vec::new();
     let mut shared = Vec::new();
     let mut may_relocate = false;
+    let mut track_guards = false;
+    let mut conditions = 0;
+    let mut bodies = 0;
     for (i, block) in graph.blocks.iter().enumerate() {
+        conditions += usize::from(codes[i].condition.is_some());
+        bodies += usize::from(defer && !codes[i].body.is_empty());
+        // Guard padding from other targets also contributes to the
+        // budget. Skip bookkeeping only if no terminal can use it.
+        if !track_guards
+            && block.edges.is_empty()
+            && codes[i].body.is_empty()
+            && matches!(
+                codes[i].exit.as_deref(),
+                Some(NULL_THROW | RANGE_THROW | ARRAY_THROW)
+            )
+            && block.phis.iter().all(|p| p.reg == crate::graph::MEM)
+        {
+            track_guards = true;
+        }
         // A private side path needs a non-adjacent forward predecessor
         // and one successor. Compaction of an already-inline exit changes
         // only guard text, never jumps or top-level sequence boundaries.
@@ -1172,6 +1201,10 @@ fn render_layout(
     } else {
         Vec::new()
     };
+    track_guards &= conditions != 0;
+    // One label per block plus any deferred body and potential transfer.
+    // Private and inlined blocks may emit fewer marks.
+    let mark_capacity = n + bodies + if track_guards { conditions } else { 0 };
     let write = |inline, style, capacity: usize| {
         let mut writer = Writer {
             graph,
@@ -1181,6 +1214,7 @@ fn render_layout(
             inline,
             cleanup,
             style,
+            track_guards,
             out: String::with_capacity(if defer {
                 capacity.min(n * 64)
             } else {
@@ -1190,7 +1224,7 @@ fn render_layout(
             breaks: Vec::new(),
             labels: vec![0; n],
             stops: Vec::new(),
-            marks: Vec::with_capacity(if defer { 2 * n } else { n }),
+            marks: Vec::with_capacity(mark_capacity),
             sizes: &sizes,
             extra_bytes: 0,
             extra_lines: 0,

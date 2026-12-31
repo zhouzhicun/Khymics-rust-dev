@@ -222,8 +222,7 @@ fn compare(
     })
 }
 
-fn registered(m: &Model<'_>, spec: u32, mid: usize) -> Option<(Graph, String)> {
-    let addr = m.registered_static(spec)?;
+fn registered(m: &Model<'_>, spec: u32, mid: usize, addr: u64) -> Option<(Graph, String)> {
     if m.unique(addr) != Some(mid) {
         return None;
     }
@@ -302,10 +301,17 @@ pub(super) fn find(g: &Graph, m: &Model<'_>, facts: &Facts, consumed: &HashSet<I
         let (Some(&spec), Some(&mid)) = (facts.specs.get(&meta), facts.methods.get(&meta)) else {
             continue;
         };
-        let Some((body, text)) = cache
-            .entry(spec)
-            .or_insert_with(|| registered(m, spec, mid))
-            .as_ref()
+        // Reject incompatible callers before looking up the FDE or
+        // constructing an SSA graph for the registered method.
+        if !diamond(g, index) {
+            continue;
+        }
+        let Some(addr) = m.registered_static(spec) else {
+            continue;
+        };
+        let Some((body, text)) = m
+            .getter_cache
+            .lookup(&mut cache, (spec, mid), || registered(m, spec, mid, addr))
         else {
             continue;
         };

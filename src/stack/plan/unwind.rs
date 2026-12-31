@@ -134,8 +134,7 @@ fn managed_bytes(
         // For an ordinary direct call the formal's storage is the
         // referent, not the size of the X register carrying its address.
         let ty = m
-            .params(f)
-            .into_iter()
+            .abi_inputs(f)
             .find(|(r, _, _)| usize::from(*r) == site.n)?
             .2;
         let mut t = m.info(ty as u32)?;
@@ -190,10 +189,19 @@ fn managed_bytes(
             .get(ptr)?;
         m.info(idx as u32)?
     };
+    aggregate_extent(m, t)
+}
+
+fn aggregate_extent(m: &Model<'_>, t: crate::native::TypeInfo) -> Option<i64> {
+    let d = m.md.types.get(t.definition? as usize)?;
+    // A closed generic type resolves its arguments, not the physical
+    // order of an automatic layout or an explicit size override. Only
+    // use declaration-order widths for ordinary sequential instances.
     if t.by_ref
         || !matches!(t.kind, 0x11 | 0x15)
+        || d.bitfield & 3 != 1
+        || t.kind == 0x15 && (d.flags & 0x18 != 8 || d.bitfield & 0xc00 != 0xc00)
         || !crate::layout::closed_element(m, t)
-        || m.md.types.get(t.definition? as usize)?.bitfield & 3 != 1
     {
         return None;
     }
@@ -1043,4 +1051,70 @@ fn runtime_box_extent_uses_only_the_class_of_the_actual_call() {
     assert_eq!(extent(class, "Object", 1), None);
     assert_eq!(extent(class, "Byte", 0), None);
     assert_eq!(extent(2, "Byte", 1), None);
+}
+
+#[cfg(test)]
+#[test]
+fn closed_type_alone_does_not_prove_storage_order() {
+    use crate::{
+        input::Inputs,
+        metadata::{FieldDef, GenericContainer, GenericParameter},
+    };
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    // Header<T> { int tag; T payload; }, T=Int32. No instance offsets.
+    for (at, n) in [
+        (0x688, 0x8011_0000u64),
+        (0x698, 0x0008_0000),
+        (0x6a8, 0x8015_0000),
+        (0x6b0, 0),
+        (0x6b8, 0x0013_0000),
+        (0x6d0, 0x680),
+        (0x6d8, 0x660),
+        (0x670, 0x690),
+        (0x6f0, 0),
+    ] {
+        elf[at..at + 8].copy_from_slice(&n.to_le_bytes());
+    }
+    let data = Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let mut m = Model::load(&data).unwrap();
+    let d = &mut m.md.types[0];
+    d.byval_type = 0;
+    d.bitfield = 0xc01;
+    d.generic_container = 0;
+    d.field_count = 2;
+    d.flags = 8;
+    m.md.generic_containers = vec![GenericContainer {
+        owner: 0,
+        is_method: false,
+        parameter_start: 0,
+        parameter_count: 1,
+    }];
+    m.md.generic_parameters = vec![GenericParameter {
+        owner: 0,
+        name: "T".into(),
+        constraint_start: 0,
+        constraint_count: 0,
+        number: 0,
+        flags: 0,
+    }];
+    m.md.fields = [1, 3]
+        .into_iter()
+        .map(|type_index| FieldDef {
+            name: Default::default(),
+            type_index,
+            token: 0,
+        })
+        .collect();
+    let t = m.info(2).unwrap();
+    assert_eq!(aggregate_extent(&m, t), Some(8));
+    m.md.types[0].flags = 0; // AutoLayout: a declaration-order estimate is not proof.
+    assert_eq!(crate::layout::width(&m, t), Some(8));
+    assert_eq!(aggregate_extent(&m, t), None);
+    m.md.types[0].flags = 8;
+    m.md.types[0].bitfield = 1; // Custom packing/size can override the computed width.
+    assert_eq!(aggregate_extent(&m, t), None);
 }

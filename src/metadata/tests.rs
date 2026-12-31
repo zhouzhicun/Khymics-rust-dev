@@ -1,5 +1,52 @@
 use super::*;
 
+#[test]
+fn name_cache_checks_offsets_collisions_and_repeated_expansion() {
+    let mut heap = vec![0; NAME_SLOTS * 2 + 1];
+    heap[..4].copy_from_slice(b"one\0");
+    heap[NAME_SLOTS..][..4].copy_from_slice(b"two\0");
+    heap[2 * NAME_SLOTS] = b'x';
+    let mut names = Names::new(&heap, 14);
+    let mut read = |offset: usize| names.borrow(&mut Cursor(&(offset as u32).to_le_bytes()));
+    assert_eq!(read(0).unwrap(), "one");
+    assert_eq!(read(0).unwrap(), "one");
+    assert_eq!(read(NAME_SLOTS).unwrap(), "two");
+    assert_eq!(read(3).unwrap(), "");
+    assert_eq!(read(1).unwrap(), "ne");
+    assert_eq!(read(0).unwrap(), "one");
+    assert!(read(0).unwrap_err().to_string().contains("expansion"));
+    assert!(
+        read(2 * NAME_SLOTS)
+            .unwrap_err()
+            .to_string()
+            .contains("unterminated")
+    );
+    assert!(
+        read(heap.len())
+            .unwrap_err()
+            .to_string()
+            .contains("unterminated")
+    );
+    assert!(
+        read(heap.len() + 1)
+            .unwrap_err()
+            .to_string()
+            .contains("outside")
+    );
+}
+
+#[test]
+fn name_cache_never_accepts_a_utf8_continuation_or_invalid_alias() {
+    let mut heap = vec![0; NAME_SLOTS + 2];
+    heap[..2].copy_from_slice("π".as_bytes());
+    heap[NAME_SLOTS] = 0xff;
+    let mut names = Names::new(&heap, 8);
+    for (offset, valid) in [(0, true), (1, false), (NAME_SLOTS, false), (0, true)] {
+        let name = names.borrow(&mut Cursor(&(offset as u32).to_le_bytes()));
+        assert_eq!(name.ok(), valid.then_some("π"));
+    }
+}
+
 // One image, one type, one field, one method, one parameter. The member
 // indices include all-ones sentinels at each possible encoded width.
 pub(crate) fn fixture(version: u32, ty_width: usize) -> Vec<u8> {

@@ -975,3 +975,57 @@ fn terminal_with_fallthrough_or_work_retains_its_real_entry() {
     assert_eq!(text.matches(ARRAY_THROW).count(), 1);
     assert_eq!(text.matches("goto L_").count(), 13);
 }
+
+#[test]
+fn layout_records_keep_full_positions_and_compact_only_bounded_data() {
+    let old_stop = size_of::<(usize, Option<(usize, usize)>)>();
+    let mark = size_of::<(usize, Mark)>();
+    let stop = size_of::<schedule::Stop>();
+    assert!(stop < old_stop);
+    assert!(mark <= 3 * size_of::<usize>());
+    eprintln!("layout record bytes: position+mark={mark} stop={stop} previous stop={old_stop}");
+    // The jump removed from each sequence may have any hexadecimal width.
+    for pc in [0x10, 0x1ab_cdef, u64::MAX] {
+        let (mut g, mut code, v) = graph(&[&[2], &[3], &[1], &[2], &[]]);
+        for block in &mut g.blocks {
+            block.phis.clear();
+            for target in &mut block.edges {
+                if *target == 2 {
+                    *target = pc;
+                }
+            }
+        }
+        g.blocks[2].start = pc;
+        g.index.remove(&2);
+        g.index.insert(pc, 2);
+        code[0].body = vec!["Text(\"λ\");".into()];
+        code[2].body.clear();
+        code[4].exit = None;
+        assert_eq!(
+            structure(&g, &code, &v),
+            format!("    Text(\"λ\");\nL_{pc:X}:\n    B1;\n    B3;\n    goto L_{pc:X};\n    B4;\n")
+        );
+    }
+}
+
+#[test]
+fn ordinary_split_guard_still_contributes_to_shared_throw_budget() {
+    // Four split tests save 32 bytes, insufficient for even one array
+    // throw. Two additional guards to a block with work bring it to 48.
+    let mut edges = (0..6)
+        .map(|i| vec![i + 1, if i < 4 { 7 } else { 8 }])
+        .collect::<Vec<_>>();
+    edges.extend([vec![], vec![], vec![]]);
+    let (mut g, mut c, v) = graph(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    c[7].body.clear();
+    c[7].exit = Some(ARRAY_THROW.into());
+    let actual = structure(&g, &c, &v);
+    assert_eq!(actual.matches(ARRAY_THROW).count(), 2, "{actual}");
+    assert_eq!(actual.matches("goto L_7;").count(), 3);
+    assert_eq!(actual.matches("goto L_8;").count(), 2);
+    assert_eq!(actual.matches("B8;").count(), 1);
+    assert!(actual.contains(&format!("if (!(C0)) {ARRAY_THROW}")));
+}

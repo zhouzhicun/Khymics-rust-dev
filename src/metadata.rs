@@ -209,11 +209,24 @@ impl Cursor<'_> {
     }
 }
 
+const NAME_SLOTS: usize = 1024;
+
 struct Names<'a> {
     bytes: &'a [u8],
     remaining: usize,
+    // A small per-heap cache covers shared parameter and member names.
+    // The hash only selects a candidate. Its start must match exactly.
+    cache: Vec<Option<&'a str>>,
 }
 impl<'a> Names<'a> {
+    fn new(bytes: &'a [u8], remaining: usize) -> Self {
+        Self {
+            bytes,
+            remaining,
+            cache: vec![None; NAME_SLOTS],
+        }
+    }
+
     fn read(&mut self, row: &mut Cursor<'_>) -> Result<String> {
         Ok(self.borrow(row)?.to_owned())
     }
@@ -225,16 +238,25 @@ impl<'a> Names<'a> {
             .bytes
             .get(index..)
             .context("name index outside string heap")?;
-        let len = bytes
-            .iter()
-            .position(|&b| b == 0)
-            .context("unterminated metadata name")?;
-        // Don't let a small corrupt heap aliased by many rows exhaust memory.
+        let slot = &mut self.cache[index % NAME_SLOTS];
+        let name = if let Some(name) = *slot
+            && name.as_ptr() == bytes.as_ptr()
+        {
+            name
+        } else {
+            let raw = std::ffi::CStr::from_bytes_until_nul(bytes)
+                .ok()
+                .context("unterminated metadata name")?;
+            let name = raw.to_str().context("invalid UTF-8 metadata name")?;
+            *slot = Some(name);
+            name
+        };
+        // Charge every reference, including hits, against the expansion limit.
         self.remaining = self
             .remaining
-            .checked_sub(len)
+            .checked_sub(name.len())
             .context("excessive metadata name expansion")?;
-        std::str::from_utf8(&bytes[..len]).context("invalid UTF-8 metadata name")
+        Ok(name)
     }
 }
 
@@ -484,10 +506,7 @@ impl<'a> Metadata<'a> {
             (Err(old), Err(new)) => return Err(if version >= 38 { new } else { old }),
         };
         let literal_ranges = literal_ranges(tables[0], version, tables[1].bytes.len() as u32)?;
-        let mut names = Names {
-            bytes: tables[2].bytes,
-            remaining: data.len().saturating_mul(8),
-        };
+        let mut names = Names::new(tables[2].bytes, data.len().saturating_mul(8));
         let events = tables[3];
         let properties = tables[4];
         let methods = tables[5];

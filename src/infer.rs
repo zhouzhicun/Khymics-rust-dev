@@ -214,6 +214,9 @@ pub(crate) struct Analysis {
     pub current_tails: Vec<u64>,
     pub shared_pair: Option<Box<[(i32, String); 2]>>,
     pub calls: HashMap<u64, usize>,
+    // This evidence survives argument refinement. Uses, phis and consumed
+    // values, on the other hand, must still be checked at the match site.
+    pub(crate) has_registered_static: bool,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub invokers: HashMap<u64, invoker::Invocation>,
     pub invoker_reads: HashMap<Id, Id>,
@@ -1124,7 +1127,15 @@ impl Analysis {
         }
         a.track(g);
         a.track_offsets(g);
-        a.bind_static_copies(g, m, facts);
+        a.has_registered_static = facts.fixed_specs.iter().any(|id| {
+            facts
+                .specs
+                .get(id)
+                .is_some_and(|&spec| m.registered_static(spec).is_some())
+        });
+        if a.has_registered_static {
+            a.bind_static_copies(g, m, facts);
+        }
         a.constructed_results(g, m, facts);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             a.returned_references = stack::returned_references(g, m);

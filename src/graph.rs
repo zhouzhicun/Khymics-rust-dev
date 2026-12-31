@@ -345,11 +345,13 @@ impl Graph {
                 break;
             }
         }
-        let mut blocks: Vec<Block> = Vec::new();
-        let mut index = HashMap::new();
         let mut steps = decoded.finish(&mut leaders);
-        let mut reads = Vec::new();
-        let mut writes = Vec::new();
+        // finish compacts only the reachable prefix of the leader bitmap.
+        let n = leaders[..steps.len()].iter().map(|&b| usize::from(b)).sum();
+        let mut blocks: Vec<Block> = Vec::with_capacity(n);
+        let mut index = HashMap::with_capacity(n);
+        let mut reads = Vec::with_capacity(n);
+        let mut writes = Vec::with_capacity(n);
         for (i, step) in steps.iter_mut().enumerate() {
             let ins = &step.ins;
             if leaders[i] {
@@ -388,6 +390,7 @@ impl Graph {
             step.outputs = slots(w);
             blocks[b].ops.end = i + 1;
         }
+        drop(leaders);
         for b in 0..blocks.len() {
             let last = &steps[blocks[b].ops.end - 1].ins;
             let edges = match last.flow {
@@ -438,7 +441,6 @@ impl Graph {
         }
         // Pruned SSA. Solve liveness by a backwards work queue, then rename in
         // forward order. A late predecessor gets a placeholder only for live-ins.
-        let n = blocks.len();
         let mut queued = vec![true; n];
         let mut q: VecDeque<_> = (0..n).rev().collect();
         while let Some(b) = q.pop_front() {
@@ -454,6 +456,7 @@ impl Graph {
                 }
             }
         }
+        drop((writes, queued, q));
         let mut next = N as Id;
         let mut new_id = || {
             let id = next;
@@ -483,7 +486,7 @@ impl Graph {
                     block.phis.push(Phi {
                         reg: r,
                         id,
-                        args: vec![],
+                        args: Vec::with_capacity(block.preds.len() + usize::from(b == 0)),
                     });
                     id
                 } else {
@@ -503,6 +506,7 @@ impl Graph {
             ends.push(state);
         }
 
+        drop(reads);
         for (b, block) in blocks.iter_mut().enumerate() {
             for phi in &mut block.phis {
                 if b == 0 {
@@ -656,28 +660,47 @@ impl Graph {
 // Resolve a loop invariant even when its backedge contains other phis.
 // The three states are bottom (not reached yet), a single definition,
 // and top (conflicting definitions, keep this phi). No recursive walks.
-fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
-    if blocks.iter().all(|b| b.phis.is_empty()) {
-        return retain_live(blocks, steps, next as usize);
+fn phi_representatives(phis: &[&Phi], next: Id) -> Vec<Id> {
+    // Temporarily index only phi definitions. Each queue entry and
+    // dependency needs just a phi ordinal, bounded by the SSA value count.
+    let mut rep = vec![NONE; next as usize];
+    for (i, phi) in phis.iter().enumerate() {
+        rep[phi.id as usize] = i as Id;
     }
-    let mut rep: Vec<Id> = (0..next).collect();
-    let mut watchers: HashMap<Id, Vec<(usize, usize)>> = HashMap::new();
-    let mut q = VecDeque::new();
-    for (b, block) in blocks.iter().enumerate() {
-        for (i, p) in block.phis.iter().enumerate() {
-            rep[p.id as usize] = NONE;
-            q.push_back((b, i));
-        }
-    }
-    for &(b, i) in &q {
-        for &(_, id) in &blocks[b].phis[i].args {
-            if rep[id as usize] == NONE {
-                watchers.entry(id).or_default().push((b, i))
+    let mut offsets = vec![0usize; phis.len() + 1];
+    for phi in phis {
+        for &(_, id) in &phi.args {
+            let def = rep[id as usize];
+            if def != NONE {
+                offsets[def as usize] += 1;
             }
         }
     }
-    while let Some((b, i)) = q.pop_front() {
-        let phi = &blocks[b].phis[i];
+    // Each end offset becomes the start of its slice as we fill it
+    // backwards. Preserve the original edge order and multiplicity.
+    let mut end = 0;
+    for count in &mut offsets {
+        end += *count;
+        *count = end;
+    }
+    let mut users = vec![0; end];
+    for (i, phi) in phis.iter().enumerate().rev() {
+        for &(_, id) in &phi.args {
+            let def = rep[id as usize];
+            if def != NONE {
+                let pos = &mut offsets[def as usize];
+                *pos -= 1;
+                users[*pos] = i as Id;
+            }
+        }
+    }
+    for (id, v) in rep.iter_mut().enumerate() {
+        *v = if *v == NONE { id as Id } else { NONE };
+    }
+    let mut q: VecDeque<_> = (0..phis.len() as Id).collect();
+    while let Some(index) = q.pop_front() {
+        let i = index as usize;
+        let phi = phis[i];
         let old = rep[phi.id as usize];
         if old == phi.id {
             continue;
@@ -700,11 +723,21 @@ fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
         }
         if value != old {
             rep[phi.id as usize] = value;
-            if let Some(users) = watchers.get(&phi.id) {
-                q.extend(users)
-            }
+            q.extend(&users[offsets[i]..offsets[i + 1]]);
         }
     }
+    rep
+}
+
+fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
+    let count: usize = blocks.iter().map(|b| b.phis.len()).sum();
+    if count == 0 {
+        return retain_live(blocks, steps, next as usize);
+    }
+    let mut phis = Vec::with_capacity(count);
+    phis.extend(blocks.iter().flat_map(|b| &b.phis));
+    let rep = phi_representatives(&phis, next);
+    drop(phis);
     // Later definitions need an explicit name at the start of earlier blocks.
     let resolve = |id: Id| rep[id as usize].min(id);
     for step in steps.iter_mut() {
@@ -719,6 +752,7 @@ fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
             }
         }
     }
+    drop(rep);
     retain_live(blocks, steps, next as usize)
 }
 
@@ -773,6 +807,32 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn sparse_phi_users_propagate_late_conflicts_and_loop_invariants() {
+        let phi = |id, args: &[Id]| Phi {
+            id,
+            reg: 0,
+            args: args.iter().map(|&arg| (None, arg)).collect(),
+        };
+        // A forward reference and a repeated edge. The second join first
+        // sees 3, then sees 4 and must notify both earlier and later users.
+        let nodes = [
+            phi(66, &[110, 110]),
+            phi(110, &[3, 540]),
+            phi(218, &[110, 218]),
+            phi(219, &[250, 7]),
+            phi(250, &[219]),
+            phi(321, &[400]),
+            phi(400, &[321]),
+            phi(540, &[4]),
+        ];
+        let rep = phi_representatives(&nodes.iter().collect::<Vec<_>>(), 541);
+        assert_eq!((rep[66], rep[110], rep[218]), (110, 110, 110));
+        assert_eq!((rep[219], rep[250]), (7, 7));
+        assert_eq!((rep[321], rep[400]), (NONE, NONE));
+        assert_eq!((rep[539], rep[540]), (539, 4));
+    }
+
     #[test]
     fn phi_liveness_counts_edges_but_only_expands_each_live_join_once() {
         let mut g = graph(&[0xd65f03c0]);

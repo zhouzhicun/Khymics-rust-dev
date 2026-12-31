@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 
 pub(super) struct Stop {
     end: usize,
-    jump: Option<(usize, usize)>, // start of goto text and destination block
+    jump: Option<usize>, // destination of a complete depth-one transfer
 }
 
 // Keep slices in their original coordinates until a rendering wins.
@@ -27,9 +27,10 @@ impl Writer<'_> {
         indent(&mut self.out, depth);
         let _ = writeln!(self.out, "goto L_{pc:X};");
         if depth == 1 {
+            debug_assert_eq!(self.out.len() - start, 5 + jump_width(pc));
             self.stops.push(Stop {
                 end: self.out.len(),
-                jump: Some((start, target)),
+                jump: Some(target),
             });
         }
     }
@@ -75,15 +76,20 @@ impl Writer<'_> {
         }
         first.push(at);
         let mut head = vec![true; count];
-        let mut used = vec![false; count];
-        let mut order = Vec::with_capacity(count);
+        let mut joinable = false;
         for s in &self.stops {
-            if let Some((_, target)) = s.jump
+            if let Some(target) = s.jump
                 && let Some(to) = targets[target]
             {
                 head[to.get()] = false;
+                joinable = true;
             }
         }
+        if !joinable {
+            return;
+        }
+        let mut used = vec![false; count];
+        let mut order = Vec::with_capacity(count);
         let mut removed_bytes = 0;
         let mut removed_lines = 0;
         // Keep the real entry first, then any other chain heads, then
@@ -92,10 +98,12 @@ impl Writer<'_> {
             while !used[i] {
                 used[i] = true;
                 let s = &self.stops[i];
-                if let Some((cut, target)) = s.jump
+                if let Some(target) = s.jump
                     && let Some(to) = targets[target]
                     && !used[to.get()]
                 {
+                    // Every stop with a target is one outer goto line.
+                    let cut = s.end - (5 + jump_width(self.graph.blocks[target].start));
                     self.labels[target] -= 1;
                     order.push((i, cut));
                     i = to.get();
@@ -142,11 +150,12 @@ impl Writer<'_> {
                 // A label at a removed jump now designates the continuation.
                 debug_assert!(pos <= end);
                 match mark {
-                    Mark::Guard { target, jump } if !expansions.is_empty() => {
+                    Mark::Guard { target, padding } if !expansions.is_empty() => {
                         result.push_str(&self.out[at..pos]);
                         result.push(' ');
-                        at = jump;
-                        if let Some(plan) = expansions.get_mut(&target)
+                        at = pos + 1 + usize::from(padding);
+                        if self.labels[target] >= 2
+                            && let Some(plan) = expansions.get_mut(&target)
                             && plan.copies != 0
                         {
                             plan.copies -= 1;
@@ -154,7 +163,10 @@ impl Writer<'_> {
                             at += plan.width;
                         }
                     }
-                    Mark::Label(index) if expansions.get(&index).is_some_and(|p| p.remove) => {
+                    Mark::Label(index)
+                        if self.labels[index] >= 2
+                            && expansions.get(&index).is_some_and(|p| p.remove) =>
+                    {
                         result.push_str(&self.out[at..pos]);
                         at = pos + 5 + self.codes[index].exit.as_ref().unwrap().len();
                     }
@@ -167,7 +179,7 @@ impl Writer<'_> {
                         debug_assert!(pos < end && self.out.as_bytes()[pos] == b'\n');
                         result.push_str(&self.out[at..pos]);
                         for s in &self.codes[index].body {
-                            line(&mut result, depth, s);
+                            line(&mut result, usize::from(depth), s);
                         }
                         at = pos + 1;
                     }
@@ -207,13 +219,13 @@ impl Writer<'_> {
     // saved in this same layout. No extra traversal of the CFG.
     fn compact_guards(&self, bytes: usize) -> (usize, HashMap<usize, Terminal>) {
         let mut plans = HashMap::<usize, Terminal>::new();
-        if self.labels.iter().all(|&n| n < 2) {
+        if !self.track_guards || self.labels.iter().all(|&n| n < 2) {
             return (bytes, plans);
         }
         let mut credit = 0;
         for &(pos, mark) in &self.marks {
-            if let Mark::Guard { target, jump } = mark {
-                credit += jump - pos - 1;
+            if let Mark::Guard { target, padding } = mark {
+                credit += usize::from(padding);
                 let code = &self.codes[target];
                 if self.labels[target] >= 2
                     && code.body.is_empty()
@@ -223,10 +235,15 @@ impl Writer<'_> {
                         Some(NULL_THROW | RANGE_THROW | ARRAY_THROW)
                     )
                 {
-                    let p = plans.entry(target).or_default();
+                    let p = plans.entry(target).or_insert_with(|| Terminal {
+                        width: jump_width(self.graph.blocks[target].start),
+                        ..Terminal::default()
+                    });
                     p.guards += 1;
-                    p.width = jump_width(self.graph.blocks[target].start);
-                    debug_assert_eq!(self.out.as_bytes()[jump + p.width], b'\n');
+                    debug_assert_eq!(
+                        self.out.as_bytes()[pos + 1 + usize::from(padding) + p.width],
+                        b'\n'
+                    );
                 }
             }
         }
@@ -240,7 +257,9 @@ impl Writer<'_> {
             let Mark::Label(i) = mark else {
                 continue;
             };
-            if let Some(p) = plans.get_mut(&i) {
+            if self.labels[i] >= 2
+                && let Some(p) = plans.get_mut(&i)
+            {
                 let len = self.codes[i].exit.as_ref().unwrap().len();
                 p.remove = p.guards == self.labels[i]
                     && p.guards == self.graph.blocks[i].preds.len()
@@ -257,10 +276,7 @@ impl Writer<'_> {
                         });
             }
         }
-        let mut order = plans.keys().copied().collect::<Vec<_>>();
-        order.sort_unstable_by_key(|i| (!plans[i].remove, plans[i].guards, *i));
-        for i in order {
-            let p = plans.get_mut(&i).unwrap();
+        let mut allocate = |i: usize, p: &mut Terminal| {
             let len = self.codes[i].exit.as_ref().unwrap().len();
             let extra = len - p.width;
             // Reclaim the label and statement only when the final
@@ -273,6 +289,17 @@ impl Writer<'_> {
                 p.remove = false;
                 p.copies = (credit / extra).min(p.guards).min(self.labels[i] - 1);
                 credit -= extra * p.copies;
+            }
+        };
+        if plans.len() == 1 {
+            let (&i, p) = plans.iter_mut().next().unwrap();
+            allocate(i, p);
+        } else {
+            // Sort by the same total order without hashing inside the comparator.
+            let mut order = plans.iter_mut().collect::<Vec<_>>();
+            order.sort_unstable_by_key(|(i, p)| (!p.remove, p.guards, **i));
+            for (&i, p) in order {
+                allocate(i, p);
             }
         }
         plans.retain(|_, p| p.copies > 0);

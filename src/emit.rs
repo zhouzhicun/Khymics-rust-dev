@@ -555,7 +555,11 @@ impl<'a> Writer<'a> {
             self.model.md.methods[self.id].declaring_type,
             &mut addresses,
         );
-        let inline = inline_static::find(self.g, self.model, &self.facts, &self.consumed);
+        let mut inline = if self.analysis.has_registered_static {
+            inline_static::find(self.g, self.model, &self.facts, &self.consumed)
+        } else {
+            inline_static::Plan::default()
+        };
         let mut class_init = crate::guard::class::initializers(
             self.g,
             self.model,
@@ -628,9 +632,9 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 if !inline.removed.is_empty() && inline.removed.contains(&self.g.steps[i].ins.pc) {
-                    if let Some((out, reg, text)) = inline.calls.get(&i) {
+                    if let Some((out, reg, text)) = inline.calls.remove(&i) {
                         self.at = i;
-                        self.assign(&self.g.steps[*out], *reg, text.clone(), true, &mut c);
+                        self.assign(&self.g.steps[out], reg, text, true, &mut c);
                     }
                     if class_head && i + 1 == b.ops.end {
                         c.class_guard = true;

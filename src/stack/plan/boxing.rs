@@ -86,12 +86,14 @@ impl Scan {
         // A STRB/STRH from W is deliberately blocked for general slot
         // forwarding. For boxing the complete narrow primitive, independently
         // prove isolation before accepting that exact truncation.
+        // layout() records each pair lane separately, with at most
+        // 16 bytes per lane. Anything ending at start is disjoint.
         if slot.blocked
             && (width >= 4
                 || self
                     .slots
-                    .iter()
-                    .any(|(&off, other)| off != start && off < slot.end && start < other.end))
+                    .range(start.saturating_sub(15)..slot.end)
+                    .any(|(&off, other)| off != start && start < other.end))
         {
             return None;
         }
@@ -216,31 +218,7 @@ impl Scan {
         {
             return None;
         }
-        if let &[(site, start)] = self.arguments.as_slice() {
-            let (class, addr) = self.box_inputs(g, m, site)?;
-            if !facts.default_classes.iter().any(|&(v, ..)| v == class) {
-                return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
-            }
-        }
-        // Prove every escaped pointer a private, fully consumed argument.
-        // No slot may appear twice, even under different SSA names. Commit
-        // only after checking all widths and uses, including shared bases.
-        let mut slots = HashSet::new();
-        let mut pending = Vec::new();
-        let mut bases = HashMap::<Id, u32>::new();
-        for &(site, start) in &self.arguments {
-            if !slots.insert(start) {
-                return None;
-            }
-            let (class, addr) = self.box_inputs(g, m, site)?;
-            let &(_, base, name) = facts.default_classes.iter().find(|&&(v, ..)| v == class)?;
-            let (store, source) = self.primitive_box(g, m, a, id, name, (site, start))?;
-            if let Some(base) = base {
-                *bases.entry(base).or_default() += 1;
-            }
-            pending.push((g.steps[site.i].ins.pc, store, source, class, addr));
-        }
-        for (pc, store, source, class, addr) in pending {
+        let mut commit = |pc, store: Site, source, class, addr| {
             plan.actions
                 .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
             plan.silent.insert(addr);
@@ -249,6 +227,45 @@ impl Scan {
             }
             plan.boxed_arguments.insert(pc, source);
             plan.boxed_loads.push(class);
+        };
+        if let &[(site, start)] = self.arguments.as_slice() {
+            let (class, addr) = self.box_inputs(g, m, site)?;
+            let Some(&(_, base, name)) = facts.default_classes.iter().find(|&&(v, ..)| v == class)
+            else {
+                return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
+            };
+            let (store, source) = self.primitive_box(g, m, a, id, name, (site, start))?;
+            commit(g.steps[site.i].ins.pc, store, source, class, addr);
+            if let Some(v) = base
+                && g.uses[v as usize] == 1
+            {
+                plan.boxed_loads.push(v);
+            }
+            return Some(());
+        }
+        if facts.default_classes.is_empty() {
+            return None;
+        }
+        // Prove every escaped pointer a private, fully consumed argument.
+        // No slot may appear twice, even under different SSA names. Commit
+        // only after checking all widths and uses, including shared bases.
+        let mut slots = HashSet::new();
+        let mut pending = Vec::new();
+        let mut bases = HashMap::<Id, u32>::new();
+        for &(site, start) in &self.arguments {
+            let (class, addr) = self.box_inputs(g, m, site)?;
+            let &(_, base, name) = facts.default_classes.iter().find(|&&(v, ..)| v == class)?;
+            if !slots.insert(start) {
+                return None;
+            }
+            let (store, source) = self.primitive_box(g, m, a, id, name, (site, start))?;
+            if let Some(base) = base {
+                *bases.entry(base).or_default() += 1;
+            }
+            pending.push((g.steps[site.i].ins.pc, store, source, class, addr));
+        }
+        for (pc, store, source, class, addr) in pending {
+            commit(pc, store, source, class, addr);
         }
         plan.boxed_loads.extend(
             bases
@@ -499,6 +516,9 @@ mod tests {
     #[test]
     fn runtime_class_needs_exact_scalar_width_and_an_exclusive_slot() {
         fn plan(kind: u64, name: &'static str, store: u32, extra: u32) -> Plan {
+            at(kind, name, store, extra, 8)
+        }
+        fn at(kind: u64, name: &'static str, store: u32, extra: u32, offset: u32) -> Plan {
             let mut elf = crate::native::tests::example();
             elf[0x480..0x48b].copy_from_slice(b"Example.dll");
             elf[0x688..0x690].copy_from_slice(&(kind << 16).to_le_bytes());
@@ -515,8 +535,15 @@ mod tests {
             m.helpers
                 .insert(0x1098, Helper::new("il2cpp_value_box", 2, true));
             let words = [
-                0xd10083ff, store, 0xf9400048, 0xf9400100, extra, 0x910023e1, 0x94000020,
-                0x910083ff, 0xd65f03c0,
+                0xd10083ff,
+                store,
+                0xf9400048,
+                0xf9400100,
+                extra,
+                0x910003e1 | offset << 10,
+                0x94000020,
+                0x910083ff,
+                0xd65f03c0,
             ];
             let bytes = words
                 .into_iter()
@@ -551,6 +578,11 @@ mod tests {
             assert_eq!(p.action(0x1004, 0), Action::Drop);
             assert_eq!(p.boxed_loads.len(), 2);
         }
+        // STRB at +24. STUR Q1 at +8 ends exactly there; +9
+        // reaches the byte from the far end of the overlap window.
+        let narrow = |store| at(2, "Boolean", 0x390063e0, store, 24);
+        assert_eq!(narrow(0x3c8083e1).action(0x1004, 0), Action::Drop);
+        assert_eq!(narrow(0x3c8093e1).action(0x1004, 0), Action::Keep);
         let shared = plan(8, "Int32", word, 0xaa0803e2); // mov x2,x8
         assert_eq!(shared.boxed_loads.len(), 1);
         for rejected in [

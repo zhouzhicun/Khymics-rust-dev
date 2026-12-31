@@ -153,7 +153,9 @@ fn private_buffers(
             }
             if ins.word & !0x001f001f == 0xaa0003e0 {
                 let dst = (ins.word & 31) as Reg;
-                if dst >= FP {
+                // X8 may carry the indirect result even if omitted from
+                // the call's explicit SSA inputs. Zero uses cannot clear it.
+                if dst == 8 || dst >= FP {
                     return false;
                 }
                 let Some(alias) = step.written(dst) else {
@@ -340,7 +342,10 @@ fn apply(
                 if !bases.remove(&id) {
                     return None;
                 }
-                buffers.insert(s.read(reg(s.ins.operands.get(1)?)?)?, 0);
+                let result = reg(s.ins.operands.get(1)?)?;
+                // The SUB itself can place a new allocation in hidden X8.
+                private &= result != 8;
+                buffers.insert(s.read(result)?, 0);
                 dynamic = true;
             }
         }
@@ -458,6 +463,21 @@ mod tests {
         let buffers = HashMap::from([(g.steps[6].written(19).unwrap(), 0)]);
         assert!(private_buffers(&g, buffers.clone(), 32, |_| Some(32)));
         assert!(!private_buffers(&g, buffers, 32, |_| Some(40)));
+    }
+    #[test]
+    fn hidden_result_pointer_is_not_a_dead_copy() {
+        // Signature refinement can remove X8 from the explicit read mask.
+        // Its address can still reach an indirect aggregate return.
+        let mut alias = CODE.to_vec();
+        alias.insert(8, 0xaa1303e8); // MOV X8,X19
+        let mut direct = CODE;
+        direct[6] = 0xcb090108; // SUB X8,X8,X9
+        direct[7] = 0x9100011f; // MOV SP,X8
+        for code in [alias.as_slice(), direct.as_slice()] {
+            let p = check(code, 0, |_| {});
+            assert_eq!(p.action(PC, 0), Action::Keep);
+            assert_eq!(p.action(PC + 4, 0), Action::Keep);
+        }
     }
     #[test]
     fn require_the_full_ssa_and_cfi_evidence() {
