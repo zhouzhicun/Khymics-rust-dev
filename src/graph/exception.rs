@@ -2,6 +2,8 @@
 //! the end of a normal basic block. Keep them separate from register SSA:
 //! a landing pad takes the unwinder's inputs, not the call's normal result.
 mod dispatch;
+mod dispose;
+pub(crate) use dispose::Dispose;
 mod wrapper;
 use super::Graph;
 use crate::{
@@ -21,6 +23,21 @@ pub struct ExceptionEdge {
     pub site: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handler {
+    Catch,
+    Finally,
+}
+
+impl Handler {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Catch => "catch",
+            Self::Finally => "finally",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ExceptionGraph {
     MissingFrame,
@@ -30,7 +47,7 @@ pub enum ExceptionGraph {
         sites: Vec<ExceptionSite>,
         edges: Vec<ExceptionEdge>,
         dispatches: Vec<Dispatch>,
-        recovered: bool,
+        handler: Option<Handler>,
     },
 }
 
@@ -92,7 +109,7 @@ impl ExceptionGraph {
             sites,
             edges,
             dispatches: Vec::new(),
-            recovered: false,
+            handler: None,
         }
     }
 
@@ -109,22 +126,55 @@ impl ExceptionGraph {
             _ => &[],
         }
     }
-    pub fn recovered(&self) -> bool {
-        matches!(
-            self,
-            Self::Decoded {
-                recovered: true,
-                ..
-            }
-        )
+    pub fn handler(&self) -> Option<Handler> {
+        match self {
+            Self::Decoded { handler, .. } => *handler,
+            _ => None,
+        }
     }
+
+    pub fn recovered(&self) -> bool {
+        self.handler().is_some()
+    }
+
+    // A single managed construct can cover all call sites only if each
+    // attachment agrees on the action chain, both targets and exception
+    // aliases. A recognized selector alone never licenses removing effects.
+    pub(crate) fn shared_dispatch(&self) -> Option<Dispatch> {
+        let Self::Decoded {
+            sites,
+            edges,
+            dispatches,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mut d = *dispatches.first()?;
+        let actions = &sites[edges.first()?.site].actions;
+        for e in edges {
+            let other = &dispatches[dispatches
+                .binary_search_by_key(&e.landing_pad, |a| a.landing_pad)
+                .ok()?];
+            if other.requires_replay
+                || &sites[e.site].actions != actions
+                || (d.matched, d.unmatched, d.exception_regs)
+                    != (other.matched, other.unmatched, other.exception_regs)
+            {
+                return None;
+            }
+            d.writes |= other.writes;
+        }
+        Some(d)
+    }
+
     /// A normal-path rendering alone does not implement a local handler.
     pub fn diagnostic(&self) -> Option<String> {
         match self {
             Self::Malformed => Some("unreadable unwind or exception data".to_owned()),
             Self::Decoded {
                 edges,
-                recovered: false,
+                handler: None,
                 ..
             } if !edges.is_empty() => Some(format!(
                 "{} exceptional call edges pending handler recovery",
@@ -140,7 +190,7 @@ impl ExceptionGraph {
                 sites,
                 edges,
                 dispatches,
-                recovered,
+                handler,
             } => {
                 for (i, s) in sites.iter().enumerate() {
                     let _ = write!(out, "// EH site {i} [0x{:X},0x{:X})", s.start, s.end);
@@ -164,12 +214,21 @@ impl ExceptionGraph {
                 for d in dispatches {
                     let _ = writeln!(
                         out,
-                        "// EH dispatch 0x{:X} branch 0x{:X} filter {} matched 0x{:X} unmatched 0x{:X}",
-                        d.landing_pad, d.branch, d.filter, d.matched, d.unmatched
+                        "// EH dispatch 0x{:X} branch 0x{:X} filter {} matched 0x{:X} unmatched 0x{:X}{}",
+                        d.landing_pad,
+                        d.branch,
+                        d.filter,
+                        d.matched,
+                        d.unmatched,
+                        if d.requires_replay {
+                            " requires replay"
+                        } else {
+                            ""
+                        }
                     );
                 }
-                if *recovered {
-                    out.push_str("// EH managed catch recovered\n");
+                if let Some(h) = handler {
+                    let _ = writeln!(out, "// EH managed {} recovered", h.name());
                 }
             }
             Self::Malformed => out.push_str("// EH unreadable unwind or exception data\n"),

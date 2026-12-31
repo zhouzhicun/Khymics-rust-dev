@@ -1,5 +1,6 @@
 //! Structure only single-entry regions. Keep edge-specific parallel copies
 //! on the original path, including branches that become breaks or continues.
+pub(crate) mod cleanup;
 mod islands;
 mod schedule;
 use crate::graph::{Block, Graph};
@@ -18,7 +19,7 @@ struct View<'a> {
 }
 use std::fmt::Write;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Code {
     /// Only for a proven metadata guard with a private initialization block
     /// and no live non-memory values escaping that block.
@@ -140,6 +141,7 @@ const MAX_LOOP: usize = 256;
 struct Loop {
     header: usize,
     after: Option<usize>,
+    through_inline: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +169,7 @@ struct Writer<'a> {
     values: &'a Labels,
     loop_ends: &'a [usize],
     inline: Vec<bool>,
+    cleanup: bool,
     compact_returns: bool,
     relocate: bool,
     out: String,
@@ -174,6 +177,9 @@ struct Writer<'a> {
     labels: Vec<usize>,
     stops: Vec<schedule::Stop>,
     layout: Option<schedule::Layout>,
+    // Do not change the scoring of candidate layouts when a jump over
+    // inlined exits can be written as a break in the selected layout.
+    breaks: Vec<usize>,
 }
 
 impl Writer<'_> {
@@ -186,6 +192,30 @@ impl Writer<'_> {
                 .iter()
                 .all(|&p| p == owner || (start..end).contains(&p))
         })
+    }
+
+    // An outlined arm can follow the final latch and still jump into
+    // the body of a protected loop. Close the interval over predecessors,
+    // never over an entry from before the header or outside the region.
+    fn loop_end(&self, head: usize, limit: usize) -> Option<usize> {
+        let mut end = self.loop_ends[head];
+        if end <= head {
+            return None;
+        }
+        let mut i = head + 1;
+        while i < end {
+            if end > limit || end - head > MAX_LOOP {
+                return None;
+            }
+            for &p in &self.graph.blocks[i].preds {
+                if p < head || p >= end && !self.cleanup {
+                    return None;
+                }
+                end = end.max(p + 1);
+            }
+            i += 1;
+        }
+        (end <= limit).then_some(end)
     }
 
     fn edge(
@@ -213,6 +243,13 @@ impl Writer<'_> {
             match enclosing {
                 Some(l) if index == l.header => line(&mut self.out, depth, "continue;"),
                 Some(l) if Some(index) == l.after => line(&mut self.out, depth, "break;"),
+                Some(l) if l.after.is_some() && Some(index) == l.through_inline => {
+                    line(&mut self.out, depth, "break;");
+                    if !self.cleanup {
+                        self.breaks.push(index);
+                        self.labels[index] += 1;
+                    }
+                }
                 _ => {
                     self.jump(depth, index);
                 }
@@ -549,13 +586,16 @@ impl Writer<'_> {
             }
             if !r.enclosing.is_some_and(|l| l.header == i) {
                 self.marks.push((self.out.len(), i));
-                let end = self.loop_ends[i];
                 if d < MAX_DEPTH
-                    && end > i
-                    && end <= r.end
-                    && end - i <= MAX_LOOP
-                    && self.closed(i, i + 1, end)
+                    && let Some(end) = self.loop_end(i, r.end)
                 {
+                    // Private cold throws may be placed between the latch
+                    // and its normal continuation. They only exist at their
+                    // uses. A break falls through to the next emitted block.
+                    let mut after = end;
+                    while after < r.end && self.inline[after] {
+                        after += 1;
+                    }
                     line(&mut self.out, d, "while (true)");
                     line(&mut self.out, d, "{");
                     self.region(
@@ -566,6 +606,7 @@ impl Writer<'_> {
                             enclosing: Some(Loop {
                                 header: i,
                                 after: r.next(end),
+                                through_inline: if after > end { r.next(after) } else { None },
                             }),
                             depth: d + 1,
                         },
@@ -743,7 +784,14 @@ impl Writer<'_> {
             } else if let [t] = g.blocks[i].edges.as_slice()
                 && (!self.relocate || self.move_jump(i, *t, r).is_none())
             {
-                self.edge(i, *t, d, next, r.enclosing);
+                // A private inlined terminal has no statement at its
+                // original position. An unconditional fallthrough can
+                // skip those holes, but never cross the region boundary.
+                let mut adjacent = i + 1;
+                while adjacent < r.end && self.inline[adjacent] && self.cleanup {
+                    adjacent += 1;
+                }
+                self.edge(i, *t, d, r.next(adjacent), r.enclosing);
             }
             i += 1;
         }
@@ -752,6 +800,12 @@ impl Writer<'_> {
     fn cost(&self) -> (usize, usize) {
         // Use control-flow events, not substrings in arbitrary literals.
         let mut bytes = self.out.len() - self.layout.as_ref().map_or(0, |p| p.removed_bytes);
+        for &i in &self.breaks {
+            let digits = (u64::BITS - self.graph.blocks[i].start.leading_zeros())
+                .div_ceil(4)
+                .max(1) as usize;
+            bytes += 2 + digits; // goto L_<address>; minus break;
+        }
         let mut jumps = 0;
         for (i, &n) in self.labels.iter().enumerate() {
             if n != 0 {
@@ -854,6 +908,10 @@ fn bare_null_throw(code: &Code, b: &Block) -> bool {
 }
 
 fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
+    render_region(graph, codes, values, false)
+}
+
+fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: bool) -> String {
     // A single terminal block has no transfers, labels or scheduling
     // decisions. Avoid constructing a writer and all per-block vectors.
     if let [b] = graph.blocks
@@ -927,10 +985,12 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
             values,
             loop_ends: &loop_ends,
             inline,
+            cleanup,
             compact_returns,
             relocate,
             out: String::with_capacity(capacity),
             layout: None,
+            breaks: Vec::new(),
             labels: vec![0; n],
             stops: Vec::new(),
             marks: Vec::with_capacity(n),
@@ -946,6 +1006,12 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
         );
         writer
     };
+    // A cleanup splits one layout decision in two. A compact guarded
+    // throw can cost more bytes than a shared cold block in one half.
+    // Bound the allowance by one throw expression per removed jump.
+    let fits = |size: usize, limit: usize, removed: usize| {
+        size <= limit || cleanup && size - limit <= removed * NULL_THROW.len()
+    };
     let mut best = write(inline.clone(), false, false, n.saturating_mul(64));
     let (mut count, mut budget) = best.cost();
     if count == 0 {
@@ -958,7 +1024,7 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
         }
         let guards = write(subset, true, false, best.out.len());
         let (jumps, bytes) = guards.cost();
-        if bytes <= budget && jumps < count {
+        if jumps < count && fits(bytes, budget, count - jumps) {
             best = guards;
             count = jumps;
             budget = bytes;
@@ -990,7 +1056,7 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
     let mut alt = write(inline, true, true, budget);
     alt.schedule();
     let (jumps, bytes) = alt.cost();
-    if bytes <= budget && jumps < count && alt.lines() <= best.lines() {
+    if jumps < count && fits(bytes, budget, count - jumps) && alt.lines() <= best.lines() {
         drop(best);
         return alt.finish(bytes);
     }

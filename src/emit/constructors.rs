@@ -132,34 +132,44 @@ impl Writer<'_> {
                 && addr.checked_add(4).and_then(read) == Some(RET))
     }
 
-    // Only pass through a single incoming parameter with identical managed
-    // type and register class. No casts, expressions, defaults or byrefs.
-    fn forwarded_parameter(&self, s: &Step, target_ty: i32) -> Option<&str> {
-        let id = self.analysis.root(s.read(1)?) as usize;
-        if !(1..=7).contains(&id) {
-            return None;
-        }
+    // Match the original SSA definitions, including through X-register
+    // saves. Only accept one-slot integer or reference arguments, so the
+    // hidden context is unambiguously in X(arity+1).
+    fn forwarded_arguments(&self, s: &Step, callee: &MethodDef) -> Option<String> {
         let m = self.model;
         let caller = &m.md.methods[self.id];
-        // A composite may occupy multiple registers. Require a known,
-        // contiguous scalar prefix before using an incoming ABI position.
-        if !caller.parameters.get(..id)?.iter().all(|p| {
-            m.info(p.type_index as u32)
-                .is_some_and(|t| !t.by_ref && matches!(t.kind, 2..=11 | 14 | 0x12 | 0x1c))
-        }) {
-            return None;
+        let single = |idx: i32| {
+            let t = m.info(idx as u32)?;
+            (!t.by_ref
+                && (matches!(t.kind, 2..=11 | 14 | 0x12 | 0x1c)
+                    || (matches!(t.kind, 0x15 | 0x1d)
+                        && crate::infer::reference(m, t)
+                        && crate::layout::closed_element(m, t))))
+            .then_some(t)
+        };
+        let mut args = Vec::with_capacity(callee.parameters.len());
+        for (i, param) in callee.parameters.iter().enumerate() {
+            let src = self.analysis.root(s.read((i + 1) as Reg)?) as usize;
+            if !(1..=7).contains(&src)
+                || !caller
+                    .parameters
+                    .get(..src)?
+                    .iter()
+                    .all(|p| single(p.type_index).is_some())
+            {
+                return None;
+            }
+            let input = single(self.argument_types[src]?)?;
+            let t = single(param.type_index)?;
+            if input.kind != t.kind
+                || (t.kind == 0x12 && t.definition? != input.definition?)
+                || (matches!(t.kind, 0x15 | 0x1d) && t.data != input.data)
+            {
+                return None;
+            }
+            args.push(self.values[src].as_str());
         }
-        let input = m.info(self.argument_types[id]? as u32)?;
-        let ty = m.info(target_ty as u32)?;
-        if ty.by_ref
-            || input.by_ref
-            || ty.kind != input.kind
-            || !matches!(ty.kind, 2..=11 | 14 | 0x12 | 0x1c)
-            || (ty.kind == 0x12 && ty.definition? != input.definition?)
-        {
-            return None;
-        }
-        Some(self.values[id].as_str())
+        Some(args.join(", "))
     }
 
     // ELEMENT_TYPE_OBJECT omits a definition. Compare both registered
@@ -199,7 +209,6 @@ impl Writer<'_> {
             m.md.generic_containers
                 .get(owner.generic_container as usize)?;
         if !instance(m, ctor)
-            || !ctor.parameters.is_empty()
             || child == ctor.declaring_type
             || derived.bitfield & 1 != 0
             || derived.flags & 0x20 != 0
@@ -269,8 +278,8 @@ impl Writer<'_> {
         } else {
             entry
         };
-        let mut context = [false; 2];
-        let mut spec = None;
+        let mut context = [false; 7];
+        let mut fixed_spec = None;
         for i in entry.ops.clone().take(24) {
             let s = &self.g.steps[i];
             match s.ins.flow {
@@ -283,50 +292,79 @@ impl Writer<'_> {
                     {
                         return None;
                     }
-                    let target = m.md.methods.get(m.unique(addr)?)?;
-                    let arg = match target.parameters.as_slice() {
-                        [] if context[0] => {
+                    let target_id = m.unique(addr)?;
+                    let target = m.md.methods.get(target_id)?;
+                    let arity = target.parameters.len();
+                    let zero = *context.get(arity)?;
+                    let hidden = (arity + 1) as Reg;
+                    let args = if let Some((slot, spec)) = fixed_spec {
+                        if slot != hidden {
+                            return None;
+                        }
+                        self.closed_parent(caller.declaring_type, addr, spec)?;
+                        if arity == 0 {
+                            String::new()
+                        } else {
+                            let ty = m.typedef(caller.declaring_type).parent_type;
+                            let closed = crate::specialize::class_signature(m, ty, target_id)?;
+                            if m.param_mask(&closed) != m.param_mask(target) {
+                                return None;
+                            }
+                            self.forwarded_arguments(s, &closed)?
+                        }
+                    } else {
+                        if arity == 0 && zero {
                             direct_base(m, caller.declaring_type, target).or_else(|| {
                                 inlined_parent(m, caller.declaring_type, target, addr)
                             })?;
-                            ""
-                        }
-                        [] if spec.is_some() => {
-                            self.closed_parent(caller.declaring_type, addr, spec?)?;
-                            ""
-                        }
-                        [] if i == 0 && matches!(s.ins.flow, Flow::Jump(_)) => {
+                        } else {
                             direct_base(m, caller.declaring_type, target)?;
-                            if !Graph::ignores_context(m, addr) {
-                                return None;
+                            if !zero {
+                                if i != 0 && matches!(s.ins.flow, Flow::Jump(_)) {
+                                    return None;
+                                }
+                                if !Graph::ignores_context(m, addr, hidden) {
+                                    return None;
+                                }
                             }
-                            ""
                         }
-                        [param] if context[1] => {
-                            direct_base(m, caller.declaring_type, target)?;
-                            self.forwarded_parameter(s, param.type_index)?
-                        }
-                        _ => return None,
+                        self.forwarded_arguments(s, target)?
                     };
-                    return Some((i, format!(" : base({arg})")));
+                    return Some((i, format!(" : base({args})")));
                 }
                 Flow::Next => {}
                 _ => return None,
             }
+            let mut slot = false;
+            // A closed parent's MethodInfo may occupy any register after
+            // the arguments. Do not ignore a second load or an overwritten
+            // context even when the loaded SSA value has no managed uses.
             for (n, zero) in context.iter_mut().enumerate() {
-                if s.written(n as Reg + 1).is_some() {
+                let reg = n as Reg + 1;
+                if let Some(id) = s.written(reg) {
+                    if fixed_spec.is_some_and(|(r, _)| r == reg) {
+                        return None;
+                    }
                     *zero = null_context((s.ins.word & !31) | 1);
+                    if self.facts.fixed_specs.contains(&id) && self.g.uses[id as usize] == 0 {
+                        if fixed_spec.is_some() {
+                            return None;
+                        }
+                        fixed_spec = Some((reg, *self.facts.specs.get(&id)?));
+                        slot = true;
+                    }
                 }
             }
-            if let Some(id) = s.written(1) {
-                spec = None;
-                if self.facts.fixed_specs.contains(&id) && self.g.uses[id as usize] == 0 {
-                    spec = Some(*self.facts.specs.get(&id)?);
-                    continue;
-                }
+            if slot {
+                continue;
             }
             // Copies, NOP, or sub sp,sp,#imm.
-            if copy(s.ins.word) || s.ins.word & 0xff80_03ff == 0xd100_03ff {
+            if copy(s.ins.word)
+                || s.ins.word & 0xff80_03ff == 0xd100_03ff
+                // FMOV S/D register saves do not affect the receiver or
+                // an integer argument. Arithmetic stays in the body.
+                || matches!(s.ins.word & !0x3ff, 0x1e204000 | 0x1e604000)
+            {
                 continue;
             }
             // Only compiler saves proven private and dead by the stack

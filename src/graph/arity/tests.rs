@@ -104,3 +104,18 @@ fn positional_arguments_keep_holes_and_the_memory_dependency() {
     assert!(trim(s, 0));
     assert_eq!(s.inputs, [(MEM, mem.unwrap())]);
 }
+
+#[test]
+fn context_queries_stop_only_when_the_requested_register_is_dead_on_all_paths() {
+    let check =
+        |ops: &[u32]| candidate_inputs(bit(3), 0x1000, &bytes(ops), |_| None).map(|s| s.reads);
+    // Both sides of CBZ X0 clear X3 before the unknown call.
+    let mut branch = [0xb4000060, 0xaa1f03e3, CALL, 0x2a1f03e3, CALL, RET];
+    assert_eq!(check(&branch), Some(0));
+    branch[3] = 0xaa1f03e2;
+    assert_eq!(check(&branch), None);
+    branch[3] = 0xaa0303e2;
+    branch[4] = RET;
+    assert_eq!(check(&branch), Some(bit(3)));
+    assert_eq!(check(&[0xf9000003, 0xaa1f03e3, CALL]), Some(bit(3)));
+}

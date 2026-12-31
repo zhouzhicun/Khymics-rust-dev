@@ -15,11 +15,11 @@ pub(crate) struct Wrapper<'a> {
 }
 
 impl Wrapper<'_> {
-    fn call(&self, pc: u64, name: &str) -> Option<()> {
+    pub(super) fn call(&self, pc: u64, name: &str) -> Option<()> {
         let t = destination(pc, self.code.word(pc)?, true)?;
         (self.model.helpers.get(&t)?.name == name).then_some(())
     }
-    fn site(&self, pc: u64) -> Option<&ExceptionSite> {
+    pub(super) fn site(&self, pc: u64) -> Option<&ExceptionSite> {
         self.sites
             .get(self.sites.partition_point(|s| s.end <= pc))
             .filter(|s| s.covers(pc))

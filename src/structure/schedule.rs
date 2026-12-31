@@ -115,7 +115,13 @@ impl Writer<'_> {
         }
     }
 
-    pub(super) fn finish(self, bytes: usize) -> String {
+    pub(super) fn finish(mut self, mut bytes: usize) -> String {
+        if !self.breaks.is_empty() {
+            for i in std::mem::take(&mut self.breaks) {
+                self.labels[i] -= 1;
+            }
+            bytes = self.cost().1;
+        }
         if self.layout.is_none() && bytes == self.out.len() {
             return self.out;
         }

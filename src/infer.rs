@@ -8,7 +8,7 @@ mod delegate;
 pub(crate) use delegate::{declaration as delegate_declaration, invoke as delegate_invoke};
 mod direct_results;
 mod elements;
-mod enumeration;
+pub(crate) mod enumeration;
 pub(crate) use elements::ScalarPath;
 mod generic;
 pub(crate) use generic::Indirect;

@@ -647,3 +647,102 @@ fn single_terminal_and_self_loop_render_differently() {
     let (g, codes, values) = graph(&[&[0]]);
     assert!(structure(&g, &codes, &values).contains("while (true)"));
 }
+
+#[test]
+fn cleanup_retains_preheader_latch_and_exit_copies() {
+    use crate::infer::lookup::LookupPlan;
+    let (g, mut codes, values) = graph(&[&[1], &[3, 2], &[1], &[]]);
+    codes[3].body.insert(0, "it.Dispose();".into());
+    let region = cleanup::Cleanup::find(&g, 0, 3).unwrap();
+    let overrides = EdgeValues::from([((1, 3), "leaving".to_owned())]);
+    let fold = |c: &[Code]| {
+        region.fold(
+            &g,
+            c,
+            &values,
+            &overrides,
+            &LookupPlan::default(),
+            "it.Dispose();",
+        )
+    };
+    let text = fold(&codes).unwrap();
+    let (left, right) = text.split_once("finally").unwrap();
+    for s in [
+        "p1 = v0;",
+        "p1 = v2;",
+        "p3 = leaving;",
+        "break;",
+        "while (true)",
+    ] {
+        assert!(left.contains(s), "{s} in {text}");
+    }
+    assert_eq!(text.matches("it.Dispose();").count(), 1);
+    assert!(left.find("B0;") < left.find("try"));
+    assert!(right.find("it.Dispose();") < right.find("B3;"));
+    assert!(!right.contains("leaving"));
+    codes[3].body.insert(0, "Observable();".into());
+    assert!(fold(&codes).is_none());
+}
+
+#[test]
+fn cleanup_rejects_secondary_entries_bypasses_and_returning_arms() {
+    for edges in [
+        [&[1][..], &[3, 2], &[1], &[][..], &[2]],
+        [&[1][..], &[3, 2], &[1], &[][..], &[3]],
+        [&[1][..], &[3, 2], &[0], &[][..], &[]],
+        [&[1][..], &[3, 2], &[7], &[][..], &[]],
+    ] {
+        let (g, _, _) = graph(&edges);
+        assert!(cleanup::Cleanup::find(&g, 0, 3).is_none());
+    }
+    let (g, mut codes, values) = graph(&[&[1], &[3, 2], &[], &[]]);
+    codes[3].body.insert(0, "it.Dispose();".into());
+    let region = cleanup::Cleanup::find(&g, 0, 3).unwrap();
+    assert!(
+        region
+            .fold(
+                &g,
+                &codes,
+                &values,
+                &EdgeValues::new(),
+                &Default::default(),
+                "it.Dispose();"
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn cleanup_extends_a_loop_over_an_outlined_predecessor() {
+    let (g, mut codes, values) = graph(&[&[1], &[5, 2], &[4, 3], &[1], &[3], &[]]);
+    codes[5].body.insert(0, "it.Dispose();".into());
+    let region = cleanup::Cleanup::find(&g, 0, 5).unwrap();
+    let text = region
+        .fold(
+            &g,
+            &codes,
+            &values,
+            &EdgeValues::new(),
+            &Default::default(),
+            "it.Dispose();",
+        )
+        .unwrap();
+    assert!(text.contains("while (true)"), "{text}");
+    assert!(
+        text.contains("break;") && !text.contains("goto L_1;"),
+        "{text}"
+    );
+    assert!(text.contains("p3 = v4;"), "{text}");
+}
+
+#[test]
+fn a_loop_break_can_skip_a_cold_throw_but_not_an_executable_exit() {
+    let (g, mut codes, values) = graph(&[&[4, 1], &[3, 2], &[0], &[], &[5], &[]]);
+    codes[3].exit = Some("throw new E();".into());
+    let s = structure(&g, &codes, &values);
+    assert!(s.contains("break;") && !s.contains("goto L_4;"), "{s}");
+    assert!(s.contains("p4 = v0;") && s.contains("p3 = v1;"), "{s}");
+    let (g, codes, values) = graph(&[&[4, 1], &[3, 2], &[0], &[4], &[]]);
+    let s = structure(&g, &codes, &values);
+    assert!(s.contains("goto L_4;"), "{s}");
+}

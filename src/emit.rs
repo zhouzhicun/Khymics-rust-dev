@@ -8,6 +8,7 @@ mod condition;
 mod constructors;
 mod cursors;
 mod elements;
+mod finally;
 mod lane;
 mod list_clear;
 pub(crate) mod native_refs;
@@ -148,14 +149,8 @@ pub(crate) fn recover_member(
     graph.limit_unknown_inputs(model, &unresolved);
     let mut exceptions =
         crate::graph::exception::ExceptionGraph::build(&model.native, start, bytes, frame, &graph);
-    let handler = catch::recover(model, id, &graph, bytes, &exceptions);
-    let (source, opaque, unresolved_calls) =
-        Writer::new(model, &graph, id, facts, analysis).render(fields, handler.as_deref())?;
-    if handler.is_some()
-        && let crate::graph::exception::ExceptionGraph::Decoded { recovered, .. } = &mut exceptions
-    {
-        *recovered = true;
-    }
+    let (source, opaque, unresolved_calls) = Writer::new(model, &graph, id, facts, analysis)
+        .render(fields, Some((bytes, &mut exceptions)))?;
     let gotos = source.matches("goto L_").count();
     let mut ssa = String::new();
     if dump {
@@ -528,10 +523,9 @@ impl<'a> Writer<'a> {
     fn render(
         mut self,
         fields: Option<&mut Initializers>,
-        catch_return: Option<&str>,
+        exception: Option<(&[u8], &mut crate::graph::exception::ExceptionGraph)>,
     ) -> Result<(String, usize, usize)> {
-        if catch_return.is_none()
-            && !self.facts.indexed_data.is_empty()
+        if !self.facts.indexed_data.is_empty()
             && let Some(source) = self.guarded_word_table()
         {
             return Ok((source, 0, 0));
@@ -874,7 +868,6 @@ impl<'a> Writer<'a> {
         }
         self.array_interval(&mut codes);
         if let Some(fields) = fields
-            && catch_return.is_none()
             && !initialized
             && phis.is_empty()
             && let Some(plan) = self.pre_base_initializers(&codes)
@@ -883,10 +876,32 @@ impl<'a> Writer<'a> {
             *fields = plan;
             return Ok((source, self.opaque, self.calls));
         }
-        let mut body = projected(self.g, codes, &self.values, &self.lookup, &edge_values);
-        if let Some(result) = catch_return {
-            body = catch::wrap(&body, result);
+        let mut body = None;
+        if let Some((bytes, eh)) = exception
+            && !eh.edges().is_empty()
+        {
+            use crate::graph::exception::{ExceptionGraph, Handler};
+            let handler =
+                if let Some(result) = catch::recover(self.model, self.id, self.g, bytes, eh) {
+                    let plain = projected(
+                        self.g,
+                        std::mem::take(&mut codes),
+                        &self.values,
+                        &self.lookup,
+                        &edge_values,
+                    );
+                    body = Some(catch::wrap(&plain, &result));
+                    Some(Handler::Catch)
+                } else {
+                    body = self.finally_body(bytes, eh, &codes, &edge_values);
+                    body.as_ref().map(|_| Handler::Finally)
+                };
+            if let ExceptionGraph::Decoded { handler: state, .. } = eh {
+                *state = handler;
+            }
         }
+        let body = body
+            .unwrap_or_else(|| projected(self.g, codes, &self.values, &self.lookup, &edge_values));
         let source = format!(
             "{}{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),

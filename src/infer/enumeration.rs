@@ -9,6 +9,11 @@ pub(crate) struct Enumeration {
     pub list: i32,
     pub element: i32,
     pub create: usize,
+    pub create_block: usize,
+    pub dispose_block: usize,
+    pub dispose: usize,
+    pub link: i64,
+    pub spec: u32,
     pub current: Id,
     pub read: usize,
     pub receiver: [usize; 2],
@@ -22,6 +27,7 @@ struct Call {
     owner: u32,
     argument: u64,
     result: i32,
+    spec: u32,
 }
 
 fn address(s: &Step, sp: Id) -> Option<i64> {
@@ -159,6 +165,7 @@ fn fixed_call(
         owner: f.declaring_type,
         argument,
         result: f.return_type,
+        spec,
     })
 }
 
@@ -435,6 +442,11 @@ fn promote(
         list,
         element: ty,
         create: create.index,
+        create_block: create.block,
+        dispose_block: dispose.block,
+        dispose: dispose.index,
+        link: link_start,
+        spec: dispose.spec,
         current,
         read,
         receiver: [advance, release],
@@ -495,6 +507,7 @@ mod tests {
             owner: 0,
             argument: 0,
             result: 0,
+            spec: 0,
         };
         promote(
             &g,

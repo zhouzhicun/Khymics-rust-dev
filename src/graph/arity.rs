@@ -83,6 +83,15 @@ fn accesses(ins: &Instruction) -> Option<(u128, u128)> {
 fn analyze(
     start: u64,
     bytes: &[u8],
+    direct: impl FnMut(u64) -> Option<Summary>,
+) -> Option<Summary> {
+    candidate_inputs(CANDIDATES, start, bytes, direct)
+}
+
+fn candidate_inputs(
+    candidates: u128,
+    start: u64,
+    bytes: &[u8],
     mut direct: impl FnMut(u64) -> Option<Summary>,
 ) -> Option<Summary> {
     if !start.is_multiple_of(4)
@@ -97,7 +106,7 @@ fn analyze(
         (delta < bytes.len() && delta.is_multiple_of(4)).then_some(delta / 4)
     };
     let mut reached = vec![0u128; bytes.len() / 4];
-    let mut todo = vec![(0usize, CANDIDATES)];
+    let mut todo = vec![(0usize, candidates)];
     let mut budget = WORDS * 3;
     let mut summary = Summary::default();
     let mut calls = 8usize;
@@ -167,9 +176,9 @@ fn body<'a>(m: &Model<'a>, entry: u64, max: usize) -> Option<(u64, &'a [u8])> {
     Some((entry, bytes))
 }
 
-fn inputs(m: &Model<'_>, target: u64) -> Option<Summary> {
+fn inputs(m: &Model<'_>, target: u64, candidates: u128) -> Option<Summary> {
     let (start, bytes) = body(m, target, WORDS)?;
-    analyze(start, bytes, |dest| {
+    candidate_inputs(candidates, start, bytes, |dest| {
         if m.helpers.contains_key(&dest) {
             // Match the caller's established AAPCS64 effects. In
             // particular a register-transparent fence kills no input.
@@ -204,8 +213,10 @@ fn trim(s: &mut Step, mask: u128) -> bool {
 impl Graph {
     // Some tail-forwarding constructors don't materialize a hidden argument.
     // Absence from the managed signature does not establish its irrelevance.
-    pub(crate) fn ignores_context(m: &Model<'_>, addr: u64) -> bool {
-        inputs(m, addr).is_some_and(|s| s.reads & bit(1) == 0)
+    pub(crate) fn ignores_context(m: &Model<'_>, addr: u64, reg: Reg) -> bool {
+        // Stop on each path once this particular hidden argument is killed.
+        // Other incoming registers need no proof for this query.
+        (1..8).contains(&reg) && inputs(m, addr, bit(reg)).is_some_and(|s| s.reads & bit(reg) == 0)
     }
     pub(crate) fn limit_unknown_inputs(&mut self, m: &Model<'_>, unresolved: &[usize]) {
         let mut cache = HashMap::new();
@@ -221,7 +232,10 @@ impl Graph {
             if cache.len() >= 64 && !cache.contains_key(&addr) {
                 continue;
             }
-            if let Some(summary) = *cache.entry(addr).or_insert_with(|| inputs(m, addr)) {
+            if let Some(summary) = *cache
+                .entry(addr)
+                .or_insert_with(|| inputs(m, addr, CANDIDATES))
+            {
                 let outputs = s.outputs.iter().fold(0u128, |mask, &(r, id)| {
                     if self.uses[id as usize] != 0 {
                         mask | bit(r)

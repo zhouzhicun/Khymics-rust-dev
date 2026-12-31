@@ -19,6 +19,16 @@ fn with_width(
     edit: impl FnOnce(&mut [Option<i64>; 20]),
     size: impl Fn(Site) -> Option<i64>,
 ) -> (Graph, Plan) {
+    with_prefix(middle, outgoing, edit, size, |_| None)
+}
+
+fn with_prefix(
+    middle: &[u32],
+    outgoing: Option<u64>,
+    edit: impl FnOnce(&mut [Option<i64>; 20]),
+    size: impl Fn(Site) -> Option<i64>,
+    prefix: impl Fn(u64) -> Option<i64>,
+) -> (Graph, Plan) {
     let mut words = vec![
         0xd10103ff, // sub sp,sp,#64
         0xf90013fe, // str lr,[sp,#32]
@@ -44,7 +54,7 @@ fn with_width(
     edit(&mut offsets);
     assert!(!scan.invalid, "{}", g.dump());
     scan.mark_overlaps();
-    scan.saved_area(&g, &mut plan, &offsets, size);
+    scan.saved_area(&g, &mut plan, &offsets, prefix, size);
     (g, plan)
 }
 
@@ -173,7 +183,7 @@ fn private_terminal_pair_needs_the_entire_unwind_proof() {
         offsets[0] = other;
         let mut plan = Plan::default();
         scan.mark_overlaps();
-        scan.saved_area(&g, &mut plan, &offsets, |_| None);
+        scan.saved_area(&g, &mut plan, &offsets, |_| None, |_| None);
         plan.action(PC, 1)
     };
     let save = 0xa9bf4ffe; // stp x30,x19,[sp,#-16]!
@@ -283,7 +293,7 @@ fn unwind_at_sp_requires_zero_outgoing_bytes() {
         offsets[1] = Some(-16);
         offsets[11] = Some(-32);
         let mut plan = Plan::default();
-        scan.saved_area(&g, &mut plan, &offsets, |_| Some(8));
+        scan.saved_area(&g, &mut plan, &offsets, |_| None, |_| Some(8));
         assert_eq!(
             plan.action(PC + 4, 0),
             if outgoing == Some(0) { Drop } else { Keep }
@@ -332,4 +342,31 @@ fn vector_alignment_gap_requires_matching_lr_and_d_register_unwind_rules() {
     rules[11] = None;
     rules[12] = Some(-64);
     assert!(!padded_vector_save(40, b'd', -64, None, &rules));
+}
+
+#[test]
+fn indirect_return_only_hides_the_abi_saves_after_dominating_full_overwrite() {
+    const X8: u32 = 0x910003e8;
+    const READ: u32 = 0x3dc003e0; // ldr q0, [sp]
+    const LOOP: u32 = 0xb5ffff60; // cbnz x0, .-20
+    let check = |body: &[u32], n| {
+        let (g, p) = with_prefix(body, None, |_| {}, |_| None, |_| n);
+        for step in g.steps.iter().skip(4).take(body.len()) {
+            assert_eq!(p.action(step.ins.pc, 0), Keep);
+        }
+        p.action(PC + 4, 0)
+    };
+    let body = [X8, CALL, READ, PTR, COPY, LOOP];
+    assert_eq!(check(&body, Some(16)), Drop);
+    for bad in [None, Some(8), Some(15), Some(40)] {
+        assert_eq!(check(&body, bad), Keep);
+    }
+    // A backedge directly to READ bypasses the result-producing call.
+    assert_eq!(
+        check(&[X8, CALL, READ, PTR, COPY, 0xb5ffffa0], Some(16)),
+        Keep
+    );
+    assert_eq!(check(&[PTR, COPY, READ, X8, CALL], Some(16)), Keep);
+    assert_eq!(check(&[PTR, COPY, 0x910003e7, CALL, READ], Some(16)), Keep);
+    assert_eq!(check(&[PTR, COPY, X8, 0xd63f0000, READ], Some(16)), Keep);
 }

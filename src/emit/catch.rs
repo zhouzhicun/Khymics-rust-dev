@@ -97,16 +97,10 @@ pub(super) fn recover(
     bytes: &[u8],
     eh: &ExceptionGraph,
 ) -> Option<String> {
-    let ExceptionGraph::Decoded {
-        edges,
-        sites,
-        dispatches,
-        ..
-    } = eh
-    else {
+    let ExceptionGraph::Decoded { edges, sites, .. } = eh else {
         return None;
     };
-    let d = dispatches.first()?;
+    let d = eh.shared_dispatch()?;
     let method = &model.md.methods[id];
     if g.blocks.len() != 1
         || method.name.starts_with('.')
@@ -134,23 +128,14 @@ pub(super) fn recover(
     // Every call must target a known managed method and have the same
     // catch contract, even if each site has a different branch veneer.
     let actions = &sites[edges.first()?.site].actions;
-    let mut written = 0;
     for e in edges {
         let (pc, t) = calls.next()?;
-        if pc != e.call || model.unique(t).is_none() || &sites[e.site].actions != actions {
+        if pc != e.call || model.unique(t).is_none() {
             return None;
         }
-        let a = &dispatches[dispatches
-            .binary_search_by_key(&e.landing_pad, |x| x.landing_pad)
-            .ok()?];
-        if (a.matched, a.unmatched, a.exception_regs) != (d.matched, d.unmatched, d.exception_regs)
-            || a.writes & !(saved | 0x3ffff) != 0
-        {
-            return None;
-        }
-        written |= a.writes;
     }
-    if calls.next().is_some() {
+    let written = d.writes;
+    if calls.next().is_some() || written & !(saved | 0x3ffff) != 0 {
         return None;
     }
     let code = Detached::new(begin, bytes, g);
@@ -159,7 +144,7 @@ pub(super) fn recover(
         code: &code,
         sites,
     }
-    .system_catch(d, actions)?;
+    .system_catch(&d, actions)?;
     for (r, v) in regs.iter_mut().enumerate() {
         if written & (1 << r) != 0 {
             *v = Value::Unknown;

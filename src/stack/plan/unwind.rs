@@ -139,6 +139,67 @@ fn managed_bytes(
     matches!(n, 1 | 2 | 4 | 8).then_some(n)
 }
 
+// The AAPCS64 X8 result pointer covers an indirect aggregate on normal
+// return. Only count *fields* in a gapless prefix, not padding or unknown
+// generic data. For example, (object, int, int, T) writes the first two
+// words even when there is no closed type row for this instantiation.
+fn indirect_prefix(m: &Model<'_>, target: u64) -> Option<i64> {
+    let id = m.unique(target)?;
+    let f = m.md.methods.get(id)?;
+    if m.helpers.contains_key(&target)
+        || f.generic_container >= 0
+        || f.flags & 0x2400 != 0
+        || m.outgoing_stack(target) != Some(0)
+    {
+        return None;
+    }
+    let ret = m.info(f.return_type as u32)?;
+    let def = ret.definition?;
+    let d = m.md.types.get(def as usize)?;
+    if ret.by_ref
+        || !matches!(ret.kind, 0x11 | 0x15)
+        || d.bitfield & 3 != 1
+        || d.flags & 0x18 != 8
+        || crate::layout::pack(d)? != 8
+        || d.field_count > 64
+    {
+        return None;
+    }
+    let mut prefix = 0;
+    let mut non_float = false;
+    let mut indirect = false;
+    for i in 0..d.field_count {
+        let field = m.md.fields.get(d.field_start.checked_add(i)? as usize)?;
+        let t = m.info(field.type_index as u32)?;
+        if t.attributes & 0x50 != 0 {
+            continue;
+        }
+        if t.by_ref || matches!(t.kind, 0 | 1) {
+            return None;
+        }
+        // A further nonempty field forces the size past two words. Its
+        // contents and any alignment before it remain unproven.
+        if prefix >= 16 {
+            indirect = true;
+        }
+        if !matches!(t.kind, 2..=13 | 0x18 | 0x19) && !crate::infer::reference(m, t) {
+            break;
+        }
+        let width = crate::layout::width(m, t)?;
+        if !matches!(width, 1 | 2 | 4 | 8)
+            || prefix % width != 0
+            || m.native
+                .field_offset(def, i)
+                .is_some_and(|x| x != 0 && i64::from(x) != 16 + prefix)
+        {
+            break;
+        }
+        non_float |= !matches!(t.kind, 12 | 13);
+        prefix += width;
+    }
+    (indirect && non_float).then_some(prefix)
+}
+
 impl Scan {
     pub(super) fn frame_offsets(&self, g: &Graph, m: &Model<'_>) -> Option<[Option<i64>; 20]> {
         let (first, sp) = (self.first_call?, self.call_sp?);
@@ -177,9 +238,13 @@ impl Scan {
         facts: Option<&crate::usage::Facts>,
     ) {
         if let Some(offsets) = self.frame_offsets(g, m) {
-            self.saved_area(g, plan, &offsets, |site| {
-                argument_bytes(g, m, site).or_else(|| managed_bytes(g, m, a, facts?, site))
-            });
+            self.saved_area(
+                g,
+                plan,
+                &offsets,
+                |t| indirect_prefix(m, t),
+                |site| argument_bytes(g, m, site).or_else(|| managed_bytes(g, m, a, facts?, site)),
+            );
         }
     }
 
@@ -188,13 +253,14 @@ impl Scan {
         g: &Graph,
         plan: &mut Plan,
         offsets: &[Option<i64>; 20],
+        prefix: impl Fn(u64) -> Option<i64>,
         bytes: impl Fn(Site) -> Option<i64>,
     ) {
         if self.returns == 0 {
             self.terminal_pair(g, plan, offsets);
             return;
         }
-        if self.try_area(g, plan, offsets, &bytes).is_some() {
+        if self.try_area(g, plan, offsets, &prefix, &bytes).is_some() {
             return;
         }
         // Even if an escaped pointer can observe a save, it cannot
@@ -209,7 +275,7 @@ impl Scan {
             && simd.iter().any(Option::is_some)
             && simd.iter().flatten().all(|&d| d % 8 == 0 && d < base)
         {
-            self.try_area(g, plan, gpr, &bytes);
+            self.try_area(g, plan, gpr, &prefix, &bytes);
         }
     }
 
@@ -303,7 +369,14 @@ impl Scan {
     // overlapping aggregate. Keep every application operation. Only the
     // unwind-backed save area may be elided, and only if no later path
     // can recover even a single byte of this pointer from the frame.
-    fn isolated_copy(&self, g: &Graph, p: i64, store: Site) -> Option<()> {
+    fn isolated_copy(
+        &self,
+        g: &Graph,
+        p: i64,
+        store: Site,
+        base: i64,
+        prefix: &impl Fn(u64) -> Option<i64>,
+    ) -> Option<()> {
         if self.pointer_slots.len() > 32 || self.outgoing_end.is_some_and(|end| end > p) {
             return None;
         }
@@ -316,6 +389,14 @@ impl Scan {
         // successors (including any loop back through the store block).
         let mut effects = HashMap::new();
         let mut tail = (usize::MAX, true);
+        let mut record = |site: Site, kills: bool| {
+            let event = (site.i, kills);
+            let first = effects.entry(site.block).or_insert(event);
+            *first = (*first).min(event);
+            if site.block == store.block && site.i > store.i {
+                tail = tail.min(event);
+            }
+        };
         for (&start, slot) in self.slots.range(p.saturating_sub(15)..p + 8) {
             if slot.end <= p {
                 continue;
@@ -330,12 +411,23 @@ impl Scan {
                 if kills && !(start <= p && end >= p + 8) {
                     continue;
                 }
-                let event = (site.i, kills);
-                let first = effects.entry(site.block).or_insert(event);
-                *first = (*first).min(event);
-                if site.block == store.block && site.i > store.i {
-                    tail = tail.min(event);
-                }
+                record(site, kills);
+            }
+        }
+        // A call can be the first full overwrite along a backedge,
+        // including a path which re-enters the store's own block. Do
+        // not propagate a call's ordinary result into an exceptional exit.
+        for &(site, start) in &self.arguments {
+            if site.n != 8 || start > p || start % 8 != 0 {
+                continue;
+            }
+            let Flow::Call(target) = g.steps[site.i].ins.flow else {
+                continue;
+            };
+            if let Some(end) = prefix(target).and_then(|n| start.checked_add(n))
+                && (p + 8..=base).contains(&end)
+            {
+                record(site, true);
             }
         }
         if tail.0 != usize::MAX {
@@ -372,6 +464,7 @@ impl Scan {
         g: &Graph,
         plan: &mut Plan,
         offsets: &[Option<i64>],
+        prefix: &impl Fn(u64) -> Option<i64>,
         bytes: &impl Fn(Site) -> Option<i64>,
     ) -> Option<()> {
         // An AAPCS caller reserves its live save area across each call.
@@ -419,7 +512,7 @@ impl Scan {
                 return None;
             }
             if slot.blocked || slot.sites.iter().any(|s| s.load(g)) {
-                self.isolated_copy(g, p, store)?;
+                self.isolated_copy(g, p, store, base, prefix)?;
             }
             copied.insert(p);
         }
@@ -573,4 +666,59 @@ fn method_spec_extent_is_tied_to_the_call_and_method_variable() {
     m.md.generic_containers[0].owner = 1;
     m.address_map.insert(0x1100, AddressMethods::Single(1));
     assert_eq!(extent(&m, nop, Some(0)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_result_needs_a_non_hfa_payload_without_prefix_padding() {
+    use crate::{input::Inputs, metadata::FieldDef, model::AddressMethods};
+    let make = |kind: u64, offset: u64| {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put = |i: usize, v: u64| elf[i..i + 8].copy_from_slice(&v.to_le_bytes());
+        put(0x688, 0x8011_0000); // value type
+        put(0x698, kind << 16); // first and second
+        put(0x6a8, 0x0008_0000); // int
+        put(0x6b8, 0x0013_0000); // unknown generic argument
+        put(0x6f0, 16 | (offset << 32));
+        Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    };
+    fn model(data: &Inputs) -> Model<'_> {
+        let mut m = Model::load(data).unwrap();
+        let d = &mut m.md.types[0];
+        d.bitfield = 1;
+        d.flags = 8;
+        d.generic_container = -1;
+        d.field_count = 3;
+        d.field_start = 0;
+        m.md.fields = [1, 1, 3]
+            .into_iter()
+            .map(|type_index| FieldDef {
+                name: Default::default(),
+                type_index,
+                token: 0,
+            })
+            .collect();
+        let f = &mut m.md.methods[0];
+        f.return_type = 0;
+        f.flags = 0x10;
+        f.generic_container = -1;
+        f.parameters.clear();
+        m.address_map.insert(0x1000, AddressMethods::Single(0));
+        m
+    }
+    let data = make(10, 24);
+    let mut m = model(&data);
+    assert_eq!(indirect_prefix(&m, 0x1000), Some(16));
+    assert_eq!(indirect_prefix(&m, 0x1004), None);
+    m.md.types[0].field_count = 2;
+    assert_eq!(indirect_prefix(&m, 0x1000), None);
+    m.md.types[0].field_count = 3;
+    m.md.types[0].flags = 16;
+    assert_eq!(indirect_prefix(&m, 0x1000), None);
+    assert_eq!(indirect_prefix(&model(&make(10, 32)), 0x1000), None);
+    assert_eq!(indirect_prefix(&model(&make(13, 24)), 0x1000), None);
 }

@@ -726,3 +726,60 @@ fn pre_base_store_requires_a_matching_declaration_and_complete_type_export() {
     m.md.types[0].flags |= 0x10;
     assert!(staged(&m, &words).0.is_empty());
 }
+
+#[test]
+fn base_arguments_follow_their_own_registers_and_one_trailing_context() {
+    let data = image(THUNK);
+    let mut m = with_int(&data);
+    let arg = m.md.methods[0].parameters[0].clone();
+    for i in 1..4 {
+        let mut extra = arg.clone();
+        extra.name = format!("extra{i}").into();
+        m.md.methods[0].parameters.push(extra);
+    }
+    m.md.methods[1].parameters = m.md.methods[0].parameters.clone();
+    let code = [0xaa1f03e5, THUNK[1]]; // mov x5,xzr; b parent
+    let got = source(&m, &code, false);
+    assert!(
+        got.contains(" : base(arg, extra1, extra2, extra3)") && !got.contains("Native.Constructor"),
+        "{got}"
+    );
+    for bad in [0xaa1f03e4, 0xaa1f03e6, 0x2a0103e5] {
+        assert!(!source(&m, &[bad, THUNK[1]], false).contains(" : base("));
+    }
+    // X2 and X1 are intentionally exchanged through X8.
+    let reorder = [0xaa0103e8, 0xaa0203e1, 0xaa0803e2, 0xaa1f03e5, 0x1400002c];
+    let got = source(&m, &reorder, false);
+    assert!(
+        got.contains(" : base(extra1, arg, extra2, extra3)"),
+        "{got}"
+    );
+    for bad in [0x2a0803e2, 0xaa0003e2, 0xaa0603e2, 0xf9400002, 0xb9001002] {
+        let mut rejected = reorder;
+        rejected[2] = bad;
+        assert!(
+            !source(&m, &rejected, false).contains(" : base("),
+            "{bad:x}"
+        );
+    }
+    m.md.methods[1].parameters[2].type_index = 16;
+    assert!(!source(&m, &code, false).contains(" : base("));
+    m.md.methods[1].parameters[2].type_index = 19;
+    for _ in 0..3 {
+        m.md.methods[1].parameters.push(arg.clone());
+    }
+    assert!(!source(&m, &[0xaa1f03e8, THUNK[1]], false).contains(" : base("));
+}
+
+#[test]
+fn scalar_fp_saves_may_precede_a_proven_base_but_arithmetic_and_stores_may_not() {
+    let data = image(THUNK);
+    let m = model(&data);
+    for save in [0x1e204008, 0x1e604008] {
+        let s = source(&m, &[save, THUNK[0], 0x1400002e], false);
+        assert!(s.contains(" : base()"), "{s}");
+    }
+    for bad in [0x1e212808, 0xbd001008] {
+        assert!(!source(&m, &[bad, THUNK[0], 0x1400002e], false).contains(" : base()"));
+    }
+}
