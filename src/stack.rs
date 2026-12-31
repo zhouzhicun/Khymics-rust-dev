@@ -27,7 +27,15 @@ pub(crate) fn layout(ins: &Instruction) -> Option<(i64, usize)> {
 }
 
 fn gpr64(name: &str) -> Option<Reg> {
-    reg(name).filter(|&r| r <= SP && register_bits(name) == Some(64))
+    match name {
+        "sp" => Some(SP),
+        "lr" => Some(30),
+        "fp" => Some(29),
+        _ => match crate::arm64::numbered(name)? {
+            (b'x', slot, "") => Some(slot),
+            _ => None,
+        },
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -64,6 +72,16 @@ impl State {
 
     fn assignment(&self, ins: &Instruction) -> Option<(Reg, i64)> {
         let args = &ins.operands;
+        if !matches!(
+            ins.op,
+            crate::arm64::Op::Copy
+                | crate::arm64::Op::Logical
+                | crate::arm64::Op::Add
+                | crate::arm64::Op::Sub
+                | crate::arm64::Op::Select
+        ) {
+            return None;
+        }
         let dest = gpr64(args.first()?)?;
         let value = match ins.mnemonic.as_str() {
             "mov" if args.len() == 2 => self.get(&args[1])?,
@@ -96,8 +114,9 @@ impl State {
     }
 
     fn memory(&self, ins: &Instruction, mem: &Memory) -> Option<Effect> {
-        let (width, count) = layout(ins)?;
         let base = gpr64(&mem.base)?;
+        let previous = self.offsets[base as usize]?;
+        let (width, count) = layout(ins)?;
         if mem
             .index
             .as_deref()
@@ -116,7 +135,6 @@ impl State {
         {
             return None;
         }
-        let previous = self.offsets[base as usize]?;
         let adjusted = previous.checked_add(mem.offset)?;
         let address = if mem.post_index { previous } else { adjusted };
         let writeback = mem.writeback.then_some((base, adjusted));
@@ -135,15 +153,17 @@ impl State {
         })
     }
 
-    fn step(&mut self, s: &Step) -> Effect {
-        let effect = match &s.ins.memory {
+    fn effect(&self, s: &Step) -> Effect {
+        match &s.ins.memory {
             Some(mem) => self.memory(&s.ins, mem).unwrap_or_default(),
             None => Effect {
                 local: None,
                 address: None,
                 assignment: self.assignment(&s.ins),
             },
-        };
+        }
+    }
+    fn apply(&mut self, s: &Step, effect: &Effect) {
         // These definitions include ABI call clobbers and the kill-all
         // effect of undecodable words. A load never recovers an old alias.
         for &(r, _) in &s.outputs {
@@ -156,6 +176,10 @@ impl State {
             self.offsets[r as usize] = Some(value);
             self.derived |= 1u32 << r;
         }
+    }
+    fn step(&mut self, s: &Step) -> Effect {
+        let effect = self.effect(s);
+        self.apply(s, &effect);
         effect
     }
 }
@@ -172,6 +196,49 @@ fn walk(g: &Graph, mut visit: impl FnMut(usize, usize, &State, &Effect)) {
     entry.offsets[SP as usize] = Some(0);
     entry.derived = 1 << SP;
     incoming[0] = Some(entry);
+    // In a forward DAG every incoming state is final in block order.
+    // No replay or work queue is needed. Back edges (including late
+    // outlined predecessors) still use the convergence pass below.
+    let forward = g
+        .blocks
+        .iter()
+        .enumerate()
+        .all(|(i, b)| b.preds.iter().all(|&p| p < i));
+    if !forward {
+        converge(g, &mut incoming);
+    }
+    for (b, block) in g.blocks.iter().enumerate() {
+        let Some(mut state) = incoming[b].take() else {
+            continue;
+        };
+        for index in block.ops.clone() {
+            let s = &g.steps[index];
+            let effect = state.effect(s);
+            // The observation sees the exact pre-state, without copying all
+            // 32 offsets on every instruction.
+            visit(b, index, &state, &effect);
+            state.apply(s, &effect);
+        }
+        if forward {
+            for pc in &block.edges {
+                if let Some(&next) = g.index.get(pc) {
+                    propagate(&mut incoming[next], &state);
+                }
+            }
+        }
+    }
+}
+
+fn propagate(to: &mut Option<State>, state: &State) -> bool {
+    match to {
+        Some(previous) => previous.merge(state),
+        unseen => {
+            *unseen = Some(*state);
+            true
+        }
+    }
+}
+fn converge(g: &Graph, incoming: &mut [Option<State>]) {
     let mut pending = VecDeque::from([0]);
     let mut queued = vec![false; g.blocks.len()];
     while let Some(b) = pending.pop_front() {
@@ -185,25 +252,10 @@ fn walk(g: &Graph, mut visit: impl FnMut(usize, usize, &State, &Effect)) {
             let Some(&next) = g.index.get(pc) else {
                 continue;
             };
-            let changed = match &mut incoming[next] {
-                Some(previous) => previous.merge(&state),
-                unseen @ None => {
-                    *unseen = Some(state);
-                    true
-                }
-            };
-            if changed && !queued[next] {
+            if propagate(&mut incoming[next], &state) && !queued[next] {
                 pending.push_back(next);
                 queued[next] = true;
             }
-        }
-    }
-    for (b, entry) in incoming.into_iter().enumerate() {
-        let Some(mut state) = entry else { continue };
-        for index in g.blocks[b].ops.clone() {
-            let before = state;
-            let effect = state.step(&g.steps[index]);
-            visit(b, index, &before, &effect);
         }
     }
 }
@@ -274,6 +326,62 @@ mod tests {
     const BASE: u32 = 0x910003f3; // mov x19,sp
     const STORE: u32 = 0xf9000261; // str x1,[x19]
     const LOAD_SP: u32 = 0xf94003e1; // ldr x1,[sp]
+
+    #[test]
+    fn frame_registers_require_full_width_integer_operands() {
+        let check = |name: &str| {
+            let expected = reg(name).filter(|&r| r <= SP && register_bits(name) == Some(64));
+            assert_eq!(gpr64(name), expected, "{name}");
+        };
+        for name in ["sp", "wsp", "fp", "lr", "xzr", "wzr", "nzcv"] {
+            check(name);
+        }
+        for bank in ["x", "w", "v", "q", "d", "s", "b", "h"] {
+            for number in 0..=32 {
+                for suffix in ["", ".2s", ".d[0]", "[1]"] {
+                    check(&format!("{bank}{number}{suffix}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_stack_walk_matches_fixed_point_before_each_step() {
+        let arms = [BASE, 0x910023f3, 0xaa0003f3, 0xd503201f];
+        for first in arms {
+            for second in arms {
+                // Merge x19 from both arms, then access the frame across a pop.
+                let bytes = [
+                    ALLOC, 0xb4000060, first, 0x14000002, second, STORE, 0xf84087e1, LOAD_SP,
+                    0xd65f03c0,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+                let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+                assert!(g.blocks.iter().any(|b| b.preds.len() == 2));
+                let mut states = vec![None; g.blocks.len()];
+                let mut entry = State::default();
+                entry.offsets[SP as usize] = Some(0);
+                entry.derived = 1 << SP;
+                states[0] = Some(entry);
+                converge(&g, &mut states);
+                let mut seen = Vec::new();
+                walk(&g, |b, i, before, e| {
+                    let st = states[b].as_mut().unwrap();
+                    assert_eq!(before.offsets, st.offsets);
+                    assert_eq!(before.derived, st.derived);
+                    let expected = st.step(&g.steps[i]);
+                    assert_eq!(
+                        (e.local, e.address, e.assignment),
+                        (expected.local, expected.address, expected.assignment)
+                    );
+                    seen.push(i);
+                });
+                assert!(seen.into_iter().eq(0..g.steps.len()));
+            }
+        }
+    }
 
     fn check(words: &[u32], expected: &[(u64, i64)]) {
         let bytes = words

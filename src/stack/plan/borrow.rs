@@ -67,6 +67,18 @@ fn element(s: &Step, r: Reg, m: &Model<'_>, a: &Analysis) -> Option<i32> {
     .then_some(ty)
 }
 
+// After substitution each argument other than the borrow must occupy
+// a single general register. An enum needs a verified integral backing
+// field and matching storage, even if its register mask looks scalar.
+fn word_parameter(m: &Model<'_>, ty: i32) -> bool {
+    m.info(ty as u32).is_some_and(|t| {
+        !t.by_ref
+            && (matches!(t.kind, 2..=11 | 0x18 | 0x19)
+                || crate::infer::reference(m, t)
+                || crate::infer::enum_storage(m, ty).is_some())
+    })
+}
+
 // For an instance call on a closed class the original VAR is an
 // address, even though the substituted reference has no byref flag.
 // Prove the receiver and hidden MethodInfo independently. Restrict
@@ -116,11 +128,9 @@ fn closed_borrow(
         return None;
     }
     for (n, p) in original.parameters.iter().enumerate() {
-        let t = m.info(closed.parameters[n].type_index as u32)?;
         if n + 1 != site.n
             && (m.info(p.type_index as u32)?.by_ref
-                || t.by_ref
-                || !(matches!(t.kind, 2..=11 | 0x18 | 0x19) || crate::infer::reference(m, t)))
+                || !word_parameter(m, closed.parameters[n].type_index))
         {
             return None;
         }
@@ -194,5 +204,38 @@ impl Scan {
             }
         }
         Some(types)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn argument_alongside_borrow_needs_scalar_storage() {
+        let eligible = |bits: u32, flags: u64| {
+            let mut elf = crate::native::tests::example();
+            elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+            for (at, word) in [(0x688, 0x8011_0000u64), (0x698, flags), (0x6e0, 20)] {
+                elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let data = crate::input::Inputs {
+                elf,
+                metadata: crate::metadata::tests::fixture(31, 4),
+            };
+            let mut m = Model::load(&data).unwrap();
+            let d = &mut m.md.types[0];
+            d.bitfield = bits;
+            d.byval_type = 0;
+            d.generic_container = -1;
+            d.field_count = 1;
+            m.md.fields[0].name = "value__".into();
+            m.md.fields[0].type_index = 1;
+            word_parameter(&m, 0)
+        };
+        assert!(eligible(3, 0x0008_0006));
+        assert!(!eligible(1, 0x0008_0006)); // ordinary record
+        assert!(!eligible(3, 0x000c_0006)); // non-integral member
+        assert!(!eligible(3, 0x2008_0006)); // borrowed member
+        assert!(!eligible(3, 0x0008_0016)); // static member
     }
 }

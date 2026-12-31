@@ -3,6 +3,7 @@ mod dynamic;
 mod forward;
 mod locals;
 mod outgoing;
+mod results;
 #[cfg(test)]
 mod tests_unwind;
 mod unwind;
@@ -23,6 +24,11 @@ pub(crate) enum Action {
     Save(usize),
     SaveWord(usize),
     Load(usize),
+    Result {
+        local: usize,
+        field: u32,
+        null_test: bool,
+    },
     Argument {
         call: u64,
         parameter: u8,
@@ -454,6 +460,7 @@ impl Scan {
         }
         if let Some((m, a)) = managed {
             self.forwarded(g, m, a, plan);
+            self.result_fields(g, m, a, plan);
         }
         for b in &g.blocks {
             for phi in &b.phis {

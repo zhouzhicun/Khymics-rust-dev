@@ -118,7 +118,50 @@ struct Address {
     via_relro: bool,
 }
 
-fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option<(Reg, Address)> {
+// The ids are assigned by the SSA renamer. Keep one small index per id,
+// not a full Address for every unused call clobber. A definition can be
+// recorded at most once. Large methods keep the sparse representation.
+enum Addresses {
+    Indexed {
+        slots: Vec<u16>,
+        facts: Vec<Address>,
+    },
+    Sparse(HashMap<Id, Address>),
+}
+
+impl Addresses {
+    fn new(count: usize) -> Self {
+        if count <= u16::MAX as usize {
+            Self::Indexed {
+                slots: vec![u16::MAX; count],
+                facts: Vec::new(),
+            }
+        } else {
+            Self::Sparse(HashMap::new())
+        }
+    }
+    fn get(&self, id: &Id) -> Option<&Address> {
+        match self {
+            Self::Indexed { slots, facts } => facts.get(slots[*id as usize] as usize),
+            Self::Sparse(map) => map.get(id),
+        }
+    }
+    fn insert(&mut self, id: Id, value: Address) {
+        match self {
+            Self::Indexed { slots, facts } => {
+                let index = &mut slots[id as usize];
+                debug_assert_eq!(*index, u16::MAX);
+                *index = facts.len() as u16;
+                facts.push(value);
+            }
+            Self::Sparse(map) => {
+                map.insert(id, value);
+            }
+        }
+    }
+}
+
+fn address(s: &Step, values: &Addresses, model: &Model<'_>) -> Option<(Reg, Address)> {
     let i = &s.ins;
     let dst = i.operands.first()?;
     if !dst.starts_with('x') {
@@ -149,7 +192,8 @@ fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option
                 return None;
             }
             let base = s.read(reg(&m.base)?)?;
-            let slot = values.get(&base)?.va.checked_add_signed(m.offset)?;
+            let base = values.get(&base)?;
+            let slot = base.va.checked_add_signed(m.offset)?;
             let pointer = model.native.pointer(slot)?;
             if !model.native.writable_slot(pointer) {
                 return None;
@@ -157,7 +201,7 @@ fn address(s: &Step, values: &HashMap<Id, Address>, model: &Model<'_>) -> Option
             Address {
                 va: pointer,
                 fixed: false,
-                via_relro: values.get(&base)?.fixed && model.native.fixed_pointer(slot),
+                via_relro: base.fixed && model.native.fixed_pointer(slot),
             }
         }
         _ => return None,
@@ -230,7 +274,7 @@ fn joined_slot(
 
 // Keep the actual loads visible. Only interface dispatch may use this
 // extra evidence, independently of the normal class propagation.
-fn joined_classes(g: &Graph, model: &Model<'_>, values: &HashMap<Id, Address>, f: &mut Facts) {
+fn joined_classes(g: &Graph, model: &Model<'_>, values: &Addresses, f: &mut Facts) {
     let lookup = |s: &Step| {
         let Flow::Call(pc) = s.ins.flow else {
             return false;
@@ -287,7 +331,16 @@ fn joined_classes(g: &Graph, model: &Model<'_>, values: &HashMap<Id, Address>, f
 
 pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
     let mut f = Facts::default();
-    let mut values: HashMap<Id, Address> = HashMap::new();
+    // Every slot is rooted in ADR/ADRP. Do not skip any earlier calls
+    // when a root exists: they can conflict with an initializer candidate.
+    if !g
+        .steps
+        .iter()
+        .any(|s| s.ins.op == crate::arm64::Op::Address)
+    {
+        return f;
+    }
+    let mut values = Addresses::new(g.uses.len());
     let mut evidence: HashMap<u64, HashSet<u64>> = HashMap::new();
     let mut conflicts = HashSet::new();
     for s in &g.steps {
@@ -298,7 +351,7 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             if let Some(id) = s.read(0)
                 && f.slots.contains_key(&id)
             {
-                let slot = values[&id];
+                let slot = *values.get(&id).expect("known slot address");
                 evidence.entry(t).or_default().insert(slot.va);
                 if (slot.fixed || slot.via_relro)
                     && let Some(out) = s.written(0)
@@ -426,6 +479,28 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_addresses_reserve_a_distinct_missing_slot() {
+        for count in [65535u32, 65536] {
+            let mut map = Addresses::new(count as usize);
+            for id in (0..count).rev() {
+                assert!(map.get(&id).is_none());
+                map.insert(
+                    id,
+                    Address {
+                        va: u64::from(id) * 8,
+                        fixed: true,
+                        via_relro: false,
+                    },
+                );
+            }
+            for id in 0..count {
+                assert_eq!(map.get(&id).unwrap().va, u64::from(id) * 8);
+            }
+        }
+    }
+
     #[test]
     fn loop_carried_slot_requires_a_single_proven_address() {
         use crate::graph::Phi;

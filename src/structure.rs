@@ -29,8 +29,22 @@ pub(crate) struct Code {
     pub exit: Option<String>,
     pub external: Vec<(u64, String)>,
 }
+// Most lines fit in the existing output buffer. Avoid a separate String for
+// their indentation, including deeply nested switch arms.
+fn indent(dst: &mut String, depth: usize) {
+    const SPACES: &str = "                                ";
+    let mut n = depth * 4;
+    while n > SPACES.len() {
+        dst.push_str(SPACES);
+        n -= SPACES.len();
+    }
+    dst.push_str(&SPACES[..n]);
+}
 fn line(dst: &mut String, depth: usize, text: &str) {
-    let _ = writeln!(dst, "{}{text}", "    ".repeat(depth));
+    dst.reserve(depth * 4 + text.len() + 1);
+    indent(dst, depth);
+    dst.push_str(text);
+    dst.push('\n');
 }
 fn statements(dst: &mut String, depth: usize, code: &Code) {
     for s in &code.body {
@@ -49,33 +63,47 @@ fn copies(
     g: &View<'_>,
     values: &Labels,
 ) {
-    let mut lhs = vec![];
-    let mut rhs = vec![];
-    for phi in &g.blocks[index].phis {
+    // Write the common one-copy edge in place. Keep simultaneous
+    // assignments paired in phi order, including per-edge overrides.
+    let mut pairs = g.blocks[index].phis.iter().filter_map(|phi| {
         if phi.reg == crate::graph::MEM {
-            continue;
+            return None;
         }
-        let Some((_, arg)) = phi.args.iter().find(|(p, _)| *p == Some(from)) else {
-            continue;
-        };
+        let (_, arg) = phi.args.iter().find(|(p, _)| *p == Some(from))?;
         let left = &values[phi.id as usize];
         let right = g
             .edge_values
             .get(&(g.blocks[from].start, phi.id))
             .unwrap_or_else(|| &values[*arg as usize]);
-        if left != right && !left.is_empty() {
-            lhs.push(left.as_str());
-            rhs.push(right.as_str())
+        (!left.is_empty() && left != right).then_some((left, right))
+    });
+    let Some((left, right)) = pairs.next() else {
+        return;
+    };
+    indent(dst, depth);
+    if let Some((second, value)) = pairs.next() {
+        dst.push('(');
+        dst.push_str(left);
+        dst.push_str(", ");
+        dst.push_str(second);
+        let mut rhs = String::with_capacity(right.len() + value.len() + 2);
+        rhs.push_str(right);
+        rhs.push_str(", ");
+        rhs.push_str(value);
+        for (l, r) in pairs {
+            dst.push_str(", ");
+            dst.push_str(l);
+            rhs.push_str(", ");
+            rhs.push_str(r);
         }
-    }
-    match lhs.len() {
-        0 => {}
-        1 => line(dst, depth, &format!("{} = {};", lhs[0], rhs[0])),
-        _ => line(
-            dst,
-            depth,
-            &format!("({}) = ({});", lhs.join(", "), rhs.join(", ")),
-        ),
+        dst.push_str(") = (");
+        dst.push_str(&rhs);
+        dst.push_str(");\n");
+    } else {
+        dst.push_str(left);
+        dst.push_str(" = ");
+        dst.push_str(right);
+        dst.push_str(";\n");
     }
 }
 

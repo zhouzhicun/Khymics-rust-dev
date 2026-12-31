@@ -151,7 +151,11 @@ impl Status {
         invalid: usize,
     ) -> (Self, usize) {
         let references = source.matches("Native.").count();
-        let status = if references > 0 || opaque > 0 || unresolved_calls > 0 || invalid > 0 {
+        let status = if opaque > 0
+            || unresolved_calls > 0
+            || invalid > 0
+            || references > 0 && crate::emit::native_refs::contains(source)
+        {
             Self::Partial
         } else {
             Self::Emitted
@@ -941,6 +945,22 @@ mod tests {
         assert!(selected("System.dll", 1, "System"));
         assert!(selected("Core.dll", 1, "Core.dll"));
         assert!(!selected("CorePlus.dll", 1, "Core"));
+    }
+
+    #[test]
+    fn literal_counts_remain_compatible_but_do_not_make_a_method_partial() {
+        let clean = "return ObjectNative.Get(\"Native.ldr8\"); // Native.Input";
+        assert_eq!(Status::classify(clean, 0, 0, 0), (Status::Emitted, 3));
+        for (opaque, unbound, invalid) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            assert_eq!(
+                Status::classify(clean, opaque, unbound, invalid),
+                (Status::Partial, 3)
+            );
+        }
+        assert_eq!(
+            Status::classify("return ObjectNative.Do(Native.ldr8(x));", 0, 0, 0),
+            (Status::Partial, 2)
+        );
     }
 
     #[test]

@@ -2,6 +2,38 @@ use super::*;
 use crate::graph::{Block, Phi};
 use std::collections::HashMap;
 
+#[test]
+fn deep_edge_copies_keep_cycles_and_per_edge_values() {
+    let (mut g, _, _) = graph(&[&[1], &[]]);
+    let values = ["a", "b", "c", "d", "mem"].map(str::to_owned).to_vec();
+    g.blocks[1].phis = [1, 2, 3, 3, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, arg)| Phi {
+            reg: if i == 4 { crate::graph::MEM } else { i as u8 },
+            id: i as u32,
+            args: vec![(Some(0), arg)],
+        })
+        .collect();
+    let overrides = EdgeValues::from([((0, 2), "a".to_owned())]);
+    let view = View {
+        edge_values: &overrides,
+        blocks: &g.blocks,
+        index: &g.index,
+    };
+    let mut dst = String::new();
+    copies(&mut dst, 10, 0, 1, &view, &values);
+    line(&mut dst, 9, "break;");
+    assert_eq!(
+        dst,
+        format!(
+            "{}(a, b, c) = (b, c, a);\n{}break;\n",
+            " ".repeat(40),
+            " ".repeat(36)
+        )
+    );
+}
+
 fn graph(edges: &[&[usize]]) -> (Graph, Vec<Code>, Vec<String>) {
     let n = edges.len();
     let mut blocks: Vec<Block> = edges

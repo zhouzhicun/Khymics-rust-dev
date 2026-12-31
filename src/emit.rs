@@ -9,6 +9,7 @@ mod cursors;
 mod elements;
 mod lane;
 mod list_clear;
+pub(crate) mod native_refs;
 mod packed;
 mod pair;
 mod property;
@@ -195,7 +196,13 @@ fn guarded(s: &str) -> String {
     }
 }
 fn ident_of(r: Reg, id: Id) -> String {
-    format!("__{}_{id}", name(r))
+    // "__", a register label, "_", and at most ten decimal digits.
+    let mut symbol = String::with_capacity(16);
+    symbol.push_str("__");
+    symbol.push_str(name(r));
+    symbol.push('_');
+    let _ = write!(symbol, "{id}");
+    symbol
 }
 fn hfa_part(root: &str, n: u8, members: Option<&[String]>) -> String {
     if let Some(field) = members.and_then(|v| v.get(n as usize)) {
@@ -858,16 +865,7 @@ impl<'a> Writer<'a> {
             body.trim_end()
         );
         // Explicit native inputs and effects are not evidence of exact C# recovery.
-        let unresolved = source
-            .match_indices("Native.")
-            .filter(|&(at, prefix)| {
-                let rest = &source[at + prefix.len()..];
-                rest.starts_with("Input(")
-                    || rest.starts_with("After(")
-                    || rest.starts_with("StructWord(")
-                    || rest.starts_with("FromWords<")
-            })
-            .count();
+        let unresolved = native_refs::inputs(&source);
         Ok((source, self.opaque + unresolved, self.calls))
     }
     fn get(&self, s: &Step, r: Reg) -> String {
@@ -1026,8 +1024,15 @@ impl<'a> Writer<'a> {
                     || (expr.len() > 26 && (self.g.uses[i] > 1 || self.repeated.contains(&id))))
         {
             let symbol = ident_of(r, id);
-            let _ = writeln!(self.decls, "    dynamic {symbol};");
-            c.body.push(format!("{symbol} = {expr};"));
+            self.decls.push_str("    dynamic ");
+            self.decls.push_str(&symbol);
+            self.decls.push_str(";\n");
+            let mut statement = String::with_capacity(symbol.len() + expr.len() + 4);
+            statement.push_str(&symbol);
+            statement.push_str(" = ");
+            statement.push_str(&expr);
+            statement.push(';');
+            c.body.push(statement);
             self.values[i] = symbol;
         } else {
             self.values[i] = expr;
@@ -1820,6 +1825,15 @@ impl<'a> Writer<'a> {
                 return;
             }
             let text = self.invocation(s, id);
+            if let Some(&Some(index)) = self.analysis.forwarded_interfaces.get(&s.ins.pc) {
+                let ty = self.model.ty(m.return_type);
+                let name = self.model.ty(index);
+                let expr = format!(
+                    "unchecked(({name})global::System.Runtime.CompilerServices.Unsafe.BitCast<{ty}, ulong>(({ty})({text})))"
+                );
+                self.assign(s, 0, expr, true, c);
+                return;
+            }
             if let Some(k) = self.stack.returned_copies.get(&s.ins.pc) {
                 c.body.push(format!("__stack{k} = {text};"));
                 return;
@@ -2206,6 +2220,25 @@ impl<'a> Writer<'a> {
                             self.arg(s, n)
                         };
                         c.body.push(format!("__stack{k} = {value};"));
+                        continue;
+                    }
+                    Action::Result {
+                        local,
+                        field,
+                        null_test,
+                    } if target.is_some() => {
+                        let mut expr = format!(
+                            "__stack{local}.{}",
+                            self.model.md.fields[field as usize].name
+                        );
+                        // In this case only CMP #0 and its EQ/NE result observe
+                        // the word. Use a null test immune to overloaded equality.
+                        if null_test {
+                            expr = format!("({expr} is null ? 0 : 1)");
+                        }
+                        if let Some(r) = target {
+                            self.assign(s, r, expr, true, c);
+                        }
                         continue;
                     }
                     Action::Load(k) if target.is_some() => {

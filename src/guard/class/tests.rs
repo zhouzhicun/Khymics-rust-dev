@@ -337,3 +337,54 @@ fn class_identity_can_cross_distinct_registers_only_for_the_same_fixed_slot() {
         assert_eq!(p.heads.contains(&0), ok);
     }
 }
+
+#[test]
+fn cycle_accepts_only_proved_static_storage_users() {
+    for (storage, covered, ok) in [
+        (0xf9405c08, true, true),
+        (0xf9405c08, false, false),
+        (0xf9405808, true, false),
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x35000068, 0x94000030, 0xf9400280, storage, 0xf9400109,
+            0x35ffff53, // CBNZ W19 to header at 4
+            0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut known = HashMap::new();
+        if covered {
+            known.insert(g.steps[5].written(8).unwrap(), 1);
+        }
+        let p = plan(&g, &[(0, 0), (4, 0)], known);
+        assert_eq!(p.heads.contains(&1), ok, "{}", g.dump());
+        assert_eq!(p.retired_phis.len(), if ok { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn a_following_mutable_reload_keeps_its_own_guard_and_the_class_merge() {
+    for (slot, flag, extra, ok) in [
+        (88, 0xb940e008, 0xd503201f, true),
+        (80, 0xb940e008, 0xd503201f, false),
+        (88, 0xb940e028, 0xd503201f, false),
+        (88, 0xb940e008, 0xaa0003f6, false),
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x35000068, 0x94000030, 0xf9400280, extra, flag, 0x35000068,
+            0x94000030, 0xf9400288, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let (first, second) = (
+            g.steps[0].written(0).unwrap(),
+            g.steps[4].written(0).unwrap(),
+        );
+        let mut f = Facts::default();
+        f.classes.extend([(first, 7), (second, 7)]);
+        f.class_slots.extend([(first, 88), (second, slot)]);
+        let a = Addresses::collect(&g, &f, HashMap::new(), Some(184));
+        let p = recognize(&g, &f, a, Some(224), |_| true, |_| Some(7), |_, _| false);
+        assert_eq!(p.heads.contains(&0), ok, "{}", g.dump());
+        assert_eq!(p.loads.contains(&1), ok);
+        assert!(!p.loads.contains(&6));
+        assert!(!p.consumed.contains(&second));
+        assert!(p.retired_phis.is_empty());
+    }
+}

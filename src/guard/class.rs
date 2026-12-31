@@ -170,6 +170,7 @@ struct Addresses {
     // Only the sum of all justified uses may retire its definition.
     classes: HashMap<Id, Slot>,
     storage: HashMap<Id, Id>,
+    statics: Option<i64>,
     covered: HashMap<Id, u32>,
 }
 
@@ -190,6 +191,7 @@ pub(crate) fn pointer(s: &Step) -> Option<(Id, Id, i64)> {
 impl Addresses {
     fn collect(g: &Graph, f: &Facts, addresses: HashMap<Id, u32>, statics: Option<i64>) -> Self {
         let mut a = Self {
+            statics,
             covered: addresses,
             ..Self::default()
         };
@@ -234,14 +236,27 @@ impl Addresses {
     }
     /// The fast edge of an init guard can feed its own header through
     /// a second phi. Require a grounded initial slot, the exact back edge
-    /// and no other observations of either phi. The caller still checks
+    /// and only already recovered static reads from the merge. Also check
     /// the slow reload, helper, flag and edge identities before retirement.
     fn loop_slot(&self, g: &Graph, i: usize, klass: Id, condition: Id) -> Option<Slot> {
         let head = &g.blocks[i];
         let mut regs = g.blocks[i + 2].phis.iter().filter(|p| p.reg != MEM);
         let joined = regs.next()?;
+        // Static field lowering can consume a storage pointer before the
+        // two cyclic class phis have been grounded. Credit only loads
+        // rooted directly in the merge and with every result use covered.
+        let storage = g.blocks[i + 2]
+            .ops
+            .clone()
+            .take(8)
+            .filter(|&pos| {
+                pointer(&g.steps[pos]).is_some_and(|(dst, base, off)| {
+                    base == joined.id && Some(off) == self.statics && self.retired(g, dst)
+                })
+            })
+            .count() as u32;
         if regs.next().is_some()
-            || g.uses[joined.id as usize] != 1
+            || g.uses[joined.id as usize] != 1 + storage
             || g.uses[condition as usize] != 1
             || g.uses[klass as usize] != 3
             || self.covered.contains_key(&klass)
@@ -506,9 +521,28 @@ fn recognize(
                 if a.classes.get(&after) != Some(&slot) || g.uses[after as usize] != 1 {
                     continue;
                 }
+                // A second guard may have a user load on the slow path.
+                // Prove its flag and helper both read this merge, but do
+                // not consume either operation or force its branch.
+                let observed_by_guard = || {
+                    (i + 2..g.blocks.len().saturating_sub(1)).take(8).any(|j| {
+                        let arm = &g.blocks[j + 1];
+                        if arm.preds != [j] || arm.ops.is_empty() || g.blocks[j].ops.is_empty() {
+                            return false;
+                        }
+                        let helper = &g.steps[arm.ops.start];
+                        helper.read(0) == Some(phi.id)
+                            && matches!(helper.ins.flow, Flow::Call(pc) if init(pc))
+                            && flag(g, j, offset, facts, &field).is_some_and(|(load, id, cond)| {
+                                !proof.loads.contains(&load)
+                                    && id == phi.id
+                                    && g.uses[cond as usize] == 1
+                            })
+                    })
+                };
                 match reload {
                     [_] if cycle.is_some() && fast == klass && slow == after => {
-                        // The only consumer of this merge is the back edge.
+                        // Only the back edge and proven storage reads use the merge.
                         // The header phi will account for its incoming uses
                         // when the reverse walk reaches the predecessor.
                         a.classes.insert(klass, slot);
@@ -522,6 +556,19 @@ fn recognize(
                         && a.retired(g, phi.id) =>
                     {
                         // Both incoming edges were covered when visiting the join.
+                    }
+                    [_] if fast == klass
+                        && slow == after
+                        && matches!(slot.location, Location::Fixed(_))
+                        && a.classes.get(&phi.id) == Some(&slot)
+                        && a.covered.get(&phi.id).copied().unwrap_or_default() + 2
+                            == g.uses[phi.id as usize]
+                        && observed_by_guard() =>
+                    {
+                        // Keep the second guard and all mutable field reads,
+                        // including a possible reload after a reentrant call.
+                        // The first slow edge reloads this same canonical class.
+                        a.cover(klass, 1);
                     }
                     [_, last]
                         if a.retired(g, phi.id)

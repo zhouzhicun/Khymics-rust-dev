@@ -140,7 +140,8 @@ impl Analysis {
                         .get(method.declaring_type as usize)
                         .is_some_and(|d| d.flags & 0x20 != 0)
                         && Self::virtual_method(m, ty, u32::from(slot)) == Some(mid)
-                        && indirect::register_call(m, signature)
+                        && (indirect::register_call(m, signature)
+                            || self.forwarded_interfaces.contains_key(&pc))
                 },
             },
         )

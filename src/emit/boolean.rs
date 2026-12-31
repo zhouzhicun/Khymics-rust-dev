@@ -1,4 +1,4 @@
-//! Carry a managed bool demand backwards through private return phis.
+//! Carry managed types backwards through private return phis.
 //! Rewrite only the copies on proven edges. A pointer tested by CBZ can
 //! still be the receiver of a managed call on its nonzero successor.
 use super::*;
@@ -133,15 +133,47 @@ fn copied_return(g: &Graph, b: &Block) -> Option<(Id, Reg, Id)> {
     .then_some((output, r, input))
 }
 
+fn gpr_return(g: &Graph, b: &Block, allow_word_copy: bool) -> Option<Id> {
+    let ret = g.steps.get(b.ops.clone())?.last()?;
+    if ret.ins.flow != Flow::Return {
+        return None;
+    }
+    let output = ret.read(0)?;
+    if g.uses[output as usize] != 1 {
+        return None;
+    }
+    if allow_word_copy && let Some((_, _, input)) = copied_return(g, b) {
+        return Some(input);
+    }
+    Some(output)
+}
+
 impl Writer<'_> {
     pub(super) fn signed_copies(&self, edges: &mut EdgeValues) {
-        if self.signed_stores.is_empty() {
+        let result = self
+            .model
+            .info(self.model.md.methods[self.id].return_type as u32)
+            .filter(|t| !t.by_ref)
+            .map(|t| t.kind);
+        let signed = result == Some(8);
+        // String, class, object or SZARRAY. No byrefs or open instances.
+        let reference = matches!(result, Some(0x0e | 0x12 | 0x1c | 0x1d));
+        if self.signed_stores.is_empty() && !signed && !reference {
             return;
         }
         for b in &self.g.blocks {
+            if b.phis.is_empty() {
+                continue;
+            }
+            // Retype only incoming constants on a private return merge.
+            // The original definition can still have other, unsigned users.
+            let output = gpr_return(self.g, b, signed);
             for p in &b.phis {
+                let returned = output == Some(p.id);
+                let null = reference && returned && p.reg == 0;
                 if p.reg >= SP
-                    || !self.signed_stores.contains(&p.id)
+                    || !(self.signed_stores.contains(&p.id) || signed && returned || null)
+                    || self.values[p.id as usize].is_empty()
                     || self.lookup.retired.contains(&p.id)
                     || self.cursors.contains_key(&p.id)
                 {
@@ -150,7 +182,11 @@ impl Writer<'_> {
                 for &(from, id) in &p.args {
                     let Some(pred) = from else { continue };
                     let word = &self.values[id as usize];
-                    if let Some(bits) = self.constants.bits(id)
+                    if null {
+                        if word == "0" && self.constants.bits(id) == Some(0) {
+                            edges.insert((self.g.blocks[pred].start, p.id), "null".into());
+                        }
+                    } else if let Some(bits) = self.constants.bits(id)
                         && let Some(v) = packed::signed_word(word, bits)
                     {
                         edges.insert((self.g.blocks[pred].start, p.id), v.to_string());
@@ -360,5 +396,22 @@ mod tests {
             let g = graph(&changed);
             assert!(check(&g).is_none(), "{w:x}\n{}", g.dump());
         }
+    }
+
+    #[test]
+    fn signed_return_edges_require_an_exclusive_unmodified_result() {
+        let check = |copy, other, allow| {
+            let g = graph(&[
+                0xb4000061, 0x12800014, 0x14000002, 0x52800014, copy, other, RET,
+            ]);
+            let b = g.blocks.last().unwrap();
+            let phi = b.phis.iter().find(|p| p.reg == 20).unwrap();
+            gpr_return(&g, b, allow) == Some(phi.id)
+        };
+        assert!(check(0x2a1403e0, 0xd503201f, true));
+        assert!(!check(0x2a1403e0, 0xd503201f, false)); // pointer return
+        assert!(!check(0x2a1403e0, 0xb9000054, true)); // another user
+        assert!(!check(0x2a1403e0, 0xb9000040, true)); // output escapes
+        assert!(!check(0x11000680, 0xd503201f, true)); // add one
     }
 }

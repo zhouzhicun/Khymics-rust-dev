@@ -3,6 +3,7 @@ use super::*;
 mod loop_slot;
 mod outgoing;
 pub(crate) use outgoing::Outgoing;
+mod forward;
 mod tails;
 mod values;
 
@@ -729,7 +730,7 @@ impl Analysis {
             }
         }
         if !interfaces.is_empty() {
-            self.interface_values(g, m, &interfaces);
+            self.interface_values(g, m, &interfaces, facts);
         }
         let tails = self.generic_calls(g, m, facts);
         // Tail arguments can originate in an earlier virtual or delegate

@@ -227,6 +227,7 @@ pub(crate) struct Analysis {
     pub delegate_receivers: HashMap<u64, Id>,
     pub checked_receivers: HashMap<u64, i32>,
     pub static_owners: HashMap<u64, i32>,
+    pub forwarded_interfaces: HashMap<u64, Option<i32>>,
     pub auto_pairs: std::collections::HashSet<u64>,
     pub indirect_values: HashMap<u64, Indirect>,
     pub specialized: HashMap<u64, (crate::metadata::MethodDef<'static>, String)>,

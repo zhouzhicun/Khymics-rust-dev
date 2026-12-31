@@ -44,6 +44,7 @@ impl Analysis {
         g: &Graph,
         m: &Model<'_>,
         interfaces: &HashMap<Id, Interface>,
+        facts: &Facts,
     ) {
         let frames = std::cell::OnceCell::new();
         let upper = std::cell::OnceCell::new();
@@ -57,10 +58,7 @@ impl Analysis {
         for b in &g.blocks {
             for i in b.ops.clone() {
                 let s = &g.steps[i];
-                if s.ins.flow != Flow::CallIndirect
-                    || self.calls.contains_key(&s.ins.pc)
-                    || s.written(0).is_none_or(|id| g.uses[id as usize] != 0)
-                {
+                if s.ins.flow != Flow::CallIndirect || self.calls.contains_key(&s.ins.pc) {
                     continue;
                 }
                 let Some(&load) = op_id(s, 0).and_then(|id| self.loads.get(&id)) else {
@@ -73,6 +71,10 @@ impl Analysis {
                     || load.offset != 0
                     || s.read(0).map(|v| self.root(v)) != Some(lookup.object)
                 {
+                    continue;
+                }
+                if s.written(0).is_none_or(|id| g.uses[id as usize] != 0) {
+                    self.forward_interface(g, m, s, &g.steps[i + 1..b.ops.end], lookup, facts);
                     continue;
                 }
                 let prior = &g.steps[b.ops.start.max(i.saturating_sub(32))..i];
