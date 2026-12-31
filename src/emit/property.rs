@@ -40,6 +40,53 @@ fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
         && matches!(d.name.as_ref(), "List`1" | "Dictionary`2")
 }
 
+// These core types declare Chars as their default indexed property.
+// A user-defined property with the same name need not be an indexer.
+fn text_owner(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
+    if d.flags & 0x130 != 0x100
+        || d.generic_container != -1
+        || !matches!(
+            model.image(id),
+            "mscorlib.dll" | "System.Private.CoreLib.dll"
+        )
+    {
+        return false;
+    }
+    let m = &model.md.methods[id];
+    let Some(ty) = model.info(d.byval_type as u32).filter(|ty| !ty.by_ref) else {
+        return false;
+    };
+    match (d.namespace.as_str(), d.name.as_ref()) {
+        ("System", "String") => ty.kind == 14 && ty.data == u64::from(m.declaring_type),
+        ("System.Text", "StringBuilder") => {
+            ty.kind == 0x12 && ty.definition == Some(m.declaring_type)
+        }
+        _ => false,
+    }
+}
+
+fn text_access(
+    (name, set): (&str, bool),
+    builder: bool,
+    ret: u8,
+    args: &[String],
+    kind: impl Fn(usize) -> Option<u8>,
+    receiver: &str,
+    discard: &str,
+) -> Option<String> {
+    Some(match (name, set, ret, args) {
+        ("Length", false, 8, []) => format!("{discard}{receiver}.Length"),
+        ("Length", true, 1, [value]) if builder && kind(0) == Some(8) => {
+            format!("{receiver}.Length = {value}")
+        }
+        ("Chars", false, 3, [i]) if kind(0) == Some(8) => format!("{discard}{receiver}[{i}]"),
+        ("Chars", true, 1, [i, value]) if builder && kind(0) == Some(8) && kind(1) == Some(3) => {
+            format!("{receiver}[{i}] = {value}")
+        }
+        _ => return None,
+    })
+}
+
 fn size_leaf(bytes: &[u8], offset: i64) -> bool {
     if bytes.len() != 8 || offset % 4 != 0 || !(0..16384).contains(&offset) {
         return false;
@@ -56,14 +103,19 @@ impl Writer<'_> {
         receiver: &str,
         args: &[String],
     ) -> Option<String> {
+        let m = &self.model.md.methods[id];
+        let text = matches!(
+            m.name.as_ref(),
+            "get_Chars" | "set_Chars" | "get_Length" | "set_Length"
+        ) && text_owner(self.model, id, self.model.typedef(m.declaring_type));
         let shared = self.analysis.current_tails.contains(&s.ins.pc);
-        if !shared
+        if !text
+            && !shared
             && s.ins.flow != Flow::CallIndirect
             && !self.analysis.specialized.contains_key(&s.ins.pc)
         {
             return None;
         }
-        let m = &self.model.md.methods[id];
         if !self.analysis.current_tails.is_empty()
             && s.read(0).is_some_and(|id| self.analysis.root(id) == 0)
             && self.model.md.methods[self.id].flags & 16 == 0
@@ -121,6 +173,23 @@ impl Writer<'_> {
         } else {
             ""
         };
+        if text {
+            let kind = |i: usize| {
+                self.model
+                    .info(m.parameters.get(i)?.type_index as u32)
+                    .filter(|t| !t.by_ref)
+                    .map(|t| t.kind)
+            };
+            return text_access(
+                (&name, set),
+                d.name == "StringBuilder",
+                ret.kind,
+                args,
+                kind,
+                receiver,
+                discard,
+            );
+        }
         match (set, args) {
             (false, []) => Some(format!("{discard}{receiver}.{name}")),
             (true, [value])
@@ -250,5 +319,71 @@ mod tests {
         assert!(!size_leaf(&bytes, 24));
         bytes[0] = 1;
         assert!(!size_leaf(&bytes[..8], 24));
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::text_access;
+    #[test]
+    fn core_text_properties_require_matching_types_and_mutability() {
+        let render = |builder, set, ret, index, value| {
+            let args = ["i".to_owned(), "v".to_owned()];
+            text_access(
+                ("Chars", set),
+                builder,
+                ret,
+                &args[..if set { 2 } else { 1 }],
+                |i| [index, value][i],
+                "s",
+                if set { "" } else { "_ = " },
+            )
+        };
+        for builder in [false, true] {
+            assert_eq!(
+                render(builder, false, 3, Some(8), None).as_deref(),
+                Some("_ = s[i]")
+            );
+            for index in [Some(9), Some(10), None] {
+                assert_eq!(render(builder, false, 3, index, None), None);
+            }
+            assert_eq!(render(builder, false, 7, Some(8), None), None);
+        }
+        assert_eq!(
+            render(true, true, 1, Some(8), Some(3)).as_deref(),
+            Some("s[i] = v")
+        );
+        assert_eq!(render(false, true, 1, Some(8), Some(3)), None);
+        assert_eq!(render(true, true, 1, Some(8), Some(7)), None);
+        assert_eq!(render(true, true, 1, Some(8), None), None);
+        assert_eq!(
+            text_access(("Length", false), false, 8, &[], |_| None, "s", "").as_deref(),
+            Some("s.Length")
+        );
+        assert_eq!(
+            text_access(
+                ("Length", true),
+                false,
+                1,
+                &["n".into()],
+                |_| Some(8),
+                "s",
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            text_access(
+                ("Length", true),
+                true,
+                1,
+                &["n".into()],
+                |_| Some(8),
+                "s",
+                ""
+            )
+            .as_deref(),
+            Some("s.Length = n")
+        );
     }
 }

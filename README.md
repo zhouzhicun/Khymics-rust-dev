@@ -354,6 +354,13 @@ bin=./target/release/khymics
 - [保存区分析](src/stack/plan/unwind.rs)允许从私有栈槽重新加载地址。要求重读结果只用于已证明范围内的标量读取或入口即返回的调用，同时检查各路径的寄存器存活状态。仅移除有展开信息和配对指令佐证的寄存器保存与恢复，保留程序的内存操作和调用。
 - [结构化输出](src/structure.rs)在基本块数达到 64 时复用每块的字节数、换行数和缩进信息。比较候选布局时记录正文位置，选定布局后再写入正文。多行语句、标签和合流赋值仍按原有规则计量。
 
+### 窄整数、文本属性和数组初值
+
+- [调用实参](src/emit/scalar.rs)根据已绑定的形参在使用位置恢复 char、sbyte、byte、short 和 ushort 的宽度。字符常量按单个 UTF-16 码元输出，保留孤立代理项。合流值到达字符形参时显式转换，避免动态调用错误地选择整数重载。共享返回块中的单个局部值可以带窄化转换，仍在各入边赋值之后读取。
+- [文本属性](src/emit/property.rs)要求核心程序集、密封类型、属性表、公开访问器及参数和返回类型相符。将 String 和 StringBuilder 的 Chars 输出为索引器，Length 输出为属性。只有 StringBuilder 可以写入。
+- [枚举比较](src/emit/condition.rs)记录已绑定调用返回的 32 位和 64 位枚举，依据 CMP、CBZ 或 CBNZ 读取的寄存器宽度决定投影。32 位枚举可以经完整的 W 寄存器复制继续跟踪，64 位枚举被截断后停止传播。必要时按低位做 unchecked 转换，其他使用者仍看到原来的枚举值。
+- [静态数组初值](src/emit/arrays.rs)只合并同一基本块中已验证的数组分配和 RuntimeHelpers.InitializeArray。要求静态只读字段带 RVA 标记，值类型大小、元素宽度、数组长度和[元数据默认值边界](src/metadata/defaults.rs)全部匹配。限制每个数组最多 256 个元素，每个方法累计正增长最多 4,096 字节，按替换前后的语句文本估算。非有限浮点值、非规范布尔值和无法证明的读取保留原调用。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。
@@ -364,6 +371,7 @@ bin=./target/release/khymics
 
 ~~~sh
 "$bin" regress cases out/regression -j 6
+python3 tools/test_check_output.py
 python3 tools/check-output.py out/regression
 python3 tools/compare-output.py out/previous out/regression --native
 "$bin" regress cases out/diagnostic -j 6 --keep-fallthrough

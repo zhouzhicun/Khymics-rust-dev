@@ -12,7 +12,9 @@ with (root / 'results.csv').open(encoding='utf-8') as src:
 counts = collections.Counter()
 issues = []
 seen = set()
-strings = re.compile(r'"(?:[^"\\]|\\.)*"')
+# Delimiters inside strings, UTF-16 character literals and line comments
+# are data. Consume one complete character escape, never a bare quote.
+strings = re.compile(r"""(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\(?:['"\\0abfnrtv]|u[0-9a-fA-F]{4}))'|//[^\r\n]*)""")
 temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
 # A snapshot has two to four primitive or named enum components.
 # Check the declaration syntax here. Type identity requires metadata.

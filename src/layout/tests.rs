@@ -1751,3 +1751,94 @@ fn unboxed_reference_array_load_requires_closed_visible_field_and_correct_stride
     input.elf[0x7ba] = 10; // same size, integer instead of reference
     assert!(!access_source(&mut build(&input), 10, &read).contains("].Payload"));
 }
+
+fn enum_test_source(backing: u8, field: &str, transfer: u32, compare: u32) -> String {
+    let mut input = fixture();
+    input.elf[0x7ba] = backing;
+    let mut m = model(&input, &[3]);
+    let d = &mut m.md.types[0];
+    d.name = "Mode".into();
+    d.bitfield = 3;
+    d.generic_container = -1;
+    m.md.fields[0].name = field.into();
+    let f = &mut m.md.methods[0];
+    f.flags = 16;
+    f.generic_container = -1;
+    f.name = "ReadMode".into();
+    f.parameters.clear();
+    f.return_type = 0;
+    m.address_map
+        .insert(0x1100, crate::model::AddressMethods::Single(0));
+    pair_source(
+        &m,
+        &[
+            0x94000040, transfer, compare, 0x54000060, 0x52800020, 0xd65f03c0, 0x52800040,
+            0xd65f03c0,
+        ],
+    )
+}
+#[test]
+fn enum_results_use_only_the_observed_register_bits() {
+    for backing in [8, 9, 10, 11] {
+        for (cmp, expected) in [
+            (0x7100141f, Some("int")),
+            (0xf100141f, (backing >= 10).then_some("long")),
+        ] {
+            let text = enum_test_source(backing, "value__", 0xd503201f, cmp);
+            if let Some(t) = expected {
+                let wraps = !matches!((backing, t), (8, "int") | (10, "long"));
+                assert!(text.contains(&format!("({t})(__x0_")), "{backing} {text}");
+                assert_eq!(
+                    text.contains(&format!("unchecked(({t})(__x0_")),
+                    wraps,
+                    "{backing} {text}"
+                );
+            } else {
+                assert!(!text.contains("(long)(__x0_"), "{text}");
+            }
+        }
+    }
+}
+#[test]
+fn enum_results_require_a_unique_word_sized_definition() {
+    for (backing, field, op, expected) in [
+        (8, "value__", 0xaa0003f3, true),
+        (8, "mask", 0xaa0003f3, false),
+        (7, "value__", 0xaa0003f3, false),
+        (8, "value__", 0x52800053, false),
+        (8, "value__", 0x11000413, false),
+    ] {
+        let text = enum_test_source(backing, field, op, 0x7100167f);
+        assert_eq!(text.contains("(int)(__x0_"), expected, "{text}");
+    }
+}
+
+#[test]
+fn enum_zero_tests_distinguish_unread_upper_bits() {
+    for (kind, compare, cast) in [
+        (8, 0x34000060, false), // cbz w0
+        (10, 0x34000060, true),
+        (11, 0x35000060, true),
+        (11, 0xb4000060, false), // cbz x0
+        (8, 0x7100001f, false),  // cmp w0,#0
+        (9, 0x7100001f, true),
+        (8, 0x6b01001f, false), // cmp w0,w1
+    ] {
+        let text = enum_test_source(kind, "value__", 0xd503201f, compare);
+        assert_eq!(
+            text.contains("unchecked((int)(__x0_"),
+            cast,
+            "{kind} {compare:x} {text}"
+        );
+    }
+}
+
+#[test]
+fn saved_word_carries_only_an_untruncated_enum() {
+    for kind in [8, 9, 10, 11] {
+        let word = enum_test_source(kind, "value__", 0x2a0003f3, 0x7100167f);
+        assert_eq!(word.contains("(int)(__x0_"), kind <= 9, "{word}");
+        let high = enum_test_source(kind, "value__", 0x2a0003f3, 0xf100167f);
+        assert!(!high.contains("(long)(__x0_"), "{high}");
+    }
+}

@@ -1,0 +1,42 @@
+"""Regression fixtures for check-output.py, independent of a Unity installation."""
+import csv
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class CheckOutputTests(unittest.TestCase):
+    def check(self, code, expected):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "method.cs").write_text(code, encoding="utf-8")
+            row = dict(package="test", method_index=1, status="emitted", source="method.cs")
+            row.update(dict.fromkeys("instructions blocks edges phis invalid skipped_words "
+                                     "opaque unresolved_calls gotos native_references".split(), 0))
+            with (root / "results.csv").open("w", newline="", encoding="utf-8") as out:
+                writer = csv.DictWriter(out, fieldnames=row)
+                writer.writeheader()
+                writer.writerow(row)
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("check-output.py")), folder],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, int(bool(expected)), result.stderr)
+            self.assertEqual([issue[1] for issue in json.loads(result.stdout)["issues"]], expected)
+
+    def test_delimiters_in_character_literals_and_comments(self):
+        self.check(r"""F('(', '}', '[', ',', '"', '\'', '\\', '\uD800', '\n', '\0');
+G("O'Brien // ]"); // delimiter ] and " do not extend past this line
+H('(', '(', '(', '\'');""", [])
+
+    def test_character_literals_cannot_mask_real_errors(self):
+        self.check("F('(', ']'); G(1;", ["unbalanced delimiter counts"])
+        self.check("F('\"', , '\"');", ["empty argument or expression"])
+        self.check("F('\\''); // next line\nG(__x0_1);", ["temp declarations"])
+
+
+if __name__ == "__main__":
+    unittest.main()

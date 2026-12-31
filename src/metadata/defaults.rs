@@ -12,6 +12,10 @@ pub(super) struct Defaults<'a> {
     // Most files are ordered by field index. Only unordered tables need
     // a secondary index. Empty means that the original order is usable.
     order: OnceLock<Vec<usize>>,
+    // Field and parameter defaults share a single untyped heap. Only
+    // array initialization needs the boundary index.
+    parameters: Option<(&'a [u8], usize)>,
+    starts: OnceLock<Vec<u32>>,
 }
 
 impl<'a> Defaults<'a> {
@@ -25,10 +29,56 @@ impl<'a> Defaults<'a> {
             data,
             width,
             order: OnceLock::new(),
+            parameters: None,
+            starts: OnceLock::new(),
         })
     }
 
+    pub(super) fn with_parameters(mut self, table: Table<'a>, type_width: usize) -> Self {
+        if let Ok(width) = measured_index(table, 8, type_width)
+            && table.len(width + 8).is_ok()
+        {
+            self.parameters = Some((table.bytes, width + 8));
+        }
+        self
+    }
+
     fn lookup(&self, id: u32) -> Option<(u32, &[u8])> {
+        let (ty, start) = self.locate(id, false)?;
+        let bytes = self.data.get(start as usize..)?;
+        (!bytes.is_empty()).then_some((ty, &bytes[..bytes.len().min(8)]))
+    }
+
+    fn rva(&self, id: u32, expected: u32, len: usize) -> Option<&[u8]> {
+        let params = self.parameters?;
+        let (ty, start) = self.locate(id, true)?;
+        if len == 0 || ty != expected {
+            return None;
+        }
+        let starts = self.starts.get_or_init(|| {
+            let mut rows = Vec::new();
+            for (table, stride) in [(self.rows, self.width + 8), params] {
+                for row in table.chunks_exact(stride) {
+                    let off = u32::from_le_bytes(*row.last_chunk().unwrap());
+                    if off != u32::MAX {
+                        rows.push(off);
+                    }
+                }
+            }
+            rows.sort_unstable();
+            rows
+        });
+        let offset = start as usize;
+        let end = offset.checked_add(len)?;
+        if let Some(&next) = starts.get(starts.partition_point(|&a| a <= start))
+            && end > next as usize
+        {
+            return None;
+        }
+        self.data.get(offset..end)
+    }
+
+    fn locate(&self, id: u32, unique: bool) -> Option<(u32, u32)> {
         let stride = 8 + self.width;
         let count = self.rows.len() / stride;
         let row = |index: usize| &self.rows[index * stride..][..stride];
@@ -63,9 +113,10 @@ impl<'a> Defaults<'a> {
             return None;
         }
         let ty = u32::try_from(reader.index(self.width).ok()?).ok()?;
-        let start = reader.u32().ok()? as usize;
-        let bytes = self.data.get(start..)?;
-        (!bytes.is_empty()).then_some((ty, &bytes[..bytes.len().min(8)]))
+        if unique && lo + 1 < count && field(physical(lo + 1)) == id {
+            return None;
+        }
+        Some((ty, reader.u32().ok()?))
     }
 }
 fn compressed(data: &[u8]) -> Option<u32> {
@@ -103,6 +154,9 @@ fn integral(data: &[u8], kind: u8, packed: bool) -> Option<i128> {
 }
 
 impl super::Metadata<'_> {
+    pub(crate) fn field_data(&self, id: u32, ty: u32, len: usize) -> Option<&[u8]> {
+        self.defaults.rva(id, ty, len)
+    }
     pub(crate) fn integral_default(&self, field: u32, kind: u8) -> Option<(u32, i128)> {
         let (ty, data) = self.defaults.lookup(field)?;
         Some((ty, integral(data, kind, self.version >= 29)?))
@@ -189,4 +243,36 @@ mod tests {
         assert!(values.order.get().unwrap().is_empty());
         assert!(Defaults::default().lookup(0).is_none());
     }
+}
+
+#[test]
+fn static_fields_observe_parameter_boundaries_and_unique_types() {
+    let field = [5u32, 3, 8, 4, 2, 0, 6, 4, 16, 6, 4, 20]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let param = [1u32, 2, 12]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let heap = [0u8; 24];
+    let rows = Table {
+        bytes: &field,
+        count: Some(4),
+    };
+    let params = Table {
+        bytes: &param,
+        count: Some(1),
+    };
+    let v = Defaults::read(rows, &heap, 4)
+        .unwrap()
+        .with_parameters(params, 4);
+    assert_eq!(v.rva(4, 2, 8), Some(&heap[..8]));
+    assert_eq!(v.rva(5, 3, 4), Some(&heap[8..12]));
+    assert_eq!(v.rva(5, 3, 5), None);
+    assert_eq!(v.rva(4, 2, 9), None);
+    assert_eq!(v.rva(5, 4, 1), None);
+    assert_eq!(v.rva(6, 4, 2), None);
+    assert_eq!(v.rva(4, 2, 0), None);
+    assert_eq!(v.rva(5, 3, usize::MAX), None);
 }

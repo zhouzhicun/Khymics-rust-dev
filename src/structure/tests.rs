@@ -842,3 +842,27 @@ fn deferred_large_closed_cycle_keeps_entry_and_terminal_positions() {
         render_layout(&view, &c, &v, false, false)
     );
 }
+
+#[test]
+fn shared_return_conversion_reads_one_local_after_each_copy() {
+    let (g, mut codes, values) = graph(&[&[3, 1], &[3, 2], &[], &[]]);
+    codes[3].body.clear();
+    codes[3].exit = Some("return unchecked((char)(p3));".into());
+    let src = structure(&g, &codes, &values);
+    for v in ["v0", "v1"] {
+        assert!(src.contains(&format!("p3 = {v};\n        return unchecked((char)(p3));")));
+    }
+    for value in [
+        "p3++",
+        "Read()",
+        "p3.Value",
+        "p3 + 1",
+        "Native.After(p3)",
+        "",
+    ] {
+        assert!(!plain_return(&format!(
+            "return unchecked((char)({value}));"
+        )));
+    }
+    assert!(!plain_return("return unchecked((UserDefined)(p3));"));
+}

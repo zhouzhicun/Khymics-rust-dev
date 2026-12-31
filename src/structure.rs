@@ -1042,6 +1042,34 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
     render_layout(graph, codes, values, cleanup, graph.blocks.len() >= 64)
 }
 
+fn plain_return(exit: &str) -> bool {
+    if exit == "return;" {
+        return true;
+    }
+    let Some(value) = exit
+        .strip_prefix("return ")
+        .and_then(|v| v.strip_suffix(';'))
+    else {
+        return false;
+    };
+    let word = |v: &str| {
+        !v.is_empty() && v.len() <= 40 && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    if word(value) {
+        return true;
+    }
+    // Only the exact narrow conversion emitted for one register. Reject
+    // calls, field accesses and any embedded expression or side effect.
+    value.len() <= 40
+        && value
+            .strip_prefix("unchecked((")
+            .and_then(|s| s.strip_suffix("))"))
+            .and_then(|s| s.split_once(")("))
+            .is_some_and(|(ty, v)| {
+                matches!(ty, "char" | "sbyte" | "byte" | "short" | "ushort") && word(v)
+            })
+}
+
 fn render_layout(
     graph: &View<'_>,
     codes: &[Code],
@@ -1083,19 +1111,11 @@ fn render_layout(
             && block.edges.is_empty()
             && let Some(exit) = &codes[i].exit
         {
-            // Move a private terminal once. Shared terminals may only repeat a
-            // small, plain return, never an expression or a Native operation.
+            // A shared terminal can repeat a single register read, including
+            // its ABI conversion. Edge copies still precede that conversion.
             let private = matches!(block.preds.as_slice(), [p] if *p+1 != i
                 && graph.blocks[*p].edges.iter().filter(|&&pc| pc==block.start).count()==1);
-            let plain = codes[i].body.is_empty()
-                && (exit == "return;"
-                    || exit
-                        .strip_prefix("return ")
-                        .and_then(|v| v.strip_suffix(';'))
-                        .is_some_and(|v| {
-                            v.len() <= 40
-                                && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                        }));
+            let plain = codes[i].body.is_empty() && plain_return(exit);
             // A shared bare null throw has no arguments or other effects.
             // Evaluate its cost only for bounded regions, keeping the
             // shared exit when duplication makes the source longer.

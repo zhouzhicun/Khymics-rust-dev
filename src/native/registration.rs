@@ -35,6 +35,7 @@ pub(super) struct Metadata {
     address: u64,
     types: Table,
     offsets: Table,
+    sizes: Table,
     by_ref_bit: u8,
 }
 
@@ -92,6 +93,18 @@ impl<'a> Native<'a> {
 
     pub fn definition_count(&self) -> u32 {
         self.metadata.as_ref().map_or(0, |m| m.offsets.count)
+    }
+
+    // Il2CppTypeDefinitionSizes starts with the boxed instance size
+    // and the unmanaged value size. Require both to describe the same
+    // payload before using a static RVA field as raw array data.
+    pub(crate) fn rva_size(&self, definition: u32) -> Option<u32> {
+        let address = self.pointer(self.metadata.as_ref()?.sizes.slot(definition)?)?;
+        if address == 0 {
+            return None;
+        }
+        let size = self.word(address.checked_add(4)?)?;
+        (size != 0 && self.word(address)? == size.checked_add(16)?).then_some(size)
     }
 
     pub fn type_info(&self, index: u32) -> Option<TypeInfo> {
@@ -278,6 +291,7 @@ impl<'a> Native<'a> {
             address,
             types,
             offsets,
+            sizes,
             by_ref_bit,
         })
     }

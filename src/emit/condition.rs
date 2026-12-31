@@ -284,6 +284,41 @@ impl Writer<'_> {
         }
         Some(self.compare_value(s, n, value))
     }
+    // A dynamic managed result retains its declared enum. Project only
+    // this comparison operand to the width read by the instruction. X MOV
+    // aliases are complete copies. Never infer the upper half of a W result.
+    pub(super) fn enum_comparison(&self, s: &Step, value: &str) -> Option<String> {
+        if self.enum_results.is_empty() {
+            return None;
+        }
+        let [src, rhs] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        let kind = *self
+            .enum_results
+            .get(&self.analysis.root(s.read(reg(src)?)?))?;
+        let wide = src.starts_with('x');
+        if wide && kind < 10 {
+            return None;
+        }
+        let truncated = !wide && kind >= 10;
+        match s.ins.mnemonic.as_str() {
+            // Zero implicitly converts to a C# enum. Unsigned backing
+            // types still need the register sign for signed predicates.
+            "cmp" if imm(rhs)? != 0 || truncated || matches!(kind, 9 | 11) => {}
+            "cbz" | "cbnz" if truncated => {}
+            _ => return None,
+        }
+        // The enum and the comparison have the same signed representation
+        // only in these two cases. All other casts must wrap in checked code.
+        let cast = if wide { "long" } else { "int" };
+        if matches!((wide, kind), (false, 8) | (true, 10)) {
+            Some(format!("({cast})({value})"))
+        } else {
+            Some(format!("unchecked(({cast})({value}))"))
+        }
+    }
+
     pub(super) fn record_condition(&mut self, s: &Step, n: usize, c: &mut Code) {
         let Some(id) = s.written(FLAGS).filter(|id| self.g.uses[*id as usize] != 0) else {
             return;
@@ -412,7 +447,9 @@ impl Writer<'_> {
             "cmp" | "subs" => Some(Predicate {
                 rule: Rule::Sub,
                 wide,
-                a: self.compare_value(s, n, a),
+                a: self
+                    .enum_comparison(s, &a)
+                    .unwrap_or_else(|| self.compare_value(s, n, a)),
                 b: self.compare_value(s, n + 1, b),
             }),
             "tst" | "ands" | "cmn" | "adds" if s.ins.operands.len() == n + 2 => self

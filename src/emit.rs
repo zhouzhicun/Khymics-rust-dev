@@ -1,5 +1,6 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 mod arithmetic;
+mod arrays;
 mod barrier;
 mod boolean;
 mod borrowed;
@@ -319,6 +320,7 @@ struct Writer<'a> {
     consumed: std::collections::HashSet<Id>,
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
+    array_expansion: usize,
     allocation: Option<(Id, i32, usize)>,
     constructed: std::collections::HashSet<Id>,
     constructor_steps: Option<[usize; 4]>,
@@ -337,6 +339,7 @@ struct Writer<'a> {
     signed_stores: std::collections::HashSet<Id>,
     borrowed_returns: std::cell::OnceCell<std::collections::HashSet<Id>>,
     managed_bools: std::collections::HashSet<Id>,
+    enum_results: std::collections::HashMap<Id, u8>,
     raw_integers: std::collections::HashSet<Id>,
     field_copies: std::collections::HashMap<(u64, usize), String>,
     scaled_fields: std::collections::HashMap<(u64, usize), String>,
@@ -487,6 +490,7 @@ impl<'a> Writer<'a> {
             consumed,
             lookup,
             cursors,
+            array_expansion: 4096,
             allocation: None,
             constructed: Default::default(),
             constructor_steps: None,
@@ -505,6 +509,7 @@ impl<'a> Writer<'a> {
             signed_stores: Default::default(),
             borrowed_returns: Default::default(),
             managed_bools: Default::default(),
+            enum_results: Default::default(),
             raw_integers: Default::default(),
             field_copies: Default::default(),
             scaled_fields: Default::default(),
@@ -1244,10 +1249,9 @@ impl<'a> Writer<'a> {
         // W register. Overload resolution cannot recover its managed type
         // from a dynamic argument. Narrow only at the bound call site.
         if first < 8
-            && s.ins.flow == Flow::CallIndirect
-            && self.analysis.calls.contains_key(&s.ins.pc)
             && let Some(t) = self.model.info(ty as u32).filter(|t| !t.by_ref)
             && matches!(t.kind, 3..=7)
+            && (s.ins.flow != Flow::Return || t.kind == 3)
             && s.read(first).and_then(|id| self.entry_integer(id)) != Some(t.kind)
             && let Some(cast) = scalar::narrow_argument(t.kind, &value)
         {
@@ -1889,6 +1893,13 @@ impl<'a> Writer<'a> {
             .or_else(|| self.analysis.calls.get(&s.ins.pc).copied())
         {
             let m = &self.model.md.methods[id];
+            if m.name == "InitializeArray"
+                && addr.is_some_and(|a| self.model.unique(a) == Some(id))
+                && let Some(line) = self.array_initializer(s, id, c)
+            {
+                *c.body.last_mut().unwrap() = line;
+                return;
+            }
             if m.name == ".ctor" && addr.is_some_and(|a| self.empty_base(s, a, id)) {
                 return;
             }
@@ -1967,12 +1978,18 @@ impl<'a> Writer<'a> {
                 let r = mask.trailing_zeros() as Reg;
                 if r == 0
                     && let Some(id) = s.written(r)
-                    && self
-                        .model
-                        .info(m.return_type as u32)
-                        .is_some_and(|t| t.kind == 2 && !t.by_ref)
+                    && let Some(t) = self.model.info(m.return_type as u32).filter(|t| !t.by_ref)
                 {
-                    self.managed_bools.insert(id);
+                    if t.kind == 2 {
+                        self.managed_bools.insert(id);
+                    } else if t.kind == 0x11
+                        && self.g.uses[id as usize] != 0
+                        && let Some(storage) = crate::infer::enum_storage(self.model, m.return_type)
+                        && let Some(backing) = self.model.info(storage as u32)
+                        && matches!(backing.kind, 8..=11)
+                    {
+                        self.enum_results.insert(id, backing.kind);
+                    }
                 }
                 self.assign(s, r, text, true, c)
             } else {
@@ -2821,7 +2838,11 @@ impl<'a> Writer<'a> {
                     }
                 }
                 c.condition = Some(match op {
-                    "cbz" | "cbnz" => format!("{} {test} 0", self.arg(s, 0)),
+                    "cbz" | "cbnz" => {
+                        let a = self.arg(s, 0);
+                        let a = self.enum_comparison(s, &a).unwrap_or(a);
+                        format!("{a} {test} 0")
+                    }
                     "tbz" | "tbnz" => format!(
                         "(unchecked((ulong)({})) & (1UL << {})) {test} 0",
                         self.arg(s, 0),

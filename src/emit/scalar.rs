@@ -322,7 +322,28 @@ pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
     format!("(unchecked(({ty})({value})) >> {count})")
 }
 
+// A managed Char is one UTF-16 code unit, including isolated surrogates.
+// Do not pass through Rust char for non-ASCII values or merge pairs.
+fn character(word: i64) -> String {
+    let unit = word as u16;
+    match unit {
+        0 => "'\\0'".into(),
+        9 => "'\\t'".into(),
+        10 => "'\\n'".into(),
+        13 => "'\\r'".into(),
+        39 => r"'\''".into(),
+        92 => "'\\\\'".into(),
+        32..=126 => format!("'{}'", unit as u8 as char),
+        _ => format!("'\\u{unit:04X}'"),
+    }
+}
+
 pub(super) fn narrow_argument(kind: u8, value: &str) -> Option<String> {
+    if kind == 3
+        && let Some(word) = imm(value)
+    {
+        return Some(character(word));
+    }
     let to = match kind {
         3 => "char",
         4 => "sbyte",
@@ -331,7 +352,33 @@ pub(super) fn narrow_argument(kind: u8, value: &str) -> Option<String> {
         7 => "ushort",
         _ => return None,
     };
+    if let Some(word) = imm(value) {
+        return Some(integer_argument(to, value, word, kind));
+    }
     Some(format!("unchecked(({to})({value}))"))
+}
+
+#[test]
+fn narrow_literals_preserve_the_low_bits_and_the_bound_overload() {
+    for (kind, value, rendered) in [
+        (3, "0", r"'\0'"),
+        (3, "9", r"'\t'"),
+        (3, "39", r"'\''"),
+        (3, "45", "'-'"),
+        (3, "92", r"'\\'"),
+        (3, "0x111", r"'\u0111'"),
+        (3, "0xd800", r"'\uD800'"),
+        (3, "0x1dc00", r"'\uDC00'"),
+        (3, "-1", r"'\uFFFF'"),
+        (4, "0xff", "unchecked((sbyte)0xff)"),
+        (5, "0xff", "(byte)0xff"),
+        (6, "-32768", "(short)(-32768)"),
+        (6, "32768", "unchecked((short)32768)"),
+        (7, "-1", "unchecked((ushort)(-1))"),
+        (3, "p", "unchecked((char)(p))"),
+    ] {
+        assert_eq!(narrow_argument(kind, value).as_deref(), Some(rendered));
+    }
 }
 
 #[test]
@@ -375,13 +422,13 @@ pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Optio
     }
     let backing = crate::infer::enum_storage(model, ty)?;
     let kind = model.info(backing as u32)?.kind;
-    Some(enum_argument(&model.ty(ty), value, number, kind))
+    Some(integer_argument(&model.ty(ty), value, number, kind))
 }
 
 // C# hex literals with the high bit set are unsigned. Test the numeric
 // literal before the signed interpretation performed by imm(), and only
 // request unchecked conversion when the underlying type would overflow.
-fn enum_argument(name: &str, value: &str, number: i64, kind: u8) -> String {
+fn integer_argument(name: &str, value: &str, number: i64, kind: u8) -> String {
     let n = if value.starts_with("0x") {
         i128::from(number as u64)
     } else {
@@ -521,6 +568,16 @@ impl Writer<'_> {
             if wide {
                 self.wide_results.insert(out);
             }
+        }
+        // A W-to-W MOV preserves a complete 32-bit enum across calls.
+        // Do not label the zero-extended X view or a truncated 64-bit enum.
+        if !self.enum_results.is_empty()
+            && s.ins.word & 0xffe0_ffe0 == 0x2a00_03e0
+            && let Some(input) = reg(from).and_then(|src| s.read(src))
+            && let Some(&kind @ (8 | 9)) = self.enum_results.get(&self.analysis.root(input))
+            && let Some(output) = s.written(r)
+        {
+            self.enum_results.insert(output, kind);
         }
         // A W copy preserves a canonical Boolean, including a result
         // kept in a callee-saved register across another call.
@@ -915,7 +972,7 @@ mod tests {
             ("0xffffffffffffffff", 11, "(Mode)0xffffffffffffffff"),
         ] {
             assert_eq!(
-                enum_argument("Mode", raw, imm(raw).unwrap(), kind),
+                integer_argument("Mode", raw, imm(raw).unwrap(), kind),
                 expected
             );
         }

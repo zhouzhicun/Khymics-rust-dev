@@ -885,6 +885,7 @@ impl<'a> Metadata<'a> {
         Ok(Self {
             version,
             defaults: defaults::Defaults::read(tables[7], tables[8].bytes, type_idx)
+                .map(|values| values.with_parameters(tables[6], type_idx))
                 .unwrap_or_default(),
             literal_data: Cow::Borrowed(tables[1].bytes),
             literal_ranges,

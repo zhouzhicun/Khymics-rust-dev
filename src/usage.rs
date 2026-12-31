@@ -107,6 +107,7 @@ pub(crate) struct Facts {
     pub fixed_methods: HashSet<Id>,
     pub specs: HashMap<Id, u32>,
     pub fixed_specs: HashSet<Id>,
+    pub fixed_fields: HashMap<Id, u32>,
     pub init: HashSet<u64>,
 }
 fn input(s: &Step, n: usize) -> Option<Id> {
@@ -466,6 +467,9 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                     if addr.fixed || addr.via_relro {
                         f.fixed_methods.insert(dst);
                     }
+                }
+                4 if (addr.fixed || addr.via_relro) && s.ins.word & 0xffc0_0000 == 0xf940_0000 => {
+                    f.fixed_fields.insert(dst, idx);
                 }
                 6 => {
                     if let Some(method) = model.native.method_spec(idx) {
