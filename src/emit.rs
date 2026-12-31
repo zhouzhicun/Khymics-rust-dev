@@ -30,6 +30,7 @@ use std::fmt::Write;
 pub struct Recovered {
     pub source: String,
     pub ssa: String,
+    pub exceptions: crate::graph::exception::ExceptionGraph,
     pub instructions: usize,
     pub blocks: usize,
     pub opaque: usize,
@@ -42,12 +43,12 @@ pub struct Recovered {
 }
 pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result<Recovered> {
     ensure!(id < model.addresses.len(), "unknown method index {id}");
-    let body = model.body(id, limit)?;
-    recover_body(model, id, limit, dump, body)
+    let body = model.body_with_frame(id, limit)?;
+    recover_member(model, id, limit, dump, body, None)
 }
 
-// Batch export has already checked the body and acquired the large-method
-// permit. Reuse the exact range rather than decoding its unwind entry twice.
+// Synthetic instruction tests may supply bytes without an unwind frame.
+#[cfg(test)]
 pub(crate) fn recover_body(
     model: &Model<'_>,
     id: usize,
@@ -55,6 +56,11 @@ pub(crate) fn recover_body(
     dump: bool,
     body: (u64, &[u8]),
 ) -> Result<Recovered> {
+    let body = crate::model::MethodBody {
+        start: body.0,
+        bytes: body.1,
+        frame: Err(crate::native::ExceptionError::MissingFrame),
+    };
     recover_member(model, id, limit, dump, body, None)
 }
 
@@ -66,9 +72,14 @@ pub(crate) fn recover_member(
     id: usize,
     limit: usize,
     dump: bool,
-    (start, bytes): (u64, &[u8]),
+    body: crate::model::MethodBody<'_>,
     fields: Option<&mut Initializers>,
 ) -> Result<Recovered> {
+    let crate::model::MethodBody {
+        start,
+        bytes,
+        frame,
+    } = body;
     let mut graph = Graph::build_with_tables(
         start,
         bytes,
@@ -140,8 +151,16 @@ pub(crate) fn recover_member(
         render(model, &graph, id, facts, analysis)?
     };
     let gotos = source.matches("goto L_").count();
+    let exceptions =
+        crate::graph::exception::ExceptionGraph::build(&model.native, start, frame, &graph);
+    let mut ssa = String::new();
+    if dump {
+        ssa = graph.dump();
+        exceptions.append_to(&mut ssa);
+    }
     Ok(Recovered {
-        ssa: if dump { graph.dump() } else { String::new() },
+        ssa,
+        exceptions,
         instructions: graph.steps.len(),
         blocks: graph.blocks.len(),
         edges: graph.blocks.iter().map(|b| b.edges.len()).sum(),

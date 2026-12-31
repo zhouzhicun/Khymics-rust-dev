@@ -3,6 +3,7 @@
 mod arity;
 mod decoded;
 use decoded::Decoded;
+pub mod exception;
 mod switch;
 use crate::arm64::{Flow, Instruction, decode};
 use anyhow::{Result, ensure};

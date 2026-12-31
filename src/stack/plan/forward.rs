@@ -3,16 +3,42 @@
 use super::*;
 use crate::graph::MEM;
 
+// A PC-relative page load cannot read either frame buffer. It remains at
+// its original position. Follow the exact address definition within this
+// block, rejecting writes, writeback and any indexing via another register.
+fn page_load(g: &Graph, start: usize, index: usize, memory: Id) -> bool {
+    let step = &g.steps[index];
+    if step.ins.word & 0xffc0_0000 != 0xf940_0000
+        || step.written(MEM).is_some()
+        || step.read(MEM) != Some(memory)
+    {
+        return false;
+    }
+    let base = ((step.ins.word >> 5) & 31) as Reg;
+    let Some(id) = step.read(base) else {
+        return false;
+    };
+    base != SP
+        && g.steps[start..index]
+            .iter()
+            .any(|s| s.ins.mnemonic == "adrp" && s.written(base) == Some(id))
+}
+
 fn transfer(
     g: &Graph,
     p: &Plan,
     (from, src): (Site, i64),
     (to, dst): (Site, i64),
-) -> Option<[usize; 2]> {
+    bytes: i64,
+) -> Option<Vec<usize>> {
     if from.n != 8
         || to.n >= 8
-        || !(3..=16).contains(&to.i.checked_sub(from.i)?)
-        || src.abs_diff(dst) < 32
+        || !(3..=32).contains(&to.i.checked_sub(from.i)?)
+        || !(32..=224).contains(&bytes)
+        || bytes % 32 != 0
+        || src.abs_diff(dst) < bytes as u64
+        || src.checked_add(bytes)? > 0
+        || dst.checked_add(bytes)? > 0
     {
         return None;
     }
@@ -26,40 +52,127 @@ fn transfer(
         }
         start += 1;
     }
-    let mut pair = [None; 2];
+    // Match each independently scheduled pair by byte offset. The load
+    // must supply both exact SSA values to its store, in the same order.
+    let mut items = Vec::new();
+    let mut loads = [None; 7];
+    let mut stored = 0u8;
+    let mut memory = g.steps[from.i].written(MEM)?;
     for (i, s) in g.steps.iter().enumerate().take(to.i).skip(start) {
-        let n = match s.ins.word & 0xffc0_03e0 {
-            0xad40_03e0 => 0,
-            0xad00_03e0 => 1,
-            _ if matches!(s.ins.mnemonic.as_str(), "mov" | "add") && s.written(SP).is_none() => {
+        let load = match s.ins.word & 0xffc0_03e0 {
+            0xad40_03e0 => true,
+            0xad00_03e0 => false,
+            _ if matches!(s.ins.mnemonic.as_str(), "mov" | "add" | "fmov" | "adrp")
+                && s.written(SP).is_none()
+                && s.written(MEM).is_none() =>
+            {
                 continue;
             }
+            _ if page_load(g, start, i, memory) => continue,
             _ => return None,
         };
-        if p.get(&s.ins.pc) != Some(&[src, dst][n]) || pair[n].replace(i).is_some() {
+        let offset = p
+            .get(&s.ins.pc)?
+            .checked_sub(if load { src } else { dst })?;
+        if !(0..bytes).contains(&offset) || offset % 32 != 0 || s.read(MEM) != Some(memory) {
             return None;
         }
+        let k = (offset / 32) as usize;
+        let first = reg(&s.ins.operands[0])?;
+        let second = reg(&s.ins.operands[1])?;
+        if first == second {
+            return None;
+        }
+        if load {
+            if loads[k]
+                .replace([s.written(first)?, s.written(second)?])
+                .is_some()
+            {
+                return None;
+            }
+        } else {
+            let ids = loads[k]?;
+            if stored & (1 << k) != 0
+                || ids != [s.read(first)?, s.read(second)?]
+                || ids.iter().any(|&id| g.uses[id as usize] != 1)
+            {
+                return None;
+            }
+            memory = s.written(MEM)?;
+            stored |= 1 << k;
+        }
+        items.push(i);
     }
-    let [Some(li), Some(si)] = pair else {
-        return None;
-    };
-    let l = g.steps.get(li)?;
-    let s = g.steps.get(si)?;
-    let mem = g.steps[from.i].written(MEM)?;
-    if li >= si
-        || l.read(MEM) != Some(mem)
-        || s.read(MEM) != Some(mem)
-        || g.steps[to.i].read(MEM) != Some(s.written(MEM)?)
+    (stored == (1 << (bytes / 32)) - 1 && g.steps[to.i].read(MEM) == Some(memory)).then_some(items)
+}
+
+// A struct of nested vectors can have fewer than five direct fields,
+// but exceed the four-element homogeneous aggregate limit. Check that
+// all the storage is accounted for by tightly packed single-precision
+// scalars or independently recognized HFAs, including field offsets.
+fn indirect_bytes(m: &Model<'_>, ty: i32) -> Option<i64> {
+    let info = m.info(ty as u32)?;
+    if let Some(n) = crate::layout::indirect_size(m, info) {
+        return Some(i64::from(n));
+    }
+    let size = crate::layout::width(m, info)?;
+    if info.kind != 0x11
+        || !(32..=224).contains(&size)
+        || !crate::layout::complete_value(m, info, size)
     {
         return None;
     }
-    for n in 0..2 {
-        let id = l.written(reg(&l.ins.operands[n])?)?;
-        if g.uses[id as usize] != 1 || s.read(reg(&s.ins.operands[n])?) != Some(id) {
+    let mut offset = 16;
+    for f in crate::layout::fields(m, ty)?
+        .iter()
+        .filter(|f| !f.is_static)
+    {
+        let t = m.info(f.ty as u32)?;
+        let lanes = match t.kind {
+            12 => 1,
+            0x11 => {
+                let (32, n) = m.hfa(f.ty)? else {
+                    return None;
+                };
+                i64::from(n)
+            }
+            _ => return None,
+        };
+        if t.by_ref || f.offset != offset || f.width != 4 * lanes {
             return None;
         }
+        offset += f.width;
     }
-    Some([li, si])
+    (offset == size + 16).then_some(size)
+}
+
+// A by-value enum uses one integer register when its backing storage
+// and register assignment are both known. This proves only that the
+// call cannot read a frame copy through the outgoing argument window.
+// Keep the general stack slot and borrow analyses independent.
+fn independent(s: &crate::graph::Step, m: &Model<'_>, a: &Analysis) -> bool {
+    if borrow::register_only(s, m, a) {
+        return true;
+    }
+    let Flow::Call(t) = s.ins.flow else {
+        return false;
+    };
+    if m.helpers.contains_key(&t) || a.specialized.contains_key(&s.ins.pc) {
+        return false;
+    }
+    let Some(id) = m.unique(t) else { return false };
+    let f = &m.md.methods[id];
+    let scalar = |idx: i32| {
+        m.info(idx as u32).is_some_and(|ty| {
+            !ty.by_ref
+                && (matches!(ty.kind, 1..=14 | 0x1c)
+                    || crate::infer::enum_storage(m, idx).is_some()
+                    || crate::infer::reference(m, ty) && crate::layout::closed_element(m, ty))
+        })
+    };
+    crate::specialize::register_call(m, f)
+        && scalar(f.return_type)
+        && f.parameters.iter().all(|p| scalar(p.type_index))
 }
 
 impl Scan {
@@ -80,12 +193,15 @@ impl Scan {
         }
         let mut transfers = HashSet::new();
         let mut calls = HashSet::new();
+        let mut offsets = HashSet::new();
         let mut pending = vec![];
         for &[(from, src), (to, dst)] in self.arguments.as_chunks::<2>().0 {
             if !(sp..=-32).contains(&src) || !(sp..=-32).contains(&dst) || (src | dst) & 7 != 0 {
                 return None;
             }
-            let pair = transfer(g, p, (from, src), (to, dst))?;
+            if from.n != 8 || to.n >= 8 {
+                return None;
+            }
             for site in [from, to] {
                 let pc = g.steps[site.i].ins.pc;
                 if !calls.insert(site.i)
@@ -133,7 +249,13 @@ impl Scan {
             let r = to.n as Reg;
             let target = signature(to)?;
             let result = m.info(target.return_type as u32)?;
-            if result.by_ref || result.kind != 1 {
+            // The returned value of the consumer is emitted normally. Exclude
+            // a second hidden result area and all pointer or by-ref returns.
+            if result.by_ref
+                || !(matches!(result.kind, 1..=14 | 0x1c)
+                    || crate::infer::reference(m, result)
+                        && crate::layout::closed_element(m, result))
+            {
                 return None;
             }
             let (_, _, arg) = m
@@ -145,12 +267,16 @@ impl Scan {
                 || info.data != param.data
                 || param.by_ref
                 || m.hfa(ty).is_some()
-                || crate::layout::indirect_size(m, info) != Some(32)
                 || producer
                     .written(0)
                     .is_some_and(|id| g.uses[id as usize] != 0)
             {
                 return None;
+            }
+            let bytes = indirect_bytes(m, ty)?;
+            let pair = transfer(g, p, (from, src), (to, dst), bytes)?;
+            for base in [src, dst] {
+                offsets.extend((0..bytes).step_by(16).map(|offset| base + offset));
             }
             let id = consumer.read(r)?;
             pending.push((producer.ins.pc, consumer.ins.pc, r, id, ty));
@@ -159,17 +285,12 @@ impl Scan {
         if self
             .unbounded
             .iter()
-            .any(|i| !calls.contains(i) && !borrow::register_only(&g.steps[*i], m, a))
+            .any(|i| !calls.contains(i) && !independent(&g.steps[*i], m, a))
         {
             return None;
         }
-        // All observations of all four lanes must belong to proved copies,
-        // including any later reuse of either buffer by another call pair.
-        let offsets = self
-            .arguments
-            .iter()
-            .flat_map(|&(_, base)| [base, base + 16])
-            .collect::<HashSet<_>>();
+        // Every access to any part of either buffer must be a proved
+        // transfer, including later reuse by another pair of calls.
         for &off in &offsets {
             let slot = self.slots.get(&off)?;
             if slot.blocked
@@ -219,6 +340,9 @@ mod tests {
         0xd65f03c0,
     ];
     fn check(words: &[u32], change: impl FnOnce(&mut Graph, &mut Plan)) -> bool {
+        check_size(words, 32, change)
+    }
+    fn check_size(words: &[u32], bytes: i64, change: impl FnOnce(&mut Graph, &mut Plan)) -> bool {
         let code = words
             .iter()
             .flat_map(|w| w.to_le_bytes())
@@ -233,7 +357,7 @@ mod tests {
         let [from, to] = scan.arguments[..] else {
             return false;
         };
-        transfer(&g, &p, from, to).is_some()
+        transfer(&g, &p, from, to, bytes).is_some()
     }
     #[test]
     fn preserve_result_even_when_consumer_is_guarded() {
@@ -272,5 +396,69 @@ mod tests {
             words.insert(5, word);
             assert!(!check(&words, |_, _| {}));
         }
+    }
+
+    const WIDE: [u32; 11] = [
+        0xd10203ff, // sub sp,sp,#128
+        0x910103e8, // add x8,sp,#64
+        0x94000100, // producer
+        0xad4207e0, // ldp q0,q1,[sp,#64]
+        0x910003e1, // mov x1,sp
+        0xad0007e0, // stp q0,q1,[sp]
+        0xad430be0, // ldp q0,q2,[sp,#96]
+        0xad010be0, // stp q0,q2,[sp,#32]
+        0x94000100, // consumer
+        0x910203ff, // add sp,sp,#128
+        0xd65f03c0,
+    ];
+    #[test]
+    fn complete_wide_copy_proves_each_lane_and_each_memory_version() {
+        assert!(check_size(&WIDE, 64, |_, _| {}));
+        let mut reordered = WIDE;
+        reordered.swap(3, 6);
+        reordered.swap(5, 7);
+        assert!(check_size(&reordered, 64, |_, _| {}));
+        for size in [0, 16, 32, 48, 96, 256] {
+            assert!(!check_size(&WIDE, size, |_, _| {}));
+        }
+        for (i, word) in [
+            (1, 0x910083e8), // source overlaps destination
+            (5, 0xad0107e0), // both stores target second half
+            (6, 0xad420be0), // load first half twice
+            (7, 0xad0103e2), // swapped lanes
+            (7, 0xf90003e2), // narrow store
+            (7, 0xad010be2), // same register twice
+            (7, 0x94000100), // intervening call
+        ] {
+            let mut changed = WIDE;
+            changed[i] = word;
+            assert!(!check_size(&changed, 64, |_, _| {}), "{word:x}");
+        }
+        for i in [3, 5, 6, 7, 8] {
+            assert!(!check_size(&WIDE, 64, |g, _| g.steps[i]
+                .inputs
+                .retain(|&(r, _)| r != MEM)));
+        }
+        assert!(!check_size(&WIDE, 64, |g, _| {
+            let id = g.steps[6].written(34).unwrap();
+            g.uses[id as usize] += 1;
+        }));
+    }
+
+    #[test]
+    fn only_static_page_loads_can_interleave_frame_copy() {
+        let insert = |commands: &[u32]| {
+            let mut words = WIDE.to_vec();
+            words.splice(6..6, commands.iter().copied());
+            check_size(&words, 64, |_, _| {})
+        };
+        let page = 0x90000008; // adrp x8
+        let load = 0xf9400108; // ldr x8,[x8]
+        assert!(insert(&[page, load]));
+        assert!(!insert(&[load]));
+        assert!(!insert(&[page, 0x910003e8, load])); // x8 changed to sp
+        assert!(!insert(&[page, 0xf94003e8])); // load directly from sp
+        assert!(!insert(&[page, 0xf9000101])); // store into page
+        assert!(!insert(&[page, 0xf8408509])); // post index
     }
 }

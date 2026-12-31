@@ -476,8 +476,9 @@ impl<'a, 'data> Batch<'a, 'data> {
         };
         let mut permit = None;
         if address.is_some() {
-            let result = model.body(id, usize::MAX).and_then(
-                |body @ (_, bytes)| -> Result<Option<Recovered>> {
+            let result = model.body_with_frame(id, usize::MAX).and_then(
+                |body| -> Result<Option<Recovered>> {
+                    let bytes = body.bytes;
                     row.instructions = bytes.len() / 4;
                     if row.instructions > self.limit {
                         return Ok(None);
@@ -510,6 +511,10 @@ impl<'a, 'data> Batch<'a, 'data> {
                         row.unresolved_calls,
                         row.invalid,
                     );
+                    if let Some(issue) = body.exceptions.diagnostic() {
+                        row.status = Status::Partial;
+                        row.diagnostic = issue;
+                    }
                     save(&body.source)?;
                 }
                 Ok(None) => {
@@ -661,7 +666,7 @@ fn report(output: &Path, totals: &Counts, elapsed: f64) -> Result<()> {
         ("With a registered address", totals.addressed),
         ("Emitted bodies", totals.emitted),
         (
-            "Emitted with Native. references, opaque effects, unresolved calls or invalid words",
+            "Emitted with Native. references, opaque effects, unresolved calls, pending exceptions or invalid words",
             totals.partial,
         ),
         ("No native address", totals.no_address),

@@ -583,3 +583,42 @@ fn private_table_stub_stops_before_unsafe_or_costly_paths() {
         );
     }
 }
+
+#[test]
+fn straight_sequences_join_by_destination_and_keep_the_cycle_back_edge() {
+    // The two cold blocks are physically in the opposite order.
+    for copies in [true, false] {
+        let text = check_copies(&[&[2], &[3], &[1], &[]], copies);
+        assert!(!text.contains("goto "), "{text}");
+        assert!(text.find("B2;").unwrap() < text.find("B1;").unwrap());
+        let cycle = check_copies(&[&[2], &[3], &[1], &[2]], copies);
+        assert_eq!(cycle.matches("goto ").count(), 1, "{cycle}");
+        assert!(cycle.contains("L_2:") && cycle.contains("goto L_2;"));
+    }
+}
+
+#[test]
+fn delayed_guard_keeps_false_and_true_copies_separate() {
+    let edges: &[&[usize]] = &[&[3, 1], &[2], &[], &[1]];
+    let text = check_copies(edges, false);
+    assert!(text.contains("if (C0)") && !text.contains("goto"), "{text}");
+    // Even if the cost model retains labels, trace both predecessors
+    // independently. The false copy must not overwrite the true value.
+    check_copies(edges, true);
+    check(&[&[3, 1], &[4, 2], &[3], &[1], &[]]);
+    check(&[&[2, 2], &[], &[1]]);
+}
+
+#[test]
+fn reordered_sequences_do_not_assume_a_native_call_is_a_csharp_terminator() {
+    let (mut g, mut code, values) = graph(&[&[3, 1], &[2], &[], &[1]]);
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    code[2].exit = Some("Native.Stop(); // does not return".into());
+    let text = structure(&g, &code, &values);
+    assert!(
+        text.contains("Native.Stop(); // does not return\nL_3:\n    B3;"),
+        "{text}"
+    );
+}

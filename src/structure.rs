@@ -1,5 +1,7 @@
 //! Structure only single-entry regions. Keep edge-specific parallel copies
 //! on the original path, including branches that become breaks or continues.
+mod islands;
+mod schedule;
 use crate::graph::{Block, Graph};
 use std::collections::HashMap;
 
@@ -142,12 +144,14 @@ struct Writer<'a> {
     graph: &'a View<'a>,
     codes: &'a [Code],
     values: &'a Labels,
-    loop_ends: Vec<usize>,
+    loop_ends: &'a [usize],
     inline: Vec<bool>,
     compact_returns: bool,
+    relocate: bool,
     out: String,
     marks: Vec<(usize, usize)>,
-    labels: Vec<bool>,
+    labels: Vec<usize>,
+    stops: Vec<schedule::Stop>,
 }
 
 impl Writer<'_> {
@@ -182,13 +186,13 @@ impl Writer<'_> {
         copies(&mut self.out, depth, from, index, self.graph, self.values);
         if self.inline[index] {
             statements(&mut self.out, depth, &self.codes[index]);
+            self.exit(depth, self.codes[index].exit.as_deref());
         } else if next != Some(index) {
             match enclosing {
                 Some(l) if index == l.header => line(&mut self.out, depth, "continue;"),
                 Some(l) if Some(index) == l.after => line(&mut self.out, depth, "break;"),
                 _ => {
-                    self.labels[index] = true;
-                    line(&mut self.out, depth, &format!("goto L_{to:X};"));
+                    self.jump(depth, index);
                 }
             }
         }
@@ -409,7 +413,7 @@ impl Writer<'_> {
             || a <= i + 1
             || a >= r.end
             || self.inline[a]
-            || self.labels[a]
+            || self.labels[a] != 0
         {
             return None;
         }
@@ -539,6 +543,7 @@ impl Writer<'_> {
             }
             let code = &self.codes[i];
             statements(&mut self.out, d, code);
+            self.exit(d, code.exit.as_deref());
             if code.metadata_guard {
                 // Preserve the original block distances for region selection.
                 // The arm is private and has no live register outputs. At a
@@ -647,12 +652,7 @@ impl Writer<'_> {
                         for a in ends.into_keys() {
                             self.inline[a] = true;
                         }
-                        self.labels[join] = true;
-                        line(
-                            &mut self.out,
-                            d,
-                            &format!("goto L_{:X};", g.blocks[join].start),
-                        );
+                        self.jump(d, join);
                         i += 1;
                     } else {
                         i = join;
@@ -674,10 +674,16 @@ impl Writer<'_> {
                 } else {
                     (*taken, *fall, format!("if ({cond})"))
                 };
+                if self.relocate && self.move_guard(i, &guard, yes, no, r).is_some() {
+                    i += 1;
+                    continue;
+                }
                 if let Some(&t) = g.index.get(&yes)
                     && self.inline[t]
                     && let Some(exit) = self.codes[t].exit.as_deref()
-                    && (exit == NULL_THROW || self.compact_returns && exit == "return;")
+                    && (exit == NULL_THROW
+                        || self.compact_returns && exit == "return;"
+                        || self.relocate && exit == RANGE_THROW)
                     && self.codes[t].body.is_empty()
                     && g.blocks[t].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 {
@@ -701,21 +707,37 @@ impl Writer<'_> {
                     line(&mut self.out, d, "}");
                 }
                 self.edge(i, no, d, next, r.enclosing);
-            } else if let [t] = g.blocks[i].edges.as_slice() {
+            } else if let [t] = g.blocks[i].edges.as_slice()
+                && (!self.relocate || self.move_jump(i, *t, r).is_none())
+            {
                 self.edge(i, *t, d, next, r.enclosing);
             }
             i += 1;
         }
     }
 
+    fn cost(&self) -> (usize, usize) {
+        // Use control-flow events, not substrings in arbitrary literals.
+        let mut bytes = self.out.len();
+        let mut jumps = 0;
+        for (i, &n) in self.labels.iter().enumerate() {
+            if n != 0 {
+                let bits = u64::BITS - self.graph.blocks[i].start.leading_zeros();
+                bytes += 4 + bits.div_ceil(4).max(1) as usize; // L_, digits, colon, newline
+                jumps += n;
+            }
+        }
+        (jumps, bytes)
+    }
+
     fn finish(self) -> String {
-        if !self.labels.contains(&true) {
+        if self.labels.iter().all(|&n| n == 0) {
             return self.out;
         }
         let mut result = String::with_capacity(self.out.len());
         let mut at = 0;
         for (pos, index) in self.marks {
-            if self.labels[index] {
+            if self.labels[index] != 0 {
                 result.push_str(&self.out[at..pos]);
                 let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
                 at = pos;
@@ -801,6 +823,7 @@ pub(crate) fn projected(
     )
 }
 
+const RANGE_THROW: &str = "throw new System.IndexOutOfRangeException();";
 const NULL_THROW: &str = "throw new System.NullReferenceException();";
 fn bare_null_throw(code: &Code, b: &Block) -> bool {
     code.exit.as_deref() == Some(NULL_THROW)
@@ -813,6 +836,7 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
     let mut loop_ends = vec![0; n];
     let mut inline = vec![false; n];
     let mut throws = Vec::new();
+    let mut shared = Vec::new();
     for (i, block) in graph.blocks.iter().enumerate() {
         // The last latch sets the interval. Check closure only when entering it.
         if let Some(last) = block.preds.iter().copied().max().filter(|&p| p >= i) {
@@ -844,19 +868,28 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
             {
                 throws.push(i);
             }
+            if block.preds.len() >= 2
+                && matches!(exit.as_str(), NULL_THROW | RANGE_THROW)
+                && codes[i].body.is_empty()
+                && block.phis.iter().all(|p| p.reg == crate::graph::MEM)
+            {
+                shared.push(i);
+            }
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
-    let write = |loop_ends, inline, compact_returns| {
+    let write = |inline, compact_returns, relocate| {
         let mut writer = Writer {
             graph,
             codes,
             values,
-            loop_ends,
+            loop_ends: &loop_ends,
             inline,
             compact_returns,
+            relocate,
             out: String::new(),
-            labels: vec![false; n],
+            labels: vec![0; n],
+            stops: Vec::new(),
             marks: Vec::with_capacity(n),
         };
         writer.region(
@@ -868,26 +901,59 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
                 depth: 1,
             },
         );
-        writer.finish()
+        writer
     };
-    if throws.is_empty() {
-        return write(loop_ends, inline, false);
+    let mut best = write(inline.clone(), false, false);
+    let (mut count, mut budget) = best.cost();
+    if count == 0 {
+        return best.out;
     }
-    let plain = write(loop_ends.clone(), inline.clone(), false);
-    if !plain.contains("goto L_") {
-        return plain;
+    if !throws.is_empty() {
+        let mut subset = inline.clone();
+        for i in throws {
+            subset[i] = true;
+        }
+        let guards = write(subset, true, false);
+        let (jumps, bytes) = guards.cost();
+        if bytes <= budget && jumps < count {
+            best = guards;
+            count = jumps;
+            budget = bytes;
+        }
     }
-    for i in throws {
-        inline[i] = true
+    if count == 0 {
+        return best.out;
     }
-    let guards = write(loop_ends, inline, true);
-    if guards.len() <= plain.len()
-        && guards.matches("goto L_").count() < plain.matches("goto L_").count()
+    best.schedule();
+    let (count, _) = best.cost();
+    // A native no-return helper expressed as an ordinary C# call
+    // lacks a syntactic terminator. Keep its following statement in
+    // place even if the machine-level control flow cannot reach it.
+    if count == 0
+        || codes.iter().any(|c| {
+            c.exit
+                .as_deref()
+                .is_some_and(|s| s.ends_with("// does not return"))
+        })
     {
-        guards
-    } else {
-        plain
+        return best.finish();
     }
+    for i in shared {
+        inline[i] = true;
+    }
+    let mut alt = write(inline, true, true);
+    alt.schedule();
+    let (jumps, bytes) = alt.cost();
+    if bytes <= budget && jumps < count {
+        let lines = |w: &Writer<'_>| {
+            w.out.bytes().filter(|&b| b == b'\n').count()
+                + w.labels.iter().filter(|&&n| n > 0).count()
+        };
+        if lines(&alt) <= lines(&best) {
+            return alt.finish();
+        }
+    }
+    best.finish()
 }
 
 #[cfg(test)]

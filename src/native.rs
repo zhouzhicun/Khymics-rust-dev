@@ -6,6 +6,8 @@ use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::{LittleEndian as Le, elf};
 use std::collections::HashMap;
 
+mod exception;
+pub use exception::{CatchType, ExceptionAction, ExceptionError, ExceptionSite, FunctionFrame};
 mod registration;
 mod reloc;
 mod relro;
@@ -50,6 +52,7 @@ pub struct Native<'a> {
     modules: HashMap<&'a str, Module>,
     code: Option<u64>,
     metadata: Option<Metadata>,
+    exceptions: exception::Sections,
     unwind: Option<Unwind<'a>>,
 }
 
@@ -132,8 +135,16 @@ impl<'a> Native<'a> {
             modules: HashMap::new(),
             code: None,
             metadata: None,
+            exceptions: exception::Sections::default(),
             unwind: None,
         };
+        if let Ok(strings) = elf.section_strings(Le, data, image.sections) {
+            for s in image.sections {
+                if let Ok(name) = strings.get(s.sh_name(Le)) {
+                    image.exceptions.register(name, s);
+                }
+            }
+        }
         image.read_relocations(&dynamic, data.len())?;
         image.unwind = unwind_header.and_then(|(va, hdr)| {
             let bases = BaseAddresses::default().set_text(text).set_eh_frame_hdr(va);
@@ -360,15 +371,8 @@ impl<'a> Native<'a> {
     }
 
     pub(crate) fn function_range(&self, va: u64) -> Option<std::ops::Range<u64>> {
-        let unwind = self.unwind.as_ref()?;
-        let fde = unwind
-            .header
-            .table()?
-            .fde_for_address(&unwind.frames, &unwind.bases, va, EhFrame::cie_from_offset)
-            .ok()?;
-        let end = fde.initial_address().checked_add(fde.len())?;
-        (end > va && self.is_executable(va) && self.is_executable(end - 1))
-            .then_some(fde.initial_address()..end)
+        let frame = self.function_frame(va)?;
+        Some(frame.start..frame.end)
     }
 }
 

@@ -4,10 +4,16 @@ use crate::{
     graph::{Reg, V0, bit},
     input::Inputs,
     metadata::{Metadata, MethodDef, TypeDef},
-    native::{Native, TypeInfo},
+    native::{ExceptionError, FunctionFrame, Native, TypeInfo},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashMap, sync::OnceLock};
+
+pub(crate) struct MethodBody<'a> {
+    pub start: u64,
+    pub bytes: &'a [u8],
+    pub frame: Result<FunctionFrame, ExceptionError>,
+}
 
 type Hfa = (u8, u8);
 
@@ -600,14 +606,20 @@ impl<'a> Model<'a> {
         }
     }
     pub fn body(&self, id: usize, limit: usize) -> Result<(u64, &[u8])> {
+        let body = self.body_with_frame(id, limit)?;
+        Ok((body.start, body.bytes))
+    }
+    pub(crate) fn body_with_frame(&self, id: usize, limit: usize) -> Result<MethodBody<'_>> {
         let addr = self.addresses[id].context("method has no registered native address")?;
         let next = self
             .boundaries
             .get(self.boundaries.partition_point(|a| *a <= addr))
             .copied();
-        let end = self
-            .native
-            .function_end(addr)
+        let frame = self.native.lookup_frame(addr);
+        let end = frame
+            .as_ref()
+            .ok()
+            .map(|frame| frame.end)
             .filter(|e| *e > addr)
             .into_iter()
             .chain(next)
@@ -619,12 +631,14 @@ impl<'a> Model<'a> {
             "method size {} instructions outside configured limit {limit}",
             size / 4
         );
-        Ok((
-            addr,
-            self.native
+        Ok(MethodBody {
+            start: addr,
+            bytes: self
+                .native
                 .bytes_at(addr, size)
                 .context("unmapped native code range")?,
-        ))
+            frame,
+        })
     }
     pub fn generic(&self, container: i32) -> String {
         let Some(c) = self.md.generic_containers.get(container as usize) else {
