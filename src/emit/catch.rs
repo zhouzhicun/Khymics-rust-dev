@@ -122,6 +122,10 @@ fn incoming(ops: &[Step], saved: u32) -> Option<([Value; 32], usize)> {
 pub(super) enum Clause {
     Exception(String),
     All,
+    Property {
+        class: String,
+        result: String,
+    },
     Report {
         class: String,
         method: String,
@@ -254,6 +258,11 @@ pub(super) fn wrap(body: &str, clause: &Clause) -> String {
         }
         Clause::Exception(result) => {
             s.push_str(" (global::System.Exception)\n    {");
+            result.as_str()
+        }
+        Clause::Property { class, result } => {
+            s.push_str(" (global::System.Exception)\n    {");
+            s.push_str(&format!("\n        global::System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({class}).TypeHandle);"));
             result.as_str()
         }
         Clause::Report {

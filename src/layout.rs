@@ -689,7 +689,8 @@ fn measured_abi(
     if (t.kind == 0x11 && !sizes.contains(&registered_size(m, owner)?))
         || (t.kind == 0x15
             && d.flags & 0x18 != 8
-            && (!(return_only && d.field_count == 2 || d.field_count == 3 && sizes.contains(&16))
+            && (!(return_only && d.field_count == 2
+                || matches!(d.field_count, 2 | 3) && sizes.contains(&16))
                 || !m.layout_ctors.contains_key(&owner)))
     {
         return None;
@@ -701,9 +702,17 @@ fn measured_abi(
     }
     // Auto-layout needs positive evidence for the instantiation. Neither
     // a matching total size nor a zero-filled offset row proves field order.
-    if t.kind == 0x15 && d.flags & 0x18 != 8 && !auto::confirmed(m, t, &members, bytes) {
-        return None;
+    if t.kind == 0x15 && d.flags & 0x18 != 8 {
+        let proven = if d.field_count == 2 && !return_only {
+            auto::float_reference(m, t, &members, bytes).is_some()
+        } else {
+            auto::confirmed(m, t, &members, bytes)
+        };
+        if !proven {
+            return None;
+        }
     }
+
     let mut general = false;
     let count = members.len();
     let mut members = members.iter().peekable();

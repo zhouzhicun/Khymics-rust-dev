@@ -537,6 +537,13 @@ bin=./target/release/khymics
 - [构造器](src/emit/constructors.rs)检查转发目标、隐藏参数是否被读取、泛型父类身份和初始化次序。只有互不重叠的纯常量写入才允许在同一段内按字段声明排序。
 - [短路条件](src/structure/skip.rs)在同一出口的两次条件跳转之间允许一条 SSA 局部赋值。只在右侧求值，保留涉及的读取、异常顺序和跳转目标。第二个块有其他入口或条件需要动态布尔转换时放弃合并。
 
+### 构造器委托、泛型返回与异常出口
+
+- [构造器委托](src/emit/constructors/delegation.rs)只接受同一接收者上参数更多、签名唯一的目标。逐级检查跨层转发的中间构造器。对新增的带参跨层调用和同类委托，要求隐藏参数已清零或[各可达路径](src/graph/arity.rs)均不读取入口值。最多分析 8 个函数，每个函数检查前 192 条指令。到达边界时仍有未确定用途就保留原调用。
+- [值类型布局](src/layout/auto.rs)通过闭合实参、字段偏移和实际构造器写入确认浮点数与引用组成的双字记录。[调用结果](src/infer/direct_results.rs)在仅第二个返回寄存器仍活跃时也传递它的类型。[泛型引用返回](src/specialize.rs)要求接口输入和返回类型使用同一个方法泛型参数，且返回类型有对应注册项。
+- [栈槽分析](src/stack/plan/unwind.rs)分别检查传出参数占用的栈空间和借用值的字节范围。小结构体经寄存器返回时仍按接收者本身的大小核对栈地址。[写屏障](src/emit/barrier.rs)只在托管赋值已经覆盖同一引用槽时消除。单字结构体必须有唯一的零偏移引用。中间发生其他标量写入时，检查对象来源、字段范围及内存 SSA 链。
+- [异常处理](src/emit/catch/completion.rs)对共用恢复块分别检查挂起、成功和失败路径。保护范围内的语句留在 try 中，完成回调自身抛出的异常不会被当前 catch 吞掉。[访问器回退](src/emit/catch/whole.rs)还核对静态属性、异常类型与类初始化调用。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

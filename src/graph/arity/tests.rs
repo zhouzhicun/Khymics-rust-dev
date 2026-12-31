@@ -144,3 +144,87 @@ fn overwrite_only_simd_reads_sources_before_killing_the_destination() {
         assert!(vector_accesses(w).is_none());
     }
 }
+
+#[test]
+fn hidden_context_tracks_exact_nested_reads_clobbers_and_unvisited_suffixes() {
+    // BL inner; MOV X9, X2; RET. Only a complete kill inside the inner
+    // frame can make the outer read independent of the incoming X2.
+    let run = |inner: &[u32], outer: &[u32]| {
+        let a = bytes(outer);
+        let b = bytes(inner);
+        context_inputs(
+            0x2000,
+            bit(2),
+            &mut 8,
+            &|addr| match addr {
+                0x2000 => Some(&a),
+                0x2100 => Some(&b),
+                _ => None,
+            },
+            &|_| None,
+        )
+        .is_some_and(|s| s.reads == 0)
+    };
+    let ret = 0xd65f03c0;
+    let read = 0xaa0203e9;
+    let kill = 0xaa1f03e2;
+    let nested = [0x94000040, read, ret];
+    assert!(run(&[kill, ret], &nested));
+    assert!(!run(&[ret], &nested));
+    assert!(!run(&[read, kill, ret], &nested));
+    assert!(!run(&[0x34000040, kill, ret], &nested)); // one path preserves it
+    assert!(!run(&[0x94000000, ret], &nested)); // recursive budget
+    assert!(!run(&[0x94000001, ret], &nested)); // unknown call
+    let mut long = vec![0xd503201f; WORDS + 1];
+    long[WORDS] = ret;
+    assert!(!run(&long, &nested));
+    long[0] = kill;
+    assert!(run(&long, &nested));
+}
+
+#[test]
+fn hidden_context_tail_transfers_must_prove_every_nested_return() {
+    let run = |tail: u32, inner: &[u32]| {
+        let outer = bytes(&[0x94000040, 0xaa0203e9, RET]); // BL middle, read x2
+        let middle = bytes(&[0xd503201f, tail]);
+        let nested = bytes(inner);
+        context_inputs(
+            0x2000,
+            bit(2),
+            &mut 8,
+            &|pc| match pc {
+                0x2000 => Some(&outer),
+                0x2100 => Some(&middle),
+                0x2200 => Some(&nested),
+                _ => None,
+            },
+            &|_| None,
+        )
+        .is_some_and(|s| s.reads == 0)
+    };
+    let branch = 0x1400003f;
+    let kill = 0xaa1f03e2;
+    assert!(run(branch, &[kill, RET]));
+    assert!(!run(branch, &[RET]));
+    assert!(!run(branch, &[0xaa0203e9, kill, RET]));
+    assert!(!run(branch, &[0x34000040, kill, RET]));
+    assert!(!run(branch + 1, &[kill, RET]));
+    assert!(!run(0xd61f0200, &[kill, RET]));
+}
+
+#[test]
+fn hidden_context_helper_requires_a_real_overwrite() {
+    let mask = bit(2);
+    let check = |declared: u128, code: &[u32]| {
+        let b = bytes(code);
+        let s = context_helper(mask, declared, Some((0x4000, &b)));
+        (s.reads & mask != 0, s.preserved & mask != 0)
+    };
+    let kill = 0xaa1f03e2;
+    assert_eq!(check(0, &[kill, RET]), (false, false));
+    assert_eq!(check(0, &[RET]), (false, true));
+    assert_eq!(check(0, &[0x94000020, RET]), (false, true));
+    assert!(check(mask, &[kill, RET]).0);
+    assert!(check(0, &[0xaa0203e9, kill, RET]).0);
+    assert_eq!(context_helper(mask, 0, None).preserved, mask);
+}

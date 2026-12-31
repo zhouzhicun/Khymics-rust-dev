@@ -297,8 +297,12 @@ impl Analysis {
     /// Effective byte offset from the incoming receiver. An indexed
     /// address is insufficient evidence for a fixed field initializer.
     pub(crate) fn receiver_offset(&self, s: &Step) -> Option<i64> {
+        let (root, offset) = self.fixed_location(s)?;
+        (root == 0).then_some(offset)
+    }
+    pub(crate) fn fixed_location(&self, s: &Step) -> Option<(Id, i64)> {
         let a = self.memory(s, 0, 1)?;
-        (a.root == 0 && a.index.is_none()).then_some(a.offset)
+        a.index.is_none().then_some((a.root, a.offset))
     }
     fn memory(&self, s: &Step, n: usize, bytes: i64) -> Option<Origin> {
         let mem = s.ins.memory.as_ref()?;

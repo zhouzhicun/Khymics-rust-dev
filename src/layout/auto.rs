@@ -91,6 +91,60 @@ fn integer_pair(code: &[u8]) -> bool {
         && code.get(4..8) == Some(&0xd65f03c0u32.to_le_bytes())
 }
 
+// A float and a reference are passed in different banks to the constructor.
+// The resulting mixed record is not an HFA. Check both exact stores and
+// the branch carrying the second field's address to the write barrier.
+fn float_stores(words: [u32; 3], pc: u64, kind: u8, barrier: impl Fn(u64) -> bool) -> bool {
+    let store = match kind {
+        12 => 0xbd00_0000, // str s0, [x0]
+        13 => 0xfd00_0000, // str d0, [x0]
+        _ => return false,
+    };
+    words[0] == store
+        && words[1] == 0xf800_8c01 // str x1, [x0, #8]!
+        && pc.checked_add(8)
+            .and_then(|at| crate::helpers::destination(at, words[2], false))
+            .is_some_and(barrier)
+}
+
+pub(super) fn float_reference(
+    m: &Model<'_>,
+    t: TypeInfo,
+    members: &[Field],
+    bytes: i64,
+) -> Option<()> {
+    let [a, b] = members else { return None };
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    let first = m.info(a.ty as u32)?;
+    let second = m.info(b.ty as u32)?;
+    if bytes != 16
+        || pack(d)? != 8
+        || first.by_ref
+        || !matches!(first.kind, 12 | 13)
+        || !reference(m, second)
+        || [a.ty, b.ty] != arguments(m, t, d)?.as_slice()
+        || [a.offset, b.offset] != [HEADER, HEADER + 8]
+        || [a.width, b.width] != [if first.kind == 12 { 4 } else { 8 }, 8]
+    {
+        return None;
+    }
+    let pc = pair_constructor(m, owner, a, b, first, second)?;
+    let words: [[u8; 4]; 3] = m
+        .native
+        .bytes_at(pc, 12)?
+        .as_chunks::<4>()
+        .0
+        .try_into()
+        .ok()?;
+    float_stores(words.map(u32::from_le_bytes), pc, first.kind, |to| {
+        m.helpers
+            .get(&to)
+            .is_some_and(|h| h.name == "il2cpp_codegen_write_barrier_dirty")
+    })
+    .then_some(())
+}
+
 fn pair_constructor(
     m: &Model<'_>,
     owner: u32,
@@ -413,6 +467,31 @@ fn writes(code: &[u8], pc: u64, left: i64, right: i64, barrier: impl Fn(u64) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_pair_requires_the_fp_bank_reference_address_and_barrier() {
+        let valid = [0xbd00_0000, 0xf800_8c01, 0x1400_0002];
+        let check = |w, kind| super::float_stores(w, 0x1000, kind, |to| to == 0x1010);
+        assert!(check(valid, 12));
+        assert!(check([0xfd00_0000, valid[1], valid[2]], 13));
+        assert!(!check(valid, 13));
+        assert!(!check(valid, 8));
+        for (i, word) in [
+            (0, 0xbd00_0001), // s1
+            (0, 0xbd00_0400), // offset 4
+            (0, 0xb900_0001), // integer bank
+            (1, 0xf800_8c02), // x2
+            (1, 0xf900_0401), // no writeback
+            (1, 0xf800_4c01), // offset 4
+            (1, 0xb800_8c01), // truncated
+            (2, 0x9400_0002), // BL
+            (2, 0x1400_0001), // wrong helper
+        ] {
+            let mut invalid = valid;
+            invalid[i] = word;
+            assert!(!check(invalid, 12), "{word:x}");
+        }
+    }
+
     use super::writes;
     #[test]
     fn integer_pair_uses_both_original_sources_in_order() {

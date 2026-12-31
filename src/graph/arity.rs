@@ -119,6 +119,16 @@ fn candidate_inputs(
     candidates: u128,
     start: u64,
     bytes: &[u8],
+    direct: impl FnMut(u64) -> Option<Summary>,
+) -> Option<Summary> {
+    walk_inputs(candidates, start, bytes, false, direct)
+}
+
+fn walk_inputs(
+    candidates: u128,
+    start: u64,
+    bytes: &[u8],
+    follow_tail: bool,
     mut direct: impl FnMut(u64) -> Option<Summary>,
 ) -> Option<Summary> {
     if !start.is_multiple_of(4)
@@ -159,6 +169,16 @@ fn candidate_inputs(
             }
             Flow::Return if ins.mnemonic == "ret" => {
                 summary.preserved |= live;
+                exit = true;
+                continue;
+            }
+            // A B to another proven entry returns to this frame's caller.
+            // Its preserved inputs must therefore reach the outer summary.
+            Flow::Jump(dst) if follow_tail && index(dst).is_none() => {
+                calls = calls.checked_sub(1)?;
+                let nested = direct(dst)?;
+                summary.reads |= nested.reads & live;
+                summary.preserved |= nested.preserved & live;
                 exit = true;
                 continue;
             }
@@ -222,6 +242,42 @@ fn inputs(m: &Model<'_>, target: u64, candidates: u128) -> Option<Summary> {
     })
 }
 
+// The helper signature constrains reads. An ABI caller-saved mask by
+// itself does not prove an overwrite. Keep a possible through-value
+// unless the exact leaf code kills it on every return path.
+fn context_helper(mask: u128, declared: u128, code: Option<(u64, &[u8])>) -> Summary {
+    let mut s = Summary {
+        reads: declared,
+        preserved: mask,
+    };
+    if let Some((start, body)) = code
+        && let Some(proven) = candidate_inputs(mask, start, body, |_| None)
+    {
+        s.reads |= proven.reads;
+        s.preserved &= proven.preserved;
+    }
+    s
+}
+
+// A constructor's hidden argument is a single live-in. Follow it through
+// a bounded number of exact direct callees, retaining its value after a
+// call if any return path preserved it. A long frame can prove an early
+// kill, but a live path that leaves the inspected prefix still fails.
+fn context_inputs<'a>(
+    addr: u64,
+    mask: u128,
+    frames: &mut usize,
+    code: &impl Fn(u64) -> Option<&'a [u8]>,
+    helper: &impl Fn(u64) -> Option<Summary>,
+) -> Option<Summary> {
+    *frames = frames.checked_sub(1)?;
+    let bytes = code(addr)?;
+    let prefix = &bytes[..bytes.len().min(4 * WORDS)];
+    walk_inputs(mask, addr, prefix, true, |target| {
+        helper(target).or_else(|| context_inputs(target, mask, frames, code, helper))
+    })
+}
+
 fn trim(s: &mut Step, mask: u128) -> bool {
     // Native.Call prints positional values. Never shift an occupied later
     // slot left across a hole, even across the integer/SIMD bank boundary.
@@ -241,9 +297,42 @@ impl Graph {
     // Some tail-forwarding constructors don't materialize a hidden argument.
     // Absence from the managed signature does not establish its irrelevance.
     pub(crate) fn ignores_context(m: &Model<'_>, addr: u64, reg: Reg) -> bool {
+        // Retain the existing direct-base helper ABI contract. New overload
+        // and parameterized skip proofs require actual kills instead.
+        if (1..8).contains(&reg)
+            && let Some(s) = inputs(m, addr, bit(reg))
+        {
+            return s.reads & bit(reg) == 0;
+        }
+        Self::unused_context(m, addr, reg)
+    }
+
+    pub(crate) fn unused_context(m: &Model<'_>, addr: u64, reg: Reg) -> bool {
         // Stop on each path once this particular hidden argument is killed.
         // Other incoming registers need no proof for this query.
-        (1..8).contains(&reg) && inputs(m, addr, bit(reg)).is_some_and(|s| s.reads & bit(reg) == 0)
+        if !(1..8).contains(&reg) {
+            return false;
+        }
+        let mask = bit(reg);
+        let dead = |s: Summary| s.reads & mask == 0;
+        let code = |pc| {
+            let bounds = m.native.function_range(pc)?;
+            let len = usize::try_from(bounds.end.checked_sub(pc)?).ok()?;
+            if bounds.start != pc || !len.is_multiple_of(4) {
+                return None;
+            }
+            m.native.bytes_at(pc, len.min(WORDS * 4))
+        };
+        let helper = |target| {
+            m.helpers.get(&target)?;
+            let effects = m.effects(target);
+            Some(context_helper(
+                mask,
+                effects.inputs,
+                body(m, target, LEAF_WORDS),
+            ))
+        };
+        context_inputs(addr, mask, &mut 8, &code, &helper).is_some_and(dead)
     }
     pub(crate) fn limit_unknown_inputs(&mut self, m: &Model<'_>, unresolved: &[usize]) {
         let mut cache = HashMap::new();

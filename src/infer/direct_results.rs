@@ -424,6 +424,7 @@ impl Analysis {
                     continue;
                 }
                 let Some((_, signature, suffix)) = crate::specialize::resolve_with(m, spec, true)
+                    .or_else(|| crate::specialize::reference_projection(m, spec))
                 else {
                     continue;
                 };
@@ -459,9 +460,13 @@ impl Analysis {
                 let Some(ret) = m.info(method.return_type as u32) else {
                     continue;
                 };
+                let live = |reg| {
+                    step.written(reg)
+                        .is_some_and(|out| g.uses[out as usize] > 0)
+                };
                 if !matches!(ret.kind, 0x13 | 0x1e | 0x1d)
                     || ret.by_ref
-                    || !step.written(0).is_some_and(|out| g.uses[out as usize] > 0)
+                    || !(live(0) || ret.kind == 0x13 && live(1))
                 {
                     continue;
                 }
@@ -513,7 +518,24 @@ impl Analysis {
                     };
                     (signature, String::new())
                 };
-                if m.param_mask(&signature) == mask
+                // The high word can be the only live result. Propagate it
+                // before retrying virtual calls, using the exact same fixed
+                // descriptor and register contract as direct pair emission.
+                if ret.kind == 0x13
+                    && live(1)
+                    && m.result_mask(&signature) == 3
+                    && facts.fixed_specs.contains(&arg)
+                    && !m.helpers.contains_key(&pc)
+                    && m.param_mask(&signature) == mask
+                    && m.abi_inputs(method)
+                        .map(|x| x.0)
+                        .eq(m.abi_inputs(&signature).map(|x| x.0))
+                {
+                    self.specialized.insert(step.ins.pc, (signature, suffix));
+                    continue;
+                }
+                if live(0)
+                    && m.param_mask(&signature) == mask
                     && m.result_mask(&signature) == 1
                     && m.info(signature.return_type as u32)
                         .is_some_and(|t| reference(m, t))
@@ -1431,5 +1453,63 @@ mod tests {
             assert!(!setup(class, false, false, false, bl));
             assert!(!setup(class, false, false, true, bl + 4));
         }
+    }
+
+    #[test]
+    fn stripped_interface_needs_one_shared_variable_and_a_closed_result() {
+        let mut input = constructed_input();
+        input.metadata = crate::metadata::tests::fixture_with_value_type();
+        // Type 6 is I<!!0>, with no I<long> registration. Type 4 is
+        // Marker<!!0> and its closed Marker<long> is still registered.
+        for (at, value) in [
+            (0x550, 2),
+            (0x560, 2),
+            (0x840, 0x880u64),
+            (0x848, 0x150000),
+            (0x880, 0x8a0),
+            (0x888, 0x780),
+            (0x8a0, 1),
+            (0x8a8, 0x120000),
+        ] {
+            input.elf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut m = constructed_model(&input);
+        let mut d = m.md.types[0].clone();
+        d.flags = 0x20;
+        d.generic_container = 2;
+        m.md.types[1] = d;
+        m.md.methods[0].declaring_type = 2;
+        m.md.generic_containers.push(GenericContainer {
+            owner: 1,
+            is_method: false,
+            parameter_start: 2,
+            parameter_count: 1,
+        });
+        m.md.generic_parameters.push(GenericParameter {
+            owner: 2,
+            name: "U".into(),
+            constraint_start: 0,
+            constraint_count: 0,
+            number: 0,
+            flags: 0,
+        });
+        m.md.methods[0].parameters[0].type_index = 6;
+        let check = |m: &Model<'_>| {
+            crate::specialize::reference_projection(m, 0)
+                .map(|(id, f, s)| (id, f.parameters[0].type_index, f.return_type, s))
+        };
+        assert!(crate::specialize::resolve_with(&m, 0, true).is_none());
+        assert_eq!(check(&m), Some((0, 6, 1, "<long>".to_owned())));
+        m.md.types[1].flags = 0;
+        assert!(check(&m).is_none());
+        m.md.types[1].flags = 0x20;
+        m.md.methods[0].flags = 0;
+        assert!(check(&m).is_none());
+        m.md.methods[0].flags = 16;
+        m.md.methods[0].return_type = 6;
+        assert!(check(&m).is_none());
+        m.md.methods[0].return_type = 4;
+        m.md.generic_parameters[0].owner = 1;
+        assert!(check(&m).is_none());
     }
 }

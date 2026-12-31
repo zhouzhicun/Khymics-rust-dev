@@ -341,15 +341,18 @@ impl Writer<'_> {
         true
     }
 
-    // A primitive write to another field of this receiver neither
+    // A primitive write to another field on a managed object neither
     // publishes a reference nor reaches a safepoint. Require the actual
     // member access and the exact byte interval, including writebacks.
-    fn scalar_store_range(&self, s: &Step) -> Option<std::ops::Range<i64>> {
+    fn scalar_store_range(&self, s: &Step) -> Option<(Id, std::ops::Range<i64>)> {
         if s.ins.op != Op::Store || self.stack.get(&s.ins.pc).is_some() {
             return None;
         }
         let (bytes, count) = crate::stack::layout(&s.ins)?;
-        let start = self.analysis.receiver_offset(s)?;
+        let (object, start) = self.analysis.fixed_location(s)?;
+        if object != 0 && !self.reference_base(object) {
+            return None;
+        }
         if start < 16 || !(1..=2).contains(&count) {
             return None;
         }
@@ -374,11 +377,13 @@ impl Writer<'_> {
         for n in 0..count {
             let offset = start.checked_add(bytes * n as i64)?;
             match self.analysis.access(self.model, s, n, bytes) {
-                Some(Access::Member(0, f)) if f.offset == offset && f.width == bytes => {
+                Some(Access::Member(id, f))
+                    if id == object && f.offset == offset && f.width == bytes =>
+                {
                     primitive(&f)?;
                     self.managed_access(s, n, bytes)?;
                 }
-                Some(Access::Nested(0, _, f)) if f.width == bytes => {
+                Some(Access::Nested(id, _, f)) if id == object && f.width == bytes => {
                     // The nested classifier checked the byte range in
                     // its parent. Its own offset is relative to that parent.
                     primitive(&f)?;
@@ -386,7 +391,7 @@ impl Writer<'_> {
                 }
                 None if count == 1 => {
                     let span = self.analysis.span(self.model, s, n, bytes)?;
-                    if span.root != 0
+                    if span.root != object
                         || span.delta != 0
                         || span.fields.len() < 2
                         || span.fields.first()?.offset != offset
@@ -400,7 +405,14 @@ impl Writer<'_> {
                 _ => return None,
             }
         }
-        Some(start..start.checked_add(bytes * count as i64)?)
+        Some((object, start..start.checked_add(bytes * count as i64)?))
+    }
+
+    fn reference_base(&self, id: Id) -> bool {
+        self.analysis
+            .ty(id)
+            .and_then(|ty| self.model.info(ty as u32))
+            .is_some_and(|t| !t.by_ref && crate::infer::reference(self.model, t))
     }
 
     fn paired_store(
@@ -448,7 +460,7 @@ impl Writer<'_> {
         // field. Match the actual unboxed byte address, not the field name.
         if !tail
             && scalars.is_empty()
-            && let Some((pc, ty)) = self.last_record_store
+            && let Some((pc, ty, 16)) = self.last_record_store
             && store.ins.pc == pc
         {
             let mem = store.ins.memory.as_ref()?;
@@ -467,14 +479,20 @@ impl Writer<'_> {
             .then_some((store, false));
         }
         if !scalars.is_empty() {
-            let start = self.analysis.receiver_offset(store)?;
+            let (root, start) = self.analysis.fixed_location(store)?;
             let end = start.checked_add(8)?;
             if start < 16
                 || !matches!(
                     self.analysis.access(self.model, store, 0, 8)?,
-                    Access::Member(0, _)
+                    Access::Member(id, f) if id == root && f.offset == start && f.width == 8
                 )
-                || scalars.iter().any(|r| r.start < end && r.end > start)
+                // A store to this very object already established that
+                // it is non-null. A different base must have a completed
+                // allocation and constructor. For two managed references,
+                // even equality cannot make disjoint byte ranges alias.
+                || scalars.iter().any(|(id, r)| {
+                    r.start < end && r.end > start || *id != root && (!self.constructed.contains(id) || !self.reference_base(root))
+                })
             {
                 return None;
             }
@@ -525,6 +543,11 @@ impl Writer<'_> {
                 self.model.info(ty as u32).is_some_and(|t| {
                     crate::infer::reference(self.model, t)
                         || self.analysis.shared_variable(self.model, t)
+                        // An 8-byte value can wrap a single reference. The
+                        // managed assignment already marks exactly this word
+                        // only if the complete layout proves offset zero.
+                        || self.last_record_store == Some((store.ins.pc, ty, 8))
+                            && crate::layout::reference_offset(self.model, ty, 8) == Some(Some(0))
                 })
             }
             Some(Access::Index { .. }) => self.reference_array_store(store, 0),
@@ -565,6 +588,25 @@ mod tests {
         static_field: bool,
         extra_scalar: bool,
     ) -> String {
+        typed_fixture(
+            sequence,
+            helper,
+            reference,
+            live,
+            static_field,
+            extra_scalar,
+            false,
+        )
+    }
+    fn typed_fixture(
+        sequence: &[u32],
+        helper: Option<Helper>,
+        reference: bool,
+        live: bool,
+        static_field: bool,
+        extra_scalar: bool,
+        same_type: bool,
+    ) -> String {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         // Three type slots for System.Object, this class and Int64.
@@ -594,7 +636,7 @@ mod tests {
         }
         model.md.types[0].byval_type = 1;
         model.md.fields[0].type_index = if reference { 0 } else { 2 };
-        model.md.methods[0].parameters[0].type_index = 0;
+        model.md.methods[0].parameters[0].type_index = i32::from(same_type);
         model.md.methods[0].return_type = 2;
         let mut words = vec![0xaa1e03f3u32]; // save LR
         if static_field {
@@ -797,6 +839,38 @@ mod tests {
             &[STORE, 0xb900101f, ADD],        // overlaps reference
         ] {
             assert!(src(seq).contains(DIRTY.name), "{seq:x?}");
+        }
+    }
+
+    #[test]
+    fn fields_on_an_argument_must_use_the_same_proven_object() {
+        let run = |extra, mark| {
+            typed_fixture(
+                &[0xf9000820, extra, mark],
+                Some(DIRTY),
+                true,
+                false,
+                false,
+                true,
+                true,
+            )
+        };
+        // arg.Field = this; arg.Number = 0; mark(&arg.Field)
+        let code = run(0xf9000c3f, 0x91004020);
+        assert!(
+            code.contains("arg.Field =")
+                && code.contains("arg.Number =")
+                && !code.contains(DIRTY.name),
+            "{code}"
+        );
+        for code in [
+            run(0xb900183f, 0x91004020), // partial write
+            run(0xf9000c3f, 0x91004000), // mark on another object
+            run(0xf9000c1f, 0x91004020), // unrelated unproven receiver
+            run(0xb900103f, 0x91004020), // overlapping write
+            run(0xf9400c28, 0x91004020), // intervening load
+        ] {
+            assert!(code.contains(DIRTY.name), "{code}");
         }
     }
 

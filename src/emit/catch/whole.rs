@@ -201,7 +201,7 @@ pub(super) fn finish(
     }
     let pc = a.pc;
     if ret.kind == 1 && code.word(pc)? == exit.restore[0] {
-        let branch = restored(pc, &exit.restore, false, |p| code.word(p))?;
+        let branch = restored(pc, &exit.restore, None, |p| code.word(p))?;
         let t = destination(branch, code.word(branch)?, false)?;
         if model.helpers.get(&t)?.name != "__cxa_end_catch"
             || wrapper.site(branch)?.landing_pad.is_some()
@@ -227,6 +227,9 @@ pub(super) fn finish(
         return None;
     }
     p += 4;
+    if !report && code.word(p).is_some_and(|v| v & 0x9f00001f == 0x90000000) {
+        return property_fallback(&wrapper, p, &exit.restore, model.md.methods[id].return_type);
+    }
     let effect = if report {
         let prefix = if code.word(p)? & 0xff00001f == 0xb4000000 | a.saved {
             let ty = wrapper.initialized_type(d.matched + 12)?;
@@ -328,12 +331,13 @@ fn fallback(
 fn restored(
     mut pc: u64,
     restore: &[u32],
-    mut clear: bool,
+    hidden: Option<u32>,
     word: impl Fn(u64) -> Option<u32>,
 ) -> Option<u64> {
+    let mut clear = hidden.map(|r| 0xaa1f03e0 | r);
     for &pop in restore {
-        if clear && word(pc)? == 0xaa1f03e1 {
-            clear = false;
+        if clear.is_some() && Some(word(pc)?) == clear {
+            clear = None;
             pc += 4;
         }
         if word(pc)? != pop {
@@ -341,13 +345,95 @@ fn restored(
         }
         pc += 4;
     }
-    if clear {
-        if word(pc)? != 0xaa1f03e1 {
+    if let Some(zero) = clear {
+        if word(pc)? != zero {
             return None;
         }
         pc += 4;
     }
     Some(pc)
+}
+
+// The inlined initializer is observable even if the following call
+// throws. Require the flag test, exact class and three unprotected sites.
+fn initializer(w: &Wrapper<'_>, pc: u64, ty: u32, call: u64) -> Option<()> {
+    let op = |i: u64| w.code.word(pc + i * 4);
+    if w.initialized_type(pc)? != ty {
+        return None;
+    }
+    w.call(pc + 20, "il2cpp_runtime_class_init")?;
+    let load = op(3)?;
+    let tmp = load & 31;
+    if !(1..=17).contains(&tmp)
+        || load & 0xffc0_03e0 != 0xb940_0000
+        || i64::from(load >> 10 & 4095) * 4 != w.model.class_init_offset?
+        || op(4)? != 0x35000040 | tmp
+    {
+        return None;
+    }
+    for p in [pc + 8, pc + 20, call] {
+        if w.site(p)?.landing_pad.is_some() {
+            return None;
+        }
+    }
+    Some(())
+}
+
+// A handler may restore the frame and tail-call a public static getter.
+// Match its property row, including the declaring-type relative index.
+// No receiver or method argument can survive this form of the transfer.
+fn getter_name<'a>(
+    name: &'a str,
+    flags: u16,
+    index: i32,
+    props: &[crate::metadata::PropertyDef],
+) -> Option<&'a str> {
+    let name = name.strip_prefix("get_")?;
+    if flags & 0xc57 != 0x816 || index < 0 || name.is_empty() || crate::model::ident(name) != name {
+        return None;
+    }
+    let mut same = props.iter().filter(|p| p.get == index || p.name == name);
+    let p = same.next()?;
+    (p.name == name && p.get == index && same.next().is_none()).then_some(name)
+}
+
+fn property_fallback(w: &Wrapper<'_>, pc: u64, restore: &[u32], ret: i32) -> Option<Clause> {
+    use crate::model::ident;
+    let m = w.model;
+    let branch = restored(pc + 24, restore, Some(0), |p| w.code.word(p))?;
+    let mid = m.unique(destination(branch, w.code.word(branch)?, false)?)?;
+    let method = m.md.methods.get(mid)?;
+    let class = m.typedef(method.declaring_type);
+    let result = m.info(ret as u32)?;
+    if method.return_type != ret
+        || result.by_ref
+        || result.kind == 1
+        || method.generic_container != -1
+        || !method.parameters.is_empty()
+        || class.flags & 7 != 1
+        || class.declaring_type != -1
+        || class.generic_container != -1
+        || class.namespace.is_empty()
+        || ident(&class.name) != class.name
+        || class.namespace.split('.').any(|n| ident(n) != n)
+    {
+        return None;
+    }
+    let idx = u32::try_from(mid).ok()?.checked_sub(class.method_start)?;
+    if idx >= class.method_count {
+        return None;
+    }
+    let start = class.property_start as usize;
+    let props =
+        m.md.properties
+            .get(start..start + class.property_count as usize)?;
+    let name = getter_name(&method.name, method.flags, idx as i32, props)?;
+    initializer(w, pc, class.byval_type as u32, branch)?;
+    let class = format!("global::{}.{}", class.namespace, class.name);
+    Some(Clause::Property {
+        result: format!("{class}.{name}"),
+        class,
+    })
 }
 
 // An accepted exception may be passed to a public static void method.
@@ -368,7 +454,7 @@ fn reporter(
     {
         (t, pc + 32, Some(pc + 36))
     } else {
-        let branch = restored(pc + 28, restore, true, |p| w.code.word(p))?;
+        let branch = restored(pc + 28, restore, Some(1), |p| w.code.word(p))?;
         (
             destination(branch, w.code.word(branch)?, false)?,
             branch,
@@ -403,24 +489,9 @@ fn reporter(
     {
         return None;
     }
-    if w.initialized_type(pc)? != class.byval_type as u32 {
+    initializer(w, pc, class.byval_type as u32, call)?;
+    if op(6)? != 0xaa0003e0 | saved << 16 {
         return None;
-    }
-    w.call(pc + 20, "il2cpp_runtime_class_init")?;
-    let load = op(3)?;
-    let tmp = load & 31;
-    if !(1..=17).contains(&tmp)
-        || load & 0xffc0_03e0 != 0xb940_0000
-        || i64::from(load >> 10 & 4095) * 4 != m.class_init_offset?
-        || op(4)? != 0x35000040 | tmp
-        || op(6)? != 0xaa0003e0 | saved << 16
-    {
-        return None;
-    }
-    for p in [pc + 8, pc + 20, call] {
-        if w.site(p)?.landing_pad.is_some() {
-            return None;
-        }
     }
     Some((
         format!("global::{}.{}", class.namespace, class.name),
@@ -511,7 +582,7 @@ fn report_tail_needs_every_restore_and_exactly_one_hidden_clear() {
         ([a, zero, b ^ 32], false),
     ] {
         assert_eq!(
-            restored(0, &[a, b], true, |pc| ops.get(pc as usize / 4).copied()) == Some(12),
+            restored(0, &[a, b], Some(1), |pc| ops.get(pc as usize / 4).copied()) == Some(12),
             ok
         );
     }
@@ -595,4 +666,53 @@ fn a_reporter_may_fall_through_to_the_exact_normal_default() {
     assert_eq!(detached(0x14000004).as_deref(), Some("null"));
     assert_eq!(detached(0x14000005), None);
     assert_eq!(detached(0x94000004), None);
+}
+
+#[test]
+fn fallback_requires_public_static_getter_and_unique_property_row() {
+    let row = |name: &str, get: i32| crate::metadata::PropertyDef {
+        name: name.into(),
+        get,
+        set: -1,
+        attributes: 0,
+        token: 0,
+    };
+    let name = "get_Default";
+    assert_eq!(
+        getter_name(name, 0x896, 3, &[row("Default", 3)]),
+        Some("Default")
+    );
+    for (method, flags, index) in [
+        (name, 0x806, 3),
+        (name, 0x16, 3),
+        (name, 0x856, 3),
+        (name, 0x811, 3),
+        (name, 0x816, 4),
+        ("set_Default", 0x816, 3),
+    ] {
+        assert!(getter_name(method, flags, index, &[row("Default", 3)]).is_none());
+    }
+    for bad in [row("Default", 4), row("Other", 3)] {
+        assert!(getter_name(name, 0x816, 3, &[row("Default", 3), bad]).is_none());
+    }
+}
+
+#[test]
+fn getter_tail_restores_the_frame_and_only_clears_x0_once() {
+    let (a, b, zero, jump) = (0xa9414ff4, 0xa8c257fe, 0xaa1f03e0, 0x14000008);
+    for (words, ok) in [
+        ([a, zero, b, jump], true),
+        ([zero, a, b, jump], true),
+        ([a, b, zero, jump], true),
+        ([a, zero + 1, b, jump], false),
+        ([a, b, b, jump], false),
+        ([a, zero, b, zero], false),
+        ([b, zero, a, jump], false),
+        ([a, zero, b, jump | 0x80000000], false),
+    ] {
+        let read = |p| words.get((p / 4) as usize).copied();
+        let result =
+            restored(0, &[a, b], Some(0), read).and_then(|p| destination(p, read(p)?, false));
+        assert_eq!(result.is_some(), ok, "{words:x?}");
+    }
 }

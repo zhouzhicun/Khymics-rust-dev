@@ -2122,3 +2122,51 @@ fn stripped_generic_array_access_needs_real_element_width_and_a_reference_load()
         );
     }
 }
+
+#[test]
+fn a_whole_word_record_accounts_for_its_only_card_mark() {
+    const DIRTY: &str = "il2cpp_codegen_write_barrier_dirty";
+    let emit = |inner: u8, slot: u32, between: u32, store: u32| {
+        let mut input = ref_layout_fixture();
+        input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+        input.elf[0x6e0..0x6e8].copy_from_slice(&16u64.to_le_bytes());
+        input.elf[0x7ba] = inner;
+        let mut m = holder(&input);
+        m.md.types[0].name = "HolderOfOne`1".into();
+        m.md.types[0].field_count = 1;
+        m.md.fields[0].type_index = 1;
+        let method = &mut m.md.methods[0];
+        method.declaring_type = 1;
+        method.flags = 6;
+        method.return_type = 2;
+        method.parameters[0].type_index = 5;
+        let words = [
+            0xaa1e03f3, store, slot, between, 0x94000100, 0x52800000, 0xaa1303fe, 0xd65f03c0,
+        ];
+        m.helpers
+            .insert(0x2410, crate::helpers::Helper::new(DIRTY, 1, false));
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(0x2000, &bytes, |a| m.call_mask(a), 1).unwrap();
+        let facts = crate::usage::analyze(&g, &m);
+        let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+    };
+    const STORE: u32 = 0xf9000801;
+    const SLOT: u32 = 0x91004000;
+    const NOP: u32 = 0xd503201f;
+    let ok = emit(0x1c, SLOT, NOP, STORE);
+    assert!(ok.contains("this.record =") && !ok.contains(DIRTY), "{ok}");
+    for s in [
+        emit(0x0a, SLOT, NOP, STORE), // same width, no reference
+        emit(0x1c, 0x91006000, NOP, STORE),
+        emit(0x1c, 0x91004020, NOP, STORE),
+        emit(0x1c, SLOT, 0x94000200, STORE),
+        emit(0x1c, SLOT, 0xb900001f, STORE),
+        emit(0x1c, SLOT, NOP, 0xb9001001), // narrow
+    ] {
+        assert!(s.contains(DIRTY), "{s}");
+    }
+}

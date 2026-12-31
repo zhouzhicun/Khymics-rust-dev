@@ -96,12 +96,21 @@ fn frame(start: &[u32], end: &[u32]) -> Option<Frame> {
         return None;
     }
     let mut slots = (1u64 << (top / 8)) - 1;
+    // ABI low lanes of V8..V15 are saved separately from X8..X15.
+    let mut fp = 0u8;
     for (&w, &r) in rest.iter().zip(end[..rest.len()].iter().rev()) {
         if r != w | 0x400000 {
             return None;
         }
         let (offset, len, bits) = if w & 0xffc003ff == 0xf90003fe {
             ((w >> 10 & 4095) * 8, 8, 1 << 30)
+        } else if w & 0xffc003f8 == 0xfd0003e8 {
+            let bit = 1u8 << (w & 7);
+            if fp & bit != 0 {
+                return None;
+            }
+            fp |= bit;
+            ((w >> 10 & 4095) * 8, 8, 0)
         } else if w & 0xffe003e0 == 0xa90003e0 {
             ((w >> 15 & 63) * 8, 16, saved(w)?)
         } else {
@@ -138,6 +147,38 @@ fn method(m: &Model<'_>, target: u64, owner: u32, exception: bool) -> Option<Str
     (name == f.name).then_some(name)
 }
 
+struct Actions {
+    state: String,
+    success: String,
+    failure: String,
+    original_call: String,
+}
+
+impl Actions {
+    // In a shared block the protected prefix has already been emitted.
+    // Remove only the two independently verified completion statements.
+    fn prefix(&self, code: &Code) -> Option<Code> {
+        let [before @ .., state, call] = code.body.as_slice() else {
+            return None;
+        };
+        if state != &self.state
+            || call != &self.original_call
+            || code.condition.is_some()
+            || code.switch.is_some()
+            || code.exit.is_some()
+            || code.class_guard
+            || code.metadata_guard
+            || !code.external.is_empty()
+        {
+            return None;
+        }
+        Some(Code {
+            body: before.to_vec(),
+            ..Code::default()
+        })
+    }
+}
+
 fn actions(
     m: &Model<'_>,
     id: usize,
@@ -145,7 +186,7 @@ fn actions(
     success: u64,
     failure: u64,
     wrapper: &Wrapper<'_>,
-) -> Option<(String, String)> {
+) -> Option<Actions> {
     let f = m.md.methods.get(id)?;
     let ret = m.info(f.return_type as u32)?;
     let ty = m.typedef(f.declaring_type);
@@ -195,11 +236,69 @@ fn actions(
     let err = method(m, failure, owner, true)?;
     let p = &m.md.methods[m.unique(failure)?].parameters[0];
     wrapper.system_exception(p.type_index as u32)?;
-    let set = format!("this.{state} = {};", slot.value);
-    Some((
-        format!("{set}\n    this.{member}.{ok}();"),
-        format!("{set}\n        this.{member}.{err}(__caught);"),
-    ))
+    Some(Actions {
+        state: format!("this.{state} = {};", slot.value),
+        success: format!("this.{member}.{ok}();"),
+        failure: format!("this.{member}.{err}(__caught);"),
+        original_call: format!("(this +{}).{ok}();", slot.offset),
+    })
+}
+
+// The successful completion can jump over any number of suspension
+// paths. Find it by its edge to the proven restore, never by proximity.
+// The state write consumes the same carrier as the exceptional path.
+struct Normal {
+    block: usize,
+    store: usize,
+    target: u64,
+    split: bool,
+}
+
+fn normal(g: &Graph, ep: usize, common: [u32; 3]) -> Option<Normal> {
+    let exit = &g.blocks[ep];
+    let mut found = None;
+    for &block in &exit.preds {
+        let b = &g.blocks[block];
+        if block <= 2 || block >= ep || b.edges != [exit.start] {
+            continue;
+        }
+        let ops = &g.steps[b.ops.clone()];
+        let (ops, jump) = match ops.split_last()? {
+            (s, rest) if s.ins.flow == Flow::Jump(exit.start) => (rest, true),
+            (s, _) if s.ins.pc.checked_add(4) == Some(exit.start) => (ops, false),
+            _ => continue,
+        };
+        let [prefix @ .., store, copy, null, call] = ops else {
+            continue;
+        };
+        let Flow::Call(target) = call.ins.flow else {
+            continue;
+        };
+        if store.ins.word != common[1] || copy.ins.word != common[2] || null.ins.word != 0xaa1f03e1
+        {
+            continue;
+        }
+        // A scheduler may interleave effects with the pure MOVN.
+        // Match its SSA definition and leave those effects in the try.
+        let reg = (common[0] & 31) as u8;
+        let source = store.read(reg)?;
+        if !prefix
+            .iter()
+            .any(|s| s.ins.word == common[0] && s.written(reg) == Some(source))
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(Normal {
+            block,
+            store: b.ops.start + prefix.len(),
+            target,
+            split: jump || prefix.len() != 1,
+        });
+    }
+    found
 }
 
 fn checked_region(
@@ -207,7 +306,7 @@ fn checked_region(
     stack: &crate::stack::Plan,
     eh: &ExceptionGraph,
     slot: &Completion,
-    done: usize,
+    normal: &Normal,
     ep: usize,
 ) -> Option<u32> {
     let end = &g.blocks[ep];
@@ -252,7 +351,7 @@ fn checked_region(
                     }
                 }
             }
-            if s.written(car).is_some() && i != done {
+            if s.written(car).is_some() && n != normal.store {
                 if i != 0
                     || held.is_some()
                     || s.ins.word != 0xaa0003e0 | slot.carrier
@@ -262,7 +361,7 @@ fn checked_region(
                 }
                 held = s.written(car);
             }
-            if i == done || i < 2 {
+            if i < 2 || (i == normal.block && n >= normal.store) {
                 continue;
             }
             match s.ins.flow {
@@ -273,7 +372,7 @@ fn checked_region(
             }
         }
     }
-    if edges.next().is_some() || g.steps[g.blocks[done].ops.start + 1].read(car) != Some(held?) {
+    if edges.next().is_some() || g.steps[normal.store].read(car) != Some(held?) {
         return None;
     }
     Some(mask)
@@ -323,33 +422,48 @@ impl Writer<'_> {
         }
         let join = destination(pc + 32, word(8)?, false)?;
         let ep = *g.index.get(&join)?;
-        let done = ep.checked_sub(1)?;
-        if done <= 2 || g.blocks[done].edges != [join] || !g.blocks[ep].edges.is_empty() {
+        if !g.blocks[ep].edges.is_empty() {
             return None;
         }
-        let ops = &g.steps[g.blocks[done].ops.clone()];
-        let [value, b, c, null, call] = ops else {
-            return None;
-        };
-        if [value.ins.word, b.ins.word, c.ins.word] != common
-            || null.ins.word != 0xaa1f03e1
-            || call.ins.pc + 4 != join
+        let normal = normal(g, ep, common)?;
+        if w.site(g.steps[normal.store + 3].ins.pc)?
+            .landing_pad
+            .is_some()
         {
             return None;
         }
-        let Flow::Call(success) = call.ins.flow else {
-            return None;
-        };
-        let mask = checked_region(g, &self.stack, eh, &slot, done, ep)?;
+        let mask = checked_region(g, &self.stack, eh, &slot, &normal, ep)?;
         if mask & (1 << a.saved) == 0 || d.writes & !(mask | 0x3ffff) != 0 {
             return None;
         }
-        let (normal, caught) = actions(self.model, self.id, &slot, success, failure, &w)?;
+        let actions = actions(self.model, self.id, &slot, normal.target, failure, &w)?;
+        let done = normal.block;
+        let restore = &codes[ep].body;
+        let mut kept = if normal.split || !restore.is_empty() {
+            actions.prefix(&codes[done])?
+        } else {
+            Code::default()
+        };
+        if !restore.is_empty() {
+            if self.decls.contains("__completed") {
+                return None;
+            }
+            kept.body.push("__completed = true;".into());
+        }
         let (prefix, body) =
-            cleanup::completion(g, codes, &self.values, overrides, &self.lookup, done)?;
+            cleanup::completion(g, codes, &self.values, overrides, &self.lookup, done, &kept)?;
+        let Actions {
+            state,
+            success,
+            failure,
+            ..
+        } = actions;
         let mut out = prefix;
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
+        }
+        if !restore.is_empty() {
+            out.push_str("    bool __completed = false;\n");
         }
         out.push_str("    try\n    {\n");
         for line in body.lines() {
@@ -357,7 +471,22 @@ impl Writer<'_> {
             out.push_str(line);
             out.push('\n');
         }
-        out.push_str(&format!("    }}\n    catch (global::System.Exception __caught)\n    {{\n        {caught}\n        return;\n    }}\n    {normal}\n    return;"));
+        out.push_str(&format!("    }}\n    catch (global::System.Exception __caught)\n    {{\n        {state}\n        {failure}\n"));
+        if restore.is_empty() {
+            out.push_str(&format!(
+                "        return;\n    }}\n    {state}\n    {success}\n"
+            ));
+        } else {
+            // Keep even an explicit ABI reload once, after suspension,
+            // ordinary completion or handled failure, outside the try.
+            out.push_str(&format!(
+                "    }}\n    if (__completed)\n    {{\n        {state}\n        {success}\n    }}\n"
+            ));
+            for line in restore {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+        out.push_str("    return;");
         Some(out)
     }
 }
@@ -452,7 +581,8 @@ mod tests {
             let slot = Completion::parse([words[7], words[8], words[9]])?;
             assert_eq!(g.blocks.len(), 5);
             let plan = crate::stack::Plan::new(&g, |_| None);
-            checked_region(&g, &plan, &eh, &slot, 3, 4)?;
+            let normal = normal(&g, 4, [words[7], words[8], words[9]])?;
+            checked_region(&g, &plan, &eh, &slot, &normal, 4)?;
             let mut codes = vec![Code::default(); 5];
             codes[0].condition = Some("ready".into());
             codes[1].body.push("Initialize();".into());
@@ -469,6 +599,7 @@ mod tests {
                 &EdgeValues::new(),
                 &Default::default(),
                 3,
+                &Code::default(),
             )
         };
         let (prefix, body) = run(words[4], &[5], false).unwrap();
@@ -485,5 +616,146 @@ mod tests {
         assert!(run(0xaa0103f3, &[5], false).is_none());
         assert!(run(0xf90003e1, &[5], false).is_none());
         assert!(run(0xf9000be1, &[5], false).is_none());
+    }
+    #[test]
+    fn nonadjacent_completion_keeps_protected_effects_and_suspend_edges() {
+        use crate::graph::exception::ExceptionEdge;
+        const WORDS: [u32; 20] = [
+            0xf81e0ffe, 0xa9014ff4, 0xaa0003f3, 0xb5000041, 0xd503201f, 0x94000400, 0xb4000120,
+            0x94000400, 0x12800028, 0x3900927f, 0xb8008668, 0xaa1303e0, 0xaa1f03e1, 0x94000400,
+            0x14000003, 0x94000400, 0xd503201f, 0xa9414ff4, 0xf84207fe, RET,
+        ];
+        let run = |change: Option<(usize, u32)>, sites: &[usize], explicit: bool| {
+            let mut words = WORDS;
+            if let Some((i, w)) = change {
+                words[i] = w;
+            }
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 0).ok()?;
+            let eh = ExceptionGraph::Decoded {
+                sites: vec![],
+                dispatches: vec![],
+                handler: None,
+                edges: sites
+                    .iter()
+                    .map(|i| ExceptionEdge {
+                        call: 0x1000 + 4 * (*i as u64),
+                        site: 0,
+                        landing_pad: 0x1100,
+                    })
+                    .collect(),
+            };
+            let common = [WORDS[8], WORDS[10], WORDS[11]];
+            let slot = Completion::parse(common)?;
+            let ep = *g.index.get(&0x1044)?;
+            let normal = normal(&g, ep, common)?;
+            let stack = crate::stack::Plan::new(&g, |_| None);
+            checked_region(&g, &stack, &eh, &slot, &normal, ep)?;
+            let a = Actions {
+                state: "this.state = -2;".into(),
+                success: "this.slot.Ok();".into(),
+                failure: "this.slot.Fail(__caught);".into(),
+                original_call: "(this +8).Ok();".into(),
+            };
+            assert!(normal.split && normal.block == 3 && ep == 5);
+            let mut codes = vec![Code::default(); 6];
+            codes[0].condition = Some("ready".into());
+            codes[1].body.push("Initialize();".into());
+            codes[2].body.push("Run();".into());
+            codes[2].condition = Some("pending".into());
+            codes[3].body = vec![
+                "Hide();".into(),
+                "this.flag = false;".into(),
+                a.state.clone(),
+                a.original_call.clone(),
+            ];
+            codes[4].body.push("Suspend();".into());
+            codes[5].exit = Some("return;".into());
+            let mut kept = a.prefix(&codes[3])?;
+            if explicit {
+                kept.body.push("__completed = true;".into());
+                codes[5].body.push("Restore();".into());
+            }
+            let values = vec![String::from("v"); g.uses.len()];
+            cleanup::completion(
+                &g,
+                &codes,
+                &values,
+                &EdgeValues::new(),
+                &Default::default(),
+                3,
+                &kept,
+            )
+        };
+        let calls = [5, 7, 15];
+        for explicit in [true, false] {
+            let (head, body) = run(None, &calls, explicit).unwrap();
+            assert!(head.contains("Initialize();") && !head.contains("Run();"));
+            for effect in ["Run();", "Hide();", "this.flag = false;", "Suspend();"] {
+                assert_eq!(body.matches(effect).count(), 1, "{body}");
+            }
+            assert!(!body.contains("Ok();") && !body.contains("Restore();"));
+            assert_eq!(body.contains("__completed = true;"), explicit);
+            assert_eq!(body.contains("return;"), !explicit);
+        }
+        for bad in [&[5, 7][..], &[5, 15], &[5, 7, 13, 15], &[4, 5, 7, 15]] {
+            assert!(run(None, bad, true).is_none());
+        }
+        for change in [
+            (9, 0x52800008),
+            (9, 0xaa0103f3),
+            (10, 0xb800c668),
+            (11, 0xaa1403e0),
+            (12, 0xaa1f03e0),
+            (14, 0x14000004),
+        ] {
+            assert!(run(Some(change), &calls, true).is_none(), "{change:?}");
+        }
+    }
+
+    #[test]
+    fn shared_block_requires_the_exact_emitted_suffix() {
+        let a = Actions {
+            state: "this.state = -2;".into(),
+            success: "this.slot.Ok();".into(),
+            failure: "this.slot.Fail(__caught);".into(),
+            original_call: "(this +8).Ok();".into(),
+        };
+        let mut code = Code {
+            body: vec!["Work();".into(), a.state.clone(), a.original_call.clone()],
+            ..Code::default()
+        };
+        assert_eq!(a.prefix(&code).unwrap().body, ["Work();"]);
+        code.body.push("More();".into());
+        assert!(a.prefix(&code).is_none());
+        code.body.pop();
+        code.body[1] = "this.state = -1;".into();
+        assert!(a.prefix(&code).is_none());
+        code.body[1] = a.state.clone();
+        code.body[2] = "(this +16).Ok();".into();
+        assert!(a.prefix(&code).is_none());
+        code.body[2] = a.original_call.clone();
+        code.class_guard = true;
+        assert!(a.prefix(&code).is_none());
+    }
+    #[test]
+    fn scalar_lane_save_must_be_disjoint_and_restored_exactly() {
+        let start = [0xd10103ff, 0xfd000be8, 0xf9000ffe, 0xa9034ff4];
+        let end = [0xa9434ff4, 0xf9400ffe, 0xfd400be8, 0x910103ff, RET];
+        let f = frame(&start, &end).unwrap();
+        assert!(f.local(8, 8) && !f.local(16, 8));
+        let mut bad = end;
+        bad[2] += 1;
+        assert!(frame(&start, &bad).is_none());
+        for invalid in [0xfd000be7, 0xfd000bf0, 0xfd000fe8, 0xf9000be8] {
+            let mut bad = start;
+            let mut pop = end;
+            bad[1] = invalid;
+            pop[2] = invalid | 0x400000;
+            assert!(frame(&bad, &pop).is_none());
+        }
     }
 }

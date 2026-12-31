@@ -2,6 +2,7 @@
 //! call on the original receiver. A derived allocation is stronger evidence
 //! only if its own constructor is a verified forwarding thunk.
 mod capture;
+mod delegation;
 mod forwarded;
 mod initializers;
 mod inline;
@@ -65,16 +66,18 @@ fn copy(word: u32) -> bool {
 }
 
 // A skipped constructor must contain only a transfer to its parent,
-// optionally clearing X1 first. A bare B is valid only if the destination
+// optionally clearing MethodInfo first. A bare B is valid only if the destination
 // cannot observe any incoming MethodInfo.
 fn forwarding_target(m: &Model<'_>, id: usize, context_dead: bool) -> Option<u64> {
     let (pc, body) = m.body(id, 2).ok()?;
     if m.unique(pc) != Some(id) {
         return None;
     }
+    let hidden = m.md.methods.get(id)?.parameters.len() as u32 + 1;
+    let clears = |w: u32| hidden <= 7 && w & 31 == hidden && null_context((w & !31) | 1);
     let (pc, last) = match body.as_chunks::<4>() {
         ([tail], []) if context_dead => (pc, tail),
-        ([first, tail], []) if null_context(u32::from_le_bytes(*first)) => (pc + 4, tail),
+        ([first, tail], []) if clears(u32::from_le_bytes(*first)) => (pc + 4, tail),
         _ => return None,
     };
     match crate::arm64::decode(u32::from_le_bytes(*last), pc).flow {
@@ -85,6 +88,24 @@ fn forwarding_target(m: &Model<'_>, id: usize, context_dead: bool) -> Option<u64
 
 fn empty_thunk(m: &Model<'_>, id: usize, addr: u64) -> Option<()> {
     (forwarding_target(m, id, false)? == addr).then_some(())
+}
+
+// All elided frames must preserve the complete argument list. Only
+// forwarded_arguments can authorize a nonempty list: it independently
+// proves the one-register ABI and exact argument types at the call site.
+fn same_signature(m: &Model<'_>, a: &MethodDef, b: &MethodDef) -> bool {
+    a.parameters.len() == b.parameters.len()
+        && a.parameters.iter().zip(&b.parameters).all(|(x, y)| {
+            let (Some(l), Some(r)) = (m.info(x.type_index as u32), m.info(y.type_index as u32))
+            else {
+                return false;
+            };
+            !l.by_ref
+                && !r.by_ref
+                && l.kind == r.kind
+                && l.definition == r.definition
+                && l.data == r.data
+        })
 }
 
 fn inlined_parent(
@@ -109,7 +130,7 @@ fn inlined_parent(
                 .get(start..end)?
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.name == ".ctor" && f.parameters.is_empty());
+                .filter(|(_, f)| f.name == ".ctor" && same_signature(m, f, target));
         let (index, f) = matches.next()?;
         if matches.next().is_some() || f.declaring_type != owner {
             return None;
@@ -361,6 +382,11 @@ impl Writer<'_> {
         if !instance(m, caller) || !entry.preds.is_empty() {
             return None;
         }
+        if guard.is_none()
+            && let Some(delegating) = self.delegating_tail()
+        {
+            return Some(delegating);
+        }
         // A verified metadata fast path may precede the initializer. No
         // business effect is allowed in the head and no third predecessor
         // may execute the constructor again. Check the emitted head too.
@@ -425,18 +451,24 @@ impl Writer<'_> {
                         }
                     } else {
                         let bare = i == 0 && matches!(s.ins.flow, Flow::Jump(_));
+                        let direct = direct_base(m, caller.declaring_type, target);
+                        let ignores = if arity > 0 && direct.is_none() {
+                            Graph::unused_context
+                        } else {
+                            Graph::ignores_context
+                        };
                         if !zero
                             && (!bare && matches!(s.ins.flow, Flow::Jump(_))
-                                || !Graph::ignores_context(m, addr, hidden))
+                                || !ignores(m, addr, hidden))
                         {
                             return None;
                         }
-                        if arity == 0 && (zero || bare) {
-                            direct_base(m, caller.declaring_type, target).or_else(|| {
+                        if zero || bare {
+                            direct.or_else(|| {
                                 inlined_parent(m, caller.declaring_type, target, addr, !zero)
                             })?;
                         } else {
-                            direct_base(m, caller.declaring_type, target)?;
+                            direct?;
                         }
                         self.forwarded_arguments(s, target)?
                     };

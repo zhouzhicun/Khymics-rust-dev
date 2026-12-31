@@ -367,7 +367,7 @@ struct Writer<'a> {
     enum_results: std::collections::HashMap<Id, u8>,
     raw_integers: std::collections::HashSet<Id>,
     field_copies: std::collections::HashMap<(u64, usize), packed::FieldCopy>,
-    last_record_store: Option<(u64, i32)>,
+    last_record_store: Option<(u64, i32, i64)>,
     scaled_fields: std::collections::HashMap<(u64, usize), String>,
     wide_results: std::collections::HashSet<Id>,
     arithmetic_types: std::collections::HashMap<Id, u8>,
@@ -2943,7 +2943,7 @@ impl<'a> Writer<'a> {
                 && let Some(copy) = self.field_copies.remove(&(s.ins.pc, n))
             {
                 c.body.push(copy.text);
-                self.last_record_store = copy.record.map(|ty| (s.ins.pc, ty));
+                self.last_record_store = copy.record.map(|ty| (s.ins.pc, ty, bytes));
                 continue;
             }
             let field = self
@@ -3031,7 +3031,18 @@ impl<'a> Writer<'a> {
                         ("1", Some(t)) if t.kind == 2 && !t.by_ref => "true",
                         _ => &val,
                     };
-                    c.body.push(format!("{text} = {literal};"))
+                    c.body.push(format!("{text} = {literal};"));
+                    // Record only an emitted, full-width managed assignment.
+                    // A raw store, a partial word or a different lowering
+                    // must never suppress a subsequent card mark.
+                    if bytes == 8
+                        && n == 0
+                        && matches!(ins.mnemonic.as_str(), "str" | "stur")
+                        && ins.operands[0].starts_with('x')
+                        && info.is_some_and(|t| matches!(t.kind, 0x11 | 0x15))
+                    {
+                        self.last_record_store = Some((s.ins.pc, ty, bytes));
+                    }
                 }
             } else {
                 if load

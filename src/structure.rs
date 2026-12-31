@@ -137,6 +137,18 @@ struct Region {
     depth: usize,
 }
 impl Region {
+    // Relocating a protected exit can leave private throws and
+    // suspensions between a guard and its continuation. Inlined blocks
+    // have no text at their old positions. Stop at the region boundary
+    // so an enclosing loop or arm still controls the continuation.
+    fn next_visible(self, i: usize, inline: &[bool]) -> Option<usize> {
+        let mut j = i + 1;
+        while j < self.end && inline[j] {
+            j += 1;
+        }
+        self.next(j)
+    }
+
     fn next(self, end: usize) -> Option<usize> {
         if end == self.end {
             self.then
@@ -1056,6 +1068,11 @@ impl Writer<'_> {
                 // brace. Test the exit first, keeping each set of copies local.
                 let reverse = next.is_some_and(|n| g.blocks[n].start == *taken);
                 let guard = Guard { cond, reverse };
+                let next = if self.cleanup {
+                    r.next_visible(i, &self.inline)
+                } else {
+                    next
+                };
                 let (yes, no, arm) = if reverse {
                     (*fall, *taken, g.index.get(fall).copied())
                 } else {
@@ -1178,17 +1195,12 @@ impl Writer<'_> {
             } else if let [t] = g.blocks[i].edges.as_slice()
                 && (self.style < Style::Relocate || self.move_jump(i, r).is_none())
             {
-                // A private inlined terminal has no statement at its
-                // original position. An unconditional fallthrough can
-                // skip those holes, but never cross the region boundary.
-                let mut adjacent = i + 1;
-                while adjacent < r.end
-                    && self.inline[adjacent]
-                    && (self.cleanup || self.style >= Style::Tight)
-                {
-                    adjacent += 1;
-                }
-                self.edge(i, *t, d, r.next(adjacent), r.enclosing);
+                let next = if self.cleanup || self.style >= Style::Tight {
+                    r.next_visible(i, &self.inline)
+                } else {
+                    next
+                };
+                self.edge(i, *t, d, next, r.enclosing);
             }
             i += 1;
         }

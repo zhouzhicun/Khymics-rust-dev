@@ -114,7 +114,24 @@ fn managed_bytes(
         // Reuse the receiver, MethodSpec and complete integer ABI checks.
         return borrow::closed_borrow(g, site, m, a, facts).map(|_| 8);
     }
-    if ret.by_ref || !matches!(ret.kind, 1..=14) && m.hfa(f.return_type).is_none() {
+    // A parameterless instance call can return a small concrete value
+    // directly. X0 still names the original receiver at entry. Use the
+    // registered unboxed size, never the result width, for that borrow.
+    let small_result = || {
+        site.n == 0
+            && f.flags & 0x2410 == 0
+            && f.parameters.is_empty()
+            && ret.kind == 0x11
+            && ret.definition.is_some_and(|id| {
+                m.md.types
+                    .get(id as usize)
+                    .is_some_and(|ty| ty.generic_container == -1 && ty.bitfield & 0x10003 == 1)
+                    && m.boxed_size(id).is_some_and(|n| (17..=24).contains(&n))
+            })
+    };
+    if ret.by_ref
+        || !matches!(ret.kind, 1..=14) && m.hfa(f.return_type).is_none() && !small_result()
+    {
         return None;
     }
     let instance = usize::from(f.flags & 16 == 0);
@@ -708,6 +725,21 @@ impl Scan {
         Some(())
     }
 
+    // A concrete one-word argument (such as an enum) can make the
+    // coarse outgoing window unknown. Recheck the complete ABI including
+    // the trailing MethodInfo. This proves only that the save area starts
+    // above all outgoing arguments, never that a local can be promoted.
+    fn register_window(&self, g: &Graph, model: Option<&Model<'_>>) -> bool {
+        self.unbounded.iter().all(|&i| {
+            let (Some(m), Flow::Call(t)) = (model, g.steps[i].ins.flow) else {
+                return false;
+            };
+            m.unique(t).is_some_and(|id| {
+                m.addresses[id] == Some(t) && crate::specialize::register_call(m, &m.md.methods[id])
+            })
+        })
+    }
+
     fn try_area(
         &self,
         g: &Graph,
@@ -727,7 +759,7 @@ impl Scan {
             || !(-160..0).contains(&base)
             || base % 16 != 0
             || !self.call_sp.is_some_and(|sp| {
-                sp % 16 == 0 && (sp < base || sp == base && self.unbounded.is_empty())
+                sp % 16 == 0 && (sp < base || sp == base && self.register_window(g, model))
             })
             || self.outgoing_end.is_some_and(|end| end > base)
         {
@@ -1188,4 +1220,86 @@ fn closed_type_alone_does_not_prove_storage_order() {
     m.md.types[0].flags = 8;
     m.md.types[0].bitfield = 1; // Custom packing/size can override the computed width.
     assert_eq!(aggregate_extent(&m, t), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_register_result_does_not_enlarge_the_receiver_or_the_stack_window() {
+    const PC: u64 = 0x1000;
+    use crate::{input::Inputs, model::AddressMethods, usage::Facts};
+    use Action::{Drop, Keep};
+    // The caller passes an 8-byte value in the gap above LR by address.
+    // Its result is a value, not a pointer to that gap.
+    let make = |bits: u64, size: u64| {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        for (at, word) in [
+            (0x688, 0x8011_0000u64),
+            (0x690, 0),
+            (0x698, bits),
+            (0x6e0, size),
+        ] {
+            elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    };
+    let code = [
+        0xd10083ffu32,
+        0xf90003fe,
+        0xa9014ff4,
+        0x910023e0,
+        0x9400003c,
+        0xa9414ff4,
+        0xf94003fe,
+        0x910083ff,
+        0xd65f03c0,
+    ];
+    let bytes = code
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(PC, &bytes, |_| 1, 0).unwrap();
+    let run = |data: &Inputs, addr: Option<u64>, outgoing: Option<u64>| {
+        let mut m = Model::load(data).unwrap();
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].byval_type = 0;
+        m.md.types[0].generic_container = -1;
+        m.md.methods[0].flags = 6;
+        m.md.methods[0].generic_container = -1;
+        m.md.methods[0].parameters.clear();
+        m.md.methods[0].return_type = 1;
+        m.addresses[0] = addr;
+        m.address_map.insert(0x1100, AddressMethods::Single(0));
+        let mut scan = Scan::default();
+        walk(&g, |block, i, s, e| {
+            scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, Some(&m))
+        });
+        scan.mark_overlaps();
+        let mut row = [None; 20];
+        row[0] = Some(-8);
+        row[1] = Some(-16);
+        row[11] = Some(-32);
+        let mut p = Plan::default();
+        scan.saved_area(
+            &g,
+            &mut p,
+            &row,
+            Some(&m),
+            |_| None,
+            |site| managed_bytes(&g, &m, &Analysis::default(), &Facts::default(), site),
+        );
+        p.action(PC + 4, 0)
+    };
+    let direct = Some(0x1100);
+    assert_eq!(run(&make(0x80000, 24), None, None), Keep);
+    let value = make(0x8011_0000, 24);
+    assert_eq!(run(&value, direct, Some(0)), Drop);
+    assert_eq!(run(&value, direct, Some(8)), Keep);
+    assert_eq!(run(&value, None, Some(0)), Keep);
+    assert_eq!(run(&make(0xa011_0000, 24), direct, Some(0)), Keep);
+    assert_eq!(run(&make(0x8011_0000, 32), direct, Some(0)), Keep);
+    assert_eq!(run(&make(0x80000, 24), direct, None), Drop);
 }

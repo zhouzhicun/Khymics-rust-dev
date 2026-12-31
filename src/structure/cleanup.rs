@@ -224,8 +224,16 @@ pub(crate) fn completion(
     overrides: &EdgeValues,
     plan: &LookupPlan,
     done: usize,
+    kept: &Code,
 ) -> Option<(String, String)> {
-    let ep = done + 1;
+    let [join] = g.blocks.get(done)?.edges.as_slice() else {
+        return None;
+    };
+    let ep = *g.index.get(join)?;
+    // Preserve an explicit shared restore after every exit. Here the
+    // completion block sets a flag and joins the suspension paths.
+    let shared = !codes[ep].body.is_empty();
+    let sink_index = if shared { ep } else { done };
     let [head, init, entry, ..] = g.blocks.as_slice() else {
         return None;
     };
@@ -241,7 +249,11 @@ pub(crate) fn completion(
         || entry.preds != [0, 1]
         || exit.phis.iter().any(|p| p.reg != crate::graph::MEM)
         || codes[ep].exit.as_deref() != Some("return;")
-        || !codes[ep].body.is_empty()
+        || ep <= done
+        || codes[ep].class_guard
+        || codes[ep].metadata_guard
+        || codes[ep].condition.is_some()
+        || codes[ep].switch.is_some()
         || g.blocks[done]
             .phis
             .iter()
@@ -269,7 +281,7 @@ pub(crate) fn completion(
                     .is_some_and(|x| x.starts_with("throw "))
             || i != 0
                 && (codes[i].metadata_guard || codes[i].class_guard)
-                && (i + 1 == done || i + 2 == done)
+                && (i + 1 == sink_index || i + 2 == sink_index)
         {
             return None;
         }
@@ -285,9 +297,12 @@ pub(crate) fn completion(
     // Keep the last ordinary predecessor next to the new fallthrough.
     // Move the chain of blocks connected by fallthrough. Its preceding
     // block has no fallthrough to it. External branches use block IDs.
-    let mut cut = done;
-    if g.blocks[done - 1].edges.contains(&g.blocks[done].start) {
-        let mut i = done - 1;
+    let mut cut = sink_index;
+    if g.blocks[sink_index - 1]
+        .edges
+        .contains(&g.blocks[sink_index].start)
+    {
+        let mut i = sink_index - 1;
         while i > 2 && g.blocks[i - 1].edges.contains(&g.blocks[i].start) {
             i -= 1;
         }
@@ -295,11 +310,11 @@ pub(crate) fn completion(
             && !g.blocks[i - 1].edges.contains(&g.blocks[i].start)
             && !skip(i)
             && !skip(i - 1)
-            && !skip(done - 1)
+            && !skip(sink_index - 1)
             && plan
                 .redirect
                 .iter()
-                .all(|(&h, &j)| (i..done).contains(&h) == (i..done).contains(&j))
+                .all(|(&h, &j)| (i..sink_index).contains(&h) == (i..sink_index).contains(&j))
             && (i.saturating_sub(2)..i).all(|j| !codes[j].metadata_guard && !codes[j].class_guard)
         {
             cut = i;
@@ -307,15 +322,18 @@ pub(crate) fn completion(
     }
     // The restore has no successors. Parking it behind the other
     // blocks lets a conditional branch fall through to its taken edge.
-    let park = cut == done
+    let park = !shared
+        && ep == done + 1
+        && cut == sink_index
         && g.blocks.get(ep + 1).is_some_and(|next| {
-            g.blocks[done - 1].edges == [next.start, g.blocks[done].start] && !skip(ep + 1)
+            g.blocks[sink_index - 1].edges == [next.start, g.blocks[sink_index].start]
+                && !skip(ep + 1)
         });
-    let after = ep + usize::from(park);
+    let after = sink_index + 1 + usize::from(park);
     for i in (2..cut)
         .chain(after..g.blocks.len())
         .chain(park.then_some(ep))
-        .chain(cut..done)
+        .chain(cut..sink_index)
     {
         let b = &g.blocks[i];
         if skip(i) {
@@ -331,14 +349,22 @@ pub(crate) fn completion(
             b.phis.clear();
         }
         blocks.push(b);
-        inner.push(codes[i].clone());
+        inner.push(if i == done {
+            kept.clone()
+        } else {
+            codes[i].clone()
+        });
     }
-    let mut sink = g.blocks[done].clone();
+    let mut sink = g.blocks[sink_index].clone();
     let label = format!("L_{:X}:", sink.start);
     sink.edges.clear();
     sink.switch = None;
     blocks.push(sink);
-    inner.push(Code::default());
+    inner.push(if shared {
+        Code::default()
+    } else {
+        kept.clone()
+    });
     // A metadata guard skips the next block by its position. A
     // projected or relocated region must preserve that adjacency.
     for (i, code) in inner.iter().enumerate() {
@@ -355,4 +381,77 @@ pub(crate) fn completion(
         body.push_str(" ;");
     }
     Some((prefix, body))
+}
+
+#[test]
+fn protected_fallthrough_crosses_only_inline_blocks_in_this_region() {
+    let r = super::Region {
+        end: 4,
+        then: Some(8),
+        enclosing: None,
+        depth: 1,
+    };
+    let mut inline = [false, true, true, false, false];
+    assert_eq!(r.next_visible(0, &inline), Some(3));
+    inline[2] = false;
+    assert_eq!(r.next_visible(0, &inline), Some(2));
+    inline[2] = true;
+    inline[3] = true;
+    assert_eq!(r.next_visible(0, &inline), Some(8));
+    assert_eq!(
+        super::Region { then: None, ..r }.next_visible(0, &inline),
+        None
+    );
+}
+
+#[test]
+fn projected_guard_skips_private_throws_but_keeps_the_phi_copy() {
+    use crate::graph::Phi;
+    let blocks: Vec<_> = [
+        (vec![2, 1], vec![]),
+        (vec![3, 4], vec![0]),
+        (vec![], vec![0]),
+        (vec![], vec![1]),
+        (vec![], vec![1]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (edges, preds))| Block {
+        start: i as u64,
+        edges,
+        preds,
+        ops: 0..0,
+        switch: None,
+        phis: if i == 4 {
+            vec![Phi {
+                reg: 1,
+                id: 0,
+                args: vec![(Some(1), 1)],
+            }]
+        } else {
+            vec![]
+        },
+    })
+    .collect();
+    let mut codes = vec![Code::default(); 5];
+    codes[0].condition = Some("first".into());
+    codes[1].condition = Some("second".into());
+    codes[2].exit = Some(super::NULL_THROW.into());
+    codes[3].exit = Some(super::NULL_THROW.into());
+    codes[4].body.push("Finish(dst);".into());
+    let v = vec!["dst".to_string(), "src".to_string()];
+    let out = render_region(
+        &View {
+            blocks: &blocks,
+            index: &(0..5).map(|i| (i, i as usize)).collect(),
+            edge_values: &Default::default(),
+        },
+        &codes,
+        &v,
+        true,
+    )
+    .finish();
+    assert!(!out.contains("goto"), "{out}");
+    assert_eq!(out.matches(super::NULL_THROW).count(), 2, "{out}");
+    assert!(out.contains("dst = src;\n    Finish(dst);"), "{out}");
 }

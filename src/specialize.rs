@@ -472,6 +472,60 @@ pub(crate) fn direct_vector(
     Some((signature, suffix, element))
 }
 
+// A static projection I<T> -> C<T> sometimes has no TypeIndex for its
+// interface input. A fixed method descriptor proves T for both wrappers.
+// Retain the declared input solely for the one-register reference ABI.
+// Require an actual closed registration for the result.
+pub(crate) fn reference_projection(
+    m: &Model<'_>,
+    spec: u32,
+) -> Option<(usize, MethodDef<'static>, String)> {
+    let (id, args) = method_arguments(m, spec)?;
+    let [element] = *args.as_slice() else {
+        return None;
+    };
+    let f = m.md.methods.get(id as usize)?;
+    let [arg] = f.parameters.as_slice() else {
+        return None;
+    };
+    let owner = u32::try_from(f.generic_container).ok()?;
+    let c = m.md.generic_containers.get(owner as usize)?;
+    let wrapper = |index: i32| {
+        let ty = m.info(index as u32)?;
+        let [part] = *crate::layout::expression(m, ty)?.as_slice() else {
+            return None;
+        };
+        (ty.kind == 0x15
+            && crate::infer::reference(m, ty)
+            && argument(
+                m.info(part as u32)?,
+                owner,
+                c,
+                &m.md.generic_parameters,
+                &args,
+            )? == element)
+            .then_some(ty)
+    };
+    let source = wrapper(arg.type_index)?;
+    let result = wrapper(f.return_type)?;
+    if f.flags & 0x50 != 0x10
+        || m.md.types.get(source.definition? as usize)?.flags & 0x20 == 0
+        || crate::layout::constructed_type(m, source.definition, &args).is_some()
+        || !crate::layout::closed_element(m, m.info(element as u32)?)
+    {
+        return None;
+    }
+    let mut signature = f.owned_signature();
+    signature.return_type = substitute(m, f.return_type, true, owner, c, &args, true)?;
+    signature.generic_container = -1;
+    let closed = m.info(signature.return_type as u32)?;
+    (closed.definition == result.definition
+        && crate::infer::reference(m, closed)
+        && m.param_mask(&signature) == 1
+        && m.result_mask(&signature) == 1)
+        .then(|| (id as usize, signature, format!("<{}>", m.ty(element))))
+}
+
 pub(crate) fn resolve_with(
     m: &Model<'_>,
     spec: u32,

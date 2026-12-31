@@ -1428,3 +1428,71 @@ fn declaration_staging_can_sort_disjoint_scalar_stores_only() {
         assert!(staged(&m, &mutated).0.is_empty(), "{bad:x}");
     }
 }
+
+#[test]
+fn skipped_parent_must_forward_the_exact_nonempty_signature() {
+    let tail = 0x1400002f;
+    for (words, param, visible, ok) in [
+        ([0xaa1f03e2, tail], 19, 0x1884, true),
+        ([0xaa1f03e1, tail], 19, 0x1884, false), // argument overwritten
+        ([0xaa1f03e2, tail], 16, 0x1884, false),
+        ([0xaa1f03e2, tail], 19, 0x1881, false),
+        ([0xb9001001, tail], 19, 0x1884, false),
+        ([0xaa1f03e2, tail - 1], 19, 0x1884, false),
+    ] {
+        let data = image(words);
+        let mut m = with_int(&data);
+        let mut child = m.md.types[0].clone();
+        child.name = "Child".into();
+        child.parent_type = 16;
+        child.method_start = 2;
+        m.md.types.push(child);
+        m.image_of_type.push(0);
+        let mut caller = m.md.methods[0].clone();
+        caller.declaring_type = 2;
+        m.md.methods[1].parameters = caller.parameters.clone();
+        m.md.methods.push(caller);
+        m.md.methods[0].parameters[0].type_index = param;
+        m.md.methods[0].flags = visible;
+        m.addresses.push(Some(0x4160));
+        let bytes: Vec<_> = [0xaa1f03e2u32, 0x14000017]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let g = Graph::build(0x4160, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let f = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 2, &f);
+        let text = crate::emit::render(&m, &g, 2, f, a).unwrap().0;
+        assert_eq!(text.contains("Child(int arg) : base(arg)"), ok, "{text}");
+        assert_eq!(text.contains("Native.Constructor"), !ok, "{text}");
+    }
+}
+
+#[test]
+fn delegating_tail_preserves_parameters_and_typed_constants() {
+    let data = image(THUNK);
+    let mut m = with_int(&data);
+    let mut full = m.md.methods[0].clone();
+    let mut extra = full.parameters[0].clone();
+    extra.name = "extra".into();
+    full.parameters.push(extra);
+    m.md.methods[1] = full;
+    m.md.types[0].method_count = 2;
+    let code = [0x52800142, 0xaa1f03e3, 0x1400002e]; // w2=10, x3=0
+    let got = source(&m, &code, false);
+    assert!(
+        got.contains(" : this(arg, 10)") && !got.contains("Native.Constructor"),
+        "{got}"
+    );
+    for bad in [0xaa0003e2, 0xf9400002, 0x2a0103e2, 0xb9001001] {
+        assert!(!source(&m, &[bad, code[1], code[2]], false).contains(" : this("));
+    }
+    assert!(!source(&m, &[code[0], 0xaa0103e3, code[2]], false).contains(" : this("));
+    m.md.methods[1].parameters[1].type_index = 16;
+    assert!(!source(&m, &code, false).contains(" : this("));
+    let nil = [0xaa1f03e2, code[1], code[2]];
+    let got = source(&m, &nil, false);
+    assert!(got.contains(" : this(arg, (Example)null)"), "{got}");
+    m.md.methods[1].parameters.pop();
+    assert!(!source(&m, &[0xaa1f03e2, THUNK[1]], false).contains(" : this("));
+}
