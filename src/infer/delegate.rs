@@ -6,7 +6,10 @@ use crate::{graph::MEM, metadata::MethodDef, specialize};
 pub(crate) use buffer::Buffered;
 use std::collections::HashSet;
 
-pub(crate) fn invoke(m: &Model<'_>, ty: i32) -> Option<(usize, MethodDef, std::ops::Range<usize>)> {
+pub(crate) fn invoke(
+    m: &Model<'_>,
+    ty: i32,
+) -> Option<(usize, MethodDef<'static>, std::ops::Range<usize>)> {
     invoke_for(m, ty, None)
 }
 
@@ -14,7 +17,7 @@ fn invoke_for(
     m: &Model<'_>,
     ty: i32,
     shared_object: Option<i32>,
-) -> Option<(usize, MethodDef, std::ops::Range<usize>)> {
+) -> Option<(usize, MethodDef<'static>, std::ops::Range<usize>)> {
     let t = m.info(ty as u32)?;
     if !reference(m, t) {
         return None;
@@ -73,7 +76,7 @@ fn invoke_for(
         && d.generic_container == -1
         && super::indirect::register_call(m, method)
     {
-        method.clone()
+        method.owned_signature()
     } else {
         return None;
     };
@@ -271,7 +274,7 @@ impl Analysis {
         m: &Model<'_>,
         prior: &[Step],
         s: &Step,
-    ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
+    ) -> Option<(usize, MethodDef<'static>, Id, [Id; 3])> {
         self.delegate_form(m, prior, s, false, None)
     }
 
@@ -282,7 +285,7 @@ impl Analysis {
         s: &Step,
         buffered: bool,
         site: Option<(&Graph, usize)>,
-    ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
+    ) -> Option<(usize, MethodDef<'static>, Id, [Id; 3])> {
         let mem = s.read(MEM)?;
         let read = |id| self.delegate_read(m, prior, self.pointer_source(prior, id)?, mem, site);
         let (rx, target) = read(op_id(s, 0)?)?;
@@ -326,7 +329,7 @@ impl Analysis {
                 let (obj, f) = read(id)?;
                 fields
                     .contains(&f)
-                    .then_some((obj, m.md.fields.get(f)?.name.as_str()))
+                    .then_some((obj, m.md.fields.get(f)?.name.as_ref()))
             })
         {
             return None;
@@ -388,7 +391,7 @@ impl Analysis {
         &mut self,
         g: &Graph,
         pc: u64,
-        (mid, sig, object, ids): (usize, MethodDef, Id, [Id; 3]),
+        (mid, sig, object, ids): (usize, MethodDef<'static>, Id, [Id; 3]),
     ) {
         self.calls.insert(pc, mid);
         self.specialized.insert(pc, (sig, String::new()));

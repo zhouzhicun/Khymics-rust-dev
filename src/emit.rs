@@ -242,6 +242,7 @@ struct Writer<'a> {
     repeated: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
     scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
+    mixed_fmoves: std::collections::HashMap<Id, u8>,
     bool_outputs: std::collections::HashSet<Id>,
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
@@ -376,6 +377,7 @@ impl<'a> Writer<'a> {
             repeated: repeated_inputs(g),
             vector_defs: Default::default(),
             scalar_views: Default::default(),
+            mixed_fmoves: Default::default(),
             bool_outputs,
             managed_bools: Default::default(),
             raw_integers: Default::default(),
@@ -436,6 +438,13 @@ impl<'a> Writer<'a> {
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
+            if index == 0
+                && (3..=10).contains(&self.g.steps.len())
+                && let Some(transfer) = self.field_transfer()
+            {
+                codes.push(transfer);
+                continue;
+            }
             if index == 0
                 && self.g.steps.len() == 2
                 && let Some(exit) = self.forwarded_store()
@@ -690,6 +699,12 @@ impl<'a> Writer<'a> {
             return "0".into();
         }
         if let Some(r) = reg(a) {
+            if !self.mixed_fmoves.is_empty()
+                && a.starts_with(['s', 'd'])
+                && let Some(value) = self.moved_view(s, r, if a.starts_with('s') { 32 } else { 64 })
+            {
+                return value;
+            }
             // A scalar FP consumer observes just the requested bits. In
             // particular MOVI Dn,#0 is a common source of an FCSEL input.
             if a.starts_with(['s', 'd'])
@@ -791,9 +806,21 @@ impl<'a> Writer<'a> {
             self.values[i] = expr;
         }
     }
+    fn moved_view(&self, s: &Step, r: Reg, width: u8) -> Option<String> {
+        let id = s.read(r)?;
+        if *self.mixed_fmoves.get(&id)? == width {
+            return None;
+        }
+        self.constants.crossed_literal(id, width)
+    }
     // AAPCS64 passes scalar arguments and each HFA element in the low
     // portion of its own SIMD register. A splat is not a scalar float.
     fn scalar_arg(&self, s: &Step, r: Reg, width: u8) -> String {
+        if !self.mixed_fmoves.is_empty()
+            && let Some(value) = self.moved_view(s, r, width)
+        {
+            return value;
+        }
         // MOVI Dn clears a whole register but does not establish a
         // float vs double view. Once the parameter or HFA lane width
         // is known, a zero bit pattern is +0 at either width. Preserve
@@ -1080,7 +1107,7 @@ impl<'a> Writer<'a> {
             && sig.return_type == owner
             // Public, Static and SpecialName.
             && m.flags & 0x817 == 0x816
-            && matches!(m.name.as_str(), "op_Implicit" | "op_Explicit")
+            && matches!(m.name.as_ref(), "op_Implicit" | "op_Explicit")
             && let [formal] = sig.parameters.as_slice()
             && let [arg] = args.as_slice()
             && self
@@ -1571,6 +1598,19 @@ impl<'a> Writer<'a> {
     }
     fn managed_access(&self, s: &Step, n: usize, bytes: i64) -> Option<(String, i32)> {
         if let Some(access) = self.analysis.access(self.model, s, n, bytes) {
+            if let crate::infer::Access::Member(root, f) = access
+                && self.analysis.spilled_values.contains(&root)
+            {
+                let member = pair::spill_member(
+                    self.model,
+                    self.id,
+                    self.analysis.ty(root)?,
+                    &f,
+                    s.ins.op == Op::Load,
+                )?;
+                let value = self.values.get(root as usize).filter(|v| !v.is_empty())?;
+                return Some((format!("{}.{}", guarded(value), member), f.ty));
+            }
             return self.render_access(access, bytes);
         }
         let m = self.model;
@@ -2197,6 +2237,24 @@ impl<'a> Writer<'a> {
             {
                 return;
             }
+            if !self.parts.is_empty() {
+                if op == "fmov"
+                    && let Some(value) = self.moved_float(s, self.at)
+                {
+                    self.assign(s, r, value, false, c);
+                    return;
+                }
+                if op == "lsr"
+                    && ins.word & 0xffff_fc00 == 0xd360_fc00
+                    && let Some(next) = self.g.steps.get(self.at + 1)
+                    && let Some(src) = next.ins.operands.get(1).and_then(|name| reg(name))
+                    && next.read(src) == s.written(r)
+                    && self.g.uses[s.written(r).unwrap() as usize] == 1
+                    && self.moved_float(next, self.at + 1).is_some()
+                {
+                    return;
+                }
+            }
             if !self.parts.is_empty()
                 && matches!(op, "lsr" | "and" | "mov")
                 && r < crate::graph::SP
@@ -2236,7 +2294,29 @@ impl<'a> Writer<'a> {
             {
                 self.vector_defs.insert(id);
             }
-            let folded = self.constants.fold(s, r);
+            let mut folded = self.constants.fold(s, r);
+            if op == "fmov"
+                && (folded.is_some() || self.constants.stored_bits(s, 1).is_some())
+                && dest.starts_with(['s', 'd'])
+                && let Some(id) = s.written(r)
+            {
+                let written = if dest.starts_with('s') { 32 } else { 64 };
+                // Propagate a single agreed view back through phis. When
+                // readers disagree, select their literal individually.
+                match self
+                    .scalar_views
+                    .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
+                    .get(&id)
+                {
+                    Some(&width) if width != written => {
+                        folded = self.constants.crossed_literal(id, width)
+                    }
+                    None => {
+                        self.mixed_fmoves.insert(id, written);
+                    }
+                    _ => {}
+                }
+            }
             if op == "movi"
                 && let Some(id) = s.written(r)
                 && self.g.uses[id as usize] > 0
@@ -2470,7 +2550,15 @@ impl<'a> Writer<'a> {
                             return;
                         }
                         "csetm" => Some(format!("({} ? -1 : 0)", self.branch(s))),
-                        "csel" | "fcsel" => Some(format!("({} ? {a} : {b})", self.branch(s))),
+                        "csel" | "fcsel" => {
+                            if op == "csel"
+                                && let Some(expr) = self.converted_select(s, &a, &b)
+                            {
+                                Some(expr)
+                            } else {
+                                Some(format!("({} ? {a} : {b})", self.branch(s)))
+                            }
+                        }
                         "csinc" | "csneg" | "csinv" | "cinc" | "cneg" | "cinv" => {
                             let unary = op.starts_with("cs");
                             let other = if unary { &b } else { &a };

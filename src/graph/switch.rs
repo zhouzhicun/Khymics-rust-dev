@@ -507,7 +507,7 @@ pub(super) fn recognize<'a>(
     }
     let begin = block.start;
     let Bounds {
-        count,
+        mut count,
         checked,
         first: start,
         mut guard,
@@ -560,12 +560,6 @@ pub(super) fn recognize<'a>(
     {
         return None;
     }
-    for i in start..branch {
-        let op = ins.get(i)?;
-        if i != load && !interleaved(op) && selector_count(op).is_none() {
-            return None;
-        }
-    }
     // Trace exact MOV aliases of ORR Wd,WZR,Wm or ORR Xd,XZR,Xm.
     // A W copy zero-extends even if the physical register is unchanged.
     // Keep the actual load operand as the switch selector. A later write
@@ -573,20 +567,55 @@ pub(super) fn recognize<'a>(
     let mut source = index;
     let mut before = load;
     let mut zero_extended = false;
+    let mut shifted = None;
 
     while let Some(i) = definition(ins, start, before, source) {
         let copy = ins.get(i)?.word;
         // Only the first dispatch instruction may reload a spilled selector.
         // Preserve the load and any MOVs in SSA and emit the actual index.
         if cross_block && i == start && copy & 0xffc0_03e0 == 0xb940_03e0 {
+            // A reloaded selector can require residual dispatch and its
+            // read is not the original checked register.
+            if shifted.is_some() {
+                return None;
+            }
             guard.as_mut()?.spill = Some(0xb900_03e0 | (copy & 0x003f_fc00) | u32::from(checked));
             source = checked;
             zero_extended = true;
             break;
         }
-        source = copy_source(copy)?;
+        if let Some(r) = copy_source(copy) {
+            source = r;
+        } else {
+            // An unsigned bound may apply to a key *before* the compiler
+            // divides it by a power of two. The loaded row, not the key,
+            // remains the selector. No omitted rows occur under LSR.
+            let g = guard.as_ref()?;
+            let cmp = usize::try_from((g.proof - entry) / 4).ok()?;
+            let field = ins.get(i)?.bitfield?;
+            if shifted.is_some()
+                || field.kind != crate::arm64::FieldKind::Unsigned
+                || field.end + 1 != field.bits
+                || field.rotate == 0
+                || (field.bits == 64 && ins.get(cmp)?.word >> 31 == 0)
+            {
+                return None;
+            }
+            count = ((count - 1).checked_shr(field.rotate.into())?) + 1;
+            if count < 2 {
+                return None;
+            }
+            shifted = Some(i);
+            source = rn(copy);
+        }
         zero_extended |= copy >> 31 == 0;
         before = i;
+    }
+    for i in start..branch {
+        let op = ins.get(i)?;
+        if i != load && Some(i) != shifted && !interleaved(op) && selector_count(op).is_none() {
+            return None;
+        }
     }
     if source != checked {
         return None;
@@ -868,6 +897,47 @@ mod tests {
         v.extend(tail);
         v.extend(&WORDS[7..]);
         v
+    }
+
+    #[test]
+    fn guarded_lsr_enumerates_only_reachable_rows_not_original_keys() {
+        // 0..=8 selects rows 0,1,2. Row 3 physically exists but is not
+        // reachable. Keep the LSR and any aliases used by the indexed load.
+        for (cmp, lsr) in [(0x7100203f, 0x53027c22), (0xf100203f, 0xd342fc22)] {
+            let mut words = scheduled(&[], &[lsr, 0x2a0203e1], &[]);
+            words[1] = cmp;
+            let g = build(&words, &[0, 2, 2, 0xff]);
+            let sw = g.blocks[1].switch.as_ref().unwrap();
+            assert_eq!(sw.cases, [(0x4028, vec![0]), (0x4030, vec![1, 2])]);
+            assert_eq!(g.steps[sw.load].read(sw.index), g.steps[5].written(1));
+            assert!(!sw.skip(4) && !sw.skip(5) && !sw.residual);
+            preserved(&build(&words, &[0, 2]));
+            words[2] = (words[2] & !15) | 2; // b.hs, exclusive maximum
+            let g = build(&words, &[0, 2]);
+            assert_eq!(g.blocks[1].switch.as_ref().unwrap().cases[1].1, [1]);
+        }
+    }
+    #[test]
+    fn derived_index_rejects_mixed_width_alias_clobbers_and_bypasses() {
+        let mut words = scheduled(&[], &[0x53027c21], &[]);
+        words[1] = 0x7100203f;
+        let table = [0, 2, 0];
+        assert!(build(&words, &table).blocks[1].switch.is_some());
+        for bad in [
+            0xd342fc21, // lsr x1,x1,#2 after cmp w1, unchecked high half
+            0x13027c21, // asr w1,w1,#2
+            0x53027c41, // lsr w1,w2,#2 (unrelated)
+            0x53020421, // non-LSR bitfield
+        ] {
+            let mut altered = words.clone();
+            altered[4] = bad;
+            preserved(&build(&altered, &table));
+        }
+        let mut changed = scheduled(&[], &[0x52800041, 0x53027c21], &[]);
+        changed[1] = words[1];
+        preserved(&build(&changed, &table));
+        words[0] = 0x34000080; // cbz w0,lsr (skips guard)
+        preserved(&build(&words, &table));
     }
 
     #[test]

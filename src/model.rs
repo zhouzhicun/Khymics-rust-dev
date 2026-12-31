@@ -70,7 +70,7 @@ impl std::ops::Deref for AddressMethods {
 }
 
 pub struct Model<'a> {
-    pub md: Metadata,
+    pub md: Metadata<'a>,
     pub native: Native<'a>,
     pub addresses: Vec<Option<u64>>,
     pub address_map: HashMap<u64, AddressMethods>,
@@ -319,7 +319,7 @@ impl<'a> Model<'a> {
         Self::from_slices(&pair.elf, &pair.metadata)
     }
 
-    pub(crate) fn from_slices(elf: &'a [u8], metadata: &[u8]) -> Result<Self> {
+    pub(crate) fn from_slices(elf: &'a [u8], metadata: &'a [u8]) -> Result<Self> {
         // Only borrow capacity inside the caller's worker pool. A standalone
         // load should neither start the global pool nor ignore a -j 1 limit.
         let parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
@@ -383,12 +383,12 @@ impl<'a> Model<'a> {
                 {
                     receivers.push((addr, id as u32, arity));
                 }
-                if method.parameters.len() == 2
+                if matches!(method.parameters.len(), 2 | 3)
                     && method.name == ".ctor"
                     && let Some(owner) = md.types.get(method.declaring_type as usize)
                     && owner.bitfield & 3 == 1
                     && owner.flags & 0x18 == 0
-                    && owner.field_count == 2
+                    && owner.field_count as usize == method.parameters.len()
                     && method.generic_container == -1
                     && method.flags & 0x10 == 0
                     && owner.generic_container >= 0
@@ -761,7 +761,7 @@ impl<'a> Model<'a> {
                 def.method_start as usize..def.method_start.checked_add(def.method_count)? as usize,
             )?
             .iter()
-            .any(|f| match f.name.as_str() {
+            .any(|f| match f.name.as_ref() {
                 ".ctor" => f.parameters.is_empty(),
                 // No parameterless instance constructor: the initializer
                 // lowers to initobj + stfld, never newobj or a static read.
@@ -940,7 +940,7 @@ impl<'a> Model<'a> {
     }
     pub(crate) fn result_mask(&self, m: &MethodDef) -> u128 {
         let info = self.info(m.return_type as u32);
-        if matches!(m.name.as_str(), ".ctor" | ".cctor")
+        if matches!(m.name.as_ref(), ".ctor" | ".cctor")
             || info.is_some_and(|t| t.kind == 1 && !t.by_ref)
         {
             return 0;
@@ -1025,7 +1025,7 @@ impl<'a> Model<'a> {
                 if m.flags & 16 != 0 { "static " } else { "" }
             )
         };
-        let fun = if matches!(m.name.as_str(), ".ctor" | ".cctor") {
+        let fun = if matches!(m.name.as_ref(), ".ctor" | ".cctor") {
             bare(&d.name)
         } else {
             format!(
@@ -1149,7 +1149,7 @@ mod abi_tests {
             .copied()
             .chain([1, 1])
             .map(|type_index| FieldDef {
-                name: String::new(),
+                name: Default::default(),
                 type_index,
                 token: 0,
             })
@@ -1302,7 +1302,7 @@ mod abi_tests {
             .into_iter()
             .enumerate()
             .map(|(n, type_index)| Parameter {
-                name: format!("p{n}"),
+                name: format!("p{n}").into(),
                 type_index,
                 token: 0,
             })
@@ -1674,7 +1674,7 @@ mod abi_tests {
             f.generic_container = -1;
             f.parameters = [1, 2, 1]
                 .map(|type_index| Parameter {
-                    name: String::new(),
+                    name: Default::default(),
                     type_index,
                     token: 0,
                 })
@@ -1691,6 +1691,42 @@ mod abi_tests {
             let text = pair_render(&m, id, &[value, 0x528000e1, 0xd65f03c0]);
             assert_eq!(text.contains("return new Example("), expected, "{text}");
             assert_eq!(text.contains("Native.FromWords"), !expected, "{text}");
+        }
+    }
+    #[test]
+    fn scalar_from_an_argument_word_needs_a_matching_field_and_ssa_source() {
+        let mut data = input(4, 32);
+        data.elf[0x818..0x820].copy_from_slice(&0x000c0006u64.to_le_bytes());
+        data.elf[0x868..0x870].copy_from_slice(&0x000e0006u64.to_le_bytes());
+        let mut m = aggregate(&data, &[1, 1, 6]);
+        m.md.types[0].generic_container = -1;
+        m.md.types[0].flags = 8;
+        for (field, name) in m.md.fields.iter_mut().zip(["a", "b", "c"]) {
+            field.name = name.into();
+        }
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.generic_container = -1;
+        f.return_type = 1;
+        f.parameters[0].type_index = 0;
+        f.parameters[0].name = "item".into();
+        assert_eq!(m.pair_size(0), Some(16));
+        let render = |ops: &[u32]| pair_render(&m, 0, ops);
+        let low = render(&[0x1e270000, 0xd65f03c0]);
+        assert!(low.contains("return item.a;"), "{low}");
+        let high = render(&[0xd360fc09, 0xd28000a8, 0x1e270120, 0xd65f03c0]);
+        assert!(high.contains("return item.b;"), "{high}");
+        for ops in [
+            &[0xd360fc09, 0xd28000a9, 0x1e270120, 0xd65f03c0][..],
+            &[0xd35ffc09, 0x1e270120, 0xd65f03c0],
+            &[0x1e270020, 0xd65f03c0],
+            &[0x9e670000, 0xd65f03c0],
+        ] {
+            let s = render(ops);
+            assert!(
+                !s.contains("return item.b;") && !s.contains("return item.c;"),
+                "{s}"
+            );
         }
     }
 }

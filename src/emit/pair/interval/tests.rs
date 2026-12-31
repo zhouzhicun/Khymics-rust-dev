@@ -71,7 +71,7 @@ fn model<'a>(input: &'a Inputs, name: &str) -> Model<'a> {
         .map(|type_index| FieldDef {
             type_index,
             token: 0,
-            name: String::new(),
+            name: Default::default(),
         })
         .collect();
     let f = &mut m.md.methods[0];

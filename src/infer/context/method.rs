@@ -49,7 +49,7 @@ fn signature(
     owner: usize,
     spec: u32,
     slot: u32,
-) -> Option<(usize, MethodDef)> {
+) -> Option<(usize, MethodDef<'static>)> {
     let from = m.md.methods.get(owner)?;
     let class = from.declaring_type;
     let d = m.md.types.get(class as usize)?;
@@ -82,7 +82,7 @@ fn signature(
             .parameters
             .iter()
             .any(|p| m.info(p.type_index as u32).is_none_or(|t| t.by_ref))
-        || matches!(callee.name.as_str(), ".ctor" | ".cctor")
+        || matches!(callee.name.as_ref(), ".ctor" | ".cctor")
     {
         return None;
     }

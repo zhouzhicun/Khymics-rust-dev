@@ -24,7 +24,7 @@ fn generate_arithmetic() {
         let mut model = Model::load(&data).unwrap();
         let m = &mut model.md.methods[0];
         m.flags |= 16;
-        m.name = (*name).to_string();
+        m.name = (*name).into();
         let w = if n < 8 || n & 1 != 0 { 17 } else { 0 };
         m.return_type = w;
         let param = m.parameters[0].clone();
@@ -33,7 +33,7 @@ fn generate_arithmetic() {
             .enumerate()
             .map(|(i, k)| {
                 let mut p = param.clone();
-                p.name = k.to_string();
+                p.name = k.to_string().into();
                 p.type_index = if i == 2 {
                     17
                 } else if n >= 8 {
@@ -89,7 +89,7 @@ fn generate_predicates() {
             let mut m = Model::load(&data).unwrap();
             let f = &mut m.md.methods[0];
             f.flags |= 16;
-            f.name = format!("Test{op}_{cc}");
+            f.name = format!("Test{op}_{cc}").into();
             f.return_type = 0;
             let param = f.parameters[0].clone();
             f.parameters = ["a", "b"]
@@ -139,7 +139,7 @@ fn generate_minmax() {
             let mut m = Model::load(&data).unwrap();
             let f = &mut m.md.methods[0];
             f.flags |= 16;
-            f.name = format!("{op}{bits}");
+            f.name = format!("{op}{bits}").into();
             f.return_type = 17;
             let param = f.parameters[0].clone();
             f.parameters = ["a", "b"]
@@ -190,7 +190,7 @@ fn generate_rounding() {
                 let mut m = Model::load(&data).unwrap();
                 let f = &mut m.md.methods[0];
                 f.flags |= 16;
-                f.name = format!("Round{bits}{mode}{name}");
+                f.name = format!("Round{bits}{mode}{name}").into();
                 f.return_type = 0;
                 f.parameters[0].type_index = 17;
                 let out = recover(&m, 0, 128, true).unwrap();
@@ -199,6 +199,26 @@ fn generate_rounding() {
                 methods.push_str(&out.source);
             }
         }
+    }
+    // FCVTZS W9,D0; compare D0 with +Inf and select the sign bit
+    // or W9. W0 must be zero-extended for both wide return types.
+    for (kind, name) in [(8u64, "I"), (9, "U"), (10, "L"), (11, "UL")] {
+        let mut data = example(&[
+            0xd2effe08, 0x1e780009, 0x9e670101, 0x52b00008, 0x1e612000, 0x1a890100, 0xd65f03c0,
+        ]);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(13u64 << 16).to_le_bytes());
+        data.elf[0x818..0x820].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        f.name = format!("Select{name}").into();
+        f.return_type = 0;
+        f.parameters[0].type_index = 17;
+        let out = recover(&m, 0, 128, true).unwrap();
+        assert_eq!(out.opaque, 0, "{} {}", out.ssa, out.source);
+        assert!(!out.source.contains("Native."), "{}", out.source);
+        methods.push_str(&out.source);
     }
     std::fs::write(std::env::var("ROUND_OUT").unwrap(), methods).unwrap();
 }

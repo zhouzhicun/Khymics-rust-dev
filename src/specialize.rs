@@ -167,7 +167,7 @@ pub(crate) fn register_call(m: &Model<'_>, method: &MethodDef) -> bool {
         && register_only(m.param_mask(method), m.params(method).iter().map(|p| p.0))
 }
 
-pub(crate) fn interface_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef> {
+pub(crate) fn interface_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef<'static>> {
     let owner = m.md.methods.get(id)?.declaring_type;
     if m.md.types.get(owner as usize)?.flags & 0x20 == 0 {
         return None;
@@ -178,7 +178,7 @@ pub(crate) fn interface_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<M
 /// A closed class's VAR belongs to its type container, independently
 /// of a method's MVAR. The generic context must describe the exact declaring
 /// class. Reuse the registration's address-to-type index for substitutions.
-pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef> {
+pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef<'static>> {
     let t = m.info(ty as u32)?;
     let d = m.md.types.get(t.definition? as usize)?;
     let c = m.md.generic_containers.get(d.generic_container as usize)?;
@@ -192,7 +192,7 @@ pub(crate) fn class_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<Metho
 /// No receiver is available for a static factory or conversion. The
 /// MethodSpec must identify a registered closed declaring type, which
 /// need not be the type returned by the conversion.
-pub(crate) fn static_pair(m: &Model<'_>, spec: u32) -> Option<(MethodDef, i32)> {
+pub(crate) fn static_pair(m: &Model<'_>, spec: u32) -> Option<(MethodDef<'static>, i32)> {
     let id = m.native.method_spec(spec)? as usize;
     let f = m.md.methods.get(id)?;
     if f.flags & 16 == 0 || f.generic_container != -1 {
@@ -222,7 +222,12 @@ pub(crate) fn static_pair(m: &Model<'_>, spec: u32) -> Option<(MethodDef, i32)> 
     Some((closed, ty))
 }
 
-pub(crate) fn class_call(m: &Model<'_>, ty: i32, id: usize, args: &[i32]) -> Option<MethodDef> {
+pub(crate) fn class_call(
+    m: &Model<'_>,
+    ty: i32,
+    id: usize,
+    args: &[i32],
+) -> Option<MethodDef<'static>> {
     class_call_with(m, ty, id, args, false)
 }
 
@@ -232,7 +237,7 @@ pub(crate) fn class_call_with(
     id: usize,
     args: &[i32],
     wrappers: bool,
-) -> Option<MethodDef> {
+) -> Option<MethodDef<'static>> {
     let method = m.md.methods.get(id)?;
     let (owner, c) = class_container(m, ty, method, args)?;
     for &index in args {
@@ -241,7 +246,7 @@ pub(crate) fn class_call_with(
         }
     }
     let replace = |index, result| substitute(m, index, result, owner, c, args, wrappers);
-    let mut signature = method.clone();
+    let mut signature = method.owned_signature();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;
     }
@@ -282,7 +287,7 @@ pub(crate) fn interface_result(
     ty: i32,
     id: usize,
     args: &[i32],
-) -> Option<(MethodDef, u8)> {
+) -> Option<(MethodDef<'static>, u8)> {
     let method = m.md.methods.get(id)?;
     let (owner, c) = class_container(m, ty, method, args)?;
     if c.parameter_count != 1
@@ -310,12 +315,12 @@ pub(crate) fn interface_result(
             return None;
         }
     }
-    let mut sig = method.clone();
+    let mut sig = method.owned_signature();
     sig.return_type = index;
     (m.param_mask(&sig) == (1u128 << (sig.parameters.len() + 1)) - 1).then_some((sig, bytes))
 }
 
-pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, String)> {
+pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef<'static>, String)> {
     resolve_with(m, spec, false)
 }
 
@@ -323,7 +328,7 @@ pub(crate) fn resolve_with(
     m: &Model<'_>,
     spec: u32,
     wrappers: bool,
-) -> Option<(usize, MethodDef, String)> {
+) -> Option<(usize, MethodDef<'static>, String)> {
     let id = m.native.method_spec(spec)?;
     let original = m.md.methods.get(id as usize)?;
     let owner = u32::try_from(original.generic_container).ok()?;
@@ -349,7 +354,7 @@ pub(crate) fn resolve_with(
         args.push(index);
     }
     let replace = |index, result| substitute(m, index, result, owner, c, &args, wrappers);
-    let mut signature = original.clone();
+    let mut signature = original.owned_signature();
     for p in &mut signature.parameters {
         p.type_index = replace(p.type_index, false)?;
     }
@@ -370,9 +375,12 @@ pub(crate) fn resolve_with(
 // A single direct method variable may be passed or returned by value
 // through an indirect ABI slot. Do not broaden resolve() for any other
 // caller. In particular an open nested wrapper or a byref is not T.
-pub(crate) fn indirect(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef, String, u8, u8)> {
+pub(crate) fn indirect(
+    m: &Model<'_>,
+    spec: u32,
+) -> Option<(usize, MethodDef<'static>, String, u8, u8)> {
     let mid = m.native.method_spec(spec)?;
-    let mut sig = m.md.methods.get(mid as usize)?.clone();
+    let mut sig = m.md.methods.get(mid as usize)?.owned_signature();
     let owner = u32::try_from(sig.generic_container).ok()?;
     let c = m.md.generic_containers.get(owner as usize)?;
     if !c.is_method

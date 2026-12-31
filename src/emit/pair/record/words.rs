@@ -212,7 +212,7 @@ mod tests {
         d.field_count = 4;
         m.md.fields = (0..4)
             .map(|i| FieldDef {
-                name: format!("f{i}"),
+                name: format!("f{i}").into(),
                 type_index: 1,
                 token: 0,
             })
@@ -223,7 +223,7 @@ mod tests {
         ctor.return_type = 3;
         ctor.parameters = (0..4)
             .map(|i| Parameter {
-                name: format!("p{i}"),
+                name: format!("p{i}").into(),
                 type_index: 2,
                 token: 0,
             })

@@ -113,7 +113,8 @@ fn versioned_members_and_narrow_indices() {
     for v in 24..=39 {
         let widths: &[usize] = if v >= 38 { &[1, 2, 4] } else { &[4] };
         for &width in widths {
-            let md = Metadata::parse(&fixture(v, width)).unwrap();
+            let data = fixture(v, width);
+            let md = Metadata::parse(&data).unwrap();
             assert_eq!(md.version, v);
             assert_eq!(md.literal_count(), 1);
             assert_eq!(md.literal(0), Some("ok!"));
@@ -179,9 +180,13 @@ fn literal_ranges_observe_lengths_padding_and_sentinels() {
         (39, vec![0, 0, 3], Some(3), 0),
     ] {
         let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        let mut metadata = Metadata::parse(&fixture(version, 4)).unwrap();
-        metadata.literal_data = heap.to_vec();
-        metadata.literal_data.resize(heap.len() + padding, 0);
+        let data = fixture(version, 4);
+        let mut metadata = Metadata::parse(&data).unwrap();
+        metadata.literal_data = heap.to_vec().into();
+        metadata
+            .literal_data
+            .to_mut()
+            .resize(heap.len() + padding, 0);
         metadata.literal_ranges = literal_ranges(
             Table {
                 bytes: &bytes,
@@ -222,4 +227,26 @@ fn reject_corrupt_literal_ranges() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn raw_names_and_literals_are_borrowed_but_specializations_are_independent() {
+    let mut signature = {
+        let data = fixture(39, 2);
+        let mut md = Metadata::parse(&data).unwrap();
+        let method = &md.methods[0];
+        assert!(matches!(md.literal_data, Cow::Borrowed(_)));
+        for name in [&method.name, &method.parameters[0].name, &md.fields[0].name] {
+            assert!(matches!(name, Cow::Borrowed(_)));
+            assert!(data.as_ptr_range().contains(&name.as_ptr()));
+        }
+        let owned = method.owned_signature();
+        md.methods[0].name.to_mut().push('2');
+        assert_eq!(md.methods[0].name, "Do2");
+        assert_eq!(owned.name, "Do");
+        owned
+    };
+    assert_eq!(signature.parameters[0].name, "arg");
+    signature.parameters[0].name.to_mut().push('1');
+    assert_eq!(signature.parameters[0].name, "arg1");
 }

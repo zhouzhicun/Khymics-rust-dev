@@ -7,7 +7,7 @@ use crate::{graph::bit, metadata::MethodDef};
 struct PairSignature {
     extra: Option<(u8, Id)>,
     owner: Option<i32>,
-    signature: MethodDef,
+    signature: MethodDef<'static>,
     suffix: String,
 }
 
@@ -46,7 +46,7 @@ impl Analysis {
         spec: u32,
         mid: usize,
         wrappers: bool,
-    ) -> Option<MethodDef> {
+    ) -> Option<MethodDef<'static>> {
         let f = m.md.methods.get(mid)?;
         let ty = self.ty(call.read(0)?)?;
         let receiver = m.info(ty as u32)?;

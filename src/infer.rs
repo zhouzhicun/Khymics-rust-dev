@@ -181,6 +181,8 @@ impl Origin {
 pub(crate) struct Analysis {
     tags: Vec<Tag>,
     returned_delegates: HashMap<Id, i32>,
+    reference_spills: HashMap<Id, Id>,
+    pub(crate) spilled_values: std::collections::HashSet<Id>,
     shared_fields: Vec<Field>,
     static_joins: HashMap<Id, i32>,
     copies: HashMap<Id, Id>,
@@ -202,7 +204,7 @@ pub(crate) struct Analysis {
     pub static_owners: HashMap<u64, i32>,
     pub auto_pairs: std::collections::HashSet<u64>,
     pub indirect_values: HashMap<u64, Indirect>,
-    pub specialized: HashMap<u64, (crate::metadata::MethodDef, String)>,
+    pub specialized: HashMap<u64, (crate::metadata::MethodDef<'static>, String)>,
 }
 fn op_id(s: &Step, n: usize) -> Option<Id> {
     s.read(reg(s.ins.operands.get(n)?)?)
@@ -709,6 +711,7 @@ impl Analysis {
             Phi(&'a [(Option<usize>, Id)]),
             Select(Id, Id),
             Copy(Id),
+            Spill(Id),
             Memory(Origin, i64),
             Alloc(Id),
             Atomic(Id),
@@ -842,6 +845,8 @@ impl Analysis {
                                 self.tags[out as usize] = Class(t)
                             } else if let Some(&ty) = self.returned_delegates.get(&out) {
                                 self.tags[out as usize] = Value(ty);
+                            } else if let Some(&src) = self.reference_spills.get(&out) {
+                                rules.push((out, Expr::Spill(src)))
                             } else if let Some(a) = self.memory(s, n, bytes) {
                                 rules.push((out, Expr::Memory(a, bytes)))
                             }
@@ -892,6 +897,13 @@ impl Analysis {
                             .fold(Pending, |a, &(_, id)| merge(a, get(id), m)),
                         Expr::Select(a, b) => merge(get(a), get(b), m),
                         Expr::Copy(id) => get(id),
+                        Expr::Spill(id) => match get(id) {
+                            Value(t) if m.info(t as u32).is_some_and(|i| reference(m, i)) => {
+                                Value(t)
+                            }
+                            Pending => Pending,
+                            _ => Unknown,
+                        },
                         Expr::As(src) => match get(src) {
                             Class(t) if m.info(t as u32).is_some_and(|i| reference(m, i)) => {
                                 Value(t)
@@ -912,6 +924,20 @@ impl Analysis {
                         },
                         Expr::Memory(a, width) => self.loaded(m, a, width),
                     };
+                    // Visibility at emission must also be checked through
+                    // subsequent field reads, copies and merged receivers.
+                    if !self.reference_spills.is_empty() && matches!(t, Value(_)) {
+                        let via = |id| self.spilled_values.contains(&id);
+                        let spilled = match *e {
+                            Expr::Spill(_) => true,
+                            Expr::Memory(a, _) => via(a.root),
+                            Expr::Copy(id) | Expr::As(id) => via(id),
+                            Expr::Phi(edges) => edges.iter().any(|&(_, id)| via(id)),
+                            Expr::Select(a, b) => via(a) || via(b),
+                            _ => false,
+                        };
+                        changed |= spilled && self.spilled_values.insert(dst);
+                    }
                     let next = if strict && t == Pending { Unknown } else { t };
                     let v = &mut self.tags[dst as usize];
                     if *v != next {
@@ -956,6 +982,7 @@ impl Analysis {
         a.track(g);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             a.returned_delegates = stack::returned_delegates(g, m);
+            a.reference_spills = stack::reference_spills(g, m);
         }
         a.solve(g, m, method, facts);
         a.bind_calls(g, m, facts, method);

@@ -37,6 +37,12 @@ fn trivial_getter(model: &Model<'_>, owner: u32, f: &Field) -> Option<String> {
         return None;
     }
     let opcode = load | ((((f.offset - 16) / f.width) as u32) << 10);
+    exact_getter(model, owner, f, opcode)
+}
+
+fn exact_getter(model: &Model<'_>, owner: u32, f: &Field, opcode: u32) -> Option<String> {
+    let d = model.md.types.get(owner as usize)?;
+    let t = model.info(f.ty as u32)?;
     let mut result = None;
     for i in d.method_start..d.method_start.checked_add(d.method_count)? {
         let mid = i as usize;
@@ -77,6 +83,69 @@ fn trivial_getter(model: &Model<'_>, owner: u32, f: &Field) -> Option<String> {
     result
 }
 
+// SP reloads can expose private fields in another assembly. Never
+// emit a private access from unrelated code. For a byte-sized bool
+// read only, accept one public nonvirtual LDRB W0,[X0,#off] + RET getter.
+pub(super) fn spill_member(
+    m: &Model<'_>,
+    method: usize,
+    ty: i32,
+    f: &Field,
+    load: bool,
+) -> Option<String> {
+    let receiver = m.info(ty as u32)?;
+    let mut owner = receiver.definition?;
+    let mut depth = 0;
+    let d = loop {
+        let d = m.md.types.get(owner as usize)?;
+        if (d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize)
+            .contains(&f.number)
+        {
+            break d;
+        }
+        depth += 1;
+        if depth > 16 {
+            return None;
+        }
+        owner = m.info(d.parent_type as u32)?.definition?;
+    };
+    let def = m.md.fields.get(f.number)?;
+    let attrs = m.info(def.type_index as u32)?.attributes;
+    let caller = m.md.methods.get(method)?.declaring_type;
+    let same = m.image_of_type.get(owner as usize)? == m.image_of_type.get(caller as usize)?;
+    let mut enclosing = Some(caller);
+    for _ in 0..16 {
+        let Some(id) = enclosing else { break };
+        if id == owner {
+            return Some(ident(&def.name));
+        }
+        enclosing = m
+            .info(m.md.types.get(id as usize)?.declaring_type as u32)
+            .and_then(|t| t.definition);
+    }
+    if !same && d.flags & 7 != 1 {
+        return None;
+    }
+    if attrs & 7 == 6 || same && matches!(attrs & 7, 3 | 5) {
+        return Some(ident(&def.name));
+    }
+    let t = m.info(f.ty as u32)?;
+    if !load
+        || depth != 0
+        || d.bitfield & 1 != 0
+        || d.generic_container != -1
+        || d.method_count > 256
+        || receiver.by_ref
+        || t.by_ref
+        || t.kind != 2
+        || f.width != 1
+        || !(16..4096).contains(&f.offset)
+    {
+        return None;
+    }
+    exact_getter(m, owner, f, 0x39400000 | ((f.offset as u32) << 10))
+}
+
 fn member(model: &Model<'_>, id: usize, ty: i32, value: &str, f: &Field) -> Option<String> {
     let owner = model.info(ty as u32)?.definition?;
     let d = model.md.types.get(owner as usize)?;
@@ -110,7 +179,7 @@ fn member(model: &Model<'_>, id: usize, ty: i32, value: &str, f: &Field) -> Opti
         // The BCL exposes the pair's two readonly fields via Key and Value.
         match (
             f.number.checked_sub(d.field_start as usize)?,
-            def.name.as_str(),
+            def.name.as_ref(),
         ) {
             (0, "key") => "Key".into(),
             (1, "value") => "Value".into(),
@@ -182,6 +251,67 @@ pub(super) fn word(model: &Model<'_>, id: usize, ty: i32, value: &str, lane: u8)
 }
 
 impl Writer<'_> {
+    // A mixed non-HFA record can have scalar FP members inside an
+    // integer argument word. Only project the exact member, never the
+    // reinterpreted bits of a neighbouring integer or padding byte.
+    pub(super) fn moved_float(&self, s: &Step, at: usize) -> Option<String> {
+        let (kind, bytes) = match s.ins.word & 0xffff_fc00 {
+            0x1e27_0000 => (12, 4), // FMOV Sd, Wn
+            0x9e67_0000 => (13, 8), // FMOV Dd, Xn
+            _ => return None,
+        };
+        let src = reg(s.ins.operands.get(1)?)?;
+        let mut word = s.read(src)?;
+        let mut within = 0;
+        if bytes == 4 && !self.parts.contains_key(&word) {
+            // Constant loads may be scheduled between the shift and
+            // FMOV. Follow the SSA edge, stopping at calls and writes.
+            let shift = self.g.steps[at.saturating_sub(12)..at]
+                .iter()
+                .rev()
+                .take_while(|p| {
+                    p.ins.flow == Flow::Next
+                        && p.written(MEM).is_none()
+                        && !matches!(p.ins.op, Op::Opaque | Op::Atomic)
+                })
+                .find(|p| p.written(src) == Some(word))?;
+            if shift.ins.word & 0xffff_fc00 != 0xd360_fc00 || self.g.uses[word as usize] != 1 {
+                return None;
+            }
+            word = shift.read(reg(shift.ins.operands.get(1)?)?)?;
+            within = 4;
+        }
+        let &(group, lane) = self.parts.get(&word)?;
+        let (ty, name) = self.aggregates.get(&group)?;
+        self.model.pair_size(*ty)?;
+        let pos = 16 + i64::from(lane) * 8 + within;
+        let field = crate::infer::container(crate::layout::fields(self.model, *ty)?, pos, bytes)?;
+        let scalar = self.model.info(field.ty as u32)?;
+        if scalar.kind != kind || scalar.by_ref || field.offset != pos || field.width != bytes {
+            return None;
+        }
+        // The transfer fixes the written bits, not the width of later
+        // reads. Only project a scalar when all readers agree on a view.
+        let dst = s.written(reg(s.ins.operands.first()?)?)?;
+        let width = self
+            .scalar_views
+            .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
+            .get(&dst)?;
+        let value = member(self.model, self.id, *ty, name, &field)?;
+        match (bytes, *width) {
+            (4, 32) | (8, 64) => Some(value),
+            // FMOV S clears the high half of D. Reading S after an FMOV D
+            // instead discards the top bits, including the sign.
+            (4, 64) => Some(format!(
+                "System.BitConverter.Int64BitsToDouble(unchecked((uint)System.BitConverter.SingleToInt32Bits({value})))"
+            )),
+            (8, 32) => Some(format!(
+                "System.BitConverter.Int32BitsToSingle(unchecked((int)System.BitConverter.DoubleToInt64Bits({value})))"
+            )),
+            _ => None,
+        }
+    }
+
     pub(super) fn direct_field(&self, s: &Step, first: Reg, ty: i32) -> Option<String> {
         let &(group, n) = self.parts.get(&s.read(first)?)?;
         let (source, value) = self.aggregates.get(&group)?;
@@ -526,4 +656,149 @@ impl Writer<'_> {
         }
         member(self.model, self.id, *ty, value, field)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reference_spill_getter_requires_exact_public_leaf_and_accessible_owner() {
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    for (at, word) in [
+        (0x100, 0xd65f03c039406000u64), // ldrb w0,[x0,#24]; ret
+        (0x640, 0xffff_ffff_0000_0000),
+        (0x688, 0x020001), // private bool
+        (0x690, 0),
+        (0x698, 0x120000), // declaring class
+    ] {
+        elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let data = crate::input::Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let mut m = Model::load(&data).unwrap();
+    m.md.types[0].byval_type = 1;
+    m.md.types[0].flags = 1;
+    m.md.types[0].bitfield = 0;
+    m.md.fields[0].type_index = 0;
+    m.md.fields[0].name = "flag".into();
+    m.md.methods[0].flags = 6;
+    m.md.methods[0].name = "get_Flag".into();
+    m.md.methods[0].return_type = 0;
+    m.md.methods[0].parameters.clear();
+    let mut outer = m.md.types[0].clone();
+    outer.field_start = 1;
+    outer.method_start = 1;
+    m.md.types.push(outer);
+    m.image_of_type.push(1);
+    let mut caller = m.md.methods[0].clone();
+    caller.declaring_type = 1;
+    m.md.methods.push(caller);
+    let f = Field {
+        number: 0,
+        ty: 0,
+        offset: 24,
+        width: 1,
+        is_static: false,
+    };
+    assert_eq!(spill_member(&m, 0, 1, &f, true).as_deref(), Some("flag"));
+    assert_eq!(
+        spill_member(&m, 1, 1, &f, true).as_deref(),
+        Some("get_Flag()")
+    );
+    assert_eq!(spill_member(&m, 1, 1, &f, false), None);
+    assert_eq!(
+        spill_member(&m, 1, 1, &Field { offset: 25, ..f }, true),
+        None
+    );
+    m.md.types[0].flags = 0;
+    assert_eq!(spill_member(&m, 1, 1, &f, true), None);
+    m.md.types[0].flags = 1;
+    m.md.methods[0].flags = 0x46;
+    assert_eq!(spill_member(&m, 1, 1, &f, true), None);
+    m.md.methods[0].flags = 1;
+    assert_eq!(spill_member(&m, 1, 1, &f, true), None);
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_transfer_uses_the_observed_view_without_numeric_conversion() {
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    for (at, word) in [
+        (0x640, 0xffff_ffff_0000_0000u64),
+        (0x688, 0x8011_0000), // record
+        (0x698, 0x000c_0006), // float
+        (0x6a8, 0x000d_0006), // double
+        (0x6b8, 0x000e_0006), // string
+        (0x6e0, 32),
+        (0x6f0, 16 | (20 << 32)),
+        (0x6f8, 24),
+    ] {
+        elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let data = crate::input::Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let render = |result, ops: &[u32]| {
+        let mut m = Model::load(&data).unwrap();
+        let d = &mut m.md.types[0];
+        d.generic_container = -1;
+        d.bitfield = 1;
+        d.flags = 8;
+        d.byval_type = 0;
+        d.field_count = 3;
+        m.md.fields = [("a", 1), ("b", 1), ("c", 3)]
+            .into_iter()
+            .map(|(name, type_index)| crate::metadata::FieldDef {
+                name: name.into(),
+                type_index,
+                token: 0,
+            })
+            .collect();
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.generic_container = -1;
+        f.return_type = result;
+        f.parameters[0].type_index = 0;
+        f.parameters[0].name = "item".into();
+        let code = ops
+            .iter()
+            .flat_map(|op| op.to_le_bytes())
+            .collect::<Vec<_>>();
+        recover_body(&m, 0, 64, false, (0x4100, &code))
+            .unwrap()
+            .source
+    };
+    let item = [0x1e270000, 0xd65f03c0]; // FMOV S0, W0
+    let same = render(1, &item);
+    assert!(same.contains("return item.a;"), "{same}");
+    let wider = render(2, &item);
+    assert!(
+        wider.contains(
+            "Int64BitsToDouble(unchecked((uint)System.BitConverter.SingleToInt32Bits(item.a)))"
+        ),
+        "{wider}"
+    );
+    let infinity = [0xd2effe08, 0x9e670100, 0xd65f03c0]; // FMOV D0, X8
+    let same = render(2, &infinity);
+    assert!(same.contains("return double.PositiveInfinity;"), "{same}");
+    let narrower = render(1, &infinity);
+    assert!(narrower.contains("return 0.0f;"), "{narrower}");
+    let nan = render(1, &[0xd2aff808, 0x9e670100, 0xd65f03c0]);
+    assert!(
+        nan.contains("Int32BitsToSingle(unchecked((int)0x7fc00000U))"),
+        "{nan}"
+    );
+    let mixed = render(
+        1,
+        &[
+            0xd2effe08, 0x9e670100, 0x1e602008, 0x54000040, 0xd65f03c0, 0xd65f03c0,
+        ],
+    );
+    assert!(
+        mixed.contains("double.PositiveInfinity") && mixed.contains("0.0f"),
+        "{mixed}"
+    );
 }

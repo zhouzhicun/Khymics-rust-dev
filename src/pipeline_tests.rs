@@ -1834,7 +1834,7 @@ fn managed_consumers_require_the_exact_metadata_resolver_output() {
         }
         let mut m = Model::load(&data).unwrap();
         // A verbose label must not leave an otherwise dead slot load.
-        m.md.methods[0].name = "LongName".repeat(24);
+        m.md.methods[0].name = "LongName".repeat(24).into();
         m.md.types[0].generic_container = -1;
         m.helpers.insert(
             0x4200,
@@ -1888,7 +1888,7 @@ fn eliminate_scaled_addresses_only_for_complete_array_uses() {
         let f = &mut m.md.methods[0];
         f.flags |= 16;
         let mut index = f.parameters[0].clone();
-        index.name = "index".to_owned();
+        index.name = "index".to_owned().into();
         f.return_type = index.type_index;
         f.parameters[0].type_index = 17;
         f.parameters.push(index);
@@ -2083,4 +2083,87 @@ fn direct_arguments_require_a_boolean_signature_and_canonical_bits() {
         let body = call(kind, word);
         assert!(body.contains(expected), "{body}");
     }
+}
+
+#[test]
+fn converted_fp_select_keeps_a_signed_word_and_exact_infinity() {
+    for (literal, transfer, flag, convert, expected) in [
+        (
+            0xd2effe08,
+            0x9e670101,
+            0x1e612000,
+            0x1e780009,
+            "double.PositiveInfinity",
+        ),
+        (
+            0xd2fffe08,
+            0x9e670101,
+            0x1e612000,
+            0x1e700009,
+            "double.NegativeInfinity",
+        ),
+        (
+            0x52aff008,
+            0x1e270101,
+            0x1e212000,
+            0x1e300009,
+            "float.PositiveInfinity",
+        ),
+        (
+            0x52bff008,
+            0x1e270101,
+            0x1e212000,
+            0x1e380009,
+            "float.NegativeInfinity",
+        ),
+    ] {
+        let build = |op| {
+            run(&[
+                literal, op, transfer, 0x52b00008, flag, 0x1a890100, 0xd65f03c0,
+            ])
+            .source
+        };
+        let signed = build(convert);
+        assert!(
+            signed.contains(expected)
+                && signed.contains("int.MinValue")
+                && !signed.contains("Bitcast_"),
+            "{signed}"
+        );
+        let unsigned = build(convert | (1 << 16));
+        assert!(
+            !unsigned.contains("int.MinValue") && unsigned.contains("0x80000000"),
+            "{unsigned}"
+        );
+    }
+    let nan = run(&[0xd2efff08, 0x9e670101, 0x1e612000, 0x1a9f17e0, 0xd65f03c0]).source;
+    assert!(
+        !nan.contains("Infinity") && nan.contains("Bitcast_d"),
+        "{nan}"
+    );
+}
+
+#[test]
+fn converted_selection_observes_zero_extension_of_w_writes() {
+    let code = [
+        0xd2effe08, 0x1e780009, 0x9e670101, 0x52b00008, 0x1e612000, 0x1a890100, 0xd65f03c0,
+    ];
+    for (kind, expected) in [
+        (9u64, "(uint)("),
+        (10, "(long)(uint)("),
+        (11, "(ulong)(uint)("),
+    ] {
+        let mut pair = example(&code);
+        pair.elf[0x818..0x820].copy_from_slice(&(kind << 16).to_le_bytes());
+        let model = Model::load(&pair).unwrap();
+        let text = recover(&model, 0, 128, true).unwrap().source;
+        assert!(
+            text.contains("int.MinValue") && text.contains(expected),
+            "{text}"
+        );
+    }
+    let mut wide = code.to_vec();
+    wide.insert(6, 0xd360fc00); // lsr x0, x0, #32
+    let text = run(&wide).source;
+    assert!(!text.contains("int.MinValue"), "{text}");
 }

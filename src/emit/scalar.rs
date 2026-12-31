@@ -334,6 +334,83 @@ fn enum_argument(name: &str, value: &str, number: i64, kind: u8) -> String {
 }
 
 impl Writer<'_> {
+    // C# promotes the ternary int/uint pair to long. When FCVT writes
+    // a signed W result, retain the exact 32-bit pattern of the
+    // alternate arm without widening or changing its sign.
+    fn select_signed_word(&self, s: &Step, arm: usize, other: usize) -> Option<String> {
+        if !s.ins.operands.first()?.starts_with('w') {
+            return None;
+        }
+        let bits = u32::try_from(self.constants.stored_bits(s, arm)?).ok()?;
+        if bits <= i32::MAX as u32 {
+            return None;
+        }
+        let src = reg(s.ins.operands.get(other)?)?;
+        let value = s.read(src)?;
+        let convert = self.g.steps[self.at.saturating_sub(16)..self.at]
+            .iter()
+            .rev()
+            .find(|x| x.written(src) == Some(value))?;
+        if !matches!(
+            convert.ins.mnemonic.as_str(),
+            "fcvtzs" | "fcvtms" | "fcvtps" | "fcvtas" | "fcvtns"
+        ) || convert.ins.operands.len() != 2
+            || !convert.ins.operands.first()?.starts_with('w')
+            || !convert.ins.operands.get(1)?.starts_with(['s', 'd'])
+        {
+            return None;
+        }
+        Some(if bits == 1 << 31 {
+            "int.MinValue".into()
+        } else {
+            (bits as i32).to_string()
+        })
+    }
+
+    // A W write clears the upper half of X. Only specialize a selection
+    // for a proven use, and zero-extend *both* paths at a wider return.
+    pub(super) fn converted_select(&self, s: &Step, left: &str, right: &str) -> Option<String> {
+        let dst = reg(s.ins.operands.first()?)?;
+        let value = s.written(dst)?;
+        if self.g.uses[value as usize] != 1 {
+            return None;
+        }
+        let (a, b) = if let Some(a) = self.select_signed_word(s, 1, 2) {
+            (a, right.to_owned())
+        } else {
+            (left.to_owned(), self.select_signed_word(s, 2, 1)?)
+        };
+        let consumer = self.g.steps[self.at + 1..]
+            .iter()
+            .take(16)
+            .find(|x| x.read(dst) == Some(value))?;
+        let expr = format!("({} ? {a} : {b})", self.branch(s));
+        if consumer.ins.flow == Flow::Return && dst == 0 {
+            let ret = self.model.md.methods[self.id].return_type;
+            let ty = self.model.info(ret as u32)?;
+            return match (ty.by_ref, ty.kind) {
+                (false, 8) => Some(expr),
+                (false, 9) => Some(format!("unchecked((uint){expr})")),
+                (false, 10 | 11) => {
+                    Some(format!("unchecked(({})(uint){expr})", self.model.ty(ret)))
+                }
+                _ => None,
+            };
+        }
+        // A four-byte store only observes the low bits. A pointer use
+        // in the address or a store of X is not the same observation.
+        let memory = consumer.ins.memory.as_ref()?;
+        (matches!(consumer.ins.mnemonic.as_str(), "str" | "stur")
+            && consumer
+                .ins
+                .operands
+                .first()
+                .is_some_and(|v| v.starts_with('w') && reg(v) == Some(dst))
+            && reg(&memory.base) != Some(dst)
+            && memory.index.as_deref().and_then(reg) != Some(dst))
+        .then_some(expr)
+    }
+
     // Integer parameter signedness can be lost even when its bits are
     // untouched. Follow only register moves, stopping at truncation or
     // redefinition. Do not turn a W copy into an X pointer alias.
@@ -656,7 +733,7 @@ impl Writer<'_> {
     // equality when metadata fixes both operand types and the result type.
     pub(super) fn equality(&self, id: usize, args: &[String]) -> Option<String> {
         let m = &self.model.md.methods[id];
-        let symbol = match m.name.as_str() {
+        let symbol = match m.name.as_ref() {
             "op_Equality" => "==",
             "op_Inequality" => "!=",
             _ => return None,

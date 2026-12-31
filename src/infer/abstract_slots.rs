@@ -430,7 +430,7 @@ mod tests {
         m.md.methods[1].slot = 1;
         m.md.methods[1].flags = 0x46;
         assert_eq!(test(&m), None);
-        m.md.methods[1].name.push('_');
+        m.md.methods[1].name.to_mut().push('_');
         assert_eq!(test(&m), Some(0));
     }
 

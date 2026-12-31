@@ -7,7 +7,7 @@ fn signature<'a>(
     s: &Step,
     m: &'a Model<'_>,
     a: &'a Analysis,
-) -> Option<(&'a MethodDef, &'a MethodDef)> {
+) -> Option<(&'a MethodDef<'a>, &'a MethodDef<'a>)> {
     let direct = if let Flow::Call(target) = s.ins.flow {
         if m.helpers.contains_key(&target) {
             return None;

@@ -70,7 +70,7 @@ fn model<'a>(input: &'a Inputs, types: &[i32]) -> Model<'a> {
     m.md.fields = types
         .iter()
         .map(|&type_index| FieldDef {
-            name: String::new(),
+            name: Default::default(),
             type_index,
             token: 0,
         })
@@ -289,7 +289,7 @@ fn one_word_struct_uses_the_original_signature_and_one_integer_register() {
         m
     }
     let m = build(&input);
-    let mut f = m.md.methods[0].clone();
+    let mut f = m.md.methods[0].owned_signature();
     f.name = "Map".into();
     f.flags = 64;
     f.generic_container = -1;

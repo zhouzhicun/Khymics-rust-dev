@@ -32,7 +32,7 @@ pub(super) fn private_target(s: &Step, hidden: u8) -> bool {
 /// availability and balanced epilogue must still be checked by bind_tails.
 pub(super) struct Tail {
     pub method: usize,
-    pub signature: crate::metadata::MethodDef,
+    pub signature: crate::metadata::MethodDef<'static>,
     pub suffix: String,
 }
 

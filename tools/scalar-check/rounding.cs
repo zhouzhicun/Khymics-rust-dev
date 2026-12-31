@@ -48,6 +48,13 @@ static void CheckRounding()
     }
     void Test(double d)
     {
+        BigInteger truncated = double.IsFinite(d) ? Rounded(d, 'Z') : 0;
+        int signed = double.IsPositiveInfinity(d) ? int.MinValue
+            : (int)Clamp(d, truncated, int.MinValue, int.MaxValue);
+        uint word = unchecked((uint)signed);
+        if (SelectI(d) != signed || SelectU(d) != word || SelectL(d) != word || SelectUL(d) != word)
+            throw new Exception($"Word selection at {d:R} expected {signed} or {word}");
+        count += 4;
         float s = (float)d;
         Verify(s, 'N', Round32NF(s), Round32NI(s), Round32NU(s), Round32NL(s), Round32NUL(s));
         Verify(s, 'A', Round32AF(s), Round32AI(s), Round32AU(s), Round32AL(s), Round32AUL(s));

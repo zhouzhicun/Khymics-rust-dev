@@ -2,24 +2,24 @@
 //! parent_type and return_type) index the native registration, not `types`.
 //! Definition ranges and method.declaring_type are local table indices.
 use anyhow::{Context, Result, bail, ensure};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 mod defaults;
 
 #[derive(Debug)]
-pub struct Metadata {
+pub struct Metadata<'a> {
     pub version: u32,
-    defaults: defaults::Defaults,
-    /// One copy of the literal heap, including embedded NULs. A range may
+    defaults: defaults::Defaults<'a>,
+    /// Borrow the literal heap, including embedded NULs. A range may
     /// be shared by several entries in the old length/offset format.
-    pub literal_data: Vec<u8>,
+    pub literal_data: Cow<'a, [u8]>,
     pub literal_ranges: Vec<Range<u32>>,
     /// (runtime type index, field ordinal within that type).
     pub field_refs: Vec<(i32, i32)>,
     pub images: Vec<Image>,
     pub assemblies: Vec<AssemblyDef>,
     pub types: Vec<TypeDef>,
-    pub methods: Vec<MethodDef>,
-    pub fields: Vec<FieldDef>,
+    pub methods: Vec<MethodDef<'a>>,
+    pub fields: Vec<FieldDef<'a>>,
     pub properties: Vec<PropertyDef>,
     pub events: Vec<EventDef>,
     pub nested_types: Vec<u32>,
@@ -81,8 +81,8 @@ pub struct TypeDef {
 }
 
 #[derive(Debug, Clone)]
-pub struct MethodDef {
-    pub name: String,
+pub struct MethodDef<'a> {
+    pub name: Cow<'a, str>,
     pub declaring_type: u32,
     pub token: u32,
     pub return_type: i32,
@@ -91,19 +91,46 @@ pub struct MethodDef {
     pub slot: u16,
     pub generic_container: i32,
     pub parameter_start: u32,
-    pub parameters: Vec<Parameter>,
+    pub parameters: Vec<Parameter<'a>>,
+}
+
+impl MethodDef<'_> {
+    /// A closed signature in the analysis cache owns its names so that
+    /// it doesn't tie the entire analysis to the raw input buffer.
+    pub(crate) fn owned_signature(&self) -> MethodDef<'static> {
+        MethodDef {
+            name: Cow::Owned(self.name.to_string()),
+            declaring_type: self.declaring_type,
+            token: self.token,
+            return_type: self.return_type,
+            flags: self.flags,
+            impl_flags: self.impl_flags,
+            slot: self.slot,
+            generic_container: self.generic_container,
+            parameter_start: self.parameter_start,
+            parameters: self
+                .parameters
+                .iter()
+                .map(|p| Parameter {
+                    name: Cow::Owned(p.name.to_string()),
+                    token: p.token,
+                    type_index: p.type_index,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-pub struct Parameter {
-    pub name: String,
+pub struct Parameter<'a> {
+    pub name: Cow<'a, str>,
     pub type_index: i32,
     pub token: u32,
 }
 
 #[derive(Debug, Clone)]
-pub struct FieldDef {
-    pub name: String,
+pub struct FieldDef<'a> {
+    pub name: Cow<'a, str>,
     pub type_index: i32,
     pub token: u32,
 }
@@ -186,8 +213,13 @@ struct Names<'a> {
     bytes: &'a [u8],
     remaining: usize,
 }
-impl Names<'_> {
+impl<'a> Names<'a> {
     fn read(&mut self, row: &mut Cursor<'_>) -> Result<String> {
+        Ok(self.borrow(row)?.to_owned())
+    }
+    // Many method, parameter and field names point into the same heap.
+    // Validate every reference, but keep the bytes shared with the input.
+    fn borrow(&mut self, row: &mut Cursor<'_>) -> Result<&'a str> {
         let index = row.u32()? as usize;
         let bytes = self
             .bytes
@@ -202,9 +234,7 @@ impl Names<'_> {
             .remaining
             .checked_sub(len)
             .context("excessive metadata name expansion")?;
-        Ok(std::str::from_utf8(&bytes[..len])
-            .context("invalid UTF-8 metadata name")?
-            .to_owned())
+        std::str::from_utf8(&bytes[..len]).context("invalid UTF-8 metadata name")
     }
 }
 
@@ -417,7 +447,7 @@ fn literal_ranges(table: Table<'_>, version: u32, data_size: u32) -> Result<Vec<
     Ok(ranges)
 }
 
-impl Metadata {
+impl<'a> Metadata<'a> {
     /// Returns only exact UTF-8 strings. An out-of-range index or an isolated
     /// UTF-16 surrogate encoded as WTF-8 must not produce invented text.
     pub fn literal(&self, index: u32) -> Option<&str> {
@@ -436,7 +466,7 @@ impl Metadata {
         self.field_refs.len()
     }
 
-    pub fn parse(data: &[u8]) -> Result<Self> {
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
         let mut header = Cursor(data);
         ensure!(
             header.u32()? == 0xfab1_1baf,
@@ -602,7 +632,7 @@ impl Metadata {
         };
 
         let fields = fields.read("fields", param_size, |r| {
-            let name = names.read(r)?;
+            let name = Cow::Borrowed(names.borrow(r)?);
             let type_index = r.index(type_idx)?;
             if custom_attribute {
                 r.u32()?;
@@ -782,7 +812,7 @@ impl Metadata {
         let mut next_parameter = 0;
         let mut method_id = 0;
         let methods = methods.read("methods", method_fixed + param_idx, |r| {
-            let name = names.read(r)?;
+            let name = Cow::Borrowed(names.borrow(r)?);
             let declaring_type = r.index(type_def)? as u32;
             let owner = types
                 .get(declaring_type as usize)
@@ -827,7 +857,7 @@ impl Metadata {
                 .chunks_exact(param_size)
             {
                 let mut p = Cursor(row);
-                let name = names.read(&mut p)?;
+                let name = Cow::Borrowed(names.borrow(&mut p)?);
                 let token = p.u32()?;
                 if custom_attribute {
                     p.u32()?;
@@ -856,7 +886,7 @@ impl Metadata {
             version,
             defaults: defaults::Defaults::read(tables[7], tables[8].bytes, type_idx)
                 .unwrap_or_default(),
-            literal_data: tables[1].bytes.to_vec(),
+            literal_data: Cow::Borrowed(tables[1].bytes),
             literal_ranges,
             field_refs,
             images,

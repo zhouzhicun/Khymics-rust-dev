@@ -1,11 +1,15 @@
-//! Verify the order of two fields in an auto-layout generic value using a
+//! Verify field order in an auto-layout generic value using a
 //! registered native constructor. Canonical sharing may replace a managed
 //! reference with System.Object but never a value type with a placeholder.
 use super::*;
 use crate::arm64::{Flow, decode};
 
 pub(super) fn confirmed(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> bool {
-    witness(m, t, members, bytes).is_some()
+    if members.len() == 3 {
+        mixed_record(m, t, members, bytes).is_some()
+    } else {
+        witness(m, t, members, bytes).is_some()
+    }
 }
 
 fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> Option<()> {
@@ -253,4 +257,169 @@ mod tests {
             assert!(!check(&bad, 1, 32));
         }
     }
+}
+
+// A mixed two-word record can carry two 32-bit scalars in its first word
+// and a managed reference in the second. Neither the size nor an open
+// definition's offsets establish that ordering. Require the actual stores
+// in an exact or reference-shared constructor, including the card mark.
+fn mixed_record(m: &Model<'_>, t: TypeInfo, fields: &[Field], bytes: i64) -> Option<()> {
+    let [a, b, c] = fields else { return None };
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    if bytes != 16
+        || pack(d)? != 8
+        || [a.offset, b.offset, c.offset] != [HEADER, HEADER + 4, HEADER + 8]
+        || [a.width, b.width, c.width] != [4, 4, 8]
+    {
+        return None;
+    }
+    let args = arguments(m, t, d)?;
+    if [a.ty, b.ty, c.ty] != args.as_slice() {
+        return None;
+    }
+    let scalar = |index| {
+        let f = m.info(index as u32)?;
+        (!f.by_ref && matches!(f.kind, 8 | 9 | 12)).then_some(f.kind)
+    };
+    let first = scalar(a.ty)?;
+    let second = scalar(b.ty)?;
+    if !reference(m, m.info(c.ty as u32)?) {
+        return None;
+    }
+    let mut found = None;
+    for &(spec, pc) in m.layout_ctors.get(&owner)? {
+        let mid = m.native.method_spec(spec)? as usize;
+        let method = m.md.methods.get(mid)?;
+        if method.declaring_type != owner
+            || method.parameters.len() != 3
+            || method.flags & 0x2450 != 0
+            || m.info(method.return_type as u32)?.kind != 1
+        {
+            continue;
+        }
+        let actual = m.native.owner_arguments(spec, 3)?;
+        let matches = fields
+            .iter()
+            .zip(&method.parameters)
+            .enumerate()
+            .all(|(i, (f, p))| {
+                let check = || {
+                    let field = m.info(m.md.fields.get(f.number)?.type_index as u32)?;
+                    let param = m.info(p.type_index as u32)?;
+                    let var = m.md.generic_parameters.get(field.data as usize)?;
+                    let instantiated = m.info(f.ty as u32)?;
+                    let raw = m.native.type_at(*actual.get(i)?)?;
+                    Some(
+                        field.kind == 0x13
+                            && field.attributes & 0x50 == 0
+                            && var.owner as i32 == d.generic_container
+                            && usize::from(var.number) == i
+                            && !field.by_ref
+                            && !param.by_ref
+                            && field.kind == param.kind
+                            && field.data == param.data
+                            && !raw.by_ref
+                            && ((raw.kind == instantiated.kind && raw.data == instantiated.data)
+                                || (i == 2 && raw.kind == 0x1c)),
+                    )
+                };
+                check() == Some(true)
+            });
+        if matches && found.replace(pc).is_some_and(|prev| prev != pc) {
+            return None;
+        }
+    }
+    let pc = found?;
+    let code = m.native.bytes_at(pc, 16)?;
+    mixed_stores(code, pc, [first, second], |to| {
+        m.helpers
+            .get(&to)
+            .is_some_and(|h| h.name == "il2cpp_codegen_write_barrier_dirty")
+    })
+    .then_some(())
+}
+
+fn mixed_stores(code: &[u8], pc: u64, kinds: [u8; 2], barrier: impl Fn(u64) -> bool) -> bool {
+    let (mut gpr, mut fp) = (1u32, 0u32);
+    let scalar = kinds.map(|k| {
+        if k == 12 {
+            let i = fp;
+            fp += 1;
+            (true, i)
+        } else {
+            let i = gpr;
+            gpr += 1;
+            (false, i)
+        }
+    });
+    let mut mask = 0;
+    let mut card = false;
+    for (i, bytes) in code.as_chunks::<4>().0.iter().take(4).enumerate() {
+        let word = u32::from_le_bytes(*bytes);
+        if card {
+            return matches!(decode(word,pc+4*i as u64).flow, Flow::Jump(t) if barrier(t));
+        }
+        let rd = word & 31;
+        if (word >> 5) & 31 != 0 {
+            return false;
+        }
+        match word & 0xffc0_0000 {
+            // STP S,S or W,W with signed offset zero and no writeback.
+            0x2d00_0000 | 0x2900_0000 if mask == 0 && (word >> 15) & 127 == 0 => {
+                let vector = word & (1 << 26) != 0;
+                if scalar != [(vector, rd), (vector, (word >> 10) & 31)] {
+                    return false;
+                }
+                mask = 3;
+            }
+            // STR S or W in either order.
+            0xbd00_0000 | 0xb900_0000 => {
+                let n = ((word >> 10) & 4095) as usize;
+                if n > 1 || mask & (1 << n) != 0 || scalar[n] != (word & (1 << 26) != 0, rd) {
+                    return false;
+                }
+                mask |= 1 << n;
+            }
+            // STR X,[X0,#8]! also forms the exact barrier address.
+            0xf800_0000 if mask == 3 && (word & 0x003f_ffff) == (0x8c00 | gpr) => card = true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_records_follow_the_abi_and_require_the_reference_store() {
+    let check = |ops: &[u32], kinds| {
+        let bytes: Vec<_> = ops.iter().flat_map(|op| op.to_le_bytes()).collect();
+        mixed_stores(&bytes, 0x1000, kinds, |pc| pc == 0x1100)
+    };
+    let both = [0x2d000400, 0xf8008c01, 0x1400003e];
+    assert!(check(&both, [12, 12]));
+    for (n, invalid) in [
+        (0, 0x2d000001),
+        (0, 0x2d008400),
+        (0, 0x2d000420),
+        (1, 0xf8008c02),
+        (1, 0xf8000c01),
+        (1, 0xf9000401),
+        (2, 0x1400003f),
+        (2, 0xd65f03c0),
+    ] {
+        let mut words = both;
+        words[n] = invalid;
+        assert!(!check(&words, [12, 12]));
+    }
+    assert!(!check(&both, [8, 12]));
+    assert!(check(
+        &[0xb9000401, 0xbd000000, 0xf8008c02, 0x1400003d],
+        [12, 8]
+    ));
+    assert!(!check(
+        &[0xbd000000, 0xbd000000, 0xf8008c02, 0x1400003d],
+        [12, 8]
+    ));
+    assert!(check(&[0x29000801, 0xf8008c03, 0x1400003e], [9, 8]));
 }

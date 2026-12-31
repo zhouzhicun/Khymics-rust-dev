@@ -70,6 +70,43 @@ impl Constants {
     pub(crate) fn scalar_float(&self, id: Id, width: u8) -> Option<String> {
         Self::float_literal(*self.0.get(&id)?, i64::from(width) / 8)
     }
+    // FMOV writes the low bits of the register and clears every higher
+    // bit. The scalar consumer can request a different view of those bits.
+    pub(crate) fn crossed_literal(&self, id: Id, width: u8) -> Option<String> {
+        // Only D -> S can expose a NaN after a change of width. Retain
+        // every bit, including the sign and payload of that low word.
+        let bits = *self.0.get(&id)? as u32;
+        if width == 32 && f32::from_bits(bits).is_nan() {
+            return Some(format!(
+                "System.BitConverter.Int32BitsToSingle(unchecked((int)0x{bits:x}U))"
+            ));
+        }
+        self.moved_literal(id, width)
+    }
+    fn moved_literal(&self, id: Id, width: u8) -> Option<String> {
+        let bits = *self.0.get(&id)?;
+        let (number, ty) = match width {
+            32 => (f64::from(f32::from_bits(bits as u32)), "float"),
+            64 => (f64::from_bits(bits as u64), "double"),
+            _ => return None,
+        };
+        if number.is_nan() {
+            return None;
+        }
+        if number.is_infinite() {
+            let sign = if number.is_sign_negative() {
+                "Negative"
+            } else {
+                "Positive"
+            };
+            return Some(format!("{ty}.{sign}Infinity"));
+        }
+        Some(if width == 32 {
+            format!("{:?}f", number as f32)
+        } else {
+            format!("{number:?}d")
+        })
+    }
     pub(crate) fn float_literal(bits: u128, bytes: i64) -> Option<String> {
         match bytes {
             4 => {
@@ -168,20 +205,14 @@ impl Constants {
             return self.vector_bits(id);
         }
         if step.ins.mnemonic == "fmov" {
-            let single = step.ins.operands[0].starts_with('s');
-            let number = if single {
-                f64::from(f32::from_bits(value as u32))
-            } else {
-                f64::from_bits(value as u64)
-            };
-            if number.is_finite() {
-                return Some(if single {
-                    format!("{:?}f", number as f32)
+            return self.moved_literal(
+                id,
+                if step.ins.operands[0].starts_with('s') {
+                    32
                 } else {
-                    format!("{number:?}d")
-                });
-            }
-            return None;
+                    64
+                },
+            );
         }
         if step.ins.simd_shift.is_some()
             || (step.ins.operands[0].starts_with('v')

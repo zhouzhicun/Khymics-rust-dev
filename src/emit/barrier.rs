@@ -107,7 +107,7 @@ impl Writer<'_> {
         })
     }
 
-    fn dirty(&self, block: &Block, index: usize) -> Option<(Id, bool)> {
+    pub(super) fn dirty(&self, block: &Block, index: usize) -> Option<(Id, bool)> {
         let call = &self.g.steps[index];
         let (target, tail) = match call.ins.flow {
             Flow::Call(t) => (t, false),

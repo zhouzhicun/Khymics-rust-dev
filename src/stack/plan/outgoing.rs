@@ -55,7 +55,7 @@ impl Scan {
             let def = &m.md.methods[id];
             if def.generic_container >= 0
                 || m.typedef(def.declaring_type).generic_container >= 0
-                || matches!(def.name.as_str(), ".ctor" | ".cctor")
+                || matches!(def.name.as_ref(), ".ctor" | ".cctor")
                 || a.specialized.contains_key(&call.ins.pc)
                 || m.helpers.contains_key(&target)
                 || def.parameters.len() > 64

@@ -1,6 +1,7 @@
 //! IL2CPP can coalesce adjacent stores or consume part of an integer
 //! field. Decode the little-endian pieces only with exact layout evidence.
 mod copy;
+mod transfer;
 use super::*;
 use crate::graph::Block;
 use crate::infer::{Field, Span};

@@ -529,7 +529,8 @@ fn measured_abi(
     if (t.kind == 0x11 && !sizes.contains(&registered_size(m, owner)?))
         || (t.kind == 0x15
             && d.flags & 0x18 != 8
-            && (!return_only || d.field_count != 2 || !m.layout_ctors.contains_key(&owner)))
+            && (!(return_only && d.field_count == 2 || d.field_count == 3 && sizes.contains(&16))
+                || !m.layout_ctors.contains_key(&owner)))
     {
         return None;
     }

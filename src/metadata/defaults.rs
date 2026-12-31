@@ -1,54 +1,73 @@
-//! Only retain the bytes needed to read integral field constants. The
-//! shared default heap may also contain long strings and array data.
+//! Default values share the input heap with parameter constants and arrays.
+//! A method-only replay need not decode the field table or copy its values.
 use super::{Cursor, Table, measured_index};
 use anyhow::Result;
-
-#[derive(Debug)]
-struct Entry {
-    field: u32,
-    ty: u32,
-    size: u8,
-    bytes: [u8; 8],
-}
+use std::sync::OnceLock;
 
 #[derive(Default, Debug)]
-pub(super) struct Defaults(Vec<Entry>);
-
-impl Defaults {
-    pub(super) fn read(table: Table<'_>, data: &[u8], type_width: usize) -> Result<Self> {
-        // Through v39 field and data indices are always 32 bits. The
-        // runtime type index may be narrowed in directories with counts.
-        let width = measured_index(table, 8, type_width)?;
-        let count = table.len(8 + width)?;
-        let mut entries = Vec::with_capacity(count);
-        let mut reader = Cursor(table.bytes);
-        for _ in 0..count {
-            let field = reader.u32()?;
-            let ty = reader.index(width)? as u32;
-            let start = reader.u32()? as usize;
-            let span = data.get(start..).unwrap_or_default();
-            let size = span.len().min(8);
-            let mut bytes = [0; 8];
-            bytes[..size].copy_from_slice(&span[..size]);
-            entries.push(Entry {
-                field,
-                ty,
-                size: size as u8,
-                bytes,
-            });
-        }
-        // Multiple rows for the same field are legal. Keep the first one
-        // in file order even when it has a missing value.
-        entries.sort_by_key(|e| e.field);
-        entries.dedup_by_key(|e| e.field);
-        Ok(Self(entries))
-    }
-    fn lookup(&self, id: u32) -> Option<(u32, &[u8])> {
-        let e = &self.0[self.0.binary_search_by_key(&id, |e| e.field).ok()?];
-        (e.size != 0).then_some((e.ty, &e.bytes[..usize::from(e.size)]))
-    }
+pub(super) struct Defaults<'a> {
+    rows: &'a [u8],
+    data: &'a [u8],
+    width: usize,
+    // Most files are ordered by field index. Only unordered tables need
+    // a secondary index. Empty means that the original order is usable.
+    order: OnceLock<Vec<usize>>,
 }
 
+impl<'a> Defaults<'a> {
+    pub(super) fn read(table: Table<'a>, data: &'a [u8], type_width: usize) -> Result<Self> {
+        // Through v39 field and data indices are always 32 bits. Only
+        // the runtime type index may be narrowed.
+        let width = measured_index(table, 8, type_width)?;
+        table.len(8 + width)?;
+        Ok(Self {
+            rows: table.bytes,
+            data,
+            width,
+            order: OnceLock::new(),
+        })
+    }
+
+    fn lookup(&self, id: u32) -> Option<(u32, &[u8])> {
+        let stride = 8 + self.width;
+        let count = self.rows.len() / stride;
+        let row = |index: usize| &self.rows[index * stride..][..stride];
+        // The stride and exact count were checked when opening the table.
+        let field = |index| u32::from_le_bytes(*row(index).first_chunk().unwrap());
+        let order = self.order.get_or_init(|| {
+            if (0..count).map(field).is_sorted() {
+                Vec::new()
+            } else {
+                let mut rows: Vec<_> = (0..count).collect();
+                rows.sort_by_key(|&i| field(i));
+                rows
+            }
+        });
+        // Lower bound preserves the first entry of a repeated field,
+        // including an unusable one. Never substitute the next value.
+        let physical = |i| order.get(i).copied().unwrap_or(i);
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if field(physical(mid)) < id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == count {
+            return None;
+        }
+        let mut reader = Cursor(row(physical(lo)));
+        if reader.u32().ok()? != id {
+            return None;
+        }
+        let ty = u32::try_from(reader.index(self.width).ok()?).ok()?;
+        let start = reader.u32().ok()? as usize;
+        let bytes = self.data.get(start..)?;
+        (!bytes.is_empty()).then_some((ty, &bytes[..bytes.len().min(8)]))
+    }
+}
 fn compressed(data: &[u8]) -> Option<u32> {
     let (&head, rest) = data.split_first()?;
     Some(match head {
@@ -83,7 +102,7 @@ fn integral(data: &[u8], kind: u8, packed: bool) -> Option<i128> {
     })
 }
 
-impl super::Metadata {
+impl super::Metadata<'_> {
     pub(crate) fn integral_default(&self, field: u32, kind: u8) -> Option<(u32, i128)> {
         let (ty, data) = self.defaults.lookup(field)?;
         Some((ty, integral(data, kind, self.version >= 29)?))
@@ -145,5 +164,29 @@ mod tests {
         assert_eq!(ty, 307);
         assert_eq!(integral(data, 8, true), None);
         assert_eq!(integral(data, 4, true), Some(-128));
+    }
+    #[test]
+    fn ordered_defaults_stay_borrowed_and_keep_the_first_match() {
+        let data = [3, 5, 7, 9];
+        let mut rows = vec![];
+        for (field, start) in [(1u32, 0u32), (3, 1), (3, 2), (8, 3)] {
+            rows.extend(field.to_le_bytes());
+            rows.push(12u8);
+            rows.extend(start.to_le_bytes());
+        }
+        let table = Table {
+            bytes: &rows,
+            count: Some(4),
+        };
+        let values = Defaults::read(table, &data, 4).unwrap();
+        assert!(values.order.get().is_none());
+        for key in [0, 2, 4, 9, u32::MAX] {
+            assert_eq!(values.lookup(key), None);
+        }
+        assert_eq!(values.lookup(1), Some((12, &data[..])));
+        assert_eq!(values.lookup(3).unwrap().1.as_ptr(), data[1..].as_ptr());
+        assert_eq!(values.lookup(8), Some((12, &data[3..])));
+        assert!(values.order.get().unwrap().is_empty());
+        assert!(Defaults::default().lookup(0).is_none());
     }
 }
