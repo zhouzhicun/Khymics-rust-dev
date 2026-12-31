@@ -145,6 +145,7 @@ pub(crate) enum Access {
         extend: Option<bool>,
         delta: i64,
         element: Option<i32>,
+        member: Option<usize>,
     },
 }
 #[derive(Debug, Clone, Copy)]
@@ -456,7 +457,14 @@ impl Analysis {
                         a.offset = 32;
                         a.index = Some((counter, 3, None));
                     }
-                    if a.offset < 32 || width(m, elem)? != bytes || (a.offset - 32) % bytes != 0 {
+                    if a.offset < 32 {
+                        return None;
+                    }
+                    let stride = width(m, elem)?;
+                    if load && bytes == 8 && stride > bytes && matches!(elem.kind, 0x11 | 0x15) {
+                        return elements::reference_slot(m, info.data, elem, a, stride);
+                    }
+                    if stride != bytes || (a.offset - 32) % bytes != 0 {
                         return None;
                     }
                     if let Some((_, scale, _)) = a.index
@@ -471,6 +479,7 @@ impl Analysis {
                         extend: a.index.and_then(|v| v.2),
                         delta: (a.offset - 32) / bytes,
                         element,
+                        member: None,
                     })
                 } else if !info.by_ref {
                     let offset = self.member_offset(m, info, a)?;
@@ -1087,7 +1096,7 @@ impl Analysis {
         a.constructed_results(g, m, facts);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             a.returned_references = stack::returned_references(g, m);
-            a.reference_spills = stack::reference_spills(g, m);
+            a.reference_spills = stack::reference_spills(g, m, |_| false);
         }
         a.solve(g, m, method, facts);
         if let Some(e) = a.enumeration(g, m, facts) {

@@ -11,7 +11,7 @@ pub struct Switch {
     /// The checked register and the actual index may differ after a
     /// call. In this case keep the physical dispatch for the default.
     pub(crate) residual: bool,
-    /// Unsigned W comparison against precisely this unmodified index.
+    /// An unsigned W comparison against these same low 32 selector bits.
     /// The bounded edge must be the physical fallthrough.
     pub(crate) direct_guard: bool,
     pub(crate) cases: Vec<(u64, Vec<usize>)>,
@@ -641,7 +641,11 @@ pub(super) fn recognize<'a>(
     }
     let direct_guard = if let Some(g) = &guard {
         let cmp = usize::try_from(g.proof.checked_sub(entry)? / 4).ok()?;
-        !g.taken && g.spill.is_none() && before == load && ins.get(cmp)?.word >> 31 == 0
+        // A chain of exact W/X MOVs preserves all bits used by the
+        // emitted uint selector, including on the out-of-range path.
+        // A shifted or reloaded index only proves which rows are possible.
+        // The renderer separately rejects dispatchers with emitted work.
+        !g.taken && g.spill.is_none() && shifted.is_none() && ins.get(cmp)?.word >> 31 == 0
     } else {
         false
     };
@@ -1015,6 +1019,7 @@ mod tests {
             assert_eq!(sw.cases, [(0x4028, vec![0]), (0x4030, vec![1, 2])]);
             assert_eq!(g.steps[sw.load].read(sw.index), g.steps[5].written(1));
             assert!(!sw.skip(4) && !sw.skip(5) && !sw.residual);
+            assert!(!sw.direct_guard);
             preserved(&build(&words, &[0, 2]));
             words[2] = (words[2] & !15) | 2; // b.hs, exclusive maximum
             let g = build(&words, &[0, 2]);
@@ -1387,6 +1392,7 @@ mod tests {
                 .as_ref()
                 .unwrap_or_else(|| panic!("selector {setup:x?} {index}"));
             assert_eq!(sw.index, index as Reg);
+            assert!(sw.direct_guard);
             assert!(!sw.skip(4));
             assert_eq!(
                 g.steps[sw.load].read(index as Reg),
@@ -1627,7 +1633,7 @@ mod tests {
         let render = |words: &[u32], side_effect: bool| {
             let g = build(words, &[0, 2, 4]);
             let mut names = vec![String::new(); g.uses.len()];
-            let join = &g.blocks[g.index[&0x4030]];
+            let join = &g.blocks[g.index[&g.blocks[0].edges[0]]];
             for phi in &join.phis {
                 if phi.reg == 0 {
                     names[phi.id as usize] = "result".into();
@@ -1635,7 +1641,7 @@ mod tests {
                         names[id as usize] = if p.is_some_and(|i| i < 2) {
                             "original".into()
                         } else {
-                            format!("v{:X}", g.blocks[p.unwrap()].start)
+                            format!("v{}", p.unwrap())
                         };
                     }
                 }
@@ -1671,6 +1677,17 @@ mod tests {
             side.contains("outside()") && side.contains("store(); switch"),
             "{side}"
         );
+        // MOV W3,W1 then MOV X4,X3. The two-copy dispatch still
+        // selects the original low word and preserves both join copies.
+        let mut copied = words.clone();
+        copied[2] += 2 * 32; // move the B.HI target past both MOVs
+        copied[5] = 0x3864690a; // ldrb w10,[x8,x4]
+        copied.splice(4..4, [0x2a0103e3, 0xaa0303e4]);
+        assert_eq!(render(&copied, false), code);
+        assert_eq!(render(&copied, true), side);
+        copied[1] |= 1 << 31;
+        assert!(render(&copied, false).contains("outside()"));
+
         words[1] |= 1 << 31; // An unsigned 64-bit comparison does not test (uint)index.
         assert!(render(&words, false).contains("outside()"));
     }

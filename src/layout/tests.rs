@@ -1706,3 +1706,48 @@ fn shared_pair_requires_actual_generic_bindings_and_the_exact_body() {
     m.md.types[1].bitfield = 1;
     assert_eq!(find(&m), None);
 }
+
+#[test]
+fn unboxed_reference_array_load_requires_closed_visible_field_and_correct_stride() {
+    // Marker<string> contains bool, seven bytes of padding, then T.
+    let mut input = collection_input();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x8e0..0x8e8].copy_from_slice(&0x7d0u64.to_le_bytes());
+    input.elf[0x7ba] = 14;
+    input.elf[0x798] = 6;
+    fn build(input: &Inputs) -> Model<'_> {
+        let mut m = model(input, &[2, 1]);
+        m.md.types[0].flags = 9;
+        m.md.fields[0].name = "Flag".into();
+        m.md.fields[1].name = "Payload".into();
+        m
+    }
+    let mut m = build(&input);
+    let read = [0x8b011008, 0xf9401500, 0xd65f03c0]; // add x8,x0,x1,lsl #4 ; ldr x0,[x8,#40]
+    let text = access_source(&mut m, 10, &read);
+    assert!(text.contains("].Payload"), "{text}");
+    let text = access_source(&mut m, 10, &[0xf9401c00, 0xd65f03c0]);
+    assert!(text.contains("[1].Payload"), "{text}");
+    for bad in [
+        [0x8b010c08, 0xf9401500, 0xd65f03c0], // scales by field size
+        [0x8b011008, 0xf9401100, 0xd65f03c0], // padding
+        [0x8b011008, 0xb9402900, 0xd65f03c0], // truncated reference
+        [0x8b011008, 0xfd401500, 0xd65f03c0], // SIMD register
+        [0x8b011008, 0xf9001500, 0xd65f03c0], // store
+    ] {
+        assert!(!access_source(&mut m, 10, &bad).contains("].Payload"));
+    }
+    for flags in [8, 17, 1] {
+        // internal, explicit, auto without constructor evidence
+        m.md.types[0].flags = flags;
+        assert!(!access_source(&mut m, 10, &read).contains("].Payload"));
+    }
+    m.md.types[0].flags = 9;
+    m.md.fields[0].name = "Payload".into();
+    assert!(!access_source(&mut m, 10, &read).contains("].Payload"));
+    input.elf[0x798] = 1;
+    assert!(!access_source(&mut build(&input), 10, &read).contains("].Payload"));
+    input.elf[0x798] = 6;
+    input.elf[0x7ba] = 10; // same size, integer instead of reference
+    assert!(!access_source(&mut build(&input), 10, &read).contains("].Payload"));
+}

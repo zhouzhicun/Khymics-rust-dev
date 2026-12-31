@@ -1995,7 +1995,29 @@ impl<'a> Writer<'a> {
                 extend,
                 delta,
                 element,
+                member,
             } => {
+                if let Some(member) = member {
+                    let index = if let Some(arg) = subscript {
+                        let cast = match extend {
+                            Some(true) => "int",
+                            Some(false) => "uint",
+                            None => "long",
+                        };
+                        let expr = value(arg)?;
+                        if delta == 0 {
+                            format!("unchecked(({cast})({expr}))")
+                        } else {
+                            format!("unchecked((long)({cast})({expr}) + {delta})")
+                        }
+                    } else {
+                        delta.to_string()
+                    };
+                    return Some((
+                        format!("{}[{index}].{}", value(base)?, field(member)),
+                        element?,
+                    ));
+                }
                 let index = if let Some(arg) = subscript {
                     let expr = value(arg)?;
                     let expr = match extend {

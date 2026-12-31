@@ -339,3 +339,18 @@ fn private_virtual_loads_may_span_pure_computation_and_fixed_got_addresses() {
         );
     }
 }
+
+#[test]
+fn two_slot_reads_with_a_scheduled_argument_require_a_checked_receiver() {
+    // cbz x0,ret; ldr x2,[x0]; ldr x4,[x3]; ldr x8,[x2,#24];
+    // ldr x1,[x2,#32]; blr x8; ret
+    let mut words = [
+        0xb40000c0, 0xf9400002, 0xf9400064, 0xf9400c48, 0xf9401041, CALL, RET,
+    ];
+    assert_eq!(consumed(&words, true, true), 3);
+    words[0] = 0xb40000c3; // different checked receiver
+    assert_eq!(consumed(&words, true, true), 2);
+    words[0] = 0xb40000c0;
+    words[2] = 0xf9400044; // extra use of the class
+    assert_eq!(consumed(&words, true, true), 2);
+}

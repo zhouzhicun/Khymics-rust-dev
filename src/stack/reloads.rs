@@ -6,12 +6,22 @@ use crate::arm64::{Flow, Op};
 use crate::graph::Id;
 use crate::model::Model;
 
-pub(crate) fn reference_spills(g: &Graph, m: &Model<'_>) -> HashMap<Id, Id> {
-    analyze(g, |t| {
-        m.helpers.contains_key(&t) || m.outgoing_stack(t) == Some(0)
-    })
+pub(crate) fn reference_spills(
+    g: &Graph,
+    m: &Model<'_>,
+    bound: impl Fn(&Step) -> bool,
+) -> HashMap<Id, Id> {
+    analyze(
+        g,
+        |t| m.helpers.contains_key(&t) || m.outgoing_stack(t) == Some(0),
+        bound,
+    )
 }
-fn analyze(g: &Graph, register_only: impl Fn(u64) -> bool) -> HashMap<Id, Id> {
+fn analyze(
+    g: &Graph,
+    register_only: impl Fn(u64) -> bool,
+    bound: impl Fn(&Step) -> bool,
+) -> HashMap<Id, Id> {
     let mut result = HashMap::new();
     let Some(first) = g.steps.first() else {
         return result;
@@ -62,7 +72,7 @@ fn analyze(g: &Graph, register_only: impl Fn(u64) -> bool) -> HashMap<Id, Id> {
             if s.read(SP).is_none() {
                 match ins.flow {
                     Flow::Call(t) if !known.is_empty() && !register_only(t) => known.clear(),
-                    Flow::CallIndirect => known.clear(),
+                    Flow::CallIndirect if !known.is_empty() && !bound(s) => known.clear(),
                     _ => {}
                 }
                 continue;
@@ -119,6 +129,9 @@ mod tests {
     const STORE: u32 = 0xf90007e1; // str x1,[sp,#8]
     const LOAD: u32 = 0xf94007e2; // ldr x2,[sp,#8]
     fn check(body: &[u32], source: Option<Id>) {
+        probe(body, source, |_| false);
+    }
+    fn probe(body: &[u32], source: Option<Id>, bound: impl Fn(&Step) -> bool) {
         let bytes = [0xd10083ffu32]
             .into_iter()
             .chain(body.iter().copied())
@@ -128,7 +141,7 @@ mod tests {
         let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
         let out = g.steps[g.steps.len() - 2].written(2).unwrap();
         assert_eq!(
-            analyze(&g, |t| t == 0x1100).get(&out).copied(),
+            analyze(&g, |t| t == 0x1100, bound).get(&out).copied(),
             source,
             "{}",
             g.dump()
@@ -152,5 +165,17 @@ mod tests {
         check(&[STORE, 0xb4000040, 0x910023e3], None);
         check(&[STORE, 0xb4000040, 0xb90013e3], Some(1));
         check(&[STORE, 0xb5000000], None);
+    }
+
+    #[test]
+    fn individual_indirect_sites_require_a_proven_register_abi() {
+        const BLR: u32 = 0xd63f0100;
+        let first = |s: &Step| s.ins.pc == 0x1008;
+        probe(&[STORE, BLR], Some(1), first);
+        probe(&[STORE, BLR, BLR], None, first);
+        probe(&[STORE, BLR, 0x910023e3], None, first); // address taken
+        probe(&[STORE, BLR, 0xb9000fe3], None, first); // high word overwritten
+        probe(&[STORE, BLR, 0xb90013e3], Some(1), first);
+        probe(&[STORE, BLR, 0xf90007f3], Some(19), first); // callee-saved x19 overwrites x1
     }
 }

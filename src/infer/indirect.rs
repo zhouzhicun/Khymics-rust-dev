@@ -664,6 +664,28 @@ impl Analysis {
                     .as_ref()
                     .is_some_and(|mem| !mem.writeback && mem.index.is_none())
                 {
+                    // A separate read can be scheduled between the class
+                    // load and either an LDP or two consecutive LDRs.
+                    // Retain that read. Dropping the class load also needs
+                    // proof that null cannot fault before the intervening read.
+                    let scheduled = || {
+                        if idx < block.ops.start + 2 {
+                            return None;
+                        }
+                        let [class, between] = &g.steps[idx - 2..idx] else {
+                            return None;
+                        };
+                        if class.ins.word & 0xffff_fc00 != 0xf940_0000
+                            || between.ins.word & 0xffc0_0000 != 0xf940_0000
+                        {
+                            return None;
+                        }
+                        let id = class.written((class.ins.word & 31) as u8)?;
+                        let base = reg(&s.ins.memory.as_ref()?.base)?;
+                        (s.read(base) == Some(id)
+                            && self.checked_receiver(g, bi, self.loads.get(&id)?.root))
+                        .then_some(id)
+                    };
                     match op {
                         "ldr" | "ldur" => {
                             let current = dest(0);
@@ -677,27 +699,12 @@ impl Analysis {
                             // Count only direct users. A MOV alias could
                             // escape, even if it has the same tracked root.
                             preceding = first_base.filter(|&v| Some(v) == base).map(|v| (v, 2));
-                            first_base = single.filter(|&v| Some(v) == base);
+                            first_base = single.filter(|&v| Some(v) == base).or_else(scheduled);
                             single = current;
                             continue;
                         }
                         "ldp" => {
-                            preceding = single.map(|v| (v, 1));
-                            // A separate field read may be scheduled after
-                            // the class load. Retain that read, and only
-                            // absorb the class pointer when its exact
-                            // receiver is already known to be non-null.
-                            if idx >= block.ops.start + 2
-                                && let [class, between] = &g.steps[idx - 2..idx]
-                                && class.ins.word & 0xffff_fc00 == 0xf940_0000
-                                && between.ins.word & 0xffc0_0000 == 0xf940_0000
-                                && let Some(id) = class.written((class.ins.word & 31) as u8)
-                                && s.read(((s.ins.word >> 5) & 31) as u8) == Some(id)
-                                && let Some(obj) = self.loads.get(&id)
-                                && self.checked_receiver(g, bi, obj.root)
-                            {
-                                preceding = Some((id, 1));
-                            }
+                            preceding = scheduled().or(single).map(|v| (v, 1));
                             pair = dest(0).zip(dest(1));
                         }
                         _ => {}
@@ -733,6 +740,33 @@ impl Analysis {
         self.direct_results(g, m, facts);
         if !self.calls.is_empty() || !self.specialized.is_empty() {
             self.solve(g, m, method, facts)
+        }
+        // The initial spill pass cannot assume a calling convention at BLR.
+        // Once a managed virtual pair is known, a register-only signature
+        // cannot overwrite an unescaped local. Repeat the bounded forward
+        // proof once. Keep the physical stack read and only recover its type.
+        if !self.dispatch_reads.is_empty() {
+            let proven = stack::reference_spills(g, m, |s| {
+                let pc = s.ins.pc;
+                self.dispatch_reads.contains_key(&pc)
+                    && !self.specialized.contains_key(&pc)
+                    && self.calls.get(&pc).is_some_and(|&id| {
+                        let callee = &m.md.methods[id];
+                        callee.flags & 0x50 == 0x40
+                            && m.md
+                                .types
+                                .get(callee.declaring_type as usize)
+                                .is_some_and(|d| d.generic_container == -1)
+                            && register_call(m, callee)
+                    })
+            });
+            // The per-block budget may omit an earlier proof when more
+            // spills remain live. Each successful path is valid independently.
+            let before = self.reference_spills.len();
+            self.reference_spills.extend(proven);
+            if before != self.reference_spills.len() {
+                self.solve(g, m, method, facts);
+            }
         }
         self.rebind_virtuals(g, m, method, facts);
         if self.retry_delegates(g, m, pending) {
