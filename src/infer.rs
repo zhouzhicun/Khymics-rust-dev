@@ -179,8 +179,19 @@ impl Origin {
         Some(self)
     }
 }
+pub(crate) enum DelegateOperand {
+    Value(Id),
+    Bool(bool),
+}
+#[derive(Default)]
+pub(crate) struct DelegateJoin {
+    pub target: Id,
+    pub private: Vec<Id>,
+    pub edges: Vec<(u64, Id, DelegateOperand)>,
+}
 #[derive(Default)]
 pub(crate) struct Analysis {
+    pub delegate_joins: Vec<DelegateJoin>,
     pub(crate) enumeration: Option<Box<enumeration::Enumeration>>,
     tags: Vec<Tag>,
     offsets: HashMap<Id, Id>,
@@ -198,6 +209,8 @@ pub(crate) struct Analysis {
     // Exact incoming addresses only. A value-type tag alone could instead
     // name a scalar, a register aggregate, or the result of a previous load.
     addressable_values: [bool; 8],
+    pub equality_tails: Vec<(u64, Id)>,
+    pub current_tails: Vec<u64>,
     pub calls: HashMap<u64, usize>,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub invokers: HashMap<u64, invoker::Invocation>,
@@ -784,7 +797,7 @@ impl Analysis {
             words
         };
         self.tags.fill(Unknown);
-        for (r, label, t) in m.params(&m.md.methods[method]) {
+        for (r, is_receiver, t) in m.abi_inputs(&m.md.methods[method]) {
             if r < SP
                 && let Some(storage) = m
                     .info(t as u32)
@@ -797,7 +810,7 @@ impl Analysis {
                 continue;
             }
             if r < SP
-                && (label == "this"
+                && (is_receiver
                     || m.info(t as u32).is_some_and(|i| {
                         reference(m, i) || i.kind == 2
                             // AAPCS64 B.4 passes large non-HFA composites by
@@ -809,7 +822,7 @@ impl Analysis {
                 if r < 8
                     && m.info(t as u32).is_some_and(|i| {
                         matches!(i.kind, 0x11 | 0x15)
-                            && (label == "this" || crate::layout::indirect_size(m, i).is_some())
+                            && (is_receiver || crate::layout::indirect_size(m, i).is_some())
                     })
                 {
                     self.addressable_values[r as usize] = true;
@@ -945,14 +958,34 @@ impl Analysis {
         for (id, _) in &rules {
             self.tags[*id as usize] = Pending
         }
-        // Transfer only when inputs are known. Phi can seed a loop with its
-        // entry edge. Collapse unresolved cycles before a final propagation.
+        // All rule outputs start Pending. A use of a later definition
+        // (including a loop back edge) must see Pending in the first
+        // sweep. Only these readers can be stale at the next sweep's
+        // start. After the first change, process the suffix in order.
+        let mut delayed = Vec::new();
         for strict in [false, true] {
             let mut done = false;
-            for _ in 0..16 {
+            for round in 0..16 {
                 let mut changed = false;
-                for &(dst, ref e) in &rules {
-                    let get = |i: Id| self.tags[i as usize];
+                let mut cursor = 0;
+                let mut retry = 0;
+                loop {
+                    if round != 0 && !changed {
+                        let Some(&index) = delayed.get(retry) else {
+                            break;
+                        };
+                        cursor = index;
+                        retry += 1;
+                    }
+                    let Some(&(dst, ref e)) = rules.get(cursor) else {
+                        break;
+                    };
+                    let mut pending = false;
+                    let mut get = |i: Id| {
+                        let t = self.tags[i as usize];
+                        pending |= t == Pending;
+                        t
+                    };
                     let t = match *e {
                         Expr::Phi(edges) => edges
                             .iter()
@@ -986,6 +1019,12 @@ impl Analysis {
                         },
                         Expr::Memory(a, width) => self.loaded(m, a, width),
                     };
+                    // A load only consults the base tag. loaded() returns
+                    // Pending immediately when the base is still pending.
+                    if !strict && round == 0 && (pending || t == Pending) {
+                        delayed.push(cursor);
+                    }
+                    cursor += 1;
                     // Visibility at emission must also be checked through
                     // subsequent field reads, copies and merged receivers.
                     if !self.reference_spills.is_empty() && matches!(t, Value(_)) {
@@ -1007,7 +1046,7 @@ impl Analysis {
                         changed = true
                     }
                 }
-                if !changed {
+                if !changed || delayed.is_empty() {
                     done = true;
                     break;
                 }
@@ -1019,6 +1058,7 @@ impl Analysis {
                 break;
             }
             if strict
+                || delayed.is_empty()
                 || !rules
                     .iter()
                     .any(|(id, _)| self.tags[*id as usize] == Pending)

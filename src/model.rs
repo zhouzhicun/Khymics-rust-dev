@@ -934,21 +934,45 @@ impl<'a> Model<'a> {
             .map_or_else(measure, |slot| *slot.get_or_init(measure))
     }
 
+    fn place_argument(&self, slots: &mut ArgRegs, ty: i32) -> Reg {
+        let lanes = self.info(ty as u32).map_or(0, |t| self.vector_lanes(t));
+        slots.assign(lanes, lanes == 0 && self.pair_size(ty).is_some())
+    }
+
+    // Consumers of a call need register and type identity, not the
+    // sanitized names used in a method definition. No heap allocation.
+    pub(crate) fn abi_inputs(
+        &self,
+        method: &MethodDef<'_>,
+    ) -> impl Iterator<Item = (Reg, bool, i32)> {
+        let mut slots = ArgRegs::default();
+        let receiver = (method.flags & 16 == 0).then(|| {
+            (
+                slots.assign(0, false),
+                true,
+                self.typedef(method.declaring_type).byval_type,
+            )
+        });
+        receiver
+            .into_iter()
+            .chain(method.parameters.iter().map(move |p| {
+                (
+                    self.place_argument(&mut slots, p.type_index),
+                    false,
+                    p.type_index,
+                )
+            }))
+    }
+
     // Both the emitter and liveness analysis must see the same register
     // allocation. Mask-only queries avoid constructing parameter names.
     pub(crate) fn layout(&self, method: &MethodDef, mut visit: impl FnMut(usize, Reg)) -> u128 {
         let mut slots = ArgRegs::default();
         if method.flags & 16 == 0 {
             slots.assign(0, false);
-        } // this is always a pointer
+        }
         for (n, p) in method.parameters.iter().enumerate() {
-            let lanes = self
-                .info(p.type_index as u32)
-                .map_or(0, |info| self.vector_lanes(info));
-            visit(
-                n,
-                slots.assign(lanes, lanes == 0 && self.pair_size(p.type_index).is_some()),
-            );
+            visit(n, self.place_argument(&mut slots, p.type_index));
         }
         slots.mask
     }
@@ -1380,6 +1404,23 @@ mod abi_tests {
         let m = &model.md.methods[0];
         let regs: Vec<_> = model.params(m).iter().map(|p| p.0).collect();
         assert_eq!(regs, [0, V0, V0 + 4, u8::MAX, u8::MAX, 1]);
+        let compare = |f: &MethodDef<'_>| {
+            assert_eq!(
+                model.abi_inputs(f).collect::<Vec<_>>(),
+                model
+                    .params(f)
+                    .into_iter()
+                    .map(|(r, n, t)| (r, n == "this", t))
+                    .collect::<Vec<_>>()
+            );
+        };
+        compare(m);
+        let mut static_method = m.owned_signature();
+        static_method.flags |= 16;
+        for p in &mut static_method.parameters {
+            p.name = "_".into();
+        }
+        compare(&static_method);
         assert_eq!(model.return_reg(0), Some(V0));
         assert_eq!(model.return_mask(0), 0xf << V0);
         assert_eq!(model.param_mask(m), 3 | (0x1f << V0));

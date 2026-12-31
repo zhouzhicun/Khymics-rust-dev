@@ -56,10 +56,50 @@ impl Writer<'_> {
         receiver: &str,
         args: &[String],
     ) -> Option<String> {
-        if s.ins.flow != Flow::CallIndirect && !self.analysis.specialized.contains_key(&s.ins.pc) {
+        let shared = self.analysis.current_tails.contains(&s.ins.pc);
+        if !shared
+            && s.ins.flow != Flow::CallIndirect
+            && !self.analysis.specialized.contains_key(&s.ins.pc)
+        {
             return None;
         }
         let m = &self.model.md.methods[id];
+        if !self.analysis.current_tails.is_empty()
+            && s.read(0).is_some_and(|id| self.analysis.root(id) == 0)
+            && self.model.md.methods[self.id].flags & 16 == 0
+            && matches!(m.flags & 0x817, 0x804 | 0x806)
+            && m.generic_container == -1
+            && m.parameters.len() == args.len()
+        {
+            let d = self.model.md.types.get(m.declaring_type as usize)?;
+            let index = i32::try_from(id.checked_sub(d.method_start as usize)?).ok()?;
+            let props = properties(self.model, d)?;
+            if let Some(name) = m.name.strip_prefix("set_")
+                && props.iter().any(|p| p.name == name && p.set == index)
+            {
+                match args {
+                    [value] => {
+                        let value = if value == "0"
+                            && self.model.info(m.parameters[0].type_index as u32)?.kind == 0x13
+                        {
+                            "default"
+                        } else {
+                            value
+                        };
+                        return Some(format!("this.{} = {value}", ident(name)));
+                    }
+                    [key, value] if shared && name == "Item" => {
+                        return Some(format!("this[{key}] = {value}"));
+                    }
+                    _ => (),
+                }
+            } else if let Some(name) = m.name.strip_prefix("get_")
+                && args.is_empty()
+                && props.iter().any(|p| p.name == name && p.get == index)
+            {
+                return Some(format!("this.{}", ident(name)));
+            }
+        }
         if m.flags & 0x817 != 0x806 || m.parameters.len() != args.len() {
             return None;
         }

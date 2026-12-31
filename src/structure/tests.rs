@@ -425,3 +425,68 @@ fn separated_cases_reject_secondary_entries_and_distinct_exits() {
         );
     }
 }
+
+// A successful check falls through to the next marker. Every failed check
+// transfers to the same terminal, with only memory versions joining there.
+fn shared_null_exit(checks: usize) -> (Graph, Vec<Code>, Vec<String>) {
+    let exit = checks + 1;
+    let mut edges: Vec<_> = (0..checks).map(|i| vec![i + 1, exit]).collect();
+    edges.extend([vec![], vec![]]);
+    let (mut g, mut code, values) = graph(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    for b in &mut g.blocks[..exit] {
+        b.phis.clear();
+    }
+    g.blocks[exit].phis[0].reg = crate::graph::MEM;
+    code[exit].body.clear();
+    code[exit].exit = Some(NULL_THROW.into());
+    (g, code, values)
+}
+
+#[test]
+fn shared_null_exit_preserves_polarity_and_only_shortens_the_source() {
+    let (g, mut code, values) = shared_null_exit(2);
+    let source = structure(&g, &code, &values);
+    assert_eq!(
+        source,
+        format!(
+            "    B0;\n    if (!(C0)) {NULL_THROW}\n    B1;\n    if (!(C1)) {NULL_THROW}\n    B2;\n    return;\n"
+        )
+    );
+    // Obtain the label-based rendering using an exit that cannot be folded,
+    // then restore the original exit text for a like-for-like length check.
+    let other = "throw new System.InvalidOperationException();";
+    code[3].exit = Some(other.into());
+    let labeled = structure(&g, &code, &values);
+    assert_eq!(labeled.matches(other).count(), 1, "{labeled}");
+    assert_eq!(labeled.matches("goto L_3;").count(), 2, "{labeled}");
+    assert!(source.len() <= labeled.replace(other, NULL_THROW).len());
+    assert!(!source.contains("goto L_"));
+
+    // Three compact transfers cost less than three copies of the throw.
+    let (g, code, values) = shared_null_exit(3);
+    let source = structure(&g, &code, &values);
+    assert_eq!(source.matches(NULL_THROW).count(), 1, "{source}");
+    assert_eq!(source.matches("goto L_4;").count(), 3, "{source}");
+}
+
+#[test]
+fn shared_null_exit_keeps_edge_copies_and_side_effects() {
+    let (mut g, mut code, values) = shared_null_exit(2);
+    g.blocks[3].phis[0].reg = 0;
+    let source = structure(&g, &code, &values);
+    for i in 0..2 {
+        let copy = format!("p3 = v{i};\n        goto L_3;");
+        assert_eq!(source.matches(&copy).count(), 1, "{source}");
+    }
+    assert_eq!(source.matches(NULL_THROW).count(), 1, "{source}");
+
+    g.blocks[3].phis[0].reg = crate::graph::MEM;
+    code[3].body.push("RecordFailure();".into());
+    let source = structure(&g, &code, &values);
+    assert_eq!(source.matches("goto L_3;").count(), 2, "{source}");
+    assert_eq!(source.matches("RecordFailure();").count(), 1, "{source}");
+    assert!(
+        source.ends_with(&format!("L_3:\n    RecordFailure();\n    {NULL_THROW}\n")),
+        "{source}"
+    );
+}

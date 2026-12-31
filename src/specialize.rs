@@ -164,7 +164,7 @@ pub(crate) fn register_call(m: &Model<'_>, method: &MethodDef) -> bool {
     };
     method.generic_container == -1
         && (accepts(false) || accepts(true))
-        && register_only(m.param_mask(method), m.params(method).iter().map(|p| p.0))
+        && register_only(m.param_mask(method), m.abi_inputs(method).map(|p| p.0))
 }
 
 pub(crate) fn interface_signature(m: &Model<'_>, ty: i32, id: usize) -> Option<MethodDef<'static>> {
@@ -421,7 +421,7 @@ pub(crate) fn resolve_with(
     // registers also forces stack arguments, even if x7 is still free.
     if !register_only(
         m.param_mask(&signature),
-        m.params(&signature).iter().map(|p| p.0),
+        m.abi_inputs(&signature).map(|p| p.0),
     ) {
         return None;
     }

@@ -2316,3 +2316,55 @@ fn divided_words_survive_copy_widening_and_signed_comparison() {
         "{text}"
     );
 }
+
+#[test]
+fn mixed_q_stack_reader_keeps_raw_store_and_projects_only_scalar_uses() {
+    let body = |input| {
+        let data = example(&[
+            0xd10043ff, input, 0x3d800001, 0x5fa19020, 0xbd000400, 0x910043ff, 0xd65f03c0,
+        ]);
+        recover(&Model::load(&data).unwrap(), 0, 128, true)
+            .unwrap()
+            .source
+    };
+    // ldr q1,[sp]; str q1,[x0]; fmul s0,s1,v1.s[1]; str s0,[x0,#4]
+    let text = body(0x3dc003e1);
+    assert_eq!(
+        text.matches("Native.StackRead_ldr16(-16)").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("Native.str16(")
+            && text.contains(" >> 32")
+            && !text.contains("Native.Lane_s"),
+        "{text}"
+    );
+    assert_eq!(text.matches("Int32BitsToSingle").count(), 2, "{text}");
+    let heap = body(0x3dc00001);
+    assert!(
+        heap.contains("Native.Lane_s(") && !heap.contains("Int32BitsToSingle"),
+        "{heap}"
+    );
+}
+
+#[test]
+fn d_stack_word_projects_both_inputs_of_indexed_scalar_product() {
+    // ldr d1,[sp]; fmul s0,s1,v1.s[1]; str s0,[x0,#4]
+    let data = example(&[
+        0xd10043ff, 0xfd4003e1, 0x5fa19020, 0xbd000400, 0x910043ff, 0xd65f03c0,
+    ]);
+    let text = recover(&Model::load(&data).unwrap(), 0, 128, true)
+        .unwrap()
+        .source;
+    assert_eq!(
+        text.matches("Native.StackRead_ldr8(-16)").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches("Int32BitsToSingle").count(), 2, "{text}");
+    assert!(
+        text.contains(" >> 32") && !text.contains("Native.Lane_s"),
+        "{text}"
+    );
+}

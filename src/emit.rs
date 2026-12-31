@@ -7,6 +7,8 @@ mod condition;
 mod constructors;
 mod cursors;
 mod elements;
+mod lane;
+mod list_clear;
 mod packed;
 mod pair;
 mod property;
@@ -219,11 +221,51 @@ fn vector_lane(dst: &str, index: &str) -> Option<(Reg, &'static str, u8)> {
 // twice (e.g. STP Qn, Qn or FMUL Vn, Vn.S[i]). Count such uses only
 // for expression sharing. Liveness and the private-use proofs must
 // continue to operate on SSA edges.
-fn repeated_inputs(g: &Graph) -> std::collections::HashSet<Id> {
+fn vector_uses(
+    g: &Graph,
+    consumed: &mut std::collections::HashSet<Id>,
+) -> std::collections::HashSet<Id> {
     let mut repeated = std::collections::HashSet::new();
-    for s in &g.steps {
+    let mut unused = std::collections::HashSet::new();
+    for s in g.steps.iter().rev() {
+        // Long projected lanes can otherwise force unused intermediate
+        // arithmetic into temporaries. Walk only single-use vector chains.
+        // Do not discard the source loads, calls or other observable effects.
+        if s.ins.op == Op::Vector
+            && s.ins.flow == Flow::Next
+            && let [(r, id)] = s.outputs.as_slice()
+            && (V0..FLAGS).contains(r)
+            && (g.uses[*id as usize] == 0 || unused.remove(id))
+            && match s.ins.mnemonic.as_str() {
+                "fadd" | "fsub" | "fmul" | "fdiv" | "fmla" | "fmls" => s.ins.operands.len() == 3,
+                "ins" | "dup" => s.ins.operands.len() == 2,
+                "mov" => {
+                    matches!(s.ins.operands.as_slice(), [dst, src] if dst.ends_with(".16b") && src.ends_with(".16b"))
+                }
+                _ => false,
+            }
+        {
+            consumed.insert(*id);
+            for &(src, input) in &s.inputs {
+                if (V0..FLAGS).contains(&src) && g.uses[input as usize] == 1 {
+                    unused.insert(input);
+                }
+            }
+            continue;
+        }
         let start = match s.ins.op {
             Op::Store if s.ins.operands.len() > 2 => 0,
+            // vector() emits the old destination as its own input for
+            // read-modify-write operations. INS Vd.D[1], Vd.D[0], for
+            // example, reads the same SSA value twice in the output.
+            Op::Vector
+                if matches!(
+                    s.ins.mnemonic.as_str(),
+                    "ins" | "bsl" | "bit" | "bif" | "mla" | "mls" | "fmla" | "fmls"
+                ) =>
+            {
+                0
+            }
             Op::Vector | Op::VectorShift | Op::Float => 1,
             _ => continue,
         };
@@ -259,6 +301,7 @@ struct Writer<'a> {
     calls: usize,
     comparisons: std::collections::HashMap<Id, condition::Source>,
     repeated: std::collections::HashSet<Id>,
+    raw_q_words: std::collections::HashSet<Id>,
     raw_d_words: std::collections::HashSet<Id>,
     float_pairs: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
@@ -372,6 +415,10 @@ impl<'a> Writer<'a> {
                 values[p.id as usize] = label;
             }
         }
+        for join in &analysis.delegate_joins {
+            consumed.extend(join.private.iter().copied());
+            values[join.target as usize].clear();
+        }
         let stack = crate::stack::Plan::build_with_facts(
             g,
             |target| {
@@ -392,6 +439,7 @@ impl<'a> Writer<'a> {
             let ty = ty.strip_prefix("ref ").unwrap_or(ty);
             let _ = writeln!(decls, "    {ty} __stack{n};");
         }
+        let repeated = vector_uses(g, &mut consumed);
         Self {
             model,
             g,
@@ -410,7 +458,8 @@ impl<'a> Writer<'a> {
             opaque: 0,
             calls: 0,
             comparisons: Default::default(),
-            repeated: repeated_inputs(g),
+            repeated,
+            raw_q_words: Default::default(),
             raw_d_words: Default::default(),
             float_pairs: Default::default(),
             vector_defs: Default::default(),
@@ -679,6 +728,16 @@ impl<'a> Writer<'a> {
                     cleared_until = i + count;
                     continue;
                 }
+                if op.ins.word & 0xffc0_001f == 0x2940_0002
+                    && b.ops.end - i == 5
+                    && !scan
+                    && !class_head
+                    && current.is_none()
+                    && let Some(stmt) = self.list_clear(index, i)
+                {
+                    c.body.push(stmt);
+                    break;
+                }
                 if op.ins.op == Op::Load
                     && let Some(ret) = self.aggregate_return(b, i)
                 {
@@ -754,6 +813,16 @@ impl<'a> Writer<'a> {
         self.signed_copies(&mut edge_values);
         self.borrowed_nulls(&mut edge_values);
         self.enumeration_nulls(&mut edge_values);
+        for join in &self.analysis.delegate_joins {
+            for &(pc, phi, ref operand) in &join.edges {
+                use crate::infer::DelegateOperand;
+                let text = match *operand {
+                    DelegateOperand::Value(value) => self.values[value as usize].clone(),
+                    DelegateOperand::Bool(flag) => flag.to_string(),
+                };
+                edge_values.insert((pc, phi), text);
+            }
+        }
         self.array_interval(&mut codes);
         if let Some(fields) = fields
             && !initialized
@@ -863,13 +932,30 @@ impl<'a> Writer<'a> {
                 }
             }
             if a.starts_with(['s', 'd', 'h', 'b'])
-                && s.read(r).is_some_and(|id| self.vector_defs.contains(&id))
+                && s.read(r).is_some_and(|id| {
+                    self.vector_defs.contains(&id)
+                        || (a.starts_with('s') && self.raw_d_words.contains(&id))
+                })
             {
-                return format!("Native.Lane_{}({v}, 0)", &a[..1]);
+                if (scalar::float_inputs(&s.ins.mnemonic)
+                    || s.ins.mnemonic.starts_with("fcvt")
+                    || s.ins.mnemonic.starts_with("frint"))
+                    && let Some(value) = self.raw_lane(s, r, &a[..1], 0)
+                {
+                    return value;
+                }
+                if s.read(r).is_some_and(|id| self.vector_defs.contains(&id)) {
+                    return format!("Native.Lane_{}({v}, 0)", &a[..1]);
+                }
             }
             if let Some((layout, lane)) = a.split_once('[')
                 && let Some((_, element)) = layout.split_once('.')
             {
+                if let Some(index) = lane.strip_suffix(']').and_then(|v| v.parse().ok())
+                    && let Some(value) = self.fp_element(s, r, element, index)
+                {
+                    return value;
+                }
                 return format!("Native.Lane_{element}({v}, {})", lane.trim_end_matches(']'));
             }
             v
@@ -961,12 +1047,15 @@ impl<'a> Writer<'a> {
             return if width == 32 { "0.0F" } else { "0.0D" }.into();
         }
         if let Some(id) = s.read(r)
-            && self.vector_defs.contains(&id)
+            && (self.vector_defs.contains(&id) || width == 32 && self.raw_d_words.contains(&id))
         {
             if let Some(value) = self.constants.scalar_float(id, width) {
                 return value;
             }
             let lane = if width == 32 { "s" } else { "d" };
+            if let Some(value) = self.raw_lane(s, r, lane, 0) {
+                return value;
+            }
             return format!("Native.Lane_{lane}({}, 0)", self.get(s, r));
         }
         self.get(s, r)
@@ -1090,13 +1179,17 @@ impl<'a> Writer<'a> {
             .specialized
             .get(&s.ins.pc)
             .map_or(&self.model.md.methods[id], |v| &v.0);
-        let mut args = vec![];
-        let mut receiver = self.analysis.static_owners.get(&s.ins.pc).map_or_else(
-            || bare(&self.model.typedef(m.declaring_type).name),
-            |&ty| self.model.ty(ty),
-        );
+        let mut args = Vec::with_capacity(m.parameters.len());
+        let mut receiver = if m.flags & 16 == 0 {
+            String::new()
+        } else {
+            self.analysis.static_owners.get(&s.ins.pc).map_or_else(
+                || bare(&self.model.typedef(m.declaring_type).name),
+                |&ty| self.model.ty(ty),
+            )
+        };
         let mut original = self.model.md.methods[id].parameters.iter();
-        for (r, label, ty) in self.model.params(m) {
+        for (r, is_receiver, ty) in self.model.abi_inputs(m) {
             let cursor = if self.cursors.is_empty() {
                 None
             } else {
@@ -1112,7 +1205,7 @@ impl<'a> Writer<'a> {
                     guarded(&self.values[base as usize]),
                     self.values[index as usize]
                 )
-            } else if label == "this" {
+            } else if is_receiver {
                 // A value type receiver is an address, not a W-register scalar.
                 if matches!(self.projection, Some((_, 8))) {
                     self.typed_input(s, r, ty).unwrap_or_else(|| self.get(s, r))
@@ -1190,7 +1283,7 @@ impl<'a> Writer<'a> {
                 self.opaque += 1;
                 "Native.StackArg()".into()
             };
-            if label == "this" {
+            if is_receiver {
                 if let Some(&ty) = self.analysis.checked_receivers.get(&s.ins.pc)
                     && let Some(class) = self.model.info(ty as u32).and_then(|t| t.definition)
                 {
@@ -1293,6 +1386,18 @@ impl<'a> Writer<'a> {
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
         let (mut receiver, args) = self.arguments(s, id);
+        if s.ins.flow == Flow::JumpIndirect
+            && self
+                .analysis
+                .equality_tails
+                .iter()
+                .any(|&(pc, _)| pc == s.ins.pc)
+            && let [arg] = args.as_slice()
+        {
+            // Keep virtual Object.Equals(object) even if a dynamic receiver
+            // also implements a more specific overload or equality operator.
+            return format!("((object)({receiver})).Equals((object)({arg}))");
+        }
         // A static conversion on a closed generic type has no receiver.
         // Bind its input statically so a byref-like result is never boxed
         // at a dynamic operator call site.
@@ -1406,6 +1511,8 @@ impl<'a> Writer<'a> {
             let id = s.read(r)?;
             let value = if let Some(k) = self.constants.scalar_float(id, width) {
                 k
+            } else if let Some(value) = self.raw_lane(s, r, lane, 0) {
+                value
             } else if self.vector_defs.contains(&id) {
                 format!("Native.Lane_{lane}({}, 0)", self.get(s, r))
             } else {
@@ -2100,6 +2207,12 @@ impl<'a> Writer<'a> {
                             self.vector_defs.remove(&id);
                             self.assign(s, r, low, true, c)
                         } else {
+                            if bytes == 16
+                                && ins.operands[n].starts_with('q')
+                                && let Some(id) = s.written(r)
+                            {
+                                self.raw_q_words.insert(id);
+                            }
                             self.assign(s, r, expr, true, c)
                         }
                     } else {
@@ -2521,11 +2634,25 @@ impl<'a> Writer<'a> {
                         return;
                     }
                     if ins.operands[0].starts_with('x')
-                        && (t.is_some_and(|t| {
-                            crate::infer::reference(self.model, t)
-                                || self.analysis.shared_variable(self.model, t)
-                        }) || (!self.stack.reference_loads.is_empty()
-                            && self.stack.reference_loads.contains(&self.analysis.root(id))))
+                        && (self
+                            .analysis
+                            .equality_tails
+                            .iter()
+                            .any(|&(_, receiver)| receiver == id)
+                            || !self.analysis.current_tails.is_empty()
+                                && self
+                                    .argument_types
+                                    .get(self.analysis.root(id) as usize)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|ty| self.model.info(ty as u32))
+                                    .is_some_and(|t| t.kind == 0x13 && !t.by_ref)
+                            || t.is_some_and(|t| {
+                                crate::infer::reference(self.model, t)
+                                    || self.analysis.shared_variable(self.model, t)
+                            })
+                            || (!self.stack.reference_loads.is_empty()
+                                && self.stack.reference_loads.contains(&self.analysis.root(id))))
                     {
                         c.condition = Some(format!(
                             "{} is {}null",

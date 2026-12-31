@@ -579,13 +579,21 @@ impl Writer<'_> {
                 // A back edge from the latch can fall through the closing
                 // brace. Test the exit first, keeping each set of copies local.
                 let reverse = next.is_some_and(|n| g.blocks[n].start == *taken);
-                let (yes, no) = if reverse {
-                    line(&mut self.out, d, &format!("if (!({cond}))"));
-                    (*fall, *taken)
+                let (yes, no, guard) = if reverse {
+                    (*fall, *taken, format!("if (!({cond}))"))
                 } else {
-                    line(&mut self.out, d, &format!("if ({cond})"));
-                    (*taken, *fall)
+                    (*taken, *fall, format!("if ({cond})"))
                 };
+                if let Some(&t) = g.index.get(&yes)
+                    && self.inline[t]
+                    && bare_null_throw(&self.codes[t], &g.blocks[t])
+                {
+                    line(&mut self.out, d, &format!("{guard} {NULL_THROW}"));
+                    self.edge(i, no, d, next, r.enclosing);
+                    i += 1;
+                    continue;
+                }
+                line(&mut self.out, d, &guard);
                 // A bare local transfer is one statement. Keep braces around
                 // copies, external tails, and moved terminals (possibly many
                 // statements even when their text occupies a single line).
@@ -700,10 +708,18 @@ pub(crate) fn projected(
     )
 }
 
+const NULL_THROW: &str = "throw new System.NullReferenceException();";
+fn bare_null_throw(code: &Code, b: &Block) -> bool {
+    code.exit.as_deref() == Some(NULL_THROW)
+        && code.body.is_empty()
+        && b.phis.iter().all(|p| p.reg == crate::graph::MEM)
+}
+
 fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
     let n = graph.blocks.len();
     let mut loop_ends = vec![0; n];
     let mut inline = vec![false; n];
+    let mut throws = Vec::new();
     for (i, block) in graph.blocks.iter().enumerate() {
         // The last latch sets the interval. Check closure only when entering it.
         if let Some(last) = block.preds.iter().copied().max().filter(|&p| p >= i) {
@@ -726,29 +742,58 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
                             v.len() <= 40
                                 && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                         }));
+            // A shared bare null throw has no arguments or other effects.
+            // Evaluate its cost only for bounded regions, keeping the
+            // shared exit when duplication makes the source longer.
+            if n <= MAX_LOOP
+                && (2..=MAX_ARM).contains(&block.preds.len())
+                && bare_null_throw(&codes[i], block)
+            {
+                throws.push(i);
+            }
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
-    let mut writer = Writer {
-        graph,
-        codes,
-        values,
-        loop_ends,
-        inline,
-        out: String::new(),
-        labels: vec![false; n],
-        marks: Vec::with_capacity(n),
+    let write = |loop_ends, inline| {
+        let mut writer = Writer {
+            graph,
+            codes,
+            values,
+            loop_ends,
+            inline,
+            out: String::new(),
+            labels: vec![false; n],
+            marks: Vec::with_capacity(n),
+        };
+        writer.region(
+            0,
+            Region {
+                end: n,
+                then: None,
+                enclosing: None,
+                depth: 1,
+            },
+        );
+        writer.finish()
     };
-    writer.region(
-        0,
-        Region {
-            end: n,
-            then: None,
-            enclosing: None,
-            depth: 1,
-        },
-    );
-    writer.finish()
+    if throws.is_empty() {
+        return write(loop_ends, inline);
+    }
+    let plain = write(loop_ends.clone(), inline.clone());
+    if !plain.contains("goto L_") {
+        return plain;
+    }
+    for i in throws {
+        inline[i] = true
+    }
+    let guards = write(loop_ends, inline);
+    if guards.len() <= plain.len()
+        && guards.matches("goto L_").count() < plain.matches("goto L_").count()
+    {
+        guards
+    } else {
+        plain
+    }
 }
 
 #[cfg(test)]

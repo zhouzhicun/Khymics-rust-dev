@@ -79,9 +79,8 @@ impl Analysis {
         let (lo, hi) = (self.root(lo), self.root(hi));
         if lo < 7 && hi == lo + 1 {
             return m
-                .params(&m.md.methods[caller])
-                .into_iter()
-                .find_map(|(r, name, ty)| (Id::from(r) == lo && name != "this").then_some(ty));
+                .abi_inputs(&m.md.methods[caller])
+                .find_map(|(r, receiver, ty)| (Id::from(r) == lo && !receiver).then_some(ty));
         }
         let src = prior.iter().rev().take(128).find(|s| {
             matches!(s.ins.flow, Flow::Call(_) | Flow::CallIndirect)
@@ -156,9 +155,8 @@ impl Analysis {
             };
             if !crate::specialize::register_call(m, &signature)
                 || !m
-                    .params(f)
-                    .iter()
-                    .zip(m.params(&signature))
+                    .abi_inputs(f)
+                    .zip(m.abi_inputs(&signature))
                     .all(|(a, b)| a.0 == b.0)
                 || (matches!(step.ins.flow, Flow::Jump(_))
                     && !same(m.md.methods[caller].return_type, signature.return_type))
@@ -190,7 +188,7 @@ impl Analysis {
         }
         let (signature, suffix, owner) = resolve(high + 1)?;
         if m.param_mask(&signature) != mask | bit(high)
-            || m.params(&signature).last()?.0 != high - 1
+            || m.abi_inputs(&signature).last()?.0 != high - 1
         {
             return None;
         }

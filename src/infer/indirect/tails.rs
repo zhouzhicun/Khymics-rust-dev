@@ -2,6 +2,8 @@
 //! dispatches with intact caller state and an independently identified
 //! slot pair or delegate trampoline. No speculative target becomes an edge.
 use super::*;
+mod current;
+mod joined;
 use crate::{
     graph::{MEM, bit},
     metadata::MethodDef,
@@ -240,6 +242,50 @@ impl Analysis {
                 self.delegate_receivers.insert(pc, rx);
                 self.delegate_inputs.insert(pc, ids);
                 continue;
+            }
+            if let Some((mid, sig, join)) = self.joined_delegate(g, m, caller, b, unavailable, plan)
+            {
+                self.calls.insert(pc, mid);
+                self.specialized.insert(pc, (sig, String::new()));
+                self.delegate_joins.push(join);
+                self.tail_restores
+                    .extend(prior.iter().filter(|s| restore(s, plan)).map(|s| s.ins.pc));
+                continue;
+            }
+            if let Some((mid, receiver)) = self.equality_tail(g, m, b, s, caller) {
+                if self
+                    .dispatch_reads
+                    .get(&pc)
+                    .is_some_and(|&ids| paired(self, g, prior, s, ids))
+                    && signature(m, caller, &m.md.methods[mid], s, |id| {
+                        !unavailable.contains(&self.root(id))
+                    })
+                {
+                    self.calls.insert(pc, mid);
+                    self.equality_tails.push((pc, receiver));
+                    self.tail_restores
+                        .extend(prior.iter().filter(|p| restore(p, plan)).map(|p| p.ins.pc));
+                    continue;
+                }
+                self.dispatch_reads.remove(&pc);
+            }
+            if let Some(mid) = self.current_tail(g, m, prior, s, caller) {
+                if self
+                    .dispatch_reads
+                    .get(&pc)
+                    .is_some_and(|&ids| paired(self, g, prior, s, ids))
+                    && (0..=m.md.methods[mid].parameters.len()).all(|n| {
+                        s.read(n as u8)
+                            .is_some_and(|v| !unavailable.contains(&self.root(v)))
+                    })
+                {
+                    self.calls.insert(pc, mid);
+                    self.current_tails.push(pc);
+                    self.tail_restores
+                        .extend(prior.iter().filter(|p| restore(p, plan)).map(|p| p.ins.pc));
+                    continue;
+                }
+                self.dispatch_reads.remove(&pc);
             }
             let Some(mid) = self.dispatch(m, s, f, interfaces) else {
                 continue;
