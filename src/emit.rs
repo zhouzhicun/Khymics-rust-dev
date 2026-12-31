@@ -521,12 +521,16 @@ impl<'a> Writer<'a> {
             self.model,
             &self.facts,
             &self.analysis,
+            self.model.md.methods[self.id].declaring_type,
             addresses,
         );
         for id in class_init.retired_phis {
             self.values[id as usize].clear();
         }
         self.consumed.extend(class_init.consumed);
+        if guard.is_some() {
+            crate::guard::strings::resolve(self.g, &mut self.facts);
+        }
         self.consumed
             .extend(self.analysis.consumed_delegate(self.g));
         let checked = self.analysis.project_casts(
@@ -2113,6 +2117,11 @@ impl<'a> Writer<'a> {
                     self.assign(s, r, value, false, c);
                     continue;
                 }
+                if self.facts.selected_strings.contains(&id) {
+                    // The selected value already names the published string.
+                    self.assign(s, r, baseval.clone(), true, c);
+                    continue;
+                }
                 if let Some(value) = self.facts.derefs.get(&id) {
                     self.assign(s, r, value.clone(), false, c);
                     continue;
@@ -2322,6 +2331,13 @@ impl<'a> Writer<'a> {
                     c.body.push(format!("{text} = {literal};"))
                 }
             } else {
+                if load
+                    && mem.index.is_some()
+                    && let Some((dst, expr)) = self.selected_member(s, bytes)
+                {
+                    self.assign(s, dst, expr, true, c);
+                    continue;
+                }
                 if self.scalar_path(s, n, bytes, c).is_some()
                     || self.packed(s, n, bytes, c).is_some()
                 {
@@ -2366,6 +2382,9 @@ impl<'a> Writer<'a> {
     // captured raw memory words and prove every consumer can take an
     // actual component. A phi or a use outside this window fails closed.
     fn float_pair(&self, s: &Step, r: Reg, id: Id) -> Option<String> {
+        if self.float_pairs.contains(&id) {
+            return self.float_word_op(s);
+        }
         let op = match s.ins.mnemonic.as_str() {
             "fadd" => "+",
             "fsub" => "-",

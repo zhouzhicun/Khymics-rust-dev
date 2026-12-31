@@ -23,6 +23,7 @@ pub(crate) fn initializers(
     m: &Model<'_>,
     facts: &Facts,
     analysis: &Analysis,
+    caller: u32,
     addresses: HashMap<Id, u32>,
 ) -> Initializers {
     let known = |pc| {
@@ -51,7 +52,9 @@ pub(crate) fn initializers(
             Some(crate::infer::Access::Length(_) | crate::infer::Access::Index { .. }) => {
                 step.ins.op == Op::Load
             }
-            _ => false,
+            _ => analysis
+                .static_leaf(m, step, 0, bytes, caller, facts)
+                .is_some(),
         },
     );
     plan.wrappers(g, &m.guarded_initializers);
@@ -151,9 +154,13 @@ impl Initializers {
 // Equality of a displayed type name is insufficient. In particular the
 // runtime type of an arbitrary object is not its declared class.
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Location {
+    Fixed(u64),
+    Relative(Id, i64),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Slot {
-    base: Id,
-    offset: i64,
+    location: Location,
     ty: i32,
 }
 #[derive(Default)]
@@ -190,12 +197,15 @@ impl Addresses {
             return a;
         }
         for b in &g.blocks {
-            // Only forward, grounded pairs. A loop or an unclassified
-            // predecessor cannot supply the missing slot evidence.
+            // Every predecessor must independently supply the very same
+            // metadata address. Never infer a slot from a displayed name.
             for p in &b.phis {
-                if let [(_, x), (_, y)] = p.args.as_slice()
-                    && let Some(&slot) = a.classes.get(x)
-                    && a.classes.get(y) == Some(&slot)
+                if p.reg < 31
+                    && let Some(&(_, x)) = p.args.first()
+                    && let Some(&slot) = a.classes.get(&x)
+                    && p.args
+                        .iter()
+                        .all(|(pred, y)| pred.is_some() && a.classes.get(y) == Some(&slot))
                 {
                     a.classes.insert(p.id, slot);
                 }
@@ -206,7 +216,12 @@ impl Addresses {
                     continue;
                 };
                 if let Some(&ty) = f.classes.get(&dst) {
-                    a.classes.insert(dst, Slot { base, offset, ty });
+                    let location = f
+                        .class_slots
+                        .get(&dst)
+                        .copied()
+                        .map_or(Location::Relative(base, offset), Location::Fixed);
+                    a.classes.insert(dst, Slot { location, ty });
                 } else if statics == Some(offset) && a.classes.contains_key(&base) {
                     a.storage.insert(dst, base);
                     if a.retired(g, dst) {
@@ -217,6 +232,43 @@ impl Addresses {
         }
         a
     }
+    /// The fast edge of an init guard can feed its own header through
+    /// a second phi. Require a grounded initial slot, the exact back edge
+    /// and no other observations of either phi. The caller still checks
+    /// the slow reload, helper, flag and edge identities before retirement.
+    fn loop_slot(&self, g: &Graph, i: usize, klass: Id, condition: Id) -> Option<Slot> {
+        let head = &g.blocks[i];
+        let mut regs = g.blocks[i + 2].phis.iter().filter(|p| p.reg != MEM);
+        let joined = regs.next()?;
+        if regs.next().is_some()
+            || g.uses[joined.id as usize] != 1
+            || g.uses[condition as usize] != 1
+            || g.uses[klass as usize] != 3
+            || self.covered.contains_key(&klass)
+            || self.covered.contains_key(&joined.id)
+        {
+            return None;
+        }
+        let header = head.phis.iter().find(|p| p.id == klass)?;
+        let mut entry = None;
+        let mut back = false;
+        for &(pred, value) in &header.args {
+            let pred = pred?;
+            if pred < i {
+                let slot = *self.classes.get(&value)?;
+                if entry.is_some_and(|s| s != slot) {
+                    return None;
+                }
+                entry = Some(slot);
+            } else if pred >= i + 2 && value == joined.id {
+                back = true;
+            } else {
+                return None;
+            }
+        }
+        entry.filter(|_| back)
+    }
+
     fn cover(&mut self, id: Id, count: u32) {
         *self.covered.entry(id).or_default() += count;
     }
@@ -339,6 +391,14 @@ fn flag(
             && !pointer(s).is_some_and(|(id, _, _)| {
                 facts.slots.contains_key(&id) || facts.derefs.contains_key(&id)
             })
+            && !(s.ins.op == Op::Load
+                && s.ins
+                    .operands
+                    .first()
+                    .filter(|r| r.starts_with(['s', 'd']))
+                    .and_then(|r| reg(r))
+                    .and_then(|r| s.written(r))
+                    .is_some_and(|id| facts.derefs.contains_key(&id)))
             && !scheduled(s, field)
         {
             return None;
@@ -392,7 +452,12 @@ fn recognize(
         let Some((index, klass, condition)) = flag(g, i, offset, facts, &field) else {
             continue;
         };
-        let Some(&slot) = a.classes.get(&klass) else {
+        let cycle = if a.classes.contains_key(&klass) {
+            None
+        } else {
+            a.loop_slot(g, i, klass, condition)
+        };
+        let Some(slot) = a.classes.get(&klass).copied().or(cycle) else {
             continue;
         };
         let mut ops = &g.steps[arm.ops.clone()];
@@ -427,7 +492,7 @@ fn recognize(
         }
         let mut regs = join.phis.iter().filter(|p| p.reg != MEM);
         match (regs.next(), reload) {
-            (None, []) => {}
+            (None, []) if cycle.is_none() => {}
             (Some(phi), [read, ..])
                 if regs.next().is_none() && join.preds.len() == 2 && phi.args.len() == 2 =>
             {
@@ -442,6 +507,15 @@ fn recognize(
                     continue;
                 }
                 match reload {
+                    [_] if cycle.is_some() && fast == klass && slow == after => {
+                        // The only consumer of this merge is the back edge.
+                        // The header phi will account for its incoming uses
+                        // when the reverse walk reaches the predecessor.
+                        a.classes.insert(klass, slot);
+                        a.cover(klass, 1);
+                        a.cover(after, 1);
+                        proof.retired_phis.push(phi.id);
+                    }
                     [_] if fast == klass
                         && slow == after
                         && a.classes.get(&phi.id) == Some(&slot)

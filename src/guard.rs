@@ -1,6 +1,7 @@
 //! Recognize a private fast path around IL2CPP metadata publication.
 //! Detection runs after call input refinement and does not change the graph.
 pub(crate) mod class;
+pub(crate) mod strings;
 use crate::{
     arm64::Flow,
     graph::{Graph, Id, MEM, Step, reg},

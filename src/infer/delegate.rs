@@ -413,8 +413,8 @@ impl Analysis {
                     // No managed arguments or indirect result buffer can
                     // designate this stack word. The receiver must already
                     // be a proven delegate from a typed ref-record reload.
-                    if !self.returned_delegates.is_empty()
-                        && let Some(&ty) = self.returned_delegates.get(&site.2)
+                    if !self.returned_references.is_empty()
+                        && let Some(&ty) = self.returned_references.get(&site.2)
                         && site.1.parameters.is_empty()
                         && !self.buffered_delegates.contains_key(&pc)
                         && m.info(site.1.return_type as u32)
@@ -428,7 +428,7 @@ impl Analysis {
                         )
                         && self.tags[output as usize] == Tag::Unknown
                     {
-                        self.returned_delegates.insert(output, ty);
+                        self.returned_references.insert(output, ty);
                         self.tags[output as usize] = Tag::Value(ty);
                     }
                     self.record_delegate(g, pc, site);

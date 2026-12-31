@@ -340,11 +340,21 @@ impl Analysis {
         }
         // Restrict the extra work to previously unresolved paired virtual
         // reads. New return types can unlock the next call in a chain.
+        let seed = candidates.first().and_then(|c| {
+            if !candidates.iter().all(|d| d.3 == c.3 && d.1.root == d.4) {
+                return None;
+            }
+            self.loop_seed(g, m, c.3, candidates.len())
+        });
         let frames = std::cell::OnceCell::new();
         for _ in 0..8 {
+            let mut tentative = Vec::new();
+            let expected = candidates.len();
             let before = self.calls.len();
             candidates.retain(|&(s, load, slot, rx, class, prior, earlier)| {
-                let Some(ty) = self.ty(rx) else { return true };
+                let Some(ty) = self.ty(rx).or_else(|| seed.map(|p| p.ty)) else {
+                    return true;
+                };
                 let caller = &m.md.methods[method];
                 let owner = (rx == 0 && caller.flags & 16 == 0).then_some(caller.declaring_type);
                 let Some(mid) = declaration_for(m, ty, slot, owner) else {
@@ -385,12 +395,30 @@ impl Analysis {
                                 .fold(0u128, |bits, &(r, _)| bits | crate::graph::bit(r))
                                 & mask
                                 == mask)
-                    && self.confirm_pair(s, load, hidden)
                 {
-                    self.calls.insert(s.ins.pc, mid);
+                    if seed.is_some() {
+                        if let Some(pair) = self.checked_pair(s, load, hidden) {
+                            tentative.push((s.ins.pc, pair, mid));
+                        }
+                    } else if self.confirm_pair(s, load, hidden) {
+                        self.calls.insert(s.ins.pc, mid);
+                    }
                 }
                 false
             });
+            // An unverified call could overwrite the stack copy that
+            // seeds the next iteration. Accept this cycle all or nothing.
+            if let Some(p) = seed
+                && tentative.len() == expected
+            {
+                self.reference_spills.insert(p.reload, p.source);
+                for (pc, pair, mid) in tentative {
+                    if self.root(pair.0) == pair.0 {
+                        self.dispatch_reads.insert(pc, pair);
+                    }
+                    self.calls.insert(pc, mid);
+                }
+            }
             if self.calls.len() == before {
                 break;
             }
@@ -461,6 +489,65 @@ mod tests {
         f.parameters.clear();
         m.md.vtable_methods = vec![1, 1];
         m
+    }
+
+    #[test]
+    fn loop_receiver_requires_every_call_and_the_same_private_slot() {
+        let data = input();
+        let m = hierarchy(&data);
+        // The first adjacent pair is valid even in the negative tests.
+        // A single conflicting edge invalidates both provisional bindings.
+        let check = |store: u32, change: u32, pair: u32, reload: u32| {
+            let words = [
+                0xd10083ffu32,
+                0xaa0003f3,
+                store, // sub sp,... ; mov x19,x0 ; str
+                0xf9400269,
+                0xaa1303e0,
+                0xa9538528,
+                0xd63f0100, // x9=class; x0=x19; pair; blr
+                change,
+                0xf9400269,
+                0xaa1303e0,
+                pair,
+                0xd63f0100,
+                reload,
+                0x35fffec0, // cbnz w0, -40
+                0x910083ff,
+                0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            let a = Analysis::new(&g, &m, 0, &Facts::default());
+            (a.calls.len(), a.dispatch_reads.len())
+        };
+        const SAVE: u32 = 0xf90007f3;
+        const LOAD: u32 = 0xf94007f3;
+        const PAIR: u32 = 0xa9538528;
+        const NOP: u32 = 0xd503201f;
+        assert_eq!(check(SAVE, NOP, PAIR, LOAD), (2, 2));
+        assert_eq!(check(SAVE, 0xb90013e1, PAIR, LOAD), (2, 2)); // disjoint write
+        for (store, change, pair, reload) in [
+            (NOP, NOP, PAIR, LOAD),
+            (0xf90007f4, NOP, PAIR, LOAD),  // wrong source
+            (SAVE, 0xb9000fe1, PAIR, LOAD), // partial overwrite
+            (SAVE, 0x910023e5, PAIR, LOAD), // address escapes
+            (SAVE, 0x94000030, PAIR, LOAD), // unknown outgoing stack
+            (SAVE, 0xd63f0180, PAIR, LOAD), // unverified branch-and-link
+            (SAVE, NOP, 0xa9538928, LOAD),  // MethodInfo register mismatch
+            (SAVE, NOP, 0xa9548528, LOAD),  // undeclared slot
+            (SAVE, NOP, PAIR, 0xf9400bf3),  // other frame word
+            (SAVE, NOP, PAIR, 0xb9400bf3),  // truncation
+        ] {
+            assert_eq!(
+                check(store, change, pair, reload),
+                (0, 0),
+                "{store:x} {change:x} {pair:x} {reload:x}"
+            );
+        }
     }
 
     #[test]

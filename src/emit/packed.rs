@@ -2,6 +2,8 @@
 //! field. Decode the little-endian pieces only with exact layout evidence.
 mod clear;
 mod copy;
+mod float_words;
+mod selected;
 mod transfer;
 use super::*;
 use crate::graph::Block;
@@ -258,6 +260,13 @@ impl Writer<'_> {
             && span.fields.len() == 1
             && span.fields[0].width > bytes
             && self.float_leaf(s, n, bytes, &span, c).is_some()
+        {
+            return Some(());
+        }
+        if bytes == 8
+            && span.fields.len() == 2
+            && operand.starts_with('d')
+            && self.float_word(s, n, &span, c).is_some()
         {
             return Some(());
         }

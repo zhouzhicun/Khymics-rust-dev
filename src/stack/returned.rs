@@ -71,6 +71,70 @@ fn returned_reference(m: &Model<'_>, call: &Step, load: &Step, state: &State) ->
     .then_some((out, field.ty))
 }
 
+// A normal return through a single managed out T supplies a fresh
+// reference type. Keep the memory read. Never forward the pre-call word,
+// or use an in/ref argument as evidence of a definite assignment.
+fn out_reference(m: &Model<'_>, call: &Step, load: &Step, state: &State) -> Option<(Id, i32)> {
+    let Flow::Call(target) = call.ins.flow else {
+        return None;
+    };
+    let id = m.unique(target)?;
+    let method = m.md.methods.get(id)?;
+    let class = m.md.types.get(method.declaring_type as usize)?;
+    let ret = m.info(method.return_type as u32)?;
+    if m.helpers.contains_key(&target)
+        || method.generic_container != -1
+        || class.generic_container != -1
+        || method.flags & 0x2400 != 0
+        || ret.by_ref
+        || !(matches!(ret.kind, 1 | 2)
+            || crate::infer::reference(m, ret) && crate::layout::closed_element(m, ret))
+        || m.addresses.get(id).copied()?? != target
+        || !crate::specialize::register_call(m, method)
+        || load.ins.word & 0xffc0_03e0 != 0xf940_03e0
+        || load.read(MEM)? != call.written(MEM)?
+    {
+        return None;
+    }
+    let sp = state.offsets[SP as usize]?;
+    let place = sp.checked_add(load.ins.memory.as_ref()?.offset)?;
+    if sp >= 0 || sp % 16 != 0 || place < sp || place % 8 != 0 || place.checked_add(8)? > 0 {
+        return None;
+    }
+    let mut found = None;
+    for (r, receiver, ty) in m.abi_inputs(method) {
+        let t = m.info(ty as u32)?;
+        if !t.by_ref {
+            if r < 8 && state.derived & (1 << r) != 0 {
+                return None;
+            }
+            continue;
+        }
+        if receiver
+            || r >= 8
+            || call.read(r).is_none()
+            || state.offsets[r as usize]? != place
+            || found.is_some()
+            || t.kind != 0x12
+            || t.attributes & 3 != 2
+        {
+            return None;
+        }
+        let d = m.md.types.get(t.definition? as usize)?;
+        let byval = m.info(d.byval_type as u32)?;
+        if byval.by_ref
+            || byval.kind != t.kind
+            || byval.definition != t.definition
+            || d.bitfield & 1 != 0
+            || d.generic_container != -1
+        {
+            return None;
+        }
+        found = Some(d.byval_type);
+    }
+    Some((load.written(reg(load.ins.operands.first()?)?)?, found?))
+}
+
 // Beyond a basic block, an address computed from a different frame
 // must never inherit the field type. Require the same SP SSA name and
 // the exact post-call memory version, including both sides of a join.
@@ -107,7 +171,7 @@ fn candidates(g: &Graph, b: usize, i: usize) -> impl Iterator<Item = &Step> {
         })
 }
 
-pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
+pub(crate) fn returned_references(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
     let mut types = HashMap::new();
     if !g
         .steps
@@ -118,15 +182,15 @@ pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
     }
     walk(g, |b, i, state, _| {
         let call = &g.steps[i];
-        if !matches!(call.ins.flow, Flow::Call(_))
-            || (state.offsets[0].is_none() && state.offsets[1].is_none())
-        {
+        if !matches!(call.ins.flow, Flow::Call(_)) || state.derived & 255 == 0 {
             return;
         }
         for load in candidates(g, b, i) {
             if let Some((id, ty)) = returned_reference(m, call, load, state)
                 && crate::infer::delegate_invoke(m, ty).is_some()
             {
+                types.insert(id, ty);
+            } else if let Some((id, ty)) = out_reference(m, call, load, state) {
                 types.insert(id, ty);
             }
         }
@@ -138,6 +202,78 @@ pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
 mod tests {
     use super::*;
     use crate::{input::Inputs, model::AddressMethods};
+    #[test]
+    fn managed_out_slot_supplies_only_the_fresh_declared_reference_type() {
+        let run = |flags: u64, prior: u32, update: u32, read: u32, duplicate: bool| {
+            let mut elf = crate::native::tests::example();
+            elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+            for (at, word) in [
+                (0x688, 0x0012_0000u64),
+                (0x698, flags),
+                (0x6a8, 0x000c_0000), // float parameter in v0
+                (0x6b8, 0x0001_0000),
+            ] {
+                elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let input = Inputs {
+                elf,
+                metadata: crate::metadata::tests::fixture(31, 4),
+            };
+            let mut m = Model::load(&input).unwrap();
+            m.md.types[0].bitfield = 0;
+            m.md.types[0].generic_container = -1;
+            m.md.types[0].byval_type = 0;
+            let f = &mut m.md.methods[0];
+            f.flags = 6;
+            f.return_type = 3;
+            f.generic_container = -1;
+            f.parameters[0].type_index = 2;
+            let mut out = f.parameters[0].clone();
+            out.type_index = 1;
+            f.parameters.push(out.clone());
+            if duplicate {
+                f.parameters.push(out);
+            }
+            m.addresses[0] = Some(0x1100);
+            m.address_map.insert(0x1100, AddressMethods::Single(0));
+            let words = [
+                0xd10083ffu32,
+                prior,
+                0x910023e1,
+                0x9400003d,
+                update,
+                read,
+                0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |pc| m.call_mask(pc), 0).unwrap();
+            returned_references(&g, &m)
+                .get(&g.steps[5].written(8).unwrap())
+                .copied()
+        };
+        const NOP: u32 = 0xd503201f;
+        const LOAD: u32 = 0xf94007e8; // ldr x8,[sp,#8]
+        const OUT: u64 = 0x2012_0002;
+        assert_eq!(run(OUT, 0xf90007e0, NOP, LOAD, false), Some(0));
+        for mode in [0, 1, 3] {
+            assert_eq!(run(0x2012_0000 | mode, NOP, NOP, LOAD, false), None);
+        }
+        assert_eq!(run(OUT, 0x910023e2, NOP, LOAD, true), None);
+        assert_eq!(run(OUT, 0x910023e0, NOP, LOAD, false), None);
+        for (update, read) in [
+            (0xf90007e0, LOAD), // later store
+            (0x9400003c, LOAD), // intervening call
+            (0xd10043ff, LOAD), // different frame
+            (NOP, 0xf9400be8),  // different slot
+            (NOP, 0xb9400be8),  // truncated pointer
+        ] {
+            assert_eq!(run(OUT, NOP, update, read, false), None);
+        }
+    }
+
     #[test]
     fn joined_reload_requires_the_calls_memory_and_stack_versions() {
         let check = |left: u32, right: u32| {

@@ -195,7 +195,7 @@ pub(crate) struct Analysis {
     pub(crate) enumeration: Option<Box<enumeration::Enumeration>>,
     tags: Vec<Tag>,
     offsets: HashMap<Id, Id>,
-    returned_delegates: HashMap<Id, i32>,
+    returned_references: HashMap<Id, i32>,
     reference_spills: HashMap<Id, Id>,
     pub(crate) spilled_values: std::collections::HashSet<Id>,
     shared_fields: Vec<Field>,
@@ -919,7 +919,7 @@ impl Analysis {
                                 self.enumeration.as_ref().filter(|e| e.current == out)
                             {
                                 self.tags[out as usize] = Value(e.element);
-                            } else if let Some(&ty) = self.returned_delegates.get(&out) {
+                            } else if let Some(&ty) = self.returned_references.get(&out) {
                                 self.tags[out as usize] = Value(ty);
                             } else if let Some(&src) = self.reference_spills.get(&out) {
                                 rules.push((out, Expr::Spill(src)))
@@ -1086,7 +1086,7 @@ impl Analysis {
         a.track_offsets(g);
         a.constructed_results(g, m, facts);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
-            a.returned_delegates = stack::returned_delegates(g, m);
+            a.returned_references = stack::returned_references(g, m);
             a.reference_spills = stack::reference_spills(g, m);
         }
         a.solve(g, m, method, facts);

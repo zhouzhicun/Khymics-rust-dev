@@ -35,7 +35,11 @@ pub(super) fn copy_kind(m: &Model<'_>, f: &Field) -> Option<Piece> {
 }
 
 impl Writer<'_> {
-    fn copy_members(&self, span: &Span, store: bool) -> Option<(Vec<String>, Vec<Piece>)> {
+    pub(super) fn copy_members(
+        &self,
+        span: &Span,
+        store: bool,
+    ) -> Option<(Vec<String>, Vec<Piece>)> {
         if span.delta != 0 || !(2..=4).contains(&span.fields.len()) {
             return None;
         }

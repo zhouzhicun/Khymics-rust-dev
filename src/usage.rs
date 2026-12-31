@@ -26,13 +26,13 @@ pub(crate) fn unpack(word: u64, version: u32) -> Option<(u32, u32)> {
     ))
 }
 
-fn usage(model: &Model<'_>, va: u64) -> Option<String> {
+fn usage(model: &Model<'_>, va: u64) -> Option<(u32, u32, String)> {
     if !model.native.writable_slot(va) {
         return None;
     }
     let (kind, index) = unpack(model.native.pointer(va)?, model.md.version)?;
     let id = index as usize;
-    match kind {
+    let text = match kind {
         1 | 2 if index < model.native.type_count() => {
             let t = model.ty(index as i32);
             Some(if kind == 1 {
@@ -68,7 +68,8 @@ fn usage(model: &Model<'_>, va: u64) -> Option<String> {
             })
         }
         _ => None,
-    }
+    }?;
+    Some((kind, index, text))
 }
 
 #[derive(Default)]
@@ -78,6 +79,9 @@ pub(crate) struct Facts {
     // A slot address fetched via a fixed, read-only relocation. The
     // metadata *in* the slot remains mutable and is never implied here.
     pub fixed_slot_addresses: HashSet<Id>,
+    // String publication is keyed by the slot VA, never by text equality.
+    pub literal_slots: HashMap<Id, u64>,
+    pub selected_strings: HashSet<Id>,
     pub derefs: HashMap<Id, String>,
     // Uninterpreted register bits for coalesced stores. A single D load
     // can contain two floats, or even a non-finite double hiding two ints.
@@ -326,7 +330,13 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
             && let Some(id) = s.written(r)
         {
             values.insert(id, v);
-            if let Some(text) = usage(model, v.va) {
+            if let Some((kind, index, text)) = usage(model, v.va) {
+                if kind == 5
+                    && (v.fixed || v.via_relro)
+                    && model.md.literal(index).is_some_and(|s| s.len() <= 256)
+                {
+                    f.literal_slots.insert(id, v.va);
+                }
                 if v.via_relro && matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur") {
                     f.fixed_slot_addresses.insert(id);
                 }
@@ -372,38 +382,32 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                 }
                 continue;
             }
-            let Some(label) = usage(model, va) else {
+            let Some((kind, idx, label)) = usage(model, va) else {
                 continue;
             };
-            if let Some((kind, idx)) = model
-                .native
-                .pointer(va)
-                .and_then(|word| unpack(word, model.md.version))
-            {
-                match kind {
-                    1 => {
-                        f.classes.insert(dst, idx as i32);
-                        if addr.fixed || addr.via_relro {
-                            f.class_slots.insert(dst, va);
-                        }
+            match kind {
+                1 => {
+                    f.classes.insert(dst, idx as i32);
+                    if addr.fixed || addr.via_relro {
+                        f.class_slots.insert(dst, va);
                     }
-                    3 => {
-                        f.methods.insert(dst, idx as usize);
-                        if addr.fixed || addr.via_relro {
-                            f.fixed_methods.insert(dst);
-                        }
-                    }
-                    6 => {
-                        if let Some(method) = model.native.method_spec(idx) {
-                            f.methods.insert(dst, method as usize);
-                            f.specs.insert(dst, idx);
-                            if addr.fixed || addr.via_relro {
-                                f.fixed_specs.insert(dst);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                3 => {
+                    f.methods.insert(dst, idx as usize);
+                    if addr.fixed || addr.via_relro {
+                        f.fixed_methods.insert(dst);
+                    }
+                }
+                6 => {
+                    if let Some(method) = model.native.method_spec(idx) {
+                        f.methods.insert(dst, method as usize);
+                        f.specs.insert(dst, idx);
+                        if addr.fixed || addr.via_relro {
+                            f.fixed_specs.insert(dst);
+                        }
+                    }
+                }
+                _ => {}
             }
             f.derefs.insert(dst, label);
         }

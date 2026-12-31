@@ -293,3 +293,47 @@ fn identical_class_slot_after_conditional_reload_consumes_only_the_phi() {
         );
     }
 }
+
+#[test]
+fn guarded_loop_needs_the_same_reload_and_two_private_phis() {
+    for (reload, extra, ok) in [
+        (0xf9400280, 0xd503201f, true),
+        (0xf94002a0, 0xd503201f, false), // reload uses a different pointer
+        (0xf9400280, 0xaa0003f6, false), // joined value escapes
+        (0xf9400280, 0xaa1503e0, false), // back edge no longer carries the merge
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x35000068, 0x94000030, reload, extra,
+            0x35ffff73, // CBNZ w19, pc-20
+            0xaa1303fe, 0xd65f03c0,
+        ]);
+        let p = plan(&g, &[(0, 0), (4, 0)], HashMap::new());
+        assert_eq!(p.heads.contains(&1), ok, "{}", g.dump());
+        assert_eq!(p.retired_phis.len(), if ok { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn class_identity_can_cross_distinct_registers_only_for_the_same_fixed_slot() {
+    let g = graph(&[
+        0xf9400280, 0xb940e008, 0x35000068, 0x94000030, 0xf94002a0, 0xf9405c08, 0xf9400109,
+        0xaa1303fe, 0xd65f03c0,
+    ]);
+    let (original, reload) = (
+        g.steps[0].written(0).unwrap(),
+        g.steps[4].written(0).unwrap(),
+    );
+    for (addr, ty, ok) in [(88, 7, true), (80, 7, false), (88, 8, false)] {
+        let mut f = Facts::default();
+        f.classes.extend([(original, 7), (reload, ty)]);
+        f.class_slots.extend([(original, 88), (reload, addr)]);
+        let a = Addresses::collect(
+            &g,
+            &f,
+            HashMap::from([(g.steps[5].written(8).unwrap(), 1)]),
+            Some(184),
+        );
+        let p = recognize(&g, &f, a, Some(224), |_| true, |_| Some(7), |_, _| false);
+        assert_eq!(p.heads.contains(&0), ok);
+    }
+}

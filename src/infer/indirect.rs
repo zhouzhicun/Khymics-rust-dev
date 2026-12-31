@@ -1,5 +1,6 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
+mod loop_slot;
 mod outgoing;
 pub(crate) use outgoing::Outgoing;
 mod tails;
@@ -534,22 +535,25 @@ impl Analysis {
     /// The trailing MethodInfo is a hidden ABI input. Remember the pair
     /// here, before register refinement can remove that input from the call.
     pub(super) fn confirm_pair(&mut self, s: &Step, a: Origin, r: u8) -> bool {
-        if r >= 8 || !generic::private_target(s, r) {
-            return false;
-        }
-        let (Some(target), Some(hidden)) = (op_id(s, 0), s.read(r)) else {
+        let Some((target, hidden)) = self.checked_pair(s, a, r) else {
             return false;
         };
-        let Some(b) = self.loads.get(&self.root(hidden)) else {
-            return false;
-        };
-        if a.root != b.root || a.index != b.index || a.offset.checked_add(8) != Some(b.offset) {
-            return false;
-        }
         if self.root(target) == target {
             self.dispatch_reads.insert(s.ins.pc, (target, hidden));
         }
         true
+    }
+
+    pub(super) fn checked_pair(&self, s: &Step, a: Origin, r: u8) -> Option<(Id, Id)> {
+        if r >= 8 || !generic::private_target(s, r) {
+            return None;
+        }
+        let (target, hidden) = (op_id(s, 0)?, s.read(r)?);
+        let b = self.loads.get(&self.root(hidden))?;
+        if a.root != b.root || a.index != b.index || a.offset.checked_add(8) != Some(b.offset) {
+            return None;
+        }
+        Some((target, hidden))
     }
 
     /// Retire only a complete, observed pair on the straight-line path to

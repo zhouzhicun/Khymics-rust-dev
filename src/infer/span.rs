@@ -45,6 +45,36 @@ fn coverage(fields: &[Field], start: i64, len: i64) -> Option<(Vec<Field>, i64)>
     (next == end).then_some((hit, 0))
 }
 impl Analysis {
+    /// An unboxed value receiver omits the 16-byte object header.
+    /// A conditional access must cover exactly one field on each arm.
+    pub(crate) fn selected_field(&self, m: &Model<'_>, offset: i64, bytes: i64) -> Option<Field> {
+        let ty = self.ty(0)?;
+        let info = m.info(ty as u32)?;
+        let d = m.md.types.get(info.definition? as usize)?;
+        if info.by_ref
+            || !matches!(info.kind, 0x11 | 0x12)
+            || d.flags & 0x10 != 0
+            || d.generic_container >= 0
+            || !matches!(bytes, 4 | 8)
+            || offset % bytes != 0
+        {
+            return None;
+        }
+        let start = if d.bitfield & 1 != 0 {
+            offset.checked_add(16)?
+        } else {
+            offset
+        };
+        if start < 16 {
+            return None;
+        }
+        let (hit, delta) = coverage(fields(m, ty)?, start, bytes)?;
+        let [f] = hit.as_slice() else {
+            return None;
+        };
+        (delta == 0 && f.width == bytes).then_some(*f)
+    }
+
     pub fn span(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Span> {
         let a = self.memory(s, n, bytes)?;
         let ty = self.ty(a.root)?;

@@ -5,7 +5,7 @@ mod reloads;
 mod returned;
 pub(crate) use plan::{Action, Plan};
 pub(crate) use reloads::reference_spills;
-pub(crate) use returned::returned_delegates;
+pub(crate) use returned::returned_references;
 
 use crate::arm64::{Instruction, Memory, register_bits};
 use crate::graph::{Graph, Reg, SP, Step, reg};

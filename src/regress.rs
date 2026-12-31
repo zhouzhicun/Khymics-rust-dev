@@ -203,34 +203,96 @@ fn input_size(dir: &Path) -> Option<u64> {
         .checked_add(fs::metadata(dir.join("global-metadata.dat")).ok()?.len())
 }
 
-// Keep adjacent packages and the one shared large-method permit. Plan
-// exact byte ranges so Rayon can give each model exclusive storage.
+// Bound deferred manifests and reports. An unknown or oversized
+// manifest gets its own window. No report borrows a model or input.
+const WINDOW: usize = 64;
+const MANIFEST_BYTES: u64 = 128 * 1024;
+
+fn window_len(sizes: impl Iterator<Item = Option<u64>>) -> usize {
+    let mut remaining = MANIFEST_BYTES;
+    let mut count = 0;
+    for bytes in sizes.take(WINDOW) {
+        let Some(next) = bytes.and_then(|n| remaining.checked_sub(n)) else {
+            return count.max(1);
+        };
+        remaining = next;
+        count += 1;
+    }
+    count
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
+    indices: [usize; 2],
     count: usize,
     first: usize,
     total: usize,
 }
 
-fn batches(workers: usize, mut sizes: &[Option<u64>]) -> impl Iterator<Item = Plan> + '_ {
-    std::iter::from_fn(move || {
-        let first = *sizes.first()?;
-        let second = sizes.get(1).copied().flatten();
-        let count = group_size(workers, first, second);
-        sizes = &sizes[count..];
-        // Oversized or unknown inputs always run alone with Inputs::open.
-        let first = first.filter(|&n| n <= MAX_PAIR).unwrap_or(0) as usize;
-        let total = if count == 2 {
-            first + second.unwrap_or(0) as usize
+// Preserve the adjacent schedule's number of joins. Among schedules
+// with this many pairs, minimize the largest reusable byte range.
+fn batches(workers: usize, sizes: &[Option<u64>]) -> Vec<Plan> {
+    let size = |i: usize| sizes[i].unwrap_or(u64::MAX);
+    let plan = |i, partner: Option<usize>| {
+        // Unknown or oversized inputs use Inputs::open alone.
+        let first = if size(i) <= MAX_PAIR {
+            size(i) as usize
         } else {
-            first
+            0
         };
-        Some(Plan {
-            count,
+        Plan {
+            indices: [i, partner.unwrap_or(i)],
+            count: 1 + usize::from(partner.is_some()),
             first,
-            total,
-        })
-    })
+            total: first + partner.map_or(0, |j| size(j) as usize),
+        }
+    };
+    let mut plans = Vec::new();
+    let mut i = 0;
+    while i < sizes.len() {
+        let count = group_size(workers, sizes[i], sizes.get(i + 1).copied().flatten());
+        plans.push(plan(i, (count == 2).then_some(i + 1)));
+        i += count;
+    }
+    let paired = (sizes.len() - plans.len()) * 2;
+    if paired == 0 || sizes.len() < 3 {
+        return plans;
+    }
+
+    // Replacing a paired input by a smaller singleton cannot raise the
+    // peak. The smallest feasible peak then pairs opposite ends of the
+    // sorted prefix. Its entries are all known and at most MAX_PAIR.
+    let mut order: Vec<_> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| size(i));
+    let mut pending = order[..paired].to_vec();
+    let pair_peak = pending
+        .iter()
+        .zip(pending.iter().rev())
+        .map(|(&i, &j)| size(i) + size(j))
+        .max()
+        .unwrap_or_default();
+    let peak = pair_peak.max(
+        sizes
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&n| n <= MAX_PAIR)
+            .max()
+            .unwrap_or_default(),
+    );
+    if plans.iter().all(|p| p.total as u64 <= peak) {
+        return plans;
+    }
+    plans.clear();
+    // Keep partners close in size where possible. Exchanging a smaller
+    // partner of the largest input for the largest fitting one keeps
+    // both sums within the limit. The window bounds the removal cost.
+    while let Some(i) = pending.pop() {
+        let end = pending.partition_point(|&j| size(i) + size(j) <= peak);
+        plans.push(plan(i, Some(pending.remove(end - 1))));
+    }
+    plans.extend(order[paired..].iter().map(|&i| plan(i, None)));
+    plans
 }
 
 fn read_pair<'a>(dir: &Path, buf: &'a mut [u8]) -> Result<Model<'a>> {
@@ -359,38 +421,17 @@ pub fn regress_with_options(
     let mut native_references = 0;
     let mut failures = 0;
     let gate = Mutex::new(());
-    let sizes: Vec<_> = dirs.iter().map(|p| input_size(p)).collect();
     let workers = pool.current_num_threads();
-    // Reserve once for the largest planned batch, not the sum of per-lane
-    // maxima. Reports never borrow these bytes after the pool joins.
-    let capacity = batches(workers, &sizes)
-        .map(|b| b.total)
-        .max()
-        .unwrap_or_default();
-    let mut buf = Vec::new();
     let mut rest = dirs.as_slice();
-    for Plan {
-        count: n,
-        first,
-        total,
-    } in batches(workers, &sizes)
-    {
-        if total == 0 {
-            // Do not pin a full reusable buffer beside an oversized input.
-            buf = Vec::new();
-        } else if buf.is_empty() && buf.try_reserve_exact(capacity).is_ok() {
-            buf.resize(capacity, 0);
-        }
-        let (left, right) = if buf.is_empty() {
-            (&mut [][..], &mut [][..])
-        } else {
-            buf[..total].split_at_mut(first)
-        };
-        let slots = [left, right];
-        let (chunk, tail) = rest.split_at(n);
+    while !rest.is_empty() {
+        let len = window_len(
+            rest.iter()
+                .map(|dir| fs::metadata(dir.join("targets.tsv")).ok().map(|m| m.len())),
+        );
+        let (window, tail) = rest.split_at(len);
         rest = tail;
-        let mut jobs = Vec::with_capacity(n);
-        for dir in chunk {
+        let mut jobs = Vec::with_capacity(len);
+        for dir in window {
             let name = dir
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -398,32 +439,67 @@ pub fn regress_with_options(
             let raw = fs::read_to_string(dir.join("targets.tsv"));
             jobs.push((dir, name, raw));
         }
-        let reports: Vec<_> = pool.install(|| {
-            jobs.par_iter()
-                .zip(slots.into_par_iter())
-                .map(|((dir, name, raw), scratch)| match raw {
-                    Ok(src) if !src.trim().trim_start_matches('\u{feff}').trim().is_empty() => {
-                        Ok(evaluate(
-                            scratch,
-                            dir,
-                            src,
-                            &out.join(name),
-                            &gate,
-                            limit,
-                            (keep_fallthrough, disable_jump_tables),
-                        ))
-                    }
-                    Ok(_) => Err("empty targets.tsv".to_owned()),
-                    Err(e) => Err(e.to_string()),
-                })
-                .collect()
-        });
+        let sizes: Vec<_> = jobs.iter().map(|(d, _, _)| input_size(d)).collect();
+        let plans = batches(workers, &sizes);
+        let capacity = plans.iter().map(|p| p.total).max().unwrap_or_default();
+        let mut buf = Vec::new();
+        let mut reports: Vec<_> = (0..jobs.len()).map(|_| None).collect();
+        for Plan {
+            indices,
+            count,
+            first,
+            total,
+        } in plans
+        {
+            if total == 0 {
+                // Do not pin a full reusable buffer beside an oversized input.
+                buf = Vec::new();
+            } else if buf.is_empty() && buf.try_reserve_exact(capacity).is_ok() {
+                buf.resize(capacity, 0);
+            }
+            let (left, right) = if buf.is_empty() {
+                (&mut [][..], &mut [][..])
+            } else {
+                buf[..total].split_at_mut(first)
+            };
+            let slots = [left, right];
+            let chunk = &indices[..count];
+            let ready: Vec<_> = pool.install(|| {
+                chunk
+                    .par_iter()
+                    .zip(slots.into_par_iter())
+                    .map(|(&i, scratch)| {
+                        let (dir, name, raw) = &jobs[i];
+                        match raw {
+                            Ok(src)
+                                if !src.trim().trim_start_matches('\u{feff}').trim().is_empty() =>
+                            {
+                                Ok(evaluate(
+                                    scratch,
+                                    dir,
+                                    src,
+                                    &out.join(name),
+                                    &gate,
+                                    limit,
+                                    (keep_fallthrough, disable_jump_tables),
+                                ))
+                            }
+                            Ok(_) => Err("empty targets.tsv".to_owned()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                    .collect()
+            });
+            for (&i, r) in chunk.iter().zip(ready) {
+                reports[i] = Some(r);
+            }
+        }
         for ((_, package, _), report) in jobs.iter().zip(reports) {
             let Report {
                 targets,
                 results,
                 seconds,
-            } = match report {
+            } = match report.context("missing package report")? {
                 Ok(report) => report,
                 Err(message) => {
                     writeln!(log, "{package} {message}")?;
@@ -510,6 +586,7 @@ mod tests {
         ];
         let plan = |workers| {
             batches(workers, &sizes)
+                .into_iter()
                 .map(|p| (p.count, p.first, p.total))
                 .collect::<Vec<_>>()
         };
@@ -518,14 +595,93 @@ mod tests {
             plan(6),
             [
                 (2, 9, 14),
+                (2, 2, 3),
+                (1, max - 1, max - 1),
                 (1, 0, 0),
-                (1, 0, 0),
-                (2, max - 1, max),
-                (1, 2, 2)
+                (1, 0, 0)
             ]
         );
         assert!(plan(1).iter().all(|&(n, a, b)| n == 1 && a == b));
-        assert!(batches(6, &[]).next().is_none());
+        assert!(batches(6, &[]).is_empty());
+    }
+
+    #[test]
+    fn windows_stop_at_manifest_bounds_and_keep_singletons() {
+        let count = |sizes: &[Option<u64>]| window_len(sizes.iter().copied());
+        assert_eq!(count(&[]), 0);
+        assert_eq!(count(&[None, Some(1)]), 1);
+        assert_eq!(count(&[Some(1), None, Some(2)]), 1);
+        assert_eq!(count(&[Some(u64::MAX), Some(1)]), 1);
+        assert_eq!(count(&[Some(3), Some(MANIFEST_BYTES - 3), Some(1)]), 2);
+        assert_eq!(count(&[Some(0); WINDOW + 1]), WINDOW);
+    }
+
+    #[test]
+    fn same_batch_count_with_minimum_scratch_and_unpaired_inputs() {
+        // Adjacent needs 150 bytes. Pair 80+20 and 70+30 instead.
+        let sizes = [Some(70), Some(80), Some(20), Some(30), None, Some(u64::MAX)];
+        let plan = batches(6, &sizes);
+        let indices = |plan: &[Plan]| {
+            plan.iter()
+                .flat_map(|p| p.indices[..p.count].iter().copied())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan.len(), 4);
+        assert_eq!(
+            plan.iter().map(|p| p.total).collect::<Vec<_>>(),
+            [100, 100, 0, 0]
+        );
+        assert_eq!(indices(&plan), [1, 2, 0, 3, 4, 5]);
+        assert_eq!(indices(&batches(1, &sizes)), [0, 1, 2, 3, 4, 5]);
+        let odd = batches(2, &[Some(20), Some(80), Some(30)]);
+        assert_eq!(odd.iter().map(|p| p.total).collect::<Vec<_>>(), [50, 80]);
+    }
+
+    #[test]
+    fn reordered_failures_retain_package_identity_and_report_order() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "khymics-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        let out = root.join("out");
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let md = crate::metadata::tests::fixture(31, 4);
+        for (name, extra, targets) in [
+            ("a", 70, "bad"),
+            ("b", 80, "0\t0x4180\t0x06000001\tExample.dll\tDo"),
+            ("c", 20, " "),
+            ("d", 30, "3\t0x4100\t0x06000001\tExample.dll\tDo"),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir(&dir)?;
+            let mut bytes = elf.clone();
+            bytes.resize(elf.len() + extra, 0);
+            fs::write(dir.join("libil2cpp.so"), bytes)?;
+            fs::write(dir.join("global-metadata.dat"), &md)?;
+            fs::write(dir.join("targets.tsv"), targets)?;
+        }
+        assert!(regress(&root, &out, 2, 0).is_err());
+        let rows = csv::Reader::from_path(out.join("results.csv"))?
+            .records()
+            .collect::<csv::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 4);
+        for (row, (name, reason)) in rows.iter().zip([
+            ("a", "targets.tsv line 1"),
+            ("b", "target mismatch"),
+            ("c", "empty targets.tsv"),
+            ("d", "method index out of bounds"),
+        ]) {
+            assert_eq!(&row[0], name);
+            assert_eq!(&row[6], "failed");
+            assert!(row[18].contains(reason), "{row:?}");
+        }
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 
     #[test]
