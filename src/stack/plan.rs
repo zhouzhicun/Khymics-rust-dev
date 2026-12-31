@@ -8,6 +8,7 @@ mod incoming;
 mod locals;
 mod math;
 mod outgoing;
+mod receivers;
 mod record;
 mod results;
 pub(crate) use record::RecordOp;
@@ -530,6 +531,12 @@ impl Scan {
         if let (Some((m, a)), Some(id)) = (managed, id)
             && self.constructed_return(g, plan, m, a, id).is_some()
         {
+            return;
+        }
+        if let Some((m, a)) = managed
+            && self.value_receivers(g, plan, m, a).is_some()
+        {
+            self.retire_addresses(g, plan);
             return;
         }
         if let (Some((m, a)), Some(id)) = (managed, id)

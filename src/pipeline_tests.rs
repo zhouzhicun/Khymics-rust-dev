@@ -1756,7 +1756,9 @@ fn boolean_phi_requires_proven_bits_on_every_edge() {
     };
     let joined = run(0x2a1f03e0, 0x1a9f07e0, 18);
     assert!(
-        joined.contains(" = false;") && !joined.contains("? 1 : 0"),
+        joined.contains("bool __x0_")
+            && joined.contains(" = false;")
+            && !joined.contains("? 1 : 0"),
         "{joined}"
     );
     for t in [
@@ -1765,6 +1767,7 @@ fn boolean_phi_requires_proven_bits_on_every_edge() {
         run(0x2a1f03e0, 0x1a9f07e0, 0),
     ] {
         assert!(t.contains("? 1 : 0") || t.contains("? -1 : 0"), "{t}");
+        assert!(!t.contains("bool __x0_"), "{t}");
     }
 }
 
@@ -3028,4 +3031,113 @@ fn direct_calls_type_zero_only_at_proven_reference_parameters() {
         assert!(b.source.contains(expected), "{}", b.source);
         assert_eq!(b.unresolved_calls, 0);
     }
+}
+
+#[test]
+fn managed_division_preserves_faults_and_observable_order() {
+    // The quotient is overwritten. Its division may still throw, and must
+    // precede later writes even if there is no SSA reader.
+    let text = run(&[0x1ac10c08, 0x52800020, 0xd65f03c0]).source;
+    assert!(
+        text.contains("_ = unchecked(") && text.contains(" / "),
+        "{text}"
+    );
+    for (div, ty) in [
+        (0x1ac10c08, "int"),
+        (0x1ac10808, "uint"),
+        (0x9ac10c08, "long"),
+        (0x9ac10808, "ulong"),
+    ] {
+        let text = run(&[div, 0xaa0803e0, 0xd65f03c0]).source;
+        assert!(
+            text.contains(&format!("{ty} __x8_")) && text.matches(" / ").count() == 1,
+            "{text}"
+        );
+        assert!(
+            !text.contains("== 0 ?") && !text.contains("(_, 0) =>"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn primitive_join_declarations_respect_loops_and_conflicting_readers() {
+    // Both definitions are integer literals and the method returns Int32.
+    let diamond = run(&[0x34000061, 0x52800060, 0x14000002, 0x528000e0, 0xd65f03c0]);
+    assert!(
+        diamond.source.contains("int __x0_") && !diamond.source.contains("dynamic"),
+        "{}",
+        diamond.source
+    );
+    // A loop-carried increment, including the initial zero edge.
+    let looped = run(&[0x52800000, 0x11000400, 0x6b01001f, 0x54ffffcb, 0xd65f03c0]);
+    assert!(
+        looped.source.contains("int __x0_") && !looped.source.contains("dynamic"),
+        "{}",
+        looped.source
+    );
+    // Same result used as an address. The extra reader must block retyping
+    // even though the other use still demands a signed integer.
+    let alias = run(&[
+        0x34000061, 0x52800060, 0x14000002, 0x528000e0, 0xb9000001, 0xd65f03c0,
+    ]);
+    assert!(alias.source.contains("dynamic __x0_"), "{}", alias.source);
+}
+
+#[test]
+fn faulting_division_does_not_move_to_a_later_join_or_out_of_its_guard() {
+    // cbz w1,zero ; sdiv w0,w1,w1 ; b join ; zero: mov w0,#0 ; join: ret
+    let guarded = run(&[0x34000061, 0x1ac10c20, 0x14000002, 0x52800000, 0xd65f03c0]).source;
+    assert!(
+        guarded
+            .find("if (")
+            .zip(guarded.find(" / "))
+            .is_some_and(|(guard, divide)| guard < divide)
+            && guarded.matches(" / ").count() == 1,
+        "{guarded}"
+    );
+    // The inverse ordering: division runs even when the later branch
+    // overwrites the result. A lazy select would mask a zero denominator.
+    let eager = run(&[0x1ac10c20, 0x35000041, 0x52800000, 0xd65f03c0]).source;
+    assert!(
+        eager
+            .find(" / ")
+            .zip(eager.find("if ("))
+            .is_some_and(|(divide, guard)| divide < guard)
+            && eager.matches(" / ").count() == 1,
+        "{eager}"
+    );
+}
+
+#[test]
+fn discarded_bics_produces_bit_clear_flags_without_a_fictitious_destination() {
+    // mov w2,#1 ; bics wzr,w1,w2 ; cset w0,ne ; ret
+    let code = [0x52800022, 0x6a22003f, 0x1a9f07e0, 0xd65f03c0];
+    let t = run(&code);
+    assert!(
+        t.source.contains("~(int)(1)")
+            && t.source.contains("!= 0")
+            && !t.source.contains("Native."),
+        "{}",
+        t.source
+    );
+    let mut shifted = code;
+    shifted[1] |= 1 << 10;
+    assert!(run(&shifted).source.contains("Native."));
+    let mut wide = code;
+    wide[1] |= 1 << 31;
+    let t = run(&wide);
+    assert!(
+        t.source.contains("~(long)(1)") && !t.source.contains("Native."),
+        "{}",
+        t.source
+    );
+    let mut carry = code;
+    carry[2] = 0x1a9f37e0; // cset w0,hs. BICS clears C and V
+    let t = run(&carry);
+    assert!(
+        t.source.contains("false") && !t.source.contains("Native."),
+        "{}",
+        t.source
+    );
 }

@@ -127,7 +127,7 @@ impl Writer<'_> {
 }
 // Literal aliases need not be unique, and stripped members can have
 // no default blob. Keep the typed conversion for either ambiguity.
-fn named_variant(
+pub(super) fn named_variant(
     m: &Model<'_>,
     ty: i32,
     e: &TypeDef,

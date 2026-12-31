@@ -100,3 +100,17 @@ fn an_inline_tail_can_use_a_different_register_but_needs_the_same_base() {
         assert!(!tail_read(s, id, start, width, lanes, abi));
     }
 }
+
+#[test]
+fn a_high_pair_must_be_completed_by_the_missing_low_lanes() {
+    let g = graph(&[0x2d40ad0c, 0xbd40010d]);
+    let base = g.steps[0].read(8).unwrap();
+    let (at, first) = remaining_lanes(4, 4, 3, 1).unwrap();
+    assert_eq!((at, first), (0, 0));
+    assert!(continuation(&g.steps[1], base, at, 4, 3, false));
+    assert!(!continuation(&g.steps[1], base, at + 4, 4, 3, false));
+    assert!(!continuation(&g.steps[1], base, at, 4, 4, false));
+    assert_eq!(remaining_lanes(24, 8, 4, 2), Some((8, 0)));
+    assert_eq!(remaining_lanes(8, 4, 4, 1), None);
+    assert_eq!(remaining_lanes(8, 4, 2, 0), None);
+}

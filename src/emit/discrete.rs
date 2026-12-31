@@ -1,0 +1,151 @@
+//! Apply the type of an exclusive consumer to the edge copies, not to
+//! the original SSA values. No instructions are moved across branches.
+use super::*;
+use crate::graph::{Block, Phi};
+use crate::structure::EdgeValues;
+use std::collections::HashMap;
+
+fn branch_users(g: &Graph, b: &Block, p: &Phi) -> bool {
+    let mut left = g.uses[p.id as usize];
+    if left == 0 || left > 16 {
+        return false;
+    }
+    for s in g.steps.iter().skip(b.ops.start).take(64) {
+        if s.read(p.reg) != Some(p.id) {
+            continue;
+        }
+        if !matches!(s.ins.mnemonic.as_str(), "cbz" | "cbnz") || !s.ins.operands[0].starts_with('w')
+        {
+            return false;
+        }
+        left -= 1;
+        if left == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+impl Writer<'_> {
+    fn bool_join(&self, b: &Block, p: &Phi) -> Option<EdgeValues> {
+        let mut typed = false;
+        let mut changes = EdgeValues::new();
+        for &(pred, id) in &p.args {
+            let text = self.values.get(id as usize)?;
+            if text.is_empty() {
+                return None;
+            }
+            if self.managed_bool(id) {
+                typed = true;
+            } else {
+                let replacement = match text.as_str() {
+                    "0" => "false",
+                    "1" => "true",
+                    _ => return None,
+                };
+                changes.insert((self.g.blocks[pred?].start, p.id), replacement.into());
+            }
+        }
+        (typed && !changes.is_empty() && branch_users(self.g, b, p)).then_some(changes)
+    }
+
+    // A private argument join may select a different enum constant on
+    // each path. Dynamic dispatch with boxed integers loses the enum.
+    fn enum_join(&self, b: &Block, p: &Phi) -> Option<(String, EdgeValues)> {
+        if p.reg >= 8 || self.g.uses[p.id as usize] != 1 {
+            return None;
+        }
+        let s = self.g.steps[b.ops.clone()]
+            .iter()
+            .find(|s| s.read(p.reg) == Some(p.id))?;
+        let Flow::Call(pc) = s.ins.flow else {
+            return None;
+        };
+        let m = self.model;
+        let f = &m.md.methods[m.unique(pc)?];
+        if f.generic_container != -1 || self.analysis.specialized.contains_key(&s.ins.pc) {
+            return None;
+        }
+        let (_, _, ty) = m.abi_inputs(f).find(|&(r, recv, _)| r == p.reg && !recv)?;
+        let t = m.info(ty as u32)?;
+        if t.by_ref || t.kind != 0x11 {
+            return None;
+        }
+        let backing = m.info(crate::infer::enum_storage(m, ty)? as u32)?;
+        if backing.kind != 8 {
+            return None;
+        }
+        let d = m.md.types.get(t.definition? as usize)?;
+        let name = exact::public_type(d)?;
+        let mut changes = EdgeValues::new();
+        for &(pred, id) in &p.args {
+            let value = self.values.get(id as usize)?;
+            let word = value.parse::<i32>().ok()?;
+            if self.constants.bits(id)? != word as u32 as u128 {
+                return None;
+            }
+            let label = field_store::named_variant(m, ty, d, backing.kind, 4, word.into())?;
+            changes.insert(
+                (self.g.blocks[pred?].start, p.id),
+                format!("{name}.{label}"),
+            );
+        }
+        Some((name, changes))
+    }
+
+    pub(super) fn discrete_joins(
+        &mut self,
+        index: usize,
+        types: &mut HashMap<Id, String>,
+        edges: &mut EdgeValues,
+    ) {
+        let b = &self.g.blocks[index];
+        for p in &b.phis {
+            if p.reg >= crate::graph::SP
+                || !(2..=16).contains(&p.args.len())
+                || p.args.iter().any(|a| a.0.is_none_or(|i| i >= index))
+                || self.values[p.id as usize] != ident_of(p.reg, p.id)
+            {
+                continue;
+            }
+            if let Some(changes) = self.bool_join(b, p) {
+                self.managed_bools.insert(p.id);
+                types.insert(p.id, "bool".into());
+                edges.extend(changes);
+            } else if let Some((name, changes)) = self.enum_join(b, p) {
+                types.insert(p.id, name);
+                edges.extend(changes);
+            }
+        }
+    }
+}
+
+#[test]
+fn branch_joins_exclude_integer_consumers_and_backing_word_tests() {
+    for (consumer, ok) in [
+        (0x35000048, true),  // cbnz w8, +8
+        (0x34000048, true),  // cbz w8, +8
+        (0xb4000048, false), // cbz x8, +8
+        (0x7100051f, false), // cmp w8, #1
+        (0x11000500, false), // add w0, w8, #1
+    ] {
+        let bytes = [
+            0x34000061u32,
+            0x52800028,
+            0x14000002,
+            0x52800008,
+            consumer,
+            0x52800000,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let mut g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+        let b = g.blocks.iter().find(|b| b.start == 0x1010).unwrap();
+        let phi = b.phis.iter().find(|p| p.reg == 8).unwrap();
+        assert_eq!(branch_users(&g, b, phi), ok, "{}", g.dump());
+        g.uses[phi.id as usize] += 1;
+        assert!(!branch_users(&g, b, phi));
+    }
+}

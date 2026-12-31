@@ -217,6 +217,49 @@ fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
         && matches!(d.name.as_ref(), "List`1" | "Dictionary`2")
 }
 
+// Non-generic framework collections expose object-valued indexers.
+// Check the real property row and both sides of the ABI before spelling
+// its accessor as an indexer. User members named Item are not evidence.
+pub(super) fn object_indexer(model: &Model<'_>, id: usize) -> bool {
+    let m = &model.md.methods[id];
+    let d = model.typedef(m.declaring_type);
+    if d.namespace != "System.Collections"
+        || d.flags & 0x20 != 0
+        || !matches!(
+            model.image(id),
+            "mscorlib.dll" | "System.Private.CoreLib.dll"
+        )
+        || d.generic_container != -1
+        || m.flags & 0x40 == 0
+    {
+        return false;
+    }
+    let Some(index) = id.checked_sub(d.method_start as usize) else {
+        return false;
+    };
+    if index >= d.method_count as usize {
+        return false;
+    }
+    let Some((set, name)) = properties(model, d).and_then(|props| property(m, index, props)) else {
+        return false;
+    };
+    let exact = |i: i32, k: u8| {
+        model
+            .info(i as u32)
+            .is_some_and(|t| !t.by_ref && t.kind == k)
+    };
+    let key = match d.name.as_ref() {
+        "Hashtable" | "SortedList" => 0x1c,
+        "ArrayList" => 8,
+        _ => return false,
+    };
+    name == "Item"
+        && m.parameters.len() == 1 + usize::from(set)
+        && exact(m.parameters[0].type_index, key)
+        && (!set || exact(m.parameters[1].type_index, 0x1c))
+        && exact(m.return_type, if set { 1 } else { 0x1c })
+}
+
 // These core types declare Chars as their default indexed property.
 // A user-defined property with the same name need not be an indexer.
 fn text_owner(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
@@ -438,6 +481,13 @@ impl Writer<'_> {
         let owner = exact::public_type(d)?;
         let target = if m.flags & 16 != 0 {
             owner
+        } else if let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, 0)
+            && self.stack.typed.get(&k) == Some(&d.byval_type)
+            && model.info(d.byval_type as u32)?.kind == 0x11
+        {
+            // Take the property on the place itself. A cast would copy
+            // a mutable value type and silently lose writes by its getter.
+            receiver.to_owned()
         } else {
             // A value-type receiver may be an interior address. An
             // object cast would box a copy and lose mutations.
@@ -552,6 +602,17 @@ impl Writer<'_> {
         };
         if name == "Item" && d.flags & 0x20 != 0 && !args.is_empty() {
             return self.interface_item(s, id, receiver, args, set, discard);
+        }
+        if name == "Item"
+            && object_indexer(self.model, id)
+            && self.analysis.calls.get(&s.ins.pc) == Some(&id)
+            && matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect)
+        {
+            return match args {
+                [key] => Some(format!("{discard}{receiver}[{key}]")),
+                [key, value] => Some(format!("{receiver}[{key}] = {value}")),
+                _ => None,
+            };
         }
         if text {
             let kind = |i: usize| {
@@ -761,6 +822,54 @@ mod tests {
         assert!(readable_lanes(&m, 0).is_some());
         m.md.properties[1].get = 0;
         assert!(readable_lanes(&m, 0).is_none());
+    }
+
+    #[test]
+    fn framework_object_indexer_checks_signature_image_and_property_token() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x688..0x690].copy_from_slice(&0x1c0000u64.to_le_bytes());
+        let input = crate::input::Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&input).unwrap();
+        m.md.images[0].name = "mscorlib.dll".into();
+        let d = &mut m.md.types[0];
+        d.generic_container = -1;
+        d.name = "Hashtable".into();
+        d.namespace = "System.Collections".into();
+        d.property_start = 0;
+        d.property_count = 1;
+        d.method_start = 0;
+        d.method_count = 1;
+        m.md.properties = vec![PropertyDef {
+            name: "Item".into(),
+            get: 0,
+            set: -1,
+            token: 0,
+            attributes: 0,
+        }];
+        let f = &mut m.md.methods[0];
+        f.name = "get_Item".into();
+        f.flags = 0x846;
+        f.generic_container = -1;
+        f.return_type = 0;
+        f.parameters[0].type_index = 0;
+        assert!(object_indexer(&m, 0));
+        m.md.types[0].name = "SortedList".into();
+        assert!(object_indexer(&m, 0));
+        m.md.types[0].name = "ArrayList".into();
+        assert!(!object_indexer(&m, 0)); // object cannot bind an int index
+        m.md.types[0].name = "Hashtable".into();
+        m.md.properties[0].get = 1;
+        assert!(!object_indexer(&m, 0));
+        m.md.properties[0].get = 0;
+        m.md.images[0].name = "Example.dll".into();
+        assert!(!object_indexer(&m, 0));
+        m.md.images[0].name = "mscorlib.dll".into();
+        m.md.methods[0].parameters.clear();
+        assert!(!object_indexer(&m, 0));
     }
 
     #[test]

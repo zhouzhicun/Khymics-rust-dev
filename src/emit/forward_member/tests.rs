@@ -145,3 +145,44 @@ fn wrapper_checks_call_destinations_saved_receiver_and_field_offset() {
     }
     assert!(!check(&words[..6]));
 }
+
+#[test]
+fn method_getter_requires_a_unique_public_leaf_with_the_same_load() {
+    for (word, flags, expected) in [
+        (0xb9401000, 6, true),
+        (0xb9401400, 6, false),
+        (0xb9401000, 0x46, false),
+        (0xb9401000, 0x16, false),
+        (0xb9401000, 1, false),
+    ] {
+        let data = input(&[word, RET]);
+        let mut m = Model::load(&data).unwrap();
+        let d = &mut m.md.types[0];
+        d.generic_container = -1;
+        d.byval_type = 16;
+        d.property_start = 0;
+        d.property_count = 0;
+        d.method_start = 0;
+        d.method_count = 1;
+        let d = d.clone();
+        let f = &mut m.md.methods[0];
+        f.name = "ReadValue".into();
+        f.generic_container = -1;
+        f.parameters.clear();
+        f.return_type = 17;
+        f.flags = flags;
+        let field = Field {
+            number: 0,
+            ty: 17,
+            width: 4,
+            offset: 16,
+            is_static: false,
+        };
+        assert_eq!(
+            getter(&m, &d, field).as_deref(),
+            expected.then_some("ReadValue()")
+        );
+        m.md.methods[0].impl_flags = 0x20;
+        assert_eq!(getter(&m, &d, field), None);
+    }
+}

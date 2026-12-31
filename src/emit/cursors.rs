@@ -21,7 +21,7 @@ fn definition(steps: &[Step], id: Id) -> Option<&Step> {
         .find(|s| s.outputs.iter().any(|&(_, v)| v == id))
 }
 
-fn advance(p: &Phi, latch: usize, steps: &[Step], stride: i64) -> Option<Id> {
+pub(super) fn advance(p: &Phi, latch: usize, steps: &[Step], stride: i64) -> Option<Id> {
     let next = input(p, latch)?;
     let s = definition(steps, next)?;
     // Unshifted ADD Xd, Xn, #stride. No 32-bit truncation or flag update.
@@ -31,7 +31,13 @@ fn advance(p: &Phi, latch: usize, steps: &[Step], stride: i64) -> Option<Id> {
     .then_some(next)
 }
 
-fn checked_index(g: &Graph, m: &Model<'_>, a: &Analysis, b: &Block, base: Id) -> Option<Id> {
+pub(super) fn checked_index(
+    g: &Graph,
+    m: &Model<'_>,
+    a: &Analysis,
+    b: &Block,
+    base: Id,
+) -> Option<Id> {
     let [.., load, cmp, br] = &g.steps[b.ops.clone()] else {
         return None;
     };

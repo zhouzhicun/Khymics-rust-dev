@@ -1,4 +1,5 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
+mod accumulator;
 mod arithmetic;
 mod array_check;
 mod arrays;
@@ -11,12 +12,14 @@ mod catch;
 mod condition;
 mod constructors;
 mod cursors;
+mod discrete;
 mod elements;
 mod exact;
 mod exits;
 mod field_return;
 mod field_store;
 mod finally;
+mod flow_types;
 mod forward_member;
 mod inline_static;
 mod lane;
@@ -29,7 +32,9 @@ mod property;
 mod receiver;
 mod runtime;
 mod scalar;
+mod snapshot;
 mod tables;
+mod value_arrays;
 mod values;
 use crate::{
     arm64::{Flow, Op},
@@ -169,6 +174,7 @@ pub(crate) fn recover_member(
         None
     });
     graph.limit_unknown_inputs(model, &unresolved);
+    receiver::metadata_this(&mut graph, model, id, &facts);
     // A later unknown call initially reads all speculative clobbers.
     // Prove the exclusive boolean use only after pruning those inputs.
     if !unresolved.is_empty() {
@@ -370,6 +376,7 @@ struct Writer<'a> {
     scheduled: std::collections::HashSet<Id>,
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
+    array_types: std::collections::HashMap<Id, String>,
     array_expansion: usize,
     fixed_arrays: std::collections::HashMap<Id, u32>,
     allocation: Option<(Id, i32, usize)>,
@@ -388,6 +395,7 @@ struct Writer<'a> {
     vector_defs: std::collections::HashSet<Id>,
     scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
     mixed_fmoves: std::collections::HashMap<Id, u8>,
+    bool_initializers: crate::structure::EdgeValues,
     bool_outputs: std::collections::HashSet<Id>,
     signed_stores: std::collections::HashSet<Id>,
     borrowed_returns: std::cell::OnceCell<std::collections::HashSet<Id>>,
@@ -404,6 +412,7 @@ struct Writer<'a> {
     projection: Option<(Reg, u8)>,
     argument_types: [Option<i32>; 8],
     byref: byref::Plan,
+    flow_types: flow_types::Types,
     integer_moves: std::collections::HashMap<Id, u8>,
     stack: crate::stack::Plan,
     facts: crate::usage::Facts,
@@ -545,7 +554,14 @@ impl<'a> Writer<'a> {
             values[id as usize].clear();
         }
         for n in 0..stack.locals() {
-            let ty = stack.typed.get(&n).map(|&ty| model.ty(ty));
+            let ty = stack.typed.get(&n).map(|&ty| {
+                model
+                    .info(ty as u32)
+                    .filter(|t| t.kind == 0x11 && !t.by_ref)
+                    .and_then(|t| t.definition)
+                    .and_then(|d| exact::public_type(model.typedef(d)))
+                    .unwrap_or_else(|| model.ty(ty))
+            });
             let ty = ty.as_deref().unwrap_or("dynamic");
             let ty = ty.strip_prefix("ref ").unwrap_or(ty);
             let _ = writeln!(decls, "    {ty} __stack{n};");
@@ -584,6 +600,7 @@ impl<'a> Writer<'a> {
             scheduled,
             lookup,
             cursors,
+            array_types: Default::default(),
             array_expansion: 4096,
             fixed_arrays: Default::default(),
             allocation: None,
@@ -605,6 +622,7 @@ impl<'a> Writer<'a> {
             signed_stores: Default::default(),
             borrowed_returns: Default::default(),
             managed_bools: Default::default(),
+            bool_initializers: Default::default(),
             slot_helper,
             enum_results: Default::default(),
             raw_integers: Default::default(),
@@ -618,6 +636,7 @@ impl<'a> Writer<'a> {
             projection,
             argument_types,
             byref: byref::Plan::default(),
+            flow_types: flow_types::plan(g, model, id, &analysis),
             integer_moves: Default::default(),
             stack,
             constants: std::mem::take(&mut facts.literals),
@@ -718,8 +737,14 @@ impl<'a> Writer<'a> {
             self.values[id as usize].clear();
         }
         self.consumed.extend(class_init.consumed);
+        let mut arrays = self.value_arrays();
+        self.array_types = std::mem::take(&mut arrays.types);
+        for &id in &arrays.retired {
+            self.values[id as usize].clear();
+        }
         let mut add_return = None;
         let mut exact_nulls = crate::structure::EdgeValues::new();
+        let mut discrete = std::collections::HashMap::new();
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
@@ -751,6 +776,7 @@ impl<'a> Writer<'a> {
                 add_return = None;
                 continue;
             }
+            self.discrete_joins(index, &mut discrete, &mut exact_nulls);
             let other = internal.next_if(|(i, _)| *i == index);
             let current = if index == 0 {
                 guard.as_ref()
@@ -885,6 +911,9 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 self.at = i;
+                if arrays.emit(&mut self, i, &mut c) {
+                    continue;
+                }
                 let op = &self.g.steps[i];
                 if op.ins.op == Op::Load
                     && !scan
@@ -1146,6 +1175,7 @@ impl<'a> Writer<'a> {
         }
         // A pair of phis may have become a single managed local. Emit
         // declarations once their surviving destinations are known.
+        let (mut edge_values, boolean_phis) = self.boolean_returns();
         let mut phis = String::new();
         for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
             let label = &self.values[p.id as usize];
@@ -1156,15 +1186,25 @@ impl<'a> Writer<'a> {
             {
                 continue;
             }
-            let _ = write!(phis, "    dynamic {label}");
+            let ty = discrete
+                .get(&p.id)
+                .or_else(|| self.array_types.get(&p.id))
+                .map(String::as_str)
+                .or_else(|| {
+                    (boolean_phis.contains(&p.id) || self.managed_bools.contains(&p.id))
+                        .then_some("bool")
+                })
+                .or_else(|| self.flow_types.name(p.id))
+                .unwrap_or("dynamic");
+            let _ = write!(phis, "    {ty} {label}");
             if p.args.iter().any(|(pred, _)| pred.is_none()) {
                 let _ = write!(phis, " = {}", self.values[p.reg as usize]);
             }
             phis.push_str(";\n");
         }
-        let mut edge_values = self.boolean_returns();
         self.signed_copies(&mut edge_values);
         edge_values.extend(exact_nulls);
+        edge_values.extend(std::mem::take(&mut self.bool_initializers));
         self.borrowed_nulls(&mut edge_values);
         self.enumeration_nulls(&mut edge_values);
         for join in &self.analysis.delegate_joins {
@@ -1415,7 +1455,14 @@ impl<'a> Writer<'a> {
             if let Some(ty) = self.stack.boxed_types.get(&id) {
                 let _ = write!(self.decls, "    {} ", self.model.ty(*ty));
             } else {
-                let _ = write!(self.decls, "    {} ", snapshot.unwrap_or("dynamic"));
+                let ty = self
+                    .array_types
+                    .get(&id)
+                    .map(String::as_str)
+                    .or(snapshot)
+                    .or_else(|| self.flow_types.name(id))
+                    .unwrap_or("dynamic");
+                let _ = write!(self.decls, "    {ty} ");
             }
             self.decls.push_str(&symbol);
             self.decls.push_str(";\n");
@@ -1629,6 +1676,15 @@ impl<'a> Writer<'a> {
             self.analysis.static_owners.get(&s.ins.pc).map_or_else(
                 || {
                     let d = self.model.typedef(m.declaring_type);
+                    if d.namespace == "System"
+                        && d.name == "String"
+                        && self
+                            .model
+                            .info(d.byval_type as u32)
+                            .is_some_and(|t| t.kind == 14 && !t.by_ref)
+                    {
+                        return "global::System.String".into();
+                    }
                     exact::external_type(d).unwrap_or_else(|| bare(&d.name))
                 },
                 |&ty| self.model.ty(ty),
@@ -2516,7 +2572,11 @@ impl<'a> Writer<'a> {
                         )
                     } else {
                         (
-                            std::borrow::Cow::Borrowed("dynamic"),
+                            std::borrow::Cow::Borrowed(
+                                s.written(V0)
+                                    .and_then(|id| self.array_types.get(&id))
+                                    .map_or("dynamic", String::as_str),
+                            ),
                             format!("__result_{:X}", s.ins.pc),
                         )
                     };
@@ -2577,8 +2637,23 @@ impl<'a> Writer<'a> {
                     .model
                     .info(m.return_type as u32)
                     .filter(|t| !t.by_ref && mask == bit(r))
-                    .and_then(|t| self.local_type(s, r, t.kind, None));
-                self.assign_value(s, r, text, Some(known.unwrap_or("dynamic")), c)
+                    .and_then(|t| {
+                        self.local_type(s, r, t.kind, None).or_else(|| {
+                            if t.kind == 2 {
+                                self.accumulator_input(s)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let reference = self.reference_snapshot(s, r, m.return_type);
+                self.assign_value(
+                    s,
+                    r,
+                    text,
+                    Some(known.or(reference.as_deref()).unwrap_or("dynamic")),
+                    c,
+                )
             } else {
                 c.body.push(format!("{text};"))
             }
@@ -2843,7 +2918,7 @@ impl<'a> Writer<'a> {
             for (i, f) in std::iter::once(read.first).chain(read.second).enumerate() {
                 let text = format!("{local}.{}", self.model.md.fields[f.number].name);
                 let r = reg(&ins.operands[i]).unwrap();
-                let index = if read.pc == ins.pc { i } else { 2 + i };
+                let index = usize::from(read.lane) + i;
                 if let Some(id) = s.written(r) {
                     self.parts.insert(id, (read.group, index as u8));
                 }
@@ -3079,7 +3154,14 @@ impl<'a> Writer<'a> {
                     }
                     Action::Load(k) if target.is_some() => {
                         if let Some(r) = target {
-                            self.assign(s, r, format!("__stack{k}"), true, c);
+                            let ty = self
+                                .stack
+                                .typed
+                                .get(&k)
+                                .and_then(|&ty| self.model.info(ty as u32))
+                                .filter(|t| t.kind == 8 && !t.by_ref)
+                                .map_or("dynamic", |_| "int");
+                            self.assign_value(s, r, format!("__stack{k}"), Some(ty), c);
                         }
                         continue;
                     }
@@ -3190,7 +3272,14 @@ impl<'a> Writer<'a> {
                         let known = info.and_then(|t| {
                             self.local_type(s, r, t.kind, Some((&ins.operands[n], bytes)))
                         });
-                        self.assign_value(s, r, text, Some(known.unwrap_or("dynamic")), c)
+                        let reference = self.reference_snapshot(s, r, ty);
+                        self.assign_value(
+                            s,
+                            r,
+                            text,
+                            Some(known.or(reference.as_deref()).unwrap_or("dynamic")),
+                            c,
+                        )
                     } else {
                         c.body.push(format!("_ = {text};"))
                     }
@@ -3689,6 +3778,16 @@ impl<'a> Writer<'a> {
         {
             return;
         }
+        // BICS with ZR destination is purely a flags definition. A shifted
+        // operand or live integer result still needs the full operation.
+        if op == "bics"
+            && ins.word & 31 == 31
+            && ins.operands.len() == 3
+            && ins.word & 0x00c0_fc00 == 0
+        {
+            self.record_condition(s, 1, c);
+            return;
+        }
         if matches!(
             op,
             "cmp" | "cmn" | "tst" | "fcmp" | "fcmpe" | "adds" | "subs" | "ands"
@@ -3748,6 +3847,12 @@ impl<'a> Writer<'a> {
                     self.raw_integers.insert(id);
                 }
                 self.assign(s, r, field, false, c);
+                return;
+            }
+            if r < crate::graph::SP
+                && (matches!(op, "and" | "orr" | "eor") && self.accumulate(s, r, c).is_some()
+                    || op == "mvn" && self.invert_accumulator(s, r, c).is_some())
+            {
                 return;
             }
             if matches!(op, "and" | "orr" | "eor")
@@ -3874,6 +3979,12 @@ impl<'a> Writer<'a> {
                 return;
             }
             let a = self.arg(s, 1);
+            if op == "bfi"
+                && let Some(expr) = self.inserted_array_length(s, r, &a)
+            {
+                self.assign(s, r, expr, false, c);
+                return;
+            }
             if op == "ubfx"
                 && let Some(expr) = self.unsigned_extract(s, &a)
                 && let Some(id) = s.written(r)

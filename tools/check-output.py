@@ -26,10 +26,15 @@ tuple_local = re.compile(r'^[ \t]*\(' + component + r'(?:, ' + component +
 primitive_local = re.compile(
     r'^[ \t]*(?:bool|char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double)'
     r'[ \t]+(__[xv]\d+_\d+);$', re.M)
+# Reference, enum and whole-value snapshots are declared at method scope.
+# Only accept the generated type spelling, never a cast or a return.
+named_snapshot = re.compile(
+    r'^[ \t]*(?:string|object|global::' + component +
+    r'(?:\[,*\])*)[ \t]+(__[xv]\d+_\d+);$', re.M)
 # Managed ref/out stack locals and byref-like results have explicit types.
 typed_local = re.compile(
     r'^[ \t]*(?!(?:dynamic|return|throw|goto|yield)\b)'
-    r'[\w@.]+(?:<[\w@.<> ,\[\]]+>)?(?:\[,*\])*[ \t]+(__(?:stack\d+|result_[0-9A-F]+));$', re.M)
+    r'(?:global::)?[\w@.]+(?:<[\w@.<> ,\[\]]+>)?(?:\[,*\])*[ \t]+(__(?:stack\d+|result_[0-9A-F]+));$', re.M)
 for r in rows:
     key = r['package'], r['method_index']
     if key in seen:
@@ -50,6 +55,7 @@ for r in rows:
         issues.append([key, "labels"])
     decls = re.findall(r'dynamic (' + temp + ')', code)
     decls.extend(primitive_local.findall(code))
+    decls.extend(named_snapshot.findall(code))
     if "__stack" in code or "__result_" in code:
         decls.extend(typed_local.findall(code))
     if ") __" in code:

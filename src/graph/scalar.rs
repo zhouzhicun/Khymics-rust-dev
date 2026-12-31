@@ -92,6 +92,16 @@ pub(crate) fn scalar_views_with(
                     }
                 });
             }
+        } else if step.ins.word & 0xffe0_fc00 == 0x4ea0_1c00
+            && (step.ins.word >> 5) & 31 == (step.ins.word >> 16) & 31
+        {
+            // ORR Vd.16B,Vn.16B,Vn.16B is a bit-preserving MOV. Propagate
+            // the demand, without inventing a scalar width for the copy.
+            let dst = V0 + (step.ins.word & 31) as u8;
+            let src = V0 + ((step.ins.word >> 5) & 31) as u8;
+            if let (Some(out), Some(input)) = (step.written(dst), step.read(src)) {
+                copies.insert(out, (input, 0));
+            }
         } else if step.ins.mnemonic == "fmov" {
             // A same-width scalar FMOV propagates an observed scalar use.
             // A copy with any wider, narrower or vector reader does not.
@@ -208,7 +218,14 @@ pub(crate) fn scalar_views_with(
         }
         *mask |= width;
         if let Some(&(input, bits)) = copies.get(&id) {
-            pending.push((input, if bits == width { width } else { CONFLICT }));
+            pending.push((
+                input,
+                if bits == 0 || bits == width {
+                    width
+                } else {
+                    CONFLICT
+                },
+            ));
         }
         if let Some(phi) = joins.get(&id) {
             pending.extend(phi.args.iter().map(|&(_, src)| (src, width)));

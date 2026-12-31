@@ -18,6 +18,37 @@ class Program
         checks++;
     }
 
+    static int divideByZero, overflow;
+    static void CheckInteger<T>(Func<T> emitted, T native, long x, long y,
+        bool signed, bool wide, bool rem, string op) where T : struct
+    {
+        // Only the original C# operator defines the managed fault. Both
+        // registers can be wider than the word actually used by the opcode.
+        Type fault = null;
+        try
+        {
+            if (wide && signed) _ = rem ? x % y : x / y;
+            else if (wide) _ = rem ? (ulong)x % (ulong)y : (ulong)x / (ulong)y;
+            else if (signed) _ = rem ? (int)x % (int)y : (int)x / (int)y;
+            else _ = rem ? (uint)x % (uint)y : (uint)x / (uint)y;
+        }
+        catch (DivideByZeroException) { fault = typeof(DivideByZeroException); }
+        catch (OverflowException) { fault = typeof(OverflowException); }
+        if (fault == null)
+        {
+            Check(emitted(), native, op);
+            return;
+        }
+        try { emitted(); }
+        catch (Exception e) when (e.GetType() == fault)
+        {
+            if (fault == typeof(OverflowException)) overflow++;
+            else divideByZero++;
+            return;
+        }
+        throw new Exception($"{op} failed to throw {fault} for ({x}, {y})");
+    }
+
     static void Compare(long x, long y, long z)
     {
         int xint = (int)x, yint = (int)y;
@@ -48,6 +79,8 @@ class Program
             Compare(BitConverter.ToInt64(bytes,0), BitConverter.ToInt64(bytes,8),
                 BitConverter.ToInt64(bytes,16));
         }
+        if (divideByZero == 0 || overflow == 0) throw new Exception("Missing division fault coverage");
+        Console.WriteLine($"PASS {divideByZero} divide-by-zero and {overflow} overflow checks against managed operators");
         Console.WriteLine($"PASS {checks} generated results compared with ARM64 hardware");
     }
 }

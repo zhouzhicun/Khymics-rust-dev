@@ -212,7 +212,18 @@ fn result(values: &Step, more: &[Step], ptr: Id, bits: u8, lanes: u8) -> Option<
 
 // A second instruction must complete the same aggregate with no gap,
 // duplicate, intervening instruction, control-flow entry or base update.
+fn remaining_lanes(offset: i64, bytes: i64, lanes: u8, lane: u8) -> Option<(i64, u8)> {
+    match (lanes, lane) {
+        (3 | 4, 0) => Some((offset.checked_add(2 * bytes)?, 2)),
+        (3, 1) | (4, 2) => Some((offset.checked_sub(i64::from(lane) * bytes)?, 0)),
+        _ => None,
+    }
+}
 fn tail_read(s: &Step, base: Id, offset: i64, bytes: i64, lanes: u8, abi: bool) -> bool {
+    remaining_lanes(offset, bytes, lanes, 0)
+        .is_some_and(|(next, _)| continuation(s, base, next, bytes, lanes, abi))
+}
+fn continuation(s: &Step, base: Id, offset: i64, bytes: i64, lanes: u8, abi: bool) -> bool {
     let Some(mem) = &s.ins.memory else {
         return false;
     };
@@ -223,7 +234,7 @@ fn tail_read(s: &Step, base: Id, offset: i64, bytes: i64, lanes: u8, abi: bool) 
         || mem.writeback
         || mem.post_index
         || s.read(r) != Some(base)
-        || offset.checked_add(bytes * 2) != Some(mem.offset)
+        || offset != mem.offset
     {
         return false;
     }
@@ -248,6 +259,7 @@ pub(crate) struct Read {
     pub property: usize,
     pub pc: u64,
     pub group: Id,
+    pub lane: u8,
     pub first: Field,
     pub second: Option<Field>,
 }
@@ -255,6 +267,8 @@ pub(crate) struct Read {
 pub(super) fn float_pair(word: u32) -> bool {
     word & 0xbfc0_0000 == 0x2d40_0000
 }
+
+type Projection = (u32, usize, [Field; 4], u8);
 
 impl Analysis {
     pub(crate) fn track_static_values(
@@ -277,7 +291,7 @@ impl Analysis {
                 let Some((bytes, 2)) = crate::stack::layout(&s.ins) else {
                     continue;
                 };
-                let Some((owner, property, parts, lanes)) =
+                let Some(((owner, property, parts, lanes), lane)) =
                     self.static_pair(m, s, bytes, m.md.methods[method].declaring_type, facts)
                 else {
                     continue;
@@ -303,8 +317,9 @@ impl Analysis {
                     owner,
                     property,
                     pc,
-                    first: parts[0],
-                    second: Some(parts[1]),
+                    lane,
+                    first: parts[lane as usize],
+                    second: Some(parts[lane as usize + 1]),
                 };
                 if lanes != 2 {
                     if i + 1 >= b.ops.end {
@@ -315,7 +330,13 @@ impl Analysis {
                         continue;
                     };
                     let tail = &g.steps[i + 1];
-                    if !tail_read(tail, base, mem.offset, bytes, lanes, false)
+                    // The pair may hold the high lanes. In that case the
+                    // final load must supply exactly the adjacent low lanes.
+                    let Some((offset, rest)) = remaining_lanes(mem.offset, bytes, lanes, lane)
+                    else {
+                        continue;
+                    };
+                    if !continuation(tail, base, offset, bytes, lanes, false)
                         || !valid(tail, usize::from(lanes - 2))
                         || s.read(crate::graph::MEM) != tail.read(crate::graph::MEM)
                     {
@@ -324,8 +345,9 @@ impl Analysis {
                     self.static_reads.insert(
                         tail.ins.pc,
                         Read {
-                            first: parts[2],
-                            second: (lanes == 4).then_some(parts[3]),
+                            lane: rest,
+                            first: parts[rest as usize],
+                            second: (lanes == 4).then_some(parts[rest as usize + 1]),
                             ..first
                         },
                     );
@@ -342,7 +364,7 @@ impl Analysis {
         bytes: i64,
         caller: u32,
         facts: &Facts,
-    ) -> Option<(u32, usize, [Field; 4], u8)> {
+    ) -> Option<(Projection, u8)> {
         if s.ins.mnemonic != "ldp" || !matches!(bytes, 4 | 8) {
             return None;
         }
@@ -366,7 +388,18 @@ impl Analysis {
         {
             return None;
         }
-        Self::static_projection(m, ty, slot, a.offset, bytes, caller)
+        let f = super::nested::enclosing(fields(m, ty)?, a.offset, bytes * 2, true)?;
+        let projection = Self::static_projection(m, ty, slot, f.offset, bytes, caller)?;
+        let lane = if a.offset == f.offset {
+            0
+        } else {
+            let high = projection.3 - 2;
+            if f.offset.checked_add(bytes * i64::from(high))? != a.offset {
+                return None;
+            }
+            high
+        };
+        Some((projection, lane))
     }
 
     fn static_projection(
@@ -376,7 +409,7 @@ impl Analysis {
         offset: i64,
         bytes: i64,
         caller: u32,
-    ) -> Option<(u32, usize, [Field; 4], u8)> {
+    ) -> Option<Projection> {
         let owner = m.info(ty as u32)?.definition?;
         let d = m.md.types.get(owner as usize)?;
         if owner == caller

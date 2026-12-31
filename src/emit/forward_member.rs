@@ -61,7 +61,7 @@ fn implementation<'a>(
 }
 
 fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
-    if d.property_count == 0 || d.property_count > 512 {
+    if d.property_count > 512 {
         return None;
     }
     let ty = m.info(field.ty as u32)?;
@@ -84,10 +84,16 @@ fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
         return None;
     }
     let load = op | (((field.offset / field.width) as u32) << 10);
-    let props = m
-        .md
-        .properties
-        .get(d.property_start as usize..d.property_start.checked_add(d.property_count)? as usize)?;
+    // Some APIs expose a zero-argument method rather than a CLR
+    // property. Accept only a complete, unique, nonvirtual load/return.
+    // Exclude every property method even if flags are inconsistent.
+    let props = if d.property_count == 0 {
+        &[][..]
+    } else {
+        m.md.properties.get(
+            d.property_start as usize..d.property_start.checked_add(d.property_count)? as usize,
+        )?
+    };
     let mut result = None;
     for p in props {
         let Some((f, bytes)) = implementation(m, d, p.get as u32, 2, true) else {
@@ -111,13 +117,71 @@ fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
         }
         result = Some(ident(&p.name));
     }
+    if result.is_none() && d.method_count <= 128 {
+        for i in 0..d.method_count {
+            let method = m.md.methods.get(d.method_start.checked_add(i)? as usize)?;
+            if !method.parameters.is_empty()
+                || !m
+                    .info(method.return_type as u32)
+                    .is_some_and(|ret| !ret.by_ref && ret.kind == ty.kind && ret.data == ty.data)
+            {
+                continue;
+            }
+            let Some((f, bytes)) = implementation(m, d, i, 2, false) else {
+                continue;
+            };
+            if bytes.len() != 8
+                || bytes[..4] != load.to_le_bytes()
+                || bytes[4..] != RET.to_le_bytes()
+                || f.name.is_empty()
+                || ident(&f.name) != f.name
+                || props.iter().any(|p| p.get as u32 == i || p.set as u32 == i)
+            {
+                continue;
+            }
+            if result.is_some() {
+                return None;
+            }
+            result = Some(format!("{}()", f.name));
+        }
+    }
     result
 }
 
 impl Writer<'_> {
-    fn private_receiver(&self, root: Id, field: Field) -> Option<(&TypeDef, String)> {
+    fn private_receiver(
+        &self,
+        root: Id,
+        field: Field,
+        inherited: bool,
+    ) -> Option<(&TypeDef, String)> {
         let m = self.model;
-        let d = receiver(m, self.analysis.ty(root)?, self.id, field)?;
+        let mut ty = self.analysis.ty(root)?;
+        // A field inherited from a base class has its declaring type's
+        // offset. Cast to that exact owner, never to a hidden derived
+        // member with the same spelling. Only getters allow this walk.
+        if inherited && m.info(field.ty as u32)?.attributes & 0x57 == 1 {
+            for _ in 0..16 {
+                let t = m.info(ty as u32)?;
+                let cls = m.md.types.get(t.definition? as usize)?;
+                if t.by_ref
+                    || t.kind != 0x12
+                    || cls.generic_container != -1
+                    || cls.flags & 0x30 != 0
+                    || cls.bitfield & 1 != 0
+                {
+                    return None;
+                }
+                if (cls.field_start as usize
+                    ..cls.field_start.checked_add(cls.field_count)? as usize)
+                    .contains(&field.number)
+                {
+                    break;
+                }
+                ty = cls.parent_type;
+            }
+        }
+        let d = receiver(m, ty, self.id, field)?;
         let receiver = self.values.get(root as usize)?;
         if receiver.is_empty()
             || self.analysis.spilled_values.contains(&root)
@@ -132,7 +196,7 @@ impl Writer<'_> {
         Some((d, format!("(({name})(object){receiver})")))
     }
     pub(super) fn private_getter(&self, root: Id, field: Field) -> Option<String> {
-        let (d, value) = self.private_receiver(root, field)?;
+        let (d, value) = self.private_receiver(root, field, true)?;
         let name = getter(self.model, d, field)?;
         Some(format!("{value}.{name}"))
     }
@@ -300,7 +364,7 @@ impl Writer<'_> {
         {
             return None;
         }
-        let (d, receiver) = self.private_receiver(root, f)?;
+        let (d, receiver) = self.private_receiver(root, f, false)?;
         let n = 2 + rest
             .iter()
             .take(LIMIT - 1)

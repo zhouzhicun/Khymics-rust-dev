@@ -979,6 +979,11 @@ mod tests {
         };
         let single = 0x1e212802; // fadd s2,s0,s1
         let double = 0x1e612802; // fadd d2,d0,d1
+        let copy = 0x4ea01c03; // mov v3.16b,v0.16b
+        assert_eq!(view(&[copy, 0x1e212862]), Some(32));
+        assert_eq!(view(&[copy, 0x1e612862]), Some(64));
+        assert_eq!(view(&[copy, 0x1e212862, 0x3d800143]), None); // str q3
+        assert_eq!(view(&[0x4ea11c03, 0x1e212862]), None); // ORR distinct sources
         assert_eq!(view(&[single]), Some(32));
         assert_eq!(view(&[double]), Some(64));
         assert_eq!(view(&[single, double]), None);
@@ -1080,6 +1085,9 @@ impl Writer<'_> {
     ) -> Option<&'static str> {
         let name = snapshot(kind, r, source)?;
         let id = s.written(r)?;
+        if self.flow_types.name(id) == Some(name) {
+            return Some(name);
+        }
         let mut left = *self.g.uses.get(id as usize)?;
         if left == 0 || left > 16 {
             return None;

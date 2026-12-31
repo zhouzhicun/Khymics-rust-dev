@@ -1599,3 +1599,64 @@ fn declaration_allocation_preserves_receiver_argument_and_hidden_method() {
     assert!(!run(0xaa1f03e2, 0xaa1303e0, "new Example(7)"));
     assert!(!run(0xaa1f03e2, 0x9400001e, "new Example(7)"));
 }
+
+#[test]
+fn metadata_result_is_never_used_as_a_receiver_without_a_dead_input_proof() {
+    for (first, flags, verified, store, can_restore) in [
+        (0xaa0103e0, 6, true, 0x390aa288, true),
+        (0xaa0003e1, 6, true, 0x390aa288, false), // reads x0
+        (0xaa0103e0, 0x46, true, 0x390aa288, false), // virtual
+        (0xaa0103e0, 6, false, 0x390aa288, false), // unverified slot
+        (0xaa0103e0, 6, true, 0x390aa688, false), // different flag address
+    ] {
+        let data = image([first, 0xd65f03c0]);
+        let mut m = model(&data);
+        m.md.methods[0].name = "Run".into();
+        m.md.methods[0].flags = flags;
+        m.md.methods[1].name = "Caller".into();
+        m.md.methods[1].flags = 6;
+        m.md.methods[1].declaring_type = 0;
+        m.helpers.insert(
+            0x4518,
+            crate::helpers::Helper::new("il2cpp_codegen_initialize_runtime_metadata", 1, true),
+        );
+        // A synthetic caller branches around one metadata update. BL
+        // targets the registered leaf at 0x4100 on both incoming edges.
+        let bytes = [
+            0x90000014u32,
+            0x394aa288,
+            0xaa0003f3,
+            0x370000c8,
+            0x90000000,
+            0xf941e400,
+            0x94000100,
+            0x52800028,
+            store,
+            0x97fffff7,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let mut g = Graph::build(0x4100, &bytes, |_| 1, 0).unwrap();
+        let old = g.dump();
+        let uses = g.uses.clone();
+        let mut facts = crate::usage::Facts::default();
+        if verified {
+            facts
+                .slots
+                .insert(g.steps[6].read(0).unwrap(), "verified".into());
+        }
+        assert_ne!(g.steps[9].read(0), Some(0));
+        crate::emit::receiver::metadata_this(&mut g, &m, 1, &facts);
+        assert_eq!(g.steps[9].read(0) == Some(0), can_restore, "{}", g.dump());
+        if can_restore {
+            assert_eq!(g.uses[0], uses[0]);
+            assert_eq!(g.uses[g.steps[6].written(0).unwrap() as usize], 0);
+            assert!(!g.blocks[2].phis.iter().any(|p| p.reg == 0));
+        } else {
+            assert_eq!(g.dump(), old);
+            assert_eq!(g.uses, uses);
+        }
+    }
+}

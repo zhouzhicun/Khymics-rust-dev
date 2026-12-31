@@ -135,60 +135,56 @@ impl Writer<'_> {
         let result = s.written(r).expect("integer destination");
         let a = self.arg(div, 1);
         let b = self.arg(div, 2);
-        let expr = divide(&a, &b, result, signed, wide, remainder);
+        let ty = match (signed, wide) {
+            (true, false) => "int",
+            (true, true) => "long",
+            (false, false) => "uint",
+            (false, true) => "ulong",
+        };
+        let expr = managed_divide(&a, &b, result, ty, remainder);
         self.raw_integers.insert(result);
         if wide {
             self.wide_results.insert(result);
         }
         self.arithmetic_types
             .insert(result, 8 + 2 * u8::from(wide) + u8::from(!signed));
-        self.assign(s, r, expr, false, c);
+        // A managed divide can throw. It cannot be sunk into a conditional
+        // reader, duplicated, or erased just because its value is dead.
+        self.assign_value(s, r, expr, Some(ty), c);
         true
     }
 }
 
-// Unlike managed / and %, AArch64 division by zero yields 0. Subtracting
-// the product then leaves the dividend. Handle the MIN / -1 trap before
-// either operator and evaluate both arbitrary inputs exactly once.
-fn divide(a: &str, b: &str, id: Id, signed: bool, wide: bool, remainder: bool) -> String {
-    let (ty, zero) = match (signed, wide) {
-        (true, false) => ("int", "0"),
-        (true, true) => ("long", "0L"),
-        (false, false) => ("uint", "0U"),
-        (false, true) => ("ulong", "0UL"),
-    };
-    // Only duplicate local names. W arithmetic can widen temporarily
-    // to avoid MIN / -1 and truncate the result back to exactly 32 bits.
-    // Never generate a literal division by zero, even in a dead arm.
-    let local = |v: &str| {
-        v.as_bytes()
-            .first()
-            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-    };
-    let simple = |v: &str| local(v) && v.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric());
-    if !wide && signed && simple(a) && simple(b) {
-        let (op, zero) = if remainder {
-            ("%", format!("(int){a}"))
-        } else {
-            ("/", String::from("0"))
-        };
-        return format!("unchecked((int)((int){b} == 0 ? {zero} : (long)(int){a} {op} (int){b}))");
+// Recover the managed operator, including its exceptions. The unchecked
+// context applies to truncation of register values and surrounding arithmetic.
+// Do not widen the division itself: int.MinValue / -1 must still overflow.
+fn managed_divide(a: &str, b: &str, id: Id, ty: &str, remainder: bool) -> String {
+    let op = if remainder { "%" } else { "/" };
+    let variable = b
+        .as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    if variable {
+        return format!("unchecked(({ty})({a}) {op} ({ty})({b}))");
     }
-    let n = format!("__n{id}");
-    let d = format!("__d{id}");
-    let (operator, zero_case) = if remainder {
-        ("%", format!("(var {n}, 0) => {n}"))
-    } else {
-        ("/", format!("(_, 0) => {zero}"))
-    };
-    let minus_one = if !signed {
-        String::new()
-    } else if remainder {
-        format!("(_, -1) => {zero}, ")
-    } else {
-        format!("(var {n}, -1) => -{n}, ")
-    };
+    // Constant divisors may be folded to 0 or -1 by the recovered SSA.
+    // Bind both operands left-to-right before using the operator so that
+    // a fault is observed at runtime, not as a C# constant-expression error.
     format!(
-        "unchecked((({ty})({a}), ({ty})({b})) switch {{ {zero_case}, {minus_one}(var {n}, var {d}) => {n} {operator} {d} }})"
+        "unchecked((({ty})({a}), ({ty})({b})) switch {{ (var __n{id}, var __d{id}) => __n{id} {op} __d{id} }})"
     )
+}
+
+#[test]
+fn divide_faults_stay_at_runtime_with_single_evaluation() {
+    for b in ["0", "-1", "ReadDivisor()"] {
+        for rem in [false, true] {
+            let expr = managed_divide("ReadDividend()", b, 7, "long", rem);
+            assert_eq!(expr.matches("ReadDividend()").count(), 1);
+            assert_eq!(expr.matches(b).count(), 1);
+            assert!(expr.find("ReadDividend()") < expr.find(b));
+            assert!(expr.contains(if rem { "__n7 % __d7" } else { "__n7 / __d7" }));
+        }
+    }
 }

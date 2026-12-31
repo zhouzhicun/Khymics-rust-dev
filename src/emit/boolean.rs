@@ -71,7 +71,7 @@ fn prove(
     g: &Graph,
     joins: &Joins<'_>,
     root: Id,
-    visible: impl Fn(Id) -> bool,
+    mut visible: impl FnMut(Id) -> bool,
     leaf: impl Fn(&Block, Id) -> Option<Leaf>,
 ) -> Option<EdgeValues> {
     // Bound work even on malformed graphs. A nested phi used anywhere
@@ -198,10 +198,11 @@ impl Writer<'_> {
         }
     }
 
-    pub(super) fn boolean_returns(&self) -> EdgeValues {
+    pub(super) fn boolean_returns(&self) -> (EdgeValues, std::collections::HashSet<Id>) {
+        let mut typed = std::collections::HashSet::new();
         let mut edges = EdgeValues::new();
         if self.bool_outputs.is_empty() {
-            return edges;
+            return (edges, typed);
         }
         let mut mask = 1;
         let mut copies = Vec::new();
@@ -225,26 +226,39 @@ impl Writer<'_> {
             if !joins.contains_key(&root) {
                 continue;
             }
-            if let Some(changes) = prove(self.g, &joins, root, visible, |pred, input| {
-                let word = &self.values[input as usize];
-                if word.is_empty() || word == "null" {
-                    return None;
-                }
-                let expr = if let Some(predicate) = self.bool_masks.get(&input) {
-                    predicate.clone()
-                } else if let Some(bit @ (0 | 1)) = imm(word) {
-                    (bit == 1).to_string()
-                } else if self.raw_integers.contains(&input) && high_bit(self.g, pred, input) {
-                    format!("(({word}) != 0)")
-                } else {
-                    return self.managed_bool(input).then_some(Leaf::Boolean);
-                };
-                Some(Leaf::Replace(expr))
-            }) {
+            // Collect declarations transactionally. A late non-boolean leaf
+            // must invalidate every nested merge, including earlier siblings.
+            let mut candidates = Vec::new();
+            if let Some(changes) = prove(
+                self.g,
+                &joins,
+                root,
+                |id| {
+                    candidates.push(id);
+                    visible(id)
+                },
+                |pred, input| {
+                    let word = &self.values[input as usize];
+                    if word.is_empty() || word == "null" {
+                        return None;
+                    }
+                    let expr = if let Some(predicate) = self.bool_masks.get(&input) {
+                        predicate.clone()
+                    } else if let Some(bit @ (0 | 1)) = imm(word) {
+                        (bit == 1).to_string()
+                    } else if self.raw_integers.contains(&input) && high_bit(self.g, pred, input) {
+                        format!("(({word}) != 0)")
+                    } else {
+                        return self.managed_bool(input).then_some(Leaf::Boolean);
+                    };
+                    Some(Leaf::Replace(expr))
+                },
+            ) {
+                typed.extend(candidates);
                 edges.extend(changes);
             }
         }
-        edges
+        (edges, typed)
     }
 }
 

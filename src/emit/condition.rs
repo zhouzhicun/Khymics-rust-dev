@@ -331,6 +331,24 @@ impl Writer<'_> {
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
         let direct = self.common_test(id);
+        // BICS discards all bits set in the right operand. On two
+        // canonical predicates only bit zero is observable. Both sides
+        // retain their original eager evaluation order.
+        if op == "bics"
+            && let Some(cc @ (Eq | Ne)) = direct
+            && let Some(x) = reg(&s.ins.operands[n]).and_then(|r| s.read(r))
+            && let Some(y) = reg(&s.ins.operands[n + 1]).and_then(|r| s.read(r))
+            && self.managed_bool(y)
+            && let Some(left) = self
+                .bool_masks
+                .get(&x)
+                .or_else(|| self.managed_bool(x).then_some(&a))
+        {
+            let value = format!("(({left}) & !({b}))");
+            let test = if cc == Eq { format!("!{value}") } else { value };
+            self.boolean_flags(s, id, cc, test, c);
+            return;
+        }
         // CMP Xn,#0 compares both fields of a packed integer input.
         // A W-width compare selects only the first member in arg().
         if self.projection.is_some()
@@ -458,6 +476,18 @@ impl Writer<'_> {
                     .unwrap_or_else(|| self.compare_value(s, n, a)),
                 b: self.compare_value(s, n + 1, b),
             }),
+            "bics" => self
+                .flag_value(s, n, a)
+                .zip(self.flag_value(s, n + 1, b))
+                .map(|(a, b)| {
+                    let ty = if wide { "long" } else { "int" };
+                    Predicate {
+                        rule: Rule::And,
+                        wide,
+                        a,
+                        b: format!("~({ty})({b})"),
+                    }
+                }),
             "tst" | "ands" | "cmn" | "adds" if s.ins.operands.len() == n + 2 => self
                 .flag_value(s, n, a)
                 .zip(self.flag_value(s, n + 1, b))

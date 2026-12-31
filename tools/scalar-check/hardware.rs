@@ -48,11 +48,24 @@ fn emit_hardware_arithmetic() {
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(methods,"{}\n[System.Runtime.InteropServices.DllImport(\"oracle\")]\nstatic extern {} Hw{name}({decl});",result.source,ty(output)).unwrap();
-        writeln!(
-            calls,
-            "Check({name}({args}), Hw{name}({args}), \"{name} {words:x?}\");"
-        )
-        .unwrap();
+        // ARM64 returns a number for divisors that would trap in managed
+        // code. Check those against the C# operator and keep the hardware
+        // oracle for every non-throwing case (including widening/copies).
+        let first = words[0];
+        if first & 0x7fff_fbe0 == 0x1ac1_0800 {
+            let signed = first & (1 << 10) != 0;
+            let wide = first >> 31 != 0;
+            let rem = words.get(1).is_some_and(|w| w & 0x7fe0_8000 == 0x1b00_8000);
+            writeln!(calls,
+                "CheckInteger(() => {name}({args}), Hw{name}({args}), x, y, {signed}, {wide}, {rem}, \"{name} {words:x?}\");"
+            ).unwrap();
+        } else {
+            writeln!(
+                calls,
+                "Check({name}({args}), Hw{name}({args}), \"{name} {words:x?}\");"
+            )
+            .unwrap();
+        }
         let prefix = if cfg!(target_os = "macos") { "_" } else { "" };
         writeln!(
             asm,

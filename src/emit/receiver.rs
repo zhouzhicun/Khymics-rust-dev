@@ -153,3 +153,93 @@ fn receiver_must_be_dead_even_on_cold_paths() {
         |_| false
     ));
 }
+
+// Optimizers can delete the incoming X0 when a direct instance method
+// never observes its receiver. A metadata guard then appears to select
+// between this and a slot helper's clobber. Restore the fast edge's this
+// only if the other edge is *entirely* metadata publication, the join is
+// private to the call, and every callee path discards X0 before reading it.
+pub(super) fn metadata_this(
+    g: &mut Graph,
+    m: &Model<'_>,
+    caller: usize,
+    facts: &crate::usage::Facts,
+) {
+    let Some((pos, at, value)) = dead_metadata_receiver(g, m, caller) else {
+        return;
+    };
+    // Ask the regular guard proof to validate the entire slow arm without
+    // its sole dead result. On failure put both use counts and phi back.
+    let phi = g.blocks[2].phis.remove(pos);
+    g.uses[value as usize] -= 1;
+    if crate::guard::detect(g, m, facts, &crate::stack::Plan::default()).is_none() {
+        g.blocks[2].phis.insert(pos, phi);
+        g.uses[value as usize] += 1;
+        return;
+    }
+    g.uses[phi.id as usize] = 0;
+    // The old use of entry X0 at the phi becomes the new call input.
+    let binding = g.steps[at].inputs.iter_mut().find(|x| x.0 == 0).unwrap();
+    binding.1 = 0;
+}
+
+fn dead_metadata_receiver(g: &Graph, m: &Model<'_>, caller: usize) -> Option<(usize, usize, Id)> {
+    let [head, slow, join, ..] = &g.blocks[..] else {
+        return None;
+    };
+    if head.edges != [join.start, slow.start] || join.preds.len() != 2 || slow.edges != [join.start]
+    {
+        return None;
+    }
+    let pos = join.phis.iter().position(|p| p.reg == 0)?;
+    let p = &join.phis[pos];
+    let value = metadata_merge(g, p)?;
+    let (at, call) = g
+        .steps
+        .iter()
+        .enumerate()
+        .skip(join.ops.start)
+        .take(128)
+        .find(|(_, s)| s.read(0) == Some(p.id))?;
+    let Flow::Call(pc) = call.ins.flow else {
+        return None;
+    };
+    let id = m.unique(pc)?;
+    let f = &m.md.methods[id];
+    let from = &m.md.methods[caller];
+    let d = m.typedef(f.declaring_type);
+    if from.flags & 16 != 0
+        || from.declaring_type != f.declaring_type
+        || from.name == ".ctor"
+        || f.flags & 0xc50 != 0
+        || f.impl_flags & 0x20 != 0
+        || f.generic_container != -1
+        || m.return_mask(id) != 0
+        || m.addresses[id] != Some(pc)
+        || d.generic_container != -1
+        || d.flags & 0x20 != 0
+        || d.bitfield & 1 != 0
+    {
+        return None;
+    }
+    let (start, bytes) = m.body(id, 128).ok()?;
+    unused_on_entry(start, bytes, |_| false).then_some((pos, at, value))
+}
+
+fn metadata_merge(g: &Graph, p: &crate::graph::Phi) -> Option<Id> {
+    if p.reg != 0
+        || p.args.len() != 2
+        || g.uses[p.id as usize] != 1
+        || !p.args.contains(&(Some(0), 0))
+    {
+        return None;
+    }
+    let &(_, value) = p.args.iter().find(|x| x.0 == Some(1))?;
+    if g.uses[value as usize] != 1 {
+        return None;
+    }
+    g.steps[g.blocks[1].ops.clone()]
+        .iter()
+        .any(|s| matches!(s.ins.flow, Flow::Call(_)) && s.written(0) == Some(value))
+        .then_some(value)
+}
