@@ -151,7 +151,16 @@ pub(crate) fn arguments(m: &Model<'_>, t: TypeInfo, d: &TypeDef) -> Option<Vec<i
 
 // Lookup keys use runtime identities, not rendered names. The table is needed
 // only when a field itself has a type expression such as Inner<T> or T[].
-pub(crate) type Constructed = std::collections::HashMap<(Option<u32>, Vec<i32>), i32>;
+#[derive(Default)]
+pub(crate) struct Constructed {
+    by_definition: std::collections::HashMap<Option<u32>, Candidates>,
+}
+
+#[derive(Default)]
+struct Candidates {
+    indices: Vec<i32>,
+    by_arguments: std::sync::OnceLock<std::collections::HashMap<Vec<i32>, i32>>,
+}
 pub(crate) type FieldCache = std::sync::OnceLock<Option<Box<[Field]>>>;
 
 pub(crate) fn expression(m: &Model<'_>, t: TypeInfo) -> Option<Vec<i32>> {
@@ -318,17 +327,35 @@ pub(crate) fn closed_element(m: &Model<'_>, t: TypeInfo) -> bool {
     check(m, t, 0, &mut 128).is_some()
 }
 
-pub(crate) fn constructed(m: &Model<'_>) -> Constructed {
-    let mut result = Constructed::new();
-    for i in 0..m.native.type_count().min(i32::MAX as u32) {
-        if let Some(t) = m.info(i)
-            && !t.by_ref
-            && let Some(parts) = expression(m, t)
-        {
-            result.entry((t.definition, parts)).or_insert(i as i32);
+/// Resolve only the requested generic definition (None is SZARRAY).
+/// Building a group may read registrations and type IDs, but must never
+/// call layout or substitution: those can re-enter the same OnceLock.
+pub(crate) fn constructed_type(
+    m: &Model<'_>,
+    definition: Option<u32>,
+    parts: &[i32],
+) -> Option<i32> {
+    let types = m.constructed_types.get_or_init(|| {
+        let mut index = Constructed::default();
+        m.native.constructed_candidates(|i, key| {
+            index.by_definition.entry(key).or_default().indices.push(i);
+        });
+        index
+    });
+    let group = types.by_definition.get(&definition)?;
+    let by_arguments = group.by_arguments.get_or_init(|| {
+        let mut result = std::collections::HashMap::new();
+        for &i in &group.indices {
+            if let Some(t) = m.info(i as u32)
+                && let Some(args) = expression(m, t)
+            {
+                // Keep the first registration, including aliased pointers.
+                result.entry(args).or_insert(i);
+            }
         }
-    }
-    result
+        result
+    });
+    by_arguments.get(parts).copied()
 }
 
 /// A ref to a value type points at its unboxed storage even when the
@@ -344,10 +371,7 @@ pub(crate) fn referenced_struct(m: &Model<'_>, t: TypeInfo) -> Option<i32> {
     }
     let byval = match t.kind {
         0x11 if d.generic_container == -1 => d.byval_type,
-        0x15 => *m
-            .constructed_types
-            .get_or_init(|| constructed(m))
-            .get(&(t.definition, expression(m, t)?))?,
+        0x15 => constructed_type(m, t.definition, &expression(m, t)?)?,
         _ => return None,
     };
     let target = m.info(byval as u32)?;

@@ -60,11 +60,7 @@ impl Walker<'_, '_> {
                     if !changed {
                         return Some(Resolved::Type(ty));
                     }
-                    if let Some(&closed) = m
-                        .constructed_types
-                        .get_or_init(|| constructed(m))
-                        .get(&(t.definition, parts.clone()))
-                    {
+                    if let Some(closed) = constructed_type(m, t.definition, &parts) {
                         return Some(Resolved::Type(closed));
                     }
                 }

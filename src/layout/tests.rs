@@ -136,6 +136,60 @@ fn enum_width_requires_a_unique_integral_instance_field() {
 }
 
 #[test]
+fn constructed_groups_are_lazy_and_keep_the_first_registered_identity() {
+    let mut input = fixture();
+    let mut put = |at: usize, x: u64| input.elf[at..at + 8].copy_from_slice(&x.to_le_bytes());
+    put(0x8d8, 0x7b0); // 8 is a separate registration of Marker<int> (5)
+    put(0x810, 0x7b0); // 9 is int[], with the very same argument ID
+    put(0x818, 0x001d_0000);
+    put(0x530, 11);
+    put(0x750, 0x7d0); // 10 aliases the original Marker<int> pointer
+    let m = model(&input, &[]);
+    assert_eq!(constructed_type(&m, Some(0), &[3]), Some(5));
+    let groups = &m.constructed_types.get().unwrap().by_definition;
+    assert!(groups[&Some(0)].by_arguments.get().is_some());
+    assert!(groups[&None].by_arguments.get().is_none());
+    assert_eq!(constructed_type(&m, None, &[3]), Some(9));
+    assert_eq!(constructed_type(&m, Some(0), &[3, 3]), None);
+    assert_eq!(constructed_type(&m, Some(0), &[5]), Some(7));
+    assert_eq!(constructed_type(&m, Some(1), &[3]), None);
+}
+
+#[test]
+fn constructed_index_excludes_byrefs_bad_arguments_and_unrelated_arrays() {
+    let mut input = fixture();
+    let mut put = |at: usize, x: u64| input.elf[at..at + 8].copy_from_slice(&x.to_le_bytes());
+    put(0x7d8, 0xa015_0000); // byref Marker<int>
+    put(0x878, 0); // null element of Marker<bool>
+    put(0x810, 0x7b0);
+    put(0x818, 0x0014_0000); // multidimensional array, not SZARRAY
+    let m = model(&input, &[]);
+    assert!(m.info(5).unwrap().by_ref);
+    assert_eq!(constructed_type(&m, Some(0), &[3]), None);
+    assert_eq!(constructed_type(&m, Some(0), &[2]), None);
+    assert_eq!(constructed_type(&m, None, &[3]), None);
+    // Indexing a recursive registration does not recurse through layout.
+    assert_eq!(constructed_type(&m, Some(0), &[8]), Some(8));
+    assert!(!closed_element(&m, m.info(8).unwrap()));
+}
+
+#[test]
+fn parallel_constructed_queries_share_an_index_per_model() {
+    let input = collection_input();
+    let m = collection(&input);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| assert_eq!(constructed_type(&m, Some(0), &[2]), Some(6)));
+            scope.spawn(|| assert_eq!(constructed_type(&m, None, &[1]), Some(10)));
+            scope.spawn(|| assert_eq!(constructed_type(&m, Some(0), &[8]), Some(8)));
+        }
+    });
+    let other = fixture();
+    let other = model(&other, &[]);
+    assert_eq!(constructed_type(&other, None, &[1]), None);
+}
+
+#[test]
 fn unregistered_array_is_opaque_but_has_known_pointer_width() {
     let mut input = fixture();
     let mut put = |at: usize, x: u64| input.elf[at..at + 8].copy_from_slice(&x.to_le_bytes());
@@ -559,7 +613,7 @@ fn context_recovers_argument_identity_without_fabricating_an_interface_index() {
     let ctx = context_type(&m, 0, 0).unwrap();
     assert_eq!(ctx.declaration, 8);
     assert_eq!(ctx.arguments, vec![3]);
-    assert!(!constructed(&m).contains_key(&(Some(0), vec![3])));
+    assert_eq!(constructed_type(&m, Some(0), &[3]), None);
     let signature = crate::specialize::class_call(&m, ctx.declaration, 0, &ctx.arguments).unwrap();
     assert_eq!(signature.return_type, 3);
     assert!(context_type(&m, 0, 1).is_none());

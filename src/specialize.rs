@@ -57,10 +57,7 @@ fn substitute(
                 return None;
             }
         }
-        let closed = *m
-            .constructed_types
-            .get_or_init(|| crate::layout::constructed(m))
-            .get(&(t.definition, parts))?;
+        let closed = crate::layout::constructed_type(m, t.definition, &parts)?;
         let actual = m.info(closed as u32)?;
         return (actual.kind == t.kind && supported(m, closed, actual, result)).then_some(closed);
     }
@@ -206,18 +203,14 @@ pub(crate) fn static_pair(m: &Model<'_>, spec: u32) -> Option<(MethodDef<'static
         .iter()
         .map(|p| ids.get(p).copied())
         .collect::<Option<Vec<_>>>()?;
-    let key = (Some(f.declaring_type), args);
-    let ty = *m
-        .constructed_types
-        .get_or_init(|| crate::layout::constructed(m))
-        .get(&key)?;
+    let ty = crate::layout::constructed_type(m, Some(f.declaring_type), &args)?;
     if m.native
         .class_arguments(m.info(ty as u32)?, c.parameter_count)?
         != addresses
     {
         return None;
     }
-    let closed = class_call_with(m, ty, id, &key.1, true)?;
+    let closed = class_call_with(m, ty, id, &args, true)?;
     m.pair_size(closed.return_type)?;
     Some((closed, ty))
 }

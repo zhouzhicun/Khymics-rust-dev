@@ -373,10 +373,30 @@ impl Native<'_> {
     }
 
     pub(crate) fn type_indices(&self) -> HashMap<u64, i32> {
-        let Some(m) = &self.metadata else {
-            return HashMap::new();
-        };
-        let mut result = HashMap::with_capacity((m.types.count as usize).min(256 * 1024));
+        let mut result = HashMap::with_capacity((self.type_count() as usize).min(256 * 1024));
+        self.type_pointers(|i, p| {
+            result.entry(p).or_insert(i);
+        });
+        result
+    }
+
+    /// Visit potential constructed types in registration order. Reading the
+    /// flags first avoids resolving the data pointer of every unrelated type.
+    pub(crate) fn constructed_candidates(&self, mut visit: impl FnMut(i32, Option<u32>)) {
+        self.type_pointers(|i, p| {
+            if let Some(bits) = p.checked_add(8).and_then(|a| self.word(a))
+                && matches!((bits >> 16) as u8, 0x15 | 0x1d)
+                && let Some(t) = self.type_at(p)
+                && !t.by_ref
+                && (t.kind == 0x1d || t.definition.is_some())
+            {
+                visit(i, t.definition);
+            }
+        });
+    }
+
+    fn type_pointers(&self, mut visit: impl FnMut(i32, u64)) {
+        let Some(m) = &self.metadata else { return };
         // The type table and relocations are both ordered by slot address.
         // Walk them together instead of searching the entire image for every type.
         let mut cursor = self.relocations.partition_point(|&(a, _)| a < m.types.base);
@@ -402,10 +422,9 @@ impl Native<'_> {
             if let Some(p) = pointer
                 && p != 0
             {
-                result.entry(p).or_insert(i as i32);
+                visit(i as i32, p);
             }
         }
-        result
     }
 }
 

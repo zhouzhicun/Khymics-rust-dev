@@ -258,23 +258,35 @@ impl Analysis {
     // stack and enumerator recognition. Use only a registered closed type
     // and a fixed MethodInfo for the exact direct target.
     pub(super) fn constructed_results(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
-        if facts.fixed_specs.is_empty() {
+        let candidate = |f: &MethodDef<'_>| {
+            f.generic_container >= 0
+                && m.info(f.return_type as u32)
+                    .is_some_and(|t| matches!(t.kind, 0x15 | 0x1d) && reference(m, t))
+        };
+        // Usage analysis already resolved each fixed MethodSpec to a
+        // MethodDef. If none can supply a wrapper, skip the entire graph.
+        // A missing cache entry must still take the normal proof path.
+        if !facts.fixed_specs.iter().any(|id| {
+            facts
+                .methods
+                .get(id)
+                .is_none_or(|&mid| m.md.methods.get(mid).is_some_and(candidate))
+        }) {
             return;
         }
         for block in &g.blocks {
             let steps = &g.steps[block.ops.clone()];
-            for (i, step) in steps.iter().enumerate() {
+            // The hidden argument needs a definition in this block.
+            for (i, step) in steps.iter().enumerate().skip(1) {
                 let Flow::Call(pc) = step.ins.flow else {
                     continue;
                 };
+                if !step.written(0).is_some_and(|x| g.uses[x as usize] != 0) {
+                    continue;
+                }
                 let Some(mid) = m.unique(pc) else { continue };
                 let f = &m.md.methods[mid];
-                if f.generic_container < 0
-                    || !step.written(0).is_some_and(|x| g.uses[x as usize] != 0)
-                    || !m.info(f.return_type as u32).is_some_and(|t| {
-                        !t.by_ref && matches!(t.kind, 0x15 | 0x1d) && reference(m, t)
-                    })
-                {
+                if !candidate(f) {
                     continue;
                 }
                 let mask = m.param_mask(f);
@@ -956,6 +968,31 @@ mod tests {
         m.address_map
             .insert(0x4110, crate::model::AddressMethods::Single(1));
         m
+    }
+
+    #[test]
+    fn copied_fixed_spec_resolves_with_or_without_a_cached_definition() {
+        let input = constructed_input();
+        let m = constructed_model(&input);
+        // adr x3,slot ; ldr x2,[x3] ; mov x1,x2 ; bl 0x4100 ; ret
+        let addr = 0x1000_0003 | ((0x860u32.wrapping_sub(0x4000) & 0x1f_fffc) << 3);
+        let bytes = [addr, 0xf9400062, 0xaa0203e1, 0x9400003d, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x4000, &bytes, |pc| m.call_mask(pc), 1).unwrap();
+        let mut facts = crate::usage::analyze(&g, &m);
+        let root = g.steps[1].written(2).unwrap();
+        assert_eq!(facts.methods.get(&root), Some(&0));
+        for cached in [true, false] {
+            if !cached {
+                facts.methods.clear();
+            }
+            let mut a = Analysis::default();
+            a.track(&g);
+            a.constructed_results(&g, &m, &facts);
+            assert_eq!(a.specialized[&0x400c].0.return_type, 1);
+        }
     }
 
     #[test]
