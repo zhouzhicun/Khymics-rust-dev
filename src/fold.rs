@@ -55,12 +55,15 @@ impl Constants {
     pub(crate) fn is_zero(&self, id: Id) -> bool {
         self.0.get(&id) == Some(&0)
     }
+    pub(crate) fn bits(&self, id: Id) -> Option<u128> {
+        self.0.get(&id).copied()
+    }
     pub(crate) fn stored_bits(&self, step: &Step, n: usize) -> Option<u128> {
         let r = step.ins.operands.get(n)?;
         let bits = if matches!(r.as_str(), "xzr" | "wzr") {
             0
         } else {
-            *self.0.get(&step.read(reg(r)?)?)?
+            self.bits(step.read(reg(r)?)?)?
         };
         Some(bits)
     }

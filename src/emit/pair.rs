@@ -324,12 +324,31 @@ impl Writer<'_> {
         let name = member(self.model, self.id, ty, &self.values[entry], f)?;
         Some((f.ty, width, name))
     }
+    fn collection_member(
+        &self,
+        s: &Step,
+        src: crate::native::TypeInfo,
+        ty: i32,
+        name: String,
+    ) -> Option<String> {
+        crate::layout::array_collection(self.model, src, self.model.info(ty as u32)?)?;
+        // A return has a fixed target type. For a receiver or argument,
+        // preserve interface dispatch and overload resolution explicitly.
+        Some(if s.ins.flow == Flow::Return {
+            name
+        } else {
+            format!("(({})({name}))", self.model.ty(ty))
+        })
+    }
     pub(super) fn typed_input(&self, s: &Step, r: Reg, ty: i32) -> Option<String> {
         let (src, _, name) = self.input_member(s.read(r)?, false)?;
         let mut a = self.model.info(src as u32)?;
         let b = self.model.info(ty as u32)?;
         if b.by_ref {
             return None;
+        }
+        if a.kind == 0x1d && b.kind == 0x15 {
+            return self.collection_member(s, a, ty, name);
         }
         for _ in 0..16 {
             if a.kind == b.kind && a.data == b.data {
@@ -367,6 +386,14 @@ impl Writer<'_> {
             .iter()
             .find(|f| !f.is_static && f.offset == offset)?;
         let src = self.model.info(field.ty as u32)?;
+        if src.kind == 0x1d && dst.kind == 0x15 {
+            return self.collection_member(
+                s,
+                src,
+                ty,
+                member(self.model, self.id, *source, value, field)?,
+            );
+        }
         if src.by_ref
             || dst.by_ref
             || src.kind != dst.kind

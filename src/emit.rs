@@ -264,6 +264,7 @@ struct Writer<'a> {
     scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
     mixed_fmoves: std::collections::HashMap<Id, u8>,
     bool_outputs: std::collections::HashSet<Id>,
+    signed_stores: std::collections::HashSet<Id>,
     borrowed_returns: std::cell::OnceCell<std::collections::HashSet<Id>>,
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
@@ -415,6 +416,7 @@ impl<'a> Writer<'a> {
             scalar_views: Default::default(),
             mixed_fmoves: Default::default(),
             bool_outputs,
+            signed_stores: Default::default(),
             borrowed_returns: Default::default(),
             managed_bools: Default::default(),
             raw_integers: Default::default(),
@@ -717,6 +719,7 @@ impl<'a> Writer<'a> {
             phis.push_str(";\n");
         }
         let mut edge_values = self.boolean_returns();
+        self.signed_copies(&mut edge_values);
         self.borrowed_nulls(&mut edge_values);
         self.array_interval(&mut codes);
         if let Some(fields) = fields
@@ -2122,6 +2125,20 @@ impl<'a> Writer<'a> {
                     {
                         c.body.push(format!("{text} = {value};"));
                         continue;
+                    }
+                    // Only a private low-word consumer may change the
+                    // signedness of copies into a join. Other consumers
+                    // still observe the original register bits.
+                    if bytes == 4
+                        && info.is_some_and(|i| i.kind == 8 && !i.by_ref)
+                        && ins.operands[n].starts_with('w')
+                        && let Some(id) = reg(&ins.operands[n]).and_then(|r| s.read(r))
+                        && self.g.uses[id as usize] == 1
+                        && val == self.values[id as usize]
+                        && id > Id::from(MEM)
+                        && !val.is_empty()
+                    {
+                        self.signed_stores.insert(id);
                     }
                     let literal = match (val.as_str(), info) {
                         ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",

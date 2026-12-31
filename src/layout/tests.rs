@@ -1436,3 +1436,106 @@ fn unboxed_nested_generic_requires_addressable_storage_and_public_leaves() {
     build(&mut m);
     assert!(!access_source(&mut m, 9, &[0xb9400800, 0xd65f03c0]).contains(path));
 }
+
+#[test]
+fn vector_projection_checks_the_core_interface_and_exact_element() {
+    let input = fixture();
+    let mut m = model(&input, &[]);
+    m.md.types[0].flags = 0x20;
+    m.md.types[0].bitfield = 0;
+    m.md.types[0].namespace = "System.Collections.Generic".into();
+    m.md.images[0].name = "mscorlib.dll".into();
+    let int_vector = TypeInfo {
+        kind: 0x1d,
+        data: 0x7b0,
+        ..m.info(3).unwrap()
+    };
+    let target = m.info(5).unwrap();
+    for name in [
+        "IEnumerable`1",
+        "ICollection`1",
+        "IList`1",
+        "IReadOnlyList`1",
+        "IReadOnlyCollection`1",
+    ] {
+        m.md.types[0].name = name.into();
+        assert_eq!(array_collection(&m, int_vector, target), Some(()));
+        assert_eq!(array_collection(&m, int_vector, m.info(6).unwrap()), None);
+        assert_eq!(
+            array_collection(
+                &m,
+                int_vector,
+                TypeInfo {
+                    by_ref: true,
+                    ..target
+                }
+            ),
+            None
+        );
+    }
+    for bad in [
+        TypeInfo {
+            kind: 0x14,
+            ..int_vector
+        }, // a non-vector array
+        TypeInfo {
+            by_ref: true,
+            ..int_vector
+        },
+        TypeInfo {
+            data: 0x790,
+            ..int_vector
+        }, // an open argument
+        TypeInfo {
+            data: 0x7c0,
+            ..int_vector
+        }, // pointer element
+        TypeInfo {
+            data: 0x1234,
+            ..int_vector
+        }, // unregistered
+    ] {
+        assert_eq!(array_collection(&m, bad, target), None);
+    }
+    m.md.types[0].name = "ISet`1".into();
+    assert_eq!(array_collection(&m, int_vector, target), None);
+    m.md.types[0].name = "IEnumerable`1".into();
+    m.md.types[0].flags = 0;
+    assert_eq!(array_collection(&m, int_vector, target), None);
+    m.md.types[0].flags = 0x20;
+    m.md.images[0].name = "Example.dll".into();
+    assert_eq!(array_collection(&m, int_vector, target), None);
+    m.md.images[0].name = "System.Private.CoreLib.dll".into();
+    assert_eq!(array_collection(&m, int_vector, target), Some(()));
+    m.md.types[0].namespace = "Example".into();
+    assert_eq!(array_collection(&m, int_vector, target), None);
+}
+
+#[test]
+fn vector_projection_rejects_an_open_or_erased_interface_argument() {
+    // Actual T may be represented by shared object. Neither a width
+    // match nor an open generic slot establishes an exact conversion.
+    let mut input = fixture();
+    input.elf[0x7ba] = 0x1c; // object
+    input.elf[0x7aa] = 0x0e; // string
+    input.elf[0x8a8..0x8b0].copy_from_slice(&0x790u64.to_le_bytes()); // T
+    let mut m = model(&input, &[]);
+    let d = &mut m.md.types[0];
+    d.flags = 0x20;
+    d.bitfield = 0;
+    d.namespace = "System.Collections.Generic".into();
+    d.name = "IEnumerable`1".into();
+    m.md.images[0].name = "mscorlib.dll".into();
+    let strings = TypeInfo {
+        kind: 0x1d,
+        data: 0x7a0,
+        ..m.info(2).unwrap()
+    };
+    let open = TypeInfo {
+        data: 0x790,
+        ..strings
+    };
+    assert!(array_collection(&m, strings, m.info(6).unwrap()).is_some());
+    assert!(array_collection(&m, strings, m.info(5).unwrap()).is_none());
+    assert!(array_collection(&m, open, m.info(7).unwrap()).is_none());
+}

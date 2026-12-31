@@ -1,8 +1,8 @@
-//! Carry a managed bool demand backwards through private X0 phis.
+//! Carry a managed bool demand backwards through private return phis.
 //! Rewrite only the copies on proven edges. A pointer tested by CBZ can
 //! still be the receiver of a managed call on its nonzero successor.
 use super::*;
-use crate::graph::{Block, Phi};
+use crate::graph::{Block, Phi, SP};
 use crate::structure::EdgeValues;
 use std::collections::HashMap;
 
@@ -55,13 +55,13 @@ enum Leaf {
 
 type Joins<'a> = HashMap<Id, (&'a Block, &'a Phi)>;
 
-fn return_phis(g: &Graph) -> Joins<'_> {
+fn return_phis(g: &Graph, mask: u32) -> Joins<'_> {
     g.blocks
         .iter()
         .flat_map(|b| {
             b.phis
                 .iter()
-                .filter(|p| p.reg == 0)
+                .filter(|p| p.reg < SP && mask & (1 << p.reg) != 0)
                 .map(move |p| (p.id, (b, p)))
         })
         .collect()
@@ -104,20 +104,86 @@ fn prove(
     Some(changes)
 }
 
+// A return register is often filled from a saved register just before
+// the epilogue. Follow only unmodified, single-use register copies.
+// Once the source phi is proved canonical, MOV W and MOV X agree.
+fn copied_return(g: &Graph, b: &Block) -> Option<(Id, Reg, Id)> {
+    let (ret, body) = g.steps[b.ops.clone()].split_last()?;
+    if ret.ins.flow != Flow::Return {
+        return None;
+    }
+    let output = ret.read(0)?;
+    let (mut r, mut input) = (0, output);
+    for step in body.iter().rev().take(16) {
+        if step.written(r) != Some(input) {
+            continue;
+        }
+        if step.ins.word & 0x7fe0_ffe0 != 0x2a00_03e0 || g.uses[input as usize] != 1 {
+            return None;
+        }
+        r = ((step.ins.word >> 16) & 31) as Reg;
+        if r >= SP {
+            return None;
+        }
+        input = step.read(r)?;
+    }
+    (input != output
+        && g.uses[input as usize] == 1
+        && b.phis.iter().any(|p| p.reg == r && p.id == input))
+    .then_some((output, r, input))
+}
+
 impl Writer<'_> {
+    pub(super) fn signed_copies(&self, edges: &mut EdgeValues) {
+        if self.signed_stores.is_empty() {
+            return;
+        }
+        for b in &self.g.blocks {
+            for p in &b.phis {
+                if p.reg >= SP
+                    || !self.signed_stores.contains(&p.id)
+                    || self.lookup.retired.contains(&p.id)
+                    || self.cursors.contains_key(&p.id)
+                {
+                    continue;
+                }
+                for &(from, id) in &p.args {
+                    let Some(pred) = from else { continue };
+                    let word = &self.values[id as usize];
+                    if let Some(bits) = self.constants.bits(id)
+                        && let Some(v) = packed::signed_word(word, bits)
+                    {
+                        edges.insert((self.g.blocks[pred].start, p.id), v.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn boolean_returns(&self) -> EdgeValues {
         let mut edges = EdgeValues::new();
         if self.bool_outputs.is_empty() {
             return edges;
         }
-        let joins = return_phis(self.g);
+        let mut mask = 1;
+        let mut copies = Vec::new();
+        for b in &self.g.blocks {
+            if let Some((output, r, source)) = copied_return(self.g, b)
+                && self.bool_outputs.contains(&output)
+                && self.values[output as usize] == self.values[source as usize]
+            {
+                copies.push(source);
+                mask |= 1 << r;
+            }
+        }
+        let joins = return_phis(self.g, mask);
         // A folded lookup or cursor plan may already own the phi.
         let visible = |id: Id| {
             !self.values[id as usize].is_empty()
                 && !self.lookup.retired.contains(&id)
                 && !self.cursors.contains_key(&id)
         };
-        for &root in &self.bool_outputs {
+        for &root in self.bool_outputs.iter().chain(&copies) {
             if !joins.contains_key(&root) {
                 continue;
             }
@@ -179,7 +245,7 @@ mod tests {
         let one = g.steps.iter().find(|s| s.ins.word == ONE)?.written(0)?;
         prove(
             g,
-            &return_phis(g),
+            &return_phis(g, 1),
             root,
             |_| true,
             |b, id| {
@@ -190,6 +256,39 @@ mod tests {
                 }
             },
         )
+    }
+
+    #[test]
+    fn copied_phi_is_retyped_only_along_private_unmodified_returns() {
+        // cbz x1,zero; mov w20,1; b done; zero: mov w20,0
+        let words = [
+            0xb4000061, 0x52800034, 0x14000002, 0x52800014, 0x2a1403e0, 0xd503201f, RET,
+        ];
+        let detect = |words: &[u32]| {
+            let g = graph(words);
+            let b = g.blocks.last().unwrap();
+            let (_, r, id) = copied_return(&g, b)?;
+            assert!(return_phis(&g, 1 << r).contains_key(&id));
+            Some(r)
+        };
+        assert_eq!(detect(&words), Some(20));
+        let mut changed = words;
+        changed[4] = 0xaa1403e0; // full X move
+        assert_eq!(detect(&changed), Some(20));
+        changed[4] = 0x2a1403f5; // W21 <- W20
+        changed[5] = 0xaa1503e0; // X0 <- X21
+        assert_eq!(detect(&changed), Some(20));
+        for op in [0x2a1407e0, 0x2a3403e0, 0x11000680, 0x2a1f03e0] {
+            changed = words;
+            changed[4] = op;
+            assert!(detect(&changed).is_none());
+        }
+        // The same phi (or its destination) is also stored as an integer.
+        for store in [0xb9000054, 0xb9000040] {
+            changed = words;
+            changed[5] = store;
+            assert!(detect(&changed).is_none());
+        }
     }
 
     #[test]
@@ -219,7 +318,7 @@ mod tests {
         let root = g.steps[8].read(0).unwrap();
         let changes = prove(
             &g,
-            &return_phis(&g),
+            &return_phis(&g, 1),
             root,
             |id| id == root,
             |_, _| Some(Leaf::Boolean),
@@ -234,7 +333,7 @@ mod tests {
             RET,
         ]);
         let root = cyclic.steps.last().unwrap().read(0).unwrap();
-        assert!(return_phis(&cyclic).contains_key(&root));
+        assert!(return_phis(&cyclic, 1).contains_key(&root));
         assert!(check(&cyclic).is_none());
     }
 

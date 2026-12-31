@@ -565,7 +565,7 @@ impl Analysis {
         if self.dispatch_reads.is_empty() {
             return consumed;
         }
-        for block in &g.blocks {
+        for (bi, block) in g.blocks.iter().enumerate() {
             let mut single = None;
             let mut pair = None;
             // A single LDP consumes the class pointer once. A compiler
@@ -573,7 +573,8 @@ impl Analysis {
             let mut first_base = None;
             let mut preceding = None;
             let mut moved = None;
-            for s in &g.steps[block.ops.clone()] {
+            for idx in block.ops.clone() {
+                let s = &g.steps[idx];
                 if matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect)
                     && let Some(&(target, hidden)) = self.dispatch_reads.get(&s.ins.pc)
                     && self.calls.contains_key(&s.ins.pc)
@@ -678,6 +679,21 @@ impl Analysis {
                         }
                         "ldp" => {
                             preceding = single.map(|v| (v, 1));
+                            // A separate field read may be scheduled after
+                            // the class load. Retain that read, and only
+                            // absorb the class pointer when its exact
+                            // receiver is already known to be non-null.
+                            if idx >= block.ops.start + 2
+                                && let [class, between] = &g.steps[idx - 2..idx]
+                                && class.ins.word & 0xffff_fc00 == 0xf940_0000
+                                && between.ins.word & 0xffc0_0000 == 0xf940_0000
+                                && let Some(id) = class.written((class.ins.word & 31) as u8)
+                                && s.read(((s.ins.word >> 5) & 31) as u8) == Some(id)
+                                && let Some(obj) = self.loads.get(&id)
+                                && self.checked_receiver(g, bi, obj.root)
+                            {
+                                preceding = Some((id, 1));
+                            }
                             pair = dest(0).zip(dest(1));
                         }
                         _ => {}

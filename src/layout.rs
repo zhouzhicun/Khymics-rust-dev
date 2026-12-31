@@ -188,6 +188,41 @@ pub(crate) fn array_element(m: &Model<'_>, address: u64, elem: TypeInfo) -> Opti
     }
 }
 
+/// The runtime supplies these interfaces for vectors even though there is
+/// no interface list on a vector TypeInfo. Require the same closed argument
+/// in the registration table. Do not infer covariance or erase T to object.
+pub(crate) fn array_collection(m: &Model<'_>, src: TypeInfo, dst: TypeInfo) -> Option<()> {
+    if src.kind != 0x1d || dst.kind != 0x15 || src.by_ref || dst.by_ref {
+        return None;
+    }
+    let id = dst.definition? as usize;
+    let d = m.md.types.get(id)?;
+    if d.flags & 0x20 == 0
+        || d.bitfield & 1 != 0
+        || d.namespace != "System.Collections.Generic"
+        || !matches!(
+            d.name.as_str(),
+            "IEnumerable`1"
+                | "ICollection`1"
+                | "IList`1"
+                | "IReadOnlyCollection`1"
+                | "IReadOnlyList`1"
+        )
+        || !matches!(
+            m.md.images.get(*m.image_of_type.get(id)?)?.name.as_str(),
+            "mscorlib.dll" | "System.Private.CoreLib.dll"
+        )
+        || !closed_element(m, src)
+    {
+        return None;
+    }
+    let element = *m
+        .type_ids
+        .get_or_init(|| m.native.type_indices())
+        .get(&src.data)?;
+    (arguments(m, dst, d)?.as_slice() == [element]).then_some(())
+}
+
 /// An exact reference or a direct, closed interface implementation. The
 /// registration is authoritative even when distinct types print alike.
 pub(crate) fn reference_store(m: &Model<'_>, src: TypeInfo, dst: TypeInfo) -> bool {

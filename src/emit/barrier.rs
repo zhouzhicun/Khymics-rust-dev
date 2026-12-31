@@ -62,6 +62,15 @@ fn same_slot(
     left == right
 }
 
+fn indexed_slot(store: &Step, add: &Step) -> bool {
+    let inputs = |s: &Step| -> Option<(Id, Id)> {
+        let a = s.read(((s.ins.word >> 5) & 31) as Reg)?;
+        let b = s.read(((s.ins.word >> 16) & 31) as Reg)?;
+        Some((a, b))
+    };
+    inputs(store).is_some_and(|x| Some(x) == inputs(add))
+}
+
 impl Writer<'_> {
     // A TypeDef-level element may be absent for string[] and object[].
     // Recover the actual element from the registered SZARRAY, including
@@ -332,8 +341,20 @@ impl Writer<'_> {
         let mem = store.ins.memory.as_ref()?;
         let r = reg(&mem.base).filter(|&r| r < crate::graph::SP)?;
         let base = store.read(r)?;
-        if mem.index.is_some()
-            || (mem.post_index && !mem.writeback)
+        if mem.index.is_some() {
+            // A STR [base, index] may be immediately followed by an ADD
+            // for the barrier. Require the same unscaled X inputs at both
+            // instructions as well as the same post-store memory version.
+            let add = self.g.steps.get(index.checked_sub(1)?)?;
+            return (store.ins.word & 0xffe0_fc00 == 0xf820_6800
+                && add.ins.word & 0xffe0_fc00 == 0x8b00_0000
+                && add.written(0) == Some(slot)
+                && indexed_slot(store, add)
+                && self.reference_array_store(store, 0)
+                && self.managed_access(store, 0, 8).is_some())
+            .then_some(store);
+        }
+        if (mem.post_index && !mem.writeback)
             || reg(&store.ins.operands[0]) == Some(r)
             || (mem.writeback && store.written(r).is_none())
         {
@@ -770,4 +791,20 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn indexed_barrier_uses_the_same_ssa_index_and_array() {
+    let check = |middle: u32, add: u32| {
+        let bytes = [0xf8226820u32, middle, add, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+        indexed_slot(&g.steps[0], &g.steps[2])
+    };
+    assert!(check(0xd503201f, 0x8b020020));
+    assert!(!check(0x91002042, 0x8b020020));
+    assert!(!check(0x91002021, 0x8b020020));
+    assert!(!check(0xd503201f, 0x8b030020));
 }

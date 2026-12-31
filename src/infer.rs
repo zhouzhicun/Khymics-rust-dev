@@ -16,6 +16,7 @@ mod invoker;
 pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
 mod nested;
+mod offsets;
 pub(crate) use nested::container;
 mod shared_refs;
 mod span;
@@ -180,6 +181,7 @@ impl Origin {
 #[derive(Default)]
 pub(crate) struct Analysis {
     tags: Vec<Tag>,
+    offsets: HashMap<Id, Id>,
     returned_delegates: HashMap<Id, i32>,
     reference_spills: HashMap<Id, Id>,
     pub(crate) spilled_values: std::collections::HashSet<Id>,
@@ -427,6 +429,17 @@ impl Analysis {
                         return Some(Access::Length(a.root));
                     }
                     let elem = m.native.type_at(info.data)?;
+                    let mut a = a;
+                    if a.offset == 0
+                        && bytes == 8
+                        && let Some((cursor, 0, None)) = a.index
+                        && let Some(&counter) = self.offsets.get(&cursor)
+                        && reference(m, elem)
+                        && crate::layout::closed_element(m, elem)
+                    {
+                        a.offset = 32;
+                        a.index = Some((counter, 3, None));
+                    }
                     if a.offset < 32 || width(m, elem)? != bytes || (a.offset - 32) % bytes != 0 {
                         return None;
                     }
@@ -1023,6 +1036,7 @@ impl Analysis {
                 crate::layout::shared_fields(m, method, first.start).unwrap_or_default();
         }
         a.track(g);
+        a.track_offsets(g);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             a.returned_delegates = stack::returned_delegates(g, m);
             a.reference_spills = stack::reference_spills(g, m);
