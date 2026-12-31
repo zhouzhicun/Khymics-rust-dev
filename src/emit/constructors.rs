@@ -515,5 +515,98 @@ impl Writer<'_> {
     }
 }
 
+impl Writer<'_> {
+    // IL2CPP can resolve a private string literal between object_new and
+    // .ctor(string). Only absorb that publication into the constructor
+    // argument when the allocation and both helper results are exact.
+    pub(super) fn constructor_literal(&self, s: &Step, c: &Code) -> Option<String> {
+        let (object, ty, line) = self.allocation?;
+        let slot = s.read(0)?;
+        self.facts.literal_slots.get(&slot)?;
+        let text = self.facts.slots.get(&slot)?;
+        let result = s.written(0)?;
+        if c.body.len() != line
+            || self.g.uses[result as usize] != 1
+            || self.g.uses[slot as usize] != 1
+            || s.outputs
+                .iter()
+                .any(|&(r, id)| r != 0 && r != MEM && self.g.uses[id as usize] != 0)
+            || !text.starts_with('"')
+            || text.contains(['\u{85}', '\u{2028}', '\u{2029}'])
+        {
+            return None;
+        }
+        let m = self.model;
+        let Flow::Call(pc) = s.ins.flow else {
+            return None;
+        };
+        let h = m.helpers.get(&pc)?;
+        if h.args != 1 || !h.returns || m.unique(pc).is_some() {
+            return None;
+        }
+        // No memory effect may intervene between allocation and resolution.
+        let alloc = self.g.steps[..self.at]
+            .iter()
+            .rev()
+            .take(8)
+            .find(|step| step.written(MEM).is_some())?;
+        if alloc.written(0) != Some(object) || s.read(MEM)? != alloc.written(MEM)? {
+            return None;
+        }
+        let mut arg = None;
+        let mut receiver = None;
+        let mut null_context = false;
+        for op in self.g.steps[self.at + 1..].iter().take(7) {
+            if self.g.index.contains_key(&op.ins.pc) {
+                return None;
+            }
+            match op.ins.word {
+                0xd503201f => (),
+                0xaa0003e1 if arg.is_none() && op.read(0) == Some(result) => {
+                    let id = op.written(1)?;
+                    if self.g.uses[id as usize] != 1 {
+                        return None;
+                    }
+                    arg = Some(id);
+                }
+                w if w & 0xffe0ffff == 0xaa0003e0 && receiver.is_none() => {
+                    let id = op.written(0)?;
+                    if self.analysis.root(id) != object {
+                        return None;
+                    }
+                    receiver = Some(id);
+                }
+                0xaa1f03e2 | 0x2a1f03e2 | 0x52800002 | 0xd2800002 if !null_context => {
+                    null_context = true
+                }
+                _ => {
+                    let Flow::Call(target) = op.ins.flow else {
+                        return None;
+                    };
+                    let method = m.md.methods.get(m.unique(target)?)?;
+                    let [p] = method.parameters.as_slice() else {
+                        return None;
+                    };
+                    let f = m.info(p.type_index as u32)?;
+                    let owner = m.info(ty as u32)?;
+                    return (op.read(1)? == arg?
+                        && op.read(0)? == receiver?
+                        && op.read(MEM)? == s.written(MEM)?
+                        && null_context
+                        && instance(m, method)
+                        && f.kind == 14
+                        && !f.by_ref
+                        && !owner.by_ref
+                        && owner.kind == 0x12
+                        && owner.definition == Some(method.declaring_type)
+                        && m.typedef(method.declaring_type).generic_container == -1)
+                        .then(|| text.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests;

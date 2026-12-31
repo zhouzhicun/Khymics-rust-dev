@@ -467,6 +467,14 @@ bin=./target/release/khymics
 - [记录复制](src/emit/packed/copy.rs)保留原位置的栈读取和字段赋值。借鉴 xdec 的 `stack_prop.cpp` 和 zword 的 `condense_loads.rs`，用内存版本和地址追踪限制合并范围。仅在[布局](src/layout.rs)证明整个值中只有一个托管引用，且[写屏障](src/emit/barrier.rs)指向该引用时，才由托管赋值承担这次屏障。缺失偏移、显式重叠、未解析的嵌套字段和中间内存操作都会阻止合并。
 - [异常处理](src/emit/catch/whole.rs)分别核对正常路径和冷异常路径。要求委托调用和空接收者抛出共用同一处理器。对虚调用核对接收者、虚表槽和 MethodInfo。只有保存的布尔参数在异常路径上仍然有效时，才能作为 catch 的返回值。
 
+### 固定长度数组、字符串构造和浮点栈槽
+
+- [数组长度检查](src/emit/bounds.rs)借鉴 xdec 的 `index_bound.cpp` 和 C# 版 `StructuredArrayInitializerPass`。从已确认的定长一维数组分配开始，沿 SSA 追踪寄存器副本、常量偏移和写回。只在每个前驱都能证明同一分配仍有效时继续。指针逃逸、未知写入或无法证明的合流都会停止传播。
+- [控制流结构化](src/structure.rs)根据原始比较位宽和无符号条件验证越界分支。只在目标块仅抛出 IndexOutOfRangeException 时移除已证不可达的边，保留空引用检查和其他用途的长度读取。参考 zword 的 `structure_check.rs` 核对剩余前驱与合流参数。原始指令、SSA 和异常表保持不变。若重新布局增加跳转、行数、嵌套深度或主体总字节数，则沿用原布局。
+- [字符串构造](src/emit/constructors.rs)在分配与构造调用之间识别单次使用的字符串字面量。要求类型、接收者、元数据槽、构造签名和内存顺序都能确认。存在其他可见效果时保留原始调用。
+- [浮点栈槽](src/stack/plan/views.rs)根据 AAPCS64 和已绑定的签名确定浮点参数、同质浮点聚合与返回值使用的寄存器。调用破坏的其他寄存器不能提供有效的浮点结果。槽的所有读写仍须满足宽度、重叠和地址逃逸检查。
+- [异常路径](src/emit/catch/terminal.rs)核对受保护的虚调用、空引用分支和引用字段写入。类指针、方法指针和 MethodInfo 必须来自同一接收者的对应虚表项。保留处理器边界以及正常和异常路径对寄存器的恢复要求。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

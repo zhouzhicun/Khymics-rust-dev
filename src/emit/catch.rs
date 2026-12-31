@@ -26,6 +26,11 @@ fn saved(pair: u32) -> Option<u32> {
 // Only stack saves whose exact inverse ends the method. Reject frame
 // slots used for anything else, including nonvolatile local spills.
 fn frame(ops: &[Step]) -> Option<(usize, u32)> {
+    let (n, mask, fp) = frame_slots(ops)?;
+    fp.is_none().then_some((n, mask))
+}
+
+fn frame_slots(ops: &[Step]) -> Option<(usize, u32, Option<u8>)> {
     let last = ops.len().checked_sub(1)?;
     if ops[last].ins.word != RET {
         return None;
@@ -34,6 +39,9 @@ fn frame(ops: &[Step]) -> Option<(usize, u32)> {
     let lr = 1 << 30;
     // At most six disjoint pairs fit X19..X30. A leading STR of LR
     // leaves its second slot unused, but still allocates a full pair.
+    // A leading STR Dn preserves only the ABI low half of V8..V15.
+    // It does not save Xn. LR must then occur in a later STP pair.
+    let fp = (8..=15).contains(&(first & 31)) && first & 0xffe00fe0 == 0xfc000fe0;
     let (n, mut mask, pop) = (1u32..=6).find_map(|n| {
         if first & !PAIR == 0xa98003e0 | ((128 - 2 * n) << 15) {
             Some((
@@ -41,13 +49,15 @@ fn frame(ops: &[Step]) -> Option<(usize, u32)> {
                 saved(first)?,
                 0xa8c003e0 | (n << 16) | (first & PAIR),
             ))
+        } else if fp && first & !31 == 0xfc000fe0 | ((512 - 16 * n) << 12) {
+            Some((n as usize, 0, 0xfc4007e0 | (n << 16) | (first & 31)))
         } else if first == 0xf8000ffe | ((512 - 16 * n) << 12) {
             Some((n as usize, lr, 0xf84007fe | (n << 16)))
         } else {
             None
         }
     })?;
-    if last <= 2 * n || mask & lr == 0 || ops[last - 1].ins.word != pop {
+    if last <= 2 * n || (!fp && mask & lr == 0) || ops[last - 1].ins.word != pop {
         return None;
     }
     for k in 1..n {
@@ -61,7 +71,7 @@ fn frame(ops: &[Step]) -> Option<(usize, u32)> {
         }
         mask |= pair;
     }
-    Some((n, mask))
+    (mask & lr != 0).then_some((n, mask, fp.then_some(crate::graph::V0 + (first & 31) as u8)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

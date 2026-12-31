@@ -5,6 +5,7 @@ mod arrays;
 mod barrier;
 mod boolean;
 mod borrowed;
+mod bounds;
 mod catch;
 mod condition;
 mod constructors;
@@ -341,6 +342,7 @@ struct Writer<'a> {
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
     array_expansion: usize,
+    fixed_arrays: std::collections::HashMap<Id, u32>,
     allocation: Option<(Id, i32, usize)>,
     constructed: std::collections::HashSet<Id>,
     constructor_steps: Option<[usize; 4]>,
@@ -548,6 +550,7 @@ impl<'a> Writer<'a> {
             lookup,
             cursors,
             array_expansion: 4096,
+            fixed_arrays: Default::default(),
             allocation: None,
             constructed: Default::default(),
             constructor_steps: None,
@@ -1089,8 +1092,7 @@ impl<'a> Writer<'a> {
                 *state = handler;
             }
         }
-        let body = body
-            .unwrap_or_else(|| projected(self.g, codes, &self.values, &self.lookup, &edge_values));
+        let body = body.unwrap_or_else(|| self.bounded_body(codes, &edge_values));
         let source = format!(
             "{}{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),
@@ -2137,12 +2139,25 @@ impl<'a> Writer<'a> {
         if addr
             .and_then(|a| self.model.helpers.get(&a))
             .is_some_and(|h| h.name == "il2cpp_codegen_initialize_runtime_metadata_inline")
-            && let Some(role) = self.metadata_role(s)
         {
-            c.body.push(format!(
-                "// IL2CPP metadata initialization, slot count 1 ({role})"
-            ));
-            return;
+            if let Some(text) = self.constructor_literal(s, c) {
+                self.assign(s, 0, text, false, c);
+                // Count only the fixed wrapper around an existing literal.
+                // A raw address can cost less than the resolved text.
+                if s.read(0).is_some_and(|slot| {
+                    self.values[slot as usize].starts_with("Native.MetadataSlot(")
+                }) {
+                    let saved = "Native.il2cpp_codegen_initialize_runtime_metadata_inline(Native.MetadataSlot())";
+                    c.folded_bytes = c.folded_bytes.saturating_add(saved.len() as u16);
+                }
+                return;
+            }
+            if let Some(role) = self.metadata_role(s) {
+                c.body.push(format!(
+                    "// IL2CPP metadata initialization, slot count 1 ({role})"
+                ));
+                return;
+            }
         }
         if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
             if ret {
@@ -2161,6 +2176,23 @@ impl<'a> Writer<'a> {
                     && self.g.uses[id as usize] > 0
                 {
                     self.allocation = Some((id, ty, c.body.len()));
+                } else if ty >= 0
+                    && let Some(h) = addr.and_then(|pc| self.model.helpers.get(&pc))
+                    && h.args == 2
+                    && matches!(
+                        h.name,
+                        "il2cpp_array_new_specific" | "il2cpp_codegen_array_new_specific_u32"
+                    )
+                    && self
+                        .model
+                        .info(ty as u32)
+                        .is_some_and(|info| !info.by_ref && info.kind == 0x1d)
+                    && let Some(id) = s.written(0)
+                    && !self.values[id as usize].is_empty()
+                    && let Some(n) = s.read(1).and_then(|v| self.constants.bits(v))
+                    && n <= i32::MAX as u128
+                {
+                    self.fixed_arrays.insert(id, n as u32);
                 }
             } else {
                 c.body.push(format!("{inv};"))
@@ -3169,8 +3201,9 @@ impl<'a> Writer<'a> {
                     });
                     return;
                 }
-                // Managed boolean returns are already C# bool expressions.
-                // Do not give the same treatment to an arbitrary byte read.
+                // Managed Boolean returns and live Boolean formals are
+                // already C# bool expressions. A byte load, pointer or a
+                // recycled argument register is not a Boolean formal.
                 if matches!(op, "tbz" | "tbnz")
                     && ins.operands.get(1).and_then(|v| imm(v)) == Some(0)
                     && ins
@@ -3178,7 +3211,13 @@ impl<'a> Writer<'a> {
                         .first()
                         .and_then(|v| reg(v))
                         .and_then(|r| s.read(r))
-                        .is_some_and(|v| self.managed_bools.contains(&self.analysis.root(v)))
+                        .is_some_and(|v| {
+                            self.managed_bools.contains(&self.analysis.root(v))
+                                || v < 8
+                                    && self.live_in[v as usize]
+                                    && (v != 0 || self.model.md.methods[self.id].flags & 16 != 0)
+                                    && self.managed_bool(v)
+                        })
                 {
                     let value = self.arg(s, 0);
                     c.condition = Some(if op == "tbz" {

@@ -2,7 +2,7 @@
 //! metadata preamble. Keep those statements outside the try, and accept
 //! only handlers whose exit returns directly through the normal frame.
 use super::{
-    Clause, assigned_on_entry, frame,
+    Clause, assigned_on_entry, frame_slots,
     whole::{Exit, finish},
     wrap,
 };
@@ -20,7 +20,7 @@ fn terminal_frame(g: &Graph) -> Option<Exit> {
 
 fn frame_prefix(g: &Graph, len: usize) -> Option<Exit> {
     let ops = &g.steps[..len];
-    let (n, mask) = frame(ops)?;
+    let (n, mask, fp) = frame_slots(ops)?;
     let end = ops.len().checked_sub(n + 1)?;
     let join = ops.get(end)?.ins.pc;
     let start = ops.get(n)?.ins.pc;
@@ -54,7 +54,8 @@ fn frame_prefix(g: &Graph, len: usize) -> Option<Exit> {
         if step.written(SP).is_some()
             || step.read(SP).is_some()
             || step.outputs.iter().any(|&(r, _)| {
-                ((19..=29).contains(&r) && mask & (1 << r) == 0) || (40..=47).contains(&r)
+                ((19..=29).contains(&r) && mask & (1 << r) == 0)
+                    || (40..=47).contains(&r) && Some(r) != fp
             })
         {
             return None;
@@ -124,6 +125,57 @@ fn virtual_slot(ops: &[Step], invoke: u64) -> Option<(i64, u32)> {
         return None;
     }
     Some((i64::from(slot) * 8, hidden))
+}
+
+// Only claim the private fallthrough of a null guard. The class and
+// adjacent method/MethodInfo pair must be loaded on that very edge.
+fn paired_virtual(guard: &Step, ops: &[Step]) -> Option<(u32, i64, u32)> {
+    let [class, pair, call, ..] = ops else {
+        return None;
+    };
+    let scratch = class.ins.word & 31;
+    let target = pair.ins.word & 31;
+    let hidden = (pair.ins.word >> 10) & 31;
+    let slot = (pair.ins.word >> 15) & 63;
+    let rx = guard.read(0)?;
+    if guard.ins.word & 0xff00001f != 0xb4000000
+        || guard.ins.pc + 4 != class.ins.pc
+        || !matches!(guard.ins.flow,Flow::Conditional(t) if t>call.ins.pc)
+        || !(8..=17).contains(&scratch)
+        || !(8..=17).contains(&target)
+        || !(1..=7).contains(&hidden)
+        || class.ins.word != 0xf9400000 | scratch
+        || class.read(0) != Some(rx)
+        || pair.ins.word != 0xa9400000 | slot << 15 | hidden << 10 | scratch << 5 | target
+        || call.ins.word != 0xd63f0000 | target << 5
+        || call.read(0) != Some(rx)
+    {
+        return None;
+    }
+    Some((rx, i64::from(slot) * 8, hidden))
+}
+
+// A pre-indexed STR may put a managed member's address directly
+// in X0. Keep both the original base and the value sent to X1.
+fn guarded_assignment(guard: &Step, ops: &[Step]) -> Option<(u32, u32)> {
+    let [copy, store, value, mark, ..] = ops else {
+        return None;
+    };
+    let rx = guard.read((guard.ins.word & 31) as u8)?;
+    let src = (copy.ins.word >> 16) & 31;
+    let data = store.ins.word & 31;
+    if guard.ins.word >> 24 != 0xb4
+        || guard.ins.pc + 4 != copy.ins.pc
+        || !matches!(guard.ins.flow,Flow::Conditional(t) if t>mark.ins.pc)
+        || copy.ins.word != 0xaa0003e0 | src << 16
+        || store.ins.word & 0xffe00fe0 != 0xf8000c00
+        || data == 0
+        || value.ins.word != 0xaa0003e1 | data << 16
+        || !matches!(mark.ins.flow, Flow::Call(_))
+    {
+        return None;
+    }
+    Some((rx, copy.read(src as u8)?))
 }
 
 impl Writer<'_> {
@@ -200,7 +252,49 @@ impl Writer<'_> {
         }
         let mut calls = eh.edges().iter();
         for (i, b) in g.blocks.iter().enumerate() {
-            for step in &g.steps[b.ops.clone()] {
+            let mut remaining = &g.steps[b.ops.clone()];
+            if i >= 2
+                && let [pred] = b.preds.as_slice()
+                && let Some((rx, offset, hidden)) =
+                    paired_virtual(&g.steps[g.blocks[*pred].ops.end - 1], remaining)
+            {
+                let call = remaining[2].ins.pc;
+                let ty = self.analysis.ty(rx)?;
+                let mid = Analysis::virtual_at_offset(self.model, ty, offset)?;
+                let callee = self.model.md.methods.get(mid)?;
+                if self.analysis.calls.get(&call) != Some(&mid)
+                    || callee.flags & 16 != 0
+                    || self.model.param_mask(callee) != (1u128 << hidden) - 1
+                    || calls.next()?.call != call
+                    || remaining[..2]
+                        .iter()
+                        .flat_map(|s| &s.outputs)
+                        .any(|(_, id)| !self.consumed.contains(id))
+                {
+                    return None;
+                }
+                remaining = &remaining[3..];
+            } else if i >= 2
+                && let [pred] = b.preds.as_slice()
+                && let Some((checked, base)) =
+                    guarded_assignment(&g.steps[g.blocks[*pred].ops.end - 1], remaining)
+            {
+                // The null arm and the helper keep their individual
+                // LSDA sites. Only a previously proven managed write
+                // can account for the protected barrier call here.
+                if self.analysis.root(checked) != self.analysis.root(base)
+                    || !matches!(
+                        self.analysis.access(self.model, &remaining[1], 0, 8),
+                        Some(crate::infer::Access::Member(..))
+                    )
+                    || !self.paired_barrier(b, b.ops.start + 3, &mut Code::default())
+                    || calls.next()?.call != remaining[3].ins.pc
+                {
+                    return None;
+                }
+                remaining = &remaining[4..];
+            }
+            for step in remaining {
                 let ins = &step.ins;
                 if ins.pc >= exit.join {
                     if ins.pc > g.steps[len - 1].ins.pc && calls.next()?.call != ins.pc {
@@ -498,5 +592,111 @@ fn virtual_dispatch_requires_matching_class_slot_and_hidden_method() {
             valid.then_some((0x278, 2))
         );
         assert_eq!(virtual_slot(&g.steps[..5], 0x1008), None);
+    }
+}
+
+#[test]
+fn saved_double_is_distinct_from_integer_and_requires_link_register() {
+    for (n, w, ok) in [
+        (0, 0xfc1d0fe8, true),
+        (1, 0xa90157f8, false), // LR never saved
+        (3, 0xfd402289, false), // D9 wasn't saved
+        (7, 0xfc4307e9, false), // D9 instead of D8
+        (7, 0xfc4207e8, false), // wrong frame size
+        (4, 0x910043ff, false), // stack escapes
+    ] {
+        let mut ops = [
+            0xfc1d0fe8u32,
+            0xa90157fe,
+            0xa9024ff4,
+            0xfd402288,
+            0x94000100,
+            0xa9424ff4,
+            0xa94157fe,
+            0xfc4307e8,
+            0xd65f03c0,
+        ];
+        ops[n] = w;
+        if n == 1 {
+            ops[6] = w | 0x400000;
+        }
+        let bytes = ops
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+        assert_eq!(terminal_frame(&g).is_some(), ok, "{w:x}");
+    }
+}
+
+#[test]
+fn paired_virtual_call_keeps_the_guard_and_the_exact_hidden_slot() {
+    for (index, word, ok) in [
+        (0, 0xb40000a0, true),
+        (0, 0xb40000a1, false), // tests another receiver
+        (0, 0x340000a0, false), // low half only
+        (0, 0xb50000a0, false), // non-null branch
+        (1, 0xf9400408, false), // class read at wrong offset
+        (2, 0xa956850a, false), // target differs
+        (2, 0xa9568909, false), // hidden argument differs
+        (2, 0xa9568529, false), // other base
+        (3, 0xd63f0100, false), // clobbered target
+    ] {
+        let mut ops = [
+            0xb40000a0u32,
+            0xf9400008,
+            0xa9568509,
+            0xd63f0120,
+            0xd65f03c0,
+            0xd65f03c0,
+        ];
+        ops[index] = word;
+        let bytes = ops
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+        assert_eq!(
+            paired_virtual(&g.steps[0], &g.steps[1..]) == Some((0, 360, 1)),
+            ok,
+            "{word:x}"
+        );
+    }
+}
+
+#[test]
+fn guarded_assignment_must_keep_the_checked_base_and_written_value() {
+    for (index, word, ok) in [
+        (0, 0xb40000c0, true),
+        (0, 0x340000c0, false),
+        (0, 0xb50000c0, false),
+        (0, 0xb4000020, false),
+        (1, 0xaa1403e1, false),
+        (2, 0xf8020c14, false),
+        (2, 0xf8020413, false),
+        (2, 0xf8020c33, false),
+        (3, 0xaa1403e1, false),
+        (4, 0xd63f0100, false),
+    ] {
+        let mut words = [
+            0xb40000c0u32,
+            0xaa1403e0,
+            0xf8020c13,
+            0xaa1303e1,
+            0x94001000,
+            0xd65f03c0,
+            0xd65f03c0,
+        ];
+        words[index] = word;
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 3, 0).unwrap();
+        assert_eq!(
+            guarded_assignment(&g.steps[0], &g.steps[1..]).is_some(),
+            ok,
+            "{word:x}"
+        );
     }
 }

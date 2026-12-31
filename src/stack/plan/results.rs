@@ -122,7 +122,7 @@ impl Scan {
                     b's' | b'd'
                         if matches!(t.kind, 12 | 13)
                             && views
-                                .get_or_insert_with(|| views::Views::collect(g))
+                                .get_or_insert_with(|| views::Views::collect(g, Some(m), None))
                                 .matches(g, slot) => {}
                     _ => return None,
                 }

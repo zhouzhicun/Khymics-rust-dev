@@ -2622,3 +2622,88 @@ fn overflow_formal_requires_the_exact_incoming_stack_word_and_class() {
     let after = source(&call, false, 9);
     assert!(after.contains("Native.Input(\"sp\")"), "{after}");
 }
+
+#[test]
+fn low_bit_tests_of_boolean_formals_are_not_integer_conversions() {
+    let branch = |kind: u8, op: u32| {
+        let mut input = example(&[op, 0x52800020, 0xd65f03c0]);
+        input.elf[0x81a] = kind;
+        let model = Model::load(&input).unwrap();
+        recover(&model, 0, 128, false).unwrap().source
+    };
+    let z = branch(2, 0x36000041); // tbz w1,#0
+    let nz = branch(2, 0x37000041);
+    for s in [&z, &nz] {
+        assert!(s.contains("arg") && !s.contains("1UL <<"), "{s}");
+    }
+    assert_ne!(z, nz);
+    assert!(branch(8, 0x36000041).contains("1UL <<"));
+    assert!(branch(2, 0x36080041).contains("1UL <<"));
+}
+
+#[test]
+fn literal_constructor_requires_fixed_slot_private_argument_and_same_memory() {
+    use crate::helpers::Helper;
+    use crate::model::AddressMethods;
+    let run = |fixed: bool, mov: u32, extra: u32, kind: u64, slot: u64| {
+        let mut data = example(&[
+            0x90ffffe0, 0x91220000, 0x9400003e, // resolve type at 0x880
+            0x94000041, 0xaa0003f3, // allocate and save in x19
+            0x90ffffe0, 0xf9425400, 0x94000039, // resolve string via RELRO
+            mov, extra, 0xaa1303e0, 0xaa1f03e2, 0x9400003c, // .ctor(string)
+            0xaa1303e0, 0xd65f03c0,
+        ]);
+        crate::native::tests::metadata_pointer(&mut data.elf);
+        data.elf[0x870..0x878].copy_from_slice(&slot.to_le_bytes());
+        data.elf[0x880..0x888].copy_from_slice(&0x20000021u64.to_le_bytes());
+        if !fixed {
+            data.elf[56] = 3;
+        }
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        data.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+        data.elf[0x848..0x850].copy_from_slice(&0x10000u64.to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        m.md.types[0].generic_container = -1;
+        m.md.methods[0].return_type = 16;
+        let mut ctor = m.md.methods[0].clone();
+        ctor.name = ".ctor".into();
+        ctor.parameters[0].type_index = 17;
+        ctor.return_type = 18;
+        ctor.flags = 6;
+        ctor.generic_container = -1;
+        let next = m.md.methods.len();
+        m.md.methods.push(ctor);
+        m.address_map.insert(0x4220, AddressMethods::Single(next));
+        m.helpers.insert(
+            0x4200,
+            Helper::new("il2cpp_codegen_initialize_runtime_metadata_inline", 1, true),
+        );
+        m.helpers
+            .insert(0x4210, Helper::new("il2cpp_object_new", 1, true));
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let literal = 0xa0000001;
+    let mov = 0xaa0003e1;
+    let nop = 0xd503201f;
+    let src = run(true, mov, nop, 14, literal);
+    assert!(
+        src.contains("(\"ok!\");") && src.contains(" = new ") && !src.contains("Native."),
+        "{src}"
+    );
+    for s in [
+        run(false, mov, nop, 14, literal),       // mutable slot pointer
+        run(true, 0x2a0003e1, nop, 14, literal), // truncate the pointer
+        run(true, mov, 0xf9000261, 14, literal), // another store
+        run(true, mov, 0xaa0103f4, 14, literal), // shared argument
+        run(true, mov, 0xf9400264, 14, literal), // unrelated memory read
+        run(true, mov, 0xaa0203f4, 14, literal), // other clobber still live
+        run(true, mov, nop, 8, literal),         // incompatible formal
+        run(true, mov, nop, 14, 0x60000001),     // MethodInfo
+    ] {
+        assert!(
+            s.contains("Native.il2cpp_codegen_initialize_runtime_metadata_inline"),
+            "{s}"
+        );
+    }
+}

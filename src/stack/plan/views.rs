@@ -2,7 +2,9 @@
 //! share a physical register. A slot accessed only as S can still truncate
 //! a D at the store or need a zeroed upper lane on a later Q consumer.
 use super::{Graph, Slot, layout, reg};
+use crate::arm64::Flow;
 use crate::graph::{FLAGS, V0};
+use crate::{metadata::MethodDef, model::Model};
 
 #[derive(Clone, Copy, Default)]
 struct View {
@@ -26,12 +28,126 @@ fn view(op: &str) -> u8 {
     }
 }
 
+fn fp_type(m: &Model<'_>, ty: i32) -> Option<(u8, u8)> {
+    let info = m.info(ty as u32)?;
+    if info.by_ref {
+        return None;
+    }
+    match info.kind {
+        12 => Some((b's', 1)),
+        13 => Some((b'd', 1)),
+        _ => {
+            let (bits, n) = m.hfa(ty)?;
+            Some((if bits == 32 { b's' } else { b'd' }, n))
+        }
+    }
+}
+
+fn result(m: &Model<'_>, f: &MethodDef<'_>) -> [u8; 8] {
+    let mut output = [0; 8];
+    if f.generic_container < 0
+        && m.typedef(f.declaring_type).generic_container < 0
+        && !matches!(f.name.as_ref(), ".ctor" | ".cctor")
+        && let Some((width, count)) = fp_type(m, f.return_type)
+    {
+        output[..usize::from(count)].fill(width);
+    }
+    output
+}
+
+// Seed only real AAPCS64 argument registers. An unknown earlier
+// aggregate might consume any of the remaining vector registers.
+fn arguments(m: &Model<'_>, f: &MethodDef<'_>) -> [u8; 8] {
+    let mut inputs = [0; 8];
+    if f.generic_container >= 0 || m.typedef(f.declaring_type).generic_container >= 0 {
+        return inputs;
+    }
+    for (r, receiver, ty) in m.abi_inputs(f) {
+        if receiver {
+            continue;
+        }
+        let Some(t) = m.info(ty as u32) else { break };
+        if t.by_ref
+            || crate::infer::reference(m, t)
+            || matches!(t.kind, 2..=11 | 0xf | 0x18 | 0x19 | 0x1b)
+        {
+            continue;
+        }
+        if r == u8::MAX {
+            break;
+        }
+        let Some((width, count)) = fp_type(m, ty) else {
+            if crate::infer::enum_storage(m, ty).is_some() {
+                continue;
+            }
+            break;
+        };
+        if !(V0..V0 + 8).contains(&r) || count > V0 + 8 - r {
+            break;
+        }
+        let start = usize::from(r - V0);
+        inputs[start..start + usize::from(count)].fill(width);
+    }
+    inputs
+}
+
+// BL clobbers the complete volatile SIMD bank even when the callee
+// returns void. Only the declared return registers are value producers.
+fn call(m: &Model<'_>, target: u64) -> Option<([u8; 8], [u8; 8])> {
+    if let Some(h) = m.helpers.get(&target) {
+        let math = h.math?;
+        let width = if math.single { b's' } else { b'd' };
+        let mut inputs = [0; 8];
+        inputs[..usize::from(math.op.inputs())].fill(width);
+        let mut output = [0; 8];
+        if h.returns {
+            output[0] = width;
+        }
+        return Some((inputs, output));
+    }
+    let method = m.md.methods.get(m.unique(target)?)?;
+    Some((arguments(m, method), result(m, method)))
+}
+
 impl Views {
-    pub(super) fn collect(g: &Graph) -> Self {
+    pub(super) fn collect(g: &Graph, m: Option<&Model<'_>>, id: Option<usize>) -> Self {
         let mut views = vec![View::default(); g.uses.len()];
+        if let Some(m) = m
+            && let Some(f) = id.and_then(|id| m.md.methods.get(id))
+        {
+            for (slot, width) in views[V0 as usize..].iter_mut().zip(arguments(m, f)) {
+                slot.produced = width;
+            }
+        }
         for step in &g.steps {
             let ins = &step.ins;
             let op = ins.mnemonic.as_str();
+            let mut implicit = [0; 8];
+            if let Some(m) = m {
+                match ins.flow {
+                    Flow::Call(target)
+                        if step.inputs.iter().any(|&(r, _)| (V0..V0 + 8).contains(&r))
+                            || step.outputs.iter().any(|&(r, v)| {
+                                (V0..V0 + 4).contains(&r) && g.uses[v as usize] != 0
+                            }) =>
+                    {
+                        if let Some((inputs, output)) = call(m, target) {
+                            implicit = inputs;
+                            for &(r, id) in &step.outputs {
+                                if (V0..V0 + 8).contains(&r) {
+                                    views[id as usize].produced = output[usize::from(r - V0)];
+                                }
+                            }
+                        }
+                    }
+                    Flow::Return => {
+                        if let Some(f) = id.and_then(|i| m.md.methods.get(i)) {
+                            implicit = result(m, f);
+                        }
+                    }
+                    _ => (),
+                }
+            }
             if matches!(
                 op,
                 "mov"
@@ -53,8 +169,7 @@ impl Views {
                 views[id as usize].produced = b'w';
             }
             // Only operations whose complete output view is explicit.
-            // Calls, incoming values, partial lane writes and PHIs do not
-            // supply a source width, even if their next use is scalar.
+            // Partial lane writes do not define a complete scalar.
             let defs = match op {
                 "ldr" | "ldur" | "ldp" | "ldnp" => layout(ins).map_or(0, |(_, n)| n),
                 "fadd" | "fsub" | "fmul" | "fdiv" | "fcsel" | "fmov" | "fcvt" | "ucvtf"
@@ -85,11 +200,30 @@ impl Views {
                     found = true;
                 }
                 if !found {
-                    *used = b'?';
+                    let width = implicit.get(usize::from(r - V0)).copied().unwrap_or(0);
+                    *used = if width != 0 && (*used == 0 || *used == width) {
+                        width
+                    } else {
+                        b'?'
+                    };
                 }
             }
         }
         for phi in g.blocks.iter().flat_map(|b| &b.phis) {
+            // A joined scalar can be stored only when every incoming
+            // definition already proves that same full width. Unresolved
+            // cycles stay unknown. A load feeding a phi still needs a
+            // separate proof about all users, so leave it in memory.
+            if (V0..FLAGS).contains(&phi.reg)
+                && let Some(&(_, first)) = phi.args.first()
+                && let width @ (b's' | b'd') = views[first as usize].produced
+                && phi
+                    .args
+                    .iter()
+                    .all(|&(_, v)| views[v as usize].produced == width)
+            {
+                views[phi.id as usize].produced = width;
+            }
             for &(_, id) in &phi.args {
                 views[id as usize].consumed = b'?';
             }

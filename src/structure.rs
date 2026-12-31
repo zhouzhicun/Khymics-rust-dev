@@ -1202,6 +1202,41 @@ pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &Labels) -> Strin
     )
 }
 
+pub(crate) fn original(
+    g: &Graph,
+    codes: &[Code],
+    values: &Labels,
+    edge_values: &EdgeValues,
+) -> String {
+    render(
+        &View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values,
+        },
+        codes,
+        values,
+    )
+}
+
+// Removing impossible edges changes the set of available regions.
+// Keep the previous layout if the new nesting or transfers cost more.
+pub(crate) fn compact_body(old: &str, new: &str, saved: usize) -> bool {
+    if new.len() > old.len() + saved {
+        return false;
+    }
+    let measure = |text: &str| {
+        let mut shape = Shape::default();
+        for line in text.lines() {
+            shape.add(line);
+        }
+        (shape, text.matches("goto L_").count())
+    };
+    let (a, x) = measure(old);
+    let (b, y) = measure(new);
+    b.depth <= a.depth && b.lines <= a.lines && y <= x
+}
+
 /// Only the rendering view changes. Original instruction ranges, SSA, and
 /// branch addresses are retained for dumps and recovery metrics.
 pub(crate) fn projected(
@@ -1211,16 +1246,8 @@ pub(crate) fn projected(
     plan: &crate::infer::lookup::LookupPlan,
     edge_values: &EdgeValues,
 ) -> String {
-    if plan.redirect.is_empty() {
-        return render(
-            &View {
-                blocks: &g.blocks,
-                index: &g.index,
-                edge_values,
-            },
-            &codes,
-            values,
-        );
+    if plan.redirect.is_empty() && plan.fallthrough.is_empty() {
+        return original(g, &codes, values, edge_values);
     }
     let mut remap = vec![usize::MAX; g.blocks.len()];
     let mut blocks = Vec::new();
@@ -1228,7 +1255,18 @@ pub(crate) fn projected(
     for (i, code) in codes.into_iter().enumerate() {
         if !plan.skip[i] {
             remap[i] = blocks.len();
-            blocks.push(g.blocks[i].clone());
+            let mut b = g.blocks[i].clone();
+            if !plan.fallthrough.is_empty() {
+                if plan.fallthrough[i] {
+                    b.edges.remove(0);
+                }
+                let keep = |p: usize| !plan.fallthrough[p] || g.blocks[p].edges[0] != b.start;
+                b.preds.retain(|&p| keep(p));
+                for phi in &mut b.phis {
+                    phi.args.retain(|(p, _)| p.is_none_or(keep));
+                }
+            }
+            blocks.push(b);
             kept.push(code);
         }
     }
@@ -1264,7 +1302,7 @@ pub(crate) fn projected(
     )
 }
 
-const RANGE_THROW: &str = "throw new System.IndexOutOfRangeException();";
+pub(crate) const RANGE_THROW: &str = "throw new System.IndexOutOfRangeException();";
 const ARRAY_THROW: &str = "throw new global::System.ArrayTypeMismatchException();";
 const NULL_THROW: &str = "throw new System.NullReferenceException();";
 fn bare_null_throw(code: &Code, b: &Block) -> bool {

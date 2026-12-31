@@ -608,6 +608,7 @@ impl Scan {
         }
         let mut candidates = vec![];
         let mut views = None;
+        let collect_views = || views::Views::collect(g, managed.map(|(m, _)| m), id);
         let mut boundary = 0;
         let mut saved = 0u128;
         let frame = std::cell::OnceCell::new();
@@ -683,9 +684,7 @@ impl Scan {
                     || (matches!(slot.view, b's' | b'd' | b'q' | b'w')
                         && self.highest_escape.is_none()
                         && self.unbounded.is_empty()
-                        && views
-                            .get_or_insert_with(|| views::Views::collect(g))
-                            .matches(g, slot));
+                        && views.get_or_insert_with(collect_views).matches(g, slot));
                 if !lossless || !slot.sites.iter().any(|s| s.load(g)) {
                     continue;
                 }
@@ -739,7 +738,7 @@ impl Scan {
                     && matches!(slot.view, b'w' | b's' | b'd' | b'q' | b'x')
                     && (slot.view == b'x'
                         || views
-                            .get_or_insert_with(|| views::Views::collect(g))
+                            .get_or_insert_with(collect_views)
                             .matches(g, slot))
                 {
                     candidates.push((start, slot, false));

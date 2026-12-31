@@ -10,6 +10,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(crate) struct LookupPlan {
     pub skip: Vec<bool>,
+    pub fallthrough: Vec<bool>,
     pub redirect: HashMap<usize, usize>,
     pub silent: HashSet<usize>,
     pub retired: HashSet<Id>,

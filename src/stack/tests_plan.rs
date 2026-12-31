@@ -669,3 +669,121 @@ fn conditional_saves_below_a_managed_payload_are_not_private_locals() {
     assert_eq!(p.locals(), 0, "{}", g.dump());
     assert_eq!(p.action(PC + 8, 1), Keep);
 }
+
+fn fp_signature_input() -> crate::input::Inputs {
+    let mut data = managed_input();
+    data.elf[0x79a] = 12; // float
+    data.elf[0x7aa] = 13; // double
+    data
+}
+
+#[test]
+fn incoming_float_spills_require_the_matching_abi_view_and_live_definition() {
+    let data = fp_signature_input();
+    let mut m = crate::model::Model::load(&data).unwrap();
+    for (type_index, middle, expected) in [
+        (1, vec![PUT_S, CALL, GET_S, USE_S], true),
+        (2, vec![PUT_S, CALL, GET_S, USE_S], false),
+        (1, vec![PUT_S, CALL, GET_S, USE_D], false),
+        (1, vec![CALL, PUT_S, GET_S, USE_S], false),
+        (1, vec![PUT_S, 0x39000fe1, GET_S, USE_S], false),
+        (1, vec![PUT_S, 0x910003e0, CALL, GET_S, USE_S], false),
+        (2, vec![0xfd0003e1, CALL, 0xfd4003e2, USE_D], true),
+        (1, vec![0xfd0003e1, CALL, 0xfd4003e2, USE_D], false),
+    ] {
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.generic_container = -1;
+        f.return_type = 1;
+        f.parameters[0].type_index = 1;
+        f.parameters.resize(2, f.parameters[0].clone());
+        f.parameters[1].type_index = type_index;
+        let words = [&[ALLOC][..], &middle, &[FREE, RET]].concat();
+        let (g, _) = plan(&words, Some(0));
+        let p = Plan::for_method(
+            &g,
+            |_| Some(0),
+            Some((&m, &Default::default())),
+            None,
+            Some(0),
+        );
+        assert_eq!(p.locals(), usize::from(expected), "{}", g.dump());
+    }
+}
+
+#[test]
+fn fp_spills_check_real_call_inputs_results_and_returns_independently() {
+    use crate::model::{AddressMethods, Model};
+    let data = fp_signature_input();
+    let mut m = Model::load(&data).unwrap();
+    let f = &mut m.md.methods[0];
+    f.flags = 16;
+    f.generic_container = -1;
+    f.return_type = 1;
+    f.parameters[0].type_index = 1;
+    const S0_STORE: u32 = 0xbd0003e0;
+    const S0_LOAD: u32 = 0xbd4003e0;
+    // Only the direct call has a proved return view. A clobber is never a result.
+    for (op, ty, expected) in [(CALL, 1, true), (CALL, 2, false), (0xd63f0120, 1, false)] {
+        let words = [ALLOC, op, S0_STORE, GET_S, USE_S, FREE, RET];
+        m.address_map.insert(PC + 36, AddressMethods::Single(0));
+        m.md.methods[0].return_type = ty;
+        let (g, _) = plan(&words, Some(0));
+        let p = Plan::for_method(
+            &g,
+            |_| Some(0),
+            Some((&m, &Default::default())),
+            None,
+            Some(0),
+        );
+        assert_eq!(p.locals(), usize::from(expected), "{}", g.dump());
+    }
+    // A libm signature proves both implicit operands. RET must still
+    // agree with the method signature independently.
+    for (a, b, ret, want) in [
+        ("sinf", "sinf", 1, 2),
+        ("sin", "sinf", 1, 1),
+        ("sinf", "sin", 1, 0),
+        ("sinf", "sinf", 2, 1),
+    ] {
+        m.md.methods[0].return_type = ret;
+        m.helpers
+            .insert(PC + 36, crate::helpers::libm::import(a).unwrap());
+        m.helpers
+            .insert(PC + 48, crate::helpers::libm::import(b).unwrap());
+        let words = [
+            ALLOC, CALL, S0_STORE, S0_LOAD, CALL, 0xbd0007e0, 0xbd4007e0, FREE, RET,
+        ];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(PC, &bytes, |t| m.call_mask(t), m.return_mask(0)).unwrap();
+        let p = Plan::for_method(
+            &g,
+            |_| Some(0),
+            Some((&m, &Default::default())),
+            None,
+            Some(0),
+        );
+        assert_eq!(p.locals(), want, "{}", g.dump());
+    }
+}
+
+#[test]
+fn private_fp_spill_at_join_requires_all_incoming_definitions_to_match() {
+    for (other, expected) in [
+        (0xbd400141, true),
+        (0xfd400141, false),
+        (0x3dc00141, false),
+        (0xd503201f, false),
+    ] {
+        let (g, p) = plan(
+            &[
+                ALLOC, 0xb4000060, DEF_S, 0x14000002, other, PUT_S, GET_S, USE_S, FREE, RET,
+            ],
+            Some(0),
+        );
+        assert_eq!(p.locals(), usize::from(expected), "{}", g.dump());
+    }
+}
