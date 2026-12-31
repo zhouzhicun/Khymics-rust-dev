@@ -105,16 +105,23 @@ fn unsigned_slice(field: crate::arm64::Bitfield, value: &str, kind: u8) -> Optio
     Some(format!("({v} & {mask:#x})"))
 }
 
-pub(super) fn logical_right(value: &str, count: &str, wide: bool) -> String {
-    let ty = if wide { "ulong" } else { "uint" };
-    // C# masks shift counts by the width of the left operand. Variable
-    // counts must have type int even when the count register is 64 bits.
-    let count = if imm(count).is_some() {
-        count.to_string()
-    } else {
-        format!("unchecked((int)({count}))")
+// The left operand determines the architectural shift mask. The count
+// must be an int in C#. A dynamic IntPtr/UIntPtr can throw on a direct
+// conversion to int even in unchecked code. Preserve its native bits in
+// a long before truncating to the low word.
+pub(super) fn right_shift(value: &str, count: &str, wide: bool, signed: bool) -> String {
+    let ty = match (wide, signed) {
+        (true, true) => "long",
+        (true, false) => "ulong",
+        (false, true) => "int",
+        (false, false) => "uint",
     };
-    format!("(unchecked(({ty})({value})) >> {count})")
+    if imm(count).is_some() {
+        format!("(unchecked(({ty})({value})) >> {count})")
+    } else {
+        // The two conversions share a single unchecked context.
+        format!("unchecked(({ty})({value}) >> (int)(long)({count}))")
+    }
 }
 
 // A managed Char is one UTF-16 code unit, including isolated surrogates.
@@ -328,6 +335,92 @@ impl Writer<'_> {
             && reg(&memory.base) != Some(dst)
             && memory.index.as_deref().and_then(reg) != Some(dst))
         .then_some(expr)
+    }
+
+    // C# cannot combine a dynamic ulong and a long with ^, | or &. With
+    // uint and int the same operation widens to long. Use an unsigned
+    // literal only when the mask, its peer and the result all have the
+    // same proven width. Do not change a mask observed by another use.
+    pub(super) fn unsigned_mask(&self, shift: &Step, wide: bool) -> Option<&'static str> {
+        let (prefix, bytes, kind, suffix) = if wide {
+            ('x', 8, 11, "UL")
+        } else {
+            ('w', 4, 9, "U")
+        };
+        let exact = |t: i32| {
+            self.model
+                .info(t as u32)
+                .is_some_and(|i| !i.by_ref && i.kind == kind)
+        };
+        let memory = |step: &Step| -> Option<bool> {
+            use crate::infer::Access;
+            if !step.ins.operands.first()?.starts_with(prefix) {
+                return None;
+            }
+            Some(match self.analysis.access(self.model, step, 0, bytes)? {
+                Access::Member(_, field)
+                | Access::Static(_, field)
+                | Access::Nested(_, _, field) => exact(field.ty),
+                Access::Index {
+                    base, member: None, ..
+                } => {
+                    let array = self.model.info(self.analysis.ty(base)? as u32)?;
+                    let element = self.model.native.type_at(array.data)?;
+                    array.kind == 0x1d && !array.by_ref && !element.by_ref && element.kind == kind
+                }
+                _ => false,
+            })
+        };
+        // Search by SSA ID, not the register number alone. A bounded
+        // neighborhood suffices for a scheduled read/modify/write.
+        let user = |pos: usize, r: Reg, v: Id| {
+            if self.g.uses[v as usize] != 1 {
+                return None;
+            }
+            self.g
+                .steps
+                .iter()
+                .enumerate()
+                .skip(pos + 1)
+                .take(16)
+                .find(|(_, s)| s.read(r) == Some(v))
+        };
+        let r = reg(shift.ins.operands.first()?)?;
+        let (pos, bitop) = user(self.at, r, shift.written(r)?)?;
+        let [dst, lhs, rhs] = bitop.ins.operands.as_slice() else {
+            return None;
+        };
+        if !matches!(bitop.ins.mnemonic.as_str(), "eor" | "orr" | "and")
+            || ![dst, lhs, rhs].iter().all(|x| x.starts_with(prefix))
+            || bitop.ins.word & 0x00c0_fc00 != 0
+        {
+            return None;
+        }
+        let peer = reg(if reg(lhs)? == r { rhs } else { lhs })?;
+        if peer == r {
+            return None;
+        }
+        let id = bitop.read(peer)?;
+        if self.entry_integer(id) != Some(kind) {
+            let load = self.g.steps[..pos]
+                .iter()
+                .rev()
+                .take(24)
+                .find(|s| s.written(peer) == Some(id))?;
+            if !matches!(load.ins.mnemonic.as_str(), "ldr" | "ldur") || !memory(load)? {
+                return None;
+            }
+        }
+        let out = reg(dst)?;
+        let (_, sink) = user(pos, out, bitop.written(out)?)?;
+        let unsigned = if sink.ins.flow == Flow::Return && out == 0 {
+            exact(self.model.md.methods[self.id].return_type)
+        } else {
+            matches!(sink.ins.mnemonic.as_str(), "str" | "stur")
+                && reg(sink.ins.operands.first()?) == Some(out)
+                && memory(sink)?
+        };
+        unsigned.then_some(suffix)
     }
 
     // Integer parameter signedness can be lost even when its bits are

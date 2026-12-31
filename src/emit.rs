@@ -685,6 +685,9 @@ impl<'a> Writer<'a> {
             };
             let class_head = class_init.heads.contains(&index);
             c.reload_guard = class_head && class_init.expanded_arms.contains(&index);
+            if let Some(&saved) = class_init.area_copies.get(&index) {
+                c.area_copies = saved;
+            }
             let scan = self.lookup.redirect.contains_key(&index);
             let array_test = self.array_test(b);
             let mut cleared_until = 0;
@@ -1046,23 +1049,27 @@ impl<'a> Writer<'a> {
             && !eh.edges().is_empty()
         {
             use crate::graph::exception::{ExceptionGraph, Handler};
-            let handler =
-                if let Some(result) = catch::recover(self.model, self.id, self.g, bytes, eh) {
-                    let plain = projected(
-                        self.g,
-                        std::mem::take(&mut codes),
-                        &self.values,
-                        &self.lookup,
-                        &edge_values,
-                    );
-                    body = Some(catch::wrap(&plain, &result));
-                    Some(Handler::Catch)
-                } else if self.local_catch(bytes, eh, &mut codes).is_some() {
-                    Some(Handler::Catch)
-                } else {
-                    body = self.finally_body(bytes, eh, &codes, &edge_values);
-                    body.as_ref().map(|_| Handler::Finally)
-                };
+            let handler = if let Some(result) =
+                catch::recover(self.model, self.id, self.g, bytes, eh)
+                    .or_else(|| self.published_catch(bytes, eh, &codes))
+            {
+                let plain = projected(
+                    self.g,
+                    std::mem::take(&mut codes),
+                    &self.values,
+                    &self.lookup,
+                    &edge_values,
+                );
+                body = Some(catch::wrap(&plain, &result));
+                Some(Handler::Catch)
+            } else if self.terminal_catch(bytes, eh, &mut codes).is_some()
+                || self.local_catch(bytes, eh, &mut codes).is_some()
+            {
+                Some(Handler::Catch)
+            } else {
+                body = self.finally_body(bytes, eh, &codes, &edge_values);
+                body.as_ref().map(|_| Handler::Finally)
+            };
             if let ExceptionGraph::Decoded { handler: state, .. } = eh {
                 *state = handler;
             }
@@ -2579,6 +2586,10 @@ impl<'a> Writer<'a> {
                     self.assign(s, r, value, false, c);
                     continue;
                 }
+                if let Some(parameter) = self.stack.incoming.get(&id) {
+                    self.assign(s, r, parameter.clone(), false, c);
+                    continue;
+                }
                 if self.facts.selected_strings.contains(&id) {
                     // The selected value already names the published string.
                     self.assign(s, r, baseval.clone(), true, c);
@@ -3053,7 +3064,7 @@ impl<'a> Writer<'a> {
         let n = literal(shift);
         let code = match kind {
             "lsl" => return format!("({v} << {n})"),
-            "lsr" => return scalar::logical_right(&v, &n, s.ins.operands[i].starts_with('x')),
+            "lsr" => return scalar::right_shift(&v, &n, s.ins.operands[i].starts_with('x'), false),
             "asr" => return format!("({v} >> {n})"),
             "ror" => return format!("Native.Ror({v}, {n})"),
             "sxtw" => "int",
@@ -3495,13 +3506,19 @@ impl<'a> Writer<'a> {
                         // At these distances only the low 32 input bits survive.
                         format!("(unchecked((ulong)(uint)({a})) << {b})")
                     } else if op == "lsl"
-                        && dest.starts_with('x')
+                        && dest.starts_with(['x', 'w'])
                         && ins.operands.get(2).and_then(|v| reg(v)).is_some()
                         && let Some(value @ 0..=0xffff_ffff) = imm(&a)
                     {
                         // A W constant consumed by LSLV X still needs a
                         // 64-bit left operand. C# masks an int count by 31.
-                        format!("({value}L << unchecked((int)({b})))")
+                        if let Some(suffix) = self.unsigned_mask(s, dest.starts_with('x')) {
+                            format!("unchecked({value}{suffix} << (int)(long)({b}))")
+                        } else if dest.starts_with('x') {
+                            format!("unchecked({value}L << (int)(long)({b}))")
+                        } else {
+                            format!("({a} << {})", self.shifted(s, 2))
+                        }
                     } else if op == "orr"
                         && dest.starts_with('x')
                         && let Some(n) = ins
@@ -3520,16 +3537,8 @@ impl<'a> Writer<'a> {
                             format!("unchecked((ulong)({a}))")
                         };
                         format!("({low} | (unchecked((ulong)(uint)({b})) << {n}))")
-                    } else if op == "lsr" {
-                        scalar::logical_right(&a, &b, dest.starts_with('x'))
-                    } else if op == "asr" {
-                        let ty = if dest.starts_with('x') { "long" } else { "int" };
-                        let n = if imm(&b).is_some() {
-                            b.clone()
-                        } else {
-                            format!("unchecked((int)({b}))")
-                        };
-                        format!("(unchecked(({ty})({a})) >> {n})")
+                    } else if matches!(op, "lsr" | "asr") {
+                        scalar::right_shift(&a, &b, dest.starts_with('x'), op == "asr")
                     } else {
                         format!("({a} {sign} {})", self.shifted(s, 2))
                     };

@@ -18,6 +18,7 @@ pub(crate) struct Initializers {
     pub(crate) expanded_arms: HashSet<usize>,
     pub(crate) consumed: HashSet<Id>,
     pub(crate) retired_phis: Vec<Id>,
+    pub(crate) area_copies: HashMap<usize, u16>,
     pub(crate) defaults: HashMap<usize, &'static str>,
     // Call step -> (validated wrapper address, original SSA pointer).
     pub(crate) guarded: HashMap<usize, (u64, Id)>,
@@ -304,6 +305,9 @@ struct Addresses {
     // Only the sum of all justified uses may retire its definition.
     classes: HashMap<Id, Slot>,
     storage: HashMap<Id, Id>,
+    // A joined area has no unique class SSA parent. Its incoming edges
+    // are accounted separately, even if both carry the very same value.
+    joined_storage: HashMap<Id, Slot>,
     statics: Option<i64>,
     covered: HashMap<Id, u32>,
 }
@@ -344,6 +348,14 @@ impl Addresses {
                         .all(|(pred, y)| pred.is_some() && a.classes.get(y) == Some(&slot))
                 {
                     a.classes.insert(p.id, slot);
+                } else if p.reg < 31
+                    && let Some(&(_, x)) = p.args.first()
+                    && let Some(slot) = a.area_slot(x)
+                    && p.args
+                        .iter()
+                        .all(|(pred, arg)| pred.is_some() && a.area_slot(*arg) == Some(slot))
+                {
+                    a.joined_storage.insert(p.id, slot);
                 }
             }
             for i in b.ops.clone() {
@@ -368,6 +380,69 @@ impl Addresses {
         }
         a
     }
+    fn area_slot(&self, id: Id) -> Option<Slot> {
+        self.storage
+            .get(&id)
+            .and_then(|k| self.classes.get(k))
+            .or_else(|| self.joined_storage.get(&id))
+            .copied()
+    }
+
+    // Walk uses in reverse CFG order. Only forward, grounded joins enter
+    // these tables. A direct storage load has one more edge to its class.
+    fn retire_join(&mut self, g: &Graph, phi: &crate::graph::Phi) -> bool {
+        if !self.retired(g, phi.id)
+            || !(self.classes.contains_key(&phi.id) || self.joined_storage.contains_key(&phi.id))
+        {
+            return false;
+        }
+        for &(_, arg) in &phi.args {
+            self.cover(arg, 1);
+            if let Some(&class) = self.storage.get(&arg)
+                && self.retired(g, arg)
+            {
+                self.cover(class, 1);
+            }
+        }
+        true
+    }
+
+    // A slow arm may reload several canonical pointers into different
+    // registers. Each output and every non-memory join must be independently
+    // dead after field/guard lowering. Never swallow a user load or a store.
+    fn private_reloads(&self, g: &Graph, i: usize, slot: Slot, reload: &[Step]) -> bool {
+        let join = &g.blocks[i + 2];
+        if reload.is_empty() || join.preds.len() != 2 {
+            return false;
+        }
+        let mut seen = false;
+        for p in join.phis.iter().filter(|p| p.reg != MEM) {
+            if p.args.len() != 2
+                || !self.retired(g, p.id)
+                || !(self.classes.contains_key(&p.id) || self.joined_storage.contains_key(&p.id))
+                || !p.args.iter().any(|(pred, _)| *pred == Some(i))
+                || !p.args.iter().any(|(pred, _)| *pred == Some(i + 1))
+            {
+                return false;
+            }
+            seen = true;
+        }
+        seen && reload.iter().all(|s| {
+            let Some((id, _, _)) = pointer(s) else {
+                return false;
+            };
+            let origin = self
+                .classes
+                .get(&id)
+                .copied()
+                .or_else(|| self.area_slot(id));
+            origin.is_some_and(|source| {
+                source == slot || matches!(source.location, Location::Fixed(_))
+            }) && self.retired(g, id)
+                && g.uses[id as usize] > 0
+        })
+    }
+
     /// The fast edge of an init guard can feed its own header through
     /// a second phi. Require a grounded initial slot, the exact back edge
     /// and only already recovered static reads from the merge. Also check
@@ -582,9 +657,14 @@ fn recognize(
         // Propagate coverage only after every consumer was proved.
         if let Some(next) = g.blocks.get(i + 1) {
             for phi in &next.phis {
-                if a.classes.contains_key(&phi.id) && a.retired(g, phi.id) {
-                    for &(_, arg) in &phi.args {
-                        a.cover(arg, 1);
+                if a.retire_join(g, phi) {
+                    if a.joined_storage.contains_key(&phi.id) {
+                        // Charge only the declaration and two names per edge.
+                        // The layout pass may use this only after selecting
+                        // the shape of the enclosing control flow.
+                        let saved = "dynamic __x0_0;".len() + phi.args.len() * 2 * "__x0_0".len();
+                        let credit = proof.area_copies.entry(i + 1).or_default();
+                        *credit = credit.saturating_add(u16::try_from(saved).unwrap_or(u16::MAX));
                     }
                     proof.retired_phis.push(phi.id);
                 }
@@ -638,7 +718,28 @@ fn recognize(
         {
             continue;
         }
-        if cycle.is_none() && !reload.is_empty() && a.reload(g, i, slot, ops, &read).is_some() {
+        if cycle.is_none() && arm.edges == [join.start] && a.private_reloads(g, i, slot, reload) {
+            // The reverse walk has already charged all incoming values.
+            // Multiple retired joins also remove parallel copies on both
+            // edges, just as a managed reload removes its fast-edge copy.
+            let mut regs = join.phis.iter().filter(|p| p.reg != MEM);
+            if let Some(first) = regs.next() {
+                if regs.next().is_some() {
+                    proof.expanded_arms.insert(i);
+                } else if first
+                    .args
+                    .iter()
+                    .any(|&(pred, arg)| pred == Some(i) && a.storage.get(&arg) == Some(&klass))
+                {
+                    // A single direct reload belongs to the initializer
+                    // itself. Only count copies outside that diamond.
+                    proof.area_copies.remove(&(i + 2));
+                }
+            }
+        } else if cycle.is_none()
+            && !reload.is_empty()
+            && a.reload(g, i, slot, ops, &read).is_some()
+        {
             // Retain the helper, its reads, any null check and the slow
             // incoming value. Only the flag branch becomes redundant.
             proof.expanded_arms.insert(i);
@@ -714,21 +815,6 @@ fn recognize(
                             // including a possible reload after a reentrant call.
                             // The first slow edge reloads this same canonical class.
                             a.cover(klass, 1);
-                        }
-                        [_, last]
-                            if a.retired(g, phi.id)
-                                && a.storage.get(&fast) == Some(&klass)
-                                && a.storage.get(&slow) == Some(&after)
-                                && pointer(last).is_some_and(|(id, _, _)| id == slow)
-                                && g.uses[slow as usize] == 1 =>
-                        {
-                            proof.retired_phis.push(phi.id);
-                            a.cover(after, 1);
-                            a.cover(fast, 1);
-                            a.cover(slow, 1);
-                            if a.retired(g, fast) {
-                                a.cover(klass, 1);
-                            }
                         }
                         _ => continue,
                     }

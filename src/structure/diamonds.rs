@@ -244,3 +244,60 @@ impl Writer<'_> {
         Some(t + 1)
     }
 }
+
+impl Writer<'_> {
+    // A private cold block may follow its own join in address order.
+    // Prove the other region is single-entry. Its internal edges and
+    // exits are rendered at their original positions in that region.
+    pub(super) fn outlined_diamond(
+        &mut self,
+        i: usize,
+        t: usize,
+        fall: u64,
+        cond: &str,
+        r: Region,
+    ) -> Option<usize> {
+        let g = self.graph;
+        let a = i + 1;
+        if r.depth >= MAX_DEPTH
+            || t <= a + 1
+            || t >= r.end
+            || g.blocks[a].start != fall
+            || g.blocks[t].preds != [i]
+        {
+            return None;
+        }
+        let join = self.straight(t)?;
+        if join <= a || join >= t || join - a > MAX_ARM || self.inline[join] {
+            return None;
+        }
+        if !self.closed(i, a, join) || self.inline[a] {
+            return None;
+        }
+        let d = r.depth;
+        Guard {
+            cond,
+            reverse: false,
+        }
+        .emit(&mut self.out, d, None);
+        self.out.pop();
+        self.out.push_str(" {\n");
+        self.copies(d + 1, i, t);
+        self.write_block(t, d + 1);
+        self.copies(d + 1, t, join);
+        line(&mut self.out, d, "} else {");
+        self.inline[t] = true;
+        self.copies(d + 1, i, a);
+        self.region(
+            a,
+            Region {
+                end: join,
+                then: Some(join),
+                depth: d + 1,
+                ..r
+            },
+        );
+        line(&mut self.out, d, "}");
+        Some(join)
+    }
+}

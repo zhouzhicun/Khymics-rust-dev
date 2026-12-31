@@ -4,6 +4,7 @@ mod closed;
 mod constructor;
 mod dynamic;
 mod forward;
+mod incoming;
 mod locals;
 mod math;
 mod outgoing;
@@ -63,6 +64,7 @@ pub(crate) struct Plan {
     pub(crate) boxed_arguments: HashMap<u64, BoxValue>,
     pub(crate) boxed_types: HashMap<Id, i32>,
     pub(crate) boxed_loads: Vec<Id>,
+    pub(crate) incoming: HashMap<Id, String>,
     pub(crate) arguments: HashMap<(u64, usize), String>,
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,
@@ -188,6 +190,7 @@ struct Scan {
     indexed: bool,
     unbounded: Vec<usize>,
     arguments: Vec<(Site, i64)>,
+    incoming: Vec<(Site, i64, Id)>,
     highest_escape: Option<i64>,
     pointer_slots: Vec<(i64, i64, Site)>,
     outgoing_end: Option<i64>,
@@ -436,7 +439,16 @@ impl Scan {
             if !data_base && (source == Some(r) || base == Some(r) && e.local.is_some()) {
                 continue;
             }
-            self.live.insert(id);
+            if !data_base
+                && base == Some(r)
+                && let Some(offset) = e.address.filter(|&a| a >= 0)
+            {
+                // Preserve this address unless every lane is an incoming
+                // formal. Decide only after all writes and escapes are known.
+                self.incoming.push((site, offset, id));
+            } else {
+                self.live.insert(id);
+            }
         }
         if let Some(start) = e.local {
             self.access(g, site, start);
@@ -493,6 +505,9 @@ impl Scan {
                 dynamic::restores(g, m, plan);
             }
             return;
+        }
+        if !self.incoming.is_empty() {
+            self.incoming_arguments(g, plan, managed.map(|p| p.0).zip(id));
         }
         self.mark_overlaps();
         if self.indexed {
@@ -577,24 +592,10 @@ impl Scan {
             self.forwarded(g, m, a, plan);
             self.result_fields(g, m, a, plan);
         }
-        for b in &g.blocks {
-            for phi in &b.phis {
-                self.live.extend(phi.args.iter().map(|&(_, id)| id));
-            }
-        }
-        let mut pending = self.live.iter().copied().collect::<Vec<_>>();
-        while let Some(id) = pending.pop() {
-            if let Some(&parent) = self.addresses.get(&id)
-                && self.live.insert(parent)
-            {
-                pending.push(parent);
-            }
-        }
-        plan.silent
-            .extend(self.addresses.keys().filter(|id| !self.live.contains(id)));
         if let Some((m, _)) = managed
             && self.wrapped(g, plan, || self.frame_offsets(g, m)).is_some()
         {
+            self.retire_addresses(g, plan);
             return;
         }
         // Keep calls in the same definite-assignment dataflow as local loads.
@@ -795,6 +796,28 @@ impl Scan {
                 self.borrowed_fields(g, plan, m, a, facts, id);
             }
         }
+        self.retire_addresses(g, plan);
+    }
+
+    // A borrowed argument may have been replaced with a managed local.
+    // Propagate address liveness only after its final use has been retired.
+    fn retire_addresses(&mut self, g: &Graph, plan: &mut Plan) {
+        self.live.retain(|id| !plan.silent.contains(id));
+        for b in &g.blocks {
+            for phi in &b.phis {
+                self.live.extend(phi.args.iter().map(|&(_, id)| id));
+            }
+        }
+        let mut pending = self.live.iter().copied().collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if let Some(&parent) = self.addresses.get(&id)
+                && self.live.insert(parent)
+            {
+                pending.push(parent);
+            }
+        }
+        plan.silent
+            .extend(self.addresses.keys().filter(|id| !self.live.contains(id)));
     }
 
     // il2cpp_value_box copies from the unboxed payload in X1. The

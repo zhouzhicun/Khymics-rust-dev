@@ -13,10 +13,10 @@ use crate::{
     model::Model,
 };
 
-struct Exit {
-    mask: u32,
-    pop: u32,
-    join: u64,
+pub(super) struct Exit {
+    pub mask: u32,
+    pub restore: Vec<u32>,
+    pub join: u64,
 }
 
 fn pure(w: u32, mask: u32) -> bool {
@@ -69,7 +69,7 @@ fn protected(
     }
     (terminal && calls.next().is_none()).then_some(Exit {
         mask,
-        pop,
+        restore: vec![pop],
         join: join?,
     })
 }
@@ -102,7 +102,7 @@ pub(super) fn recover(
     eh: &ExceptionGraph,
     d: &Dispatch,
 ) -> Option<Clause> {
-    let ExceptionGraph::Decoded { edges, sites, .. } = eh else {
+    let ExceptionGraph::Decoded { edges, .. } = eh else {
         return None;
     };
     let method = &model.md.methods[id];
@@ -117,6 +117,22 @@ pub(super) fn recover(
         (model.helpers.get(&t)?.name == "il2cpp_codegen_throw_null_reference_exception")
             .then_some(true)
     })?;
+    finish(model, id, g, bytes, eh, d, exit)
+}
+
+pub(super) fn finish(
+    model: &Model<'_>,
+    id: usize,
+    g: &Graph,
+    bytes: &[u8],
+    eh: &ExceptionGraph,
+    d: &Dispatch,
+    exit: Exit,
+) -> Option<Clause> {
+    let ExceptionGraph::Decoded { edges, sites, .. } = eh else {
+        return None;
+    };
+    let ret = model.info(model.md.methods[id].return_type as u32)?;
     if d.writes & !(exit.mask | 0x3ffff) != 0 {
         return None;
     }
@@ -131,10 +147,11 @@ pub(super) fn recover(
         return None;
     }
     let pc = a.pc;
-    if ret.kind == 1 && code.word(pc)? == exit.pop {
-        let t = destination(pc + 4, code.word(pc + 4)?, false)?;
+    if ret.kind == 1 && code.word(pc)? == exit.restore[0] {
+        let branch = restored(pc, &exit.restore, false, |p| code.word(p))?;
+        let t = destination(branch, code.word(branch)?, false)?;
         if model.helpers.get(&t)?.name != "__cxa_end_catch"
-            || wrapper.site(pc + 4)?.landing_pad.is_some()
+            || wrapper.site(branch)?.landing_pad.is_some()
         {
             return None;
         }
@@ -158,10 +175,17 @@ pub(super) fn recover(
     }
     p += 4;
     let effect = if report {
-        let (class, reporter, next) = reporter(&wrapper, p, a.saved)?;
+        let (class, reporter, next) = reporter(&wrapper, p, a.saved, &exit.restore)?;
         if model.signature(id).contains("__caught") {
             return None;
         }
+        let Some(next) = next else {
+            return (ret.kind == 1).then_some(Clause::Report {
+                class,
+                method: reporter,
+                result: String::new(),
+            });
+        };
         p = next;
         Some((class, reporter))
     } else {
@@ -188,14 +212,57 @@ pub(super) fn recover(
     })
 }
 
+// For a tail call every normal restore must reappear, in order. Its
+// hidden MethodInfo clear can be interleaved with those restores.
+fn restored(
+    mut pc: u64,
+    restore: &[u32],
+    mut clear: bool,
+    word: impl Fn(u64) -> Option<u32>,
+) -> Option<u64> {
+    for &pop in restore {
+        if clear && word(pc)? == 0xaa1f03e1 {
+            clear = false;
+            pc += 4;
+        }
+        if word(pc)? != pop {
+            return None;
+        }
+        pc += 4;
+    }
+    if clear {
+        if word(pc)? != 0xaa1f03e1 {
+            return None;
+        }
+        pc += 4;
+    }
+    Some(pc)
+}
+
 // An accepted exception may be passed to a public static void method.
 // Require its exact parameter type and the declaring class as the target
 // of the preceding initialization. Fail closed on any other side effect.
-fn reporter(w: &Wrapper<'_>, pc: u64, saved: u32) -> Option<(String, String, u64)> {
+fn reporter(
+    w: &Wrapper<'_>,
+    pc: u64,
+    saved: u32,
+    restore: &[u32],
+) -> Option<(String, String, Option<u64>)> {
     use crate::model::ident;
     let m = w.model;
     let op = |k: u64| w.code.word(pc + k * 4);
-    let target = destination(pc + 32, op(8)?, true)?;
+    let (target, call, next) = if op(7)? == 0xaa1f03e1
+        && let Some(t) = destination(pc + 32, op(8)?, true)
+    {
+        (t, pc + 32, Some(pc + 36))
+    } else {
+        let branch = restored(pc + 28, restore, true, |p| w.code.word(p))?;
+        (
+            destination(branch, w.code.word(branch)?, false)?,
+            branch,
+            None,
+        )
+    };
     let method = &m.md.methods[m.unique(target)?];
     let [param] = method.parameters.as_slice() else {
         return None;
@@ -228,19 +295,18 @@ fn reporter(w: &Wrapper<'_>, pc: u64, saved: u32) -> Option<(String, String, u64
         || i64::from(load >> 10 & 4095) * 4 != m.class_init_offset?
         || op(4)? != 0x35000040 | tmp
         || op(6)? != 0xaa0003e0 | saved << 16
-        || op(7)? != 0xaa1f03e1
     {
         return None;
     }
-    for k in [8, 20, 32] {
-        if w.site(pc + k)?.landing_pad.is_some() {
+    for p in [pc + 8, pc + 20, call] {
+        if w.site(p)?.landing_pad.is_some() {
             return None;
         }
     }
     Some((
         format!("global::{}.{}", class.namespace, class.name),
         method.name.to_string(),
-        pc + 36,
+        next,
     ))
 }
 
@@ -309,5 +375,25 @@ mod tests {
         ] {
             assert!(constant(w, t, r).is_none());
         }
+    }
+}
+#[test]
+fn report_tail_needs_every_restore_and_exactly_one_hidden_clear() {
+    let a = 0xa9414ff4;
+    let b = 0xf84207fe;
+    let zero = 0xaa1f03e1;
+    for (ops, ok) in [
+        ([zero, a, b], true),
+        ([a, zero, b], true),
+        ([a, b, zero], true),
+        ([zero, b, a], false),
+        ([a, b, 0xaa1f03e0], false),
+        ([a, zero, zero], false),
+        ([a, zero, b ^ 32], false),
+    ] {
+        assert_eq!(
+            restored(0, &[a, b], true, |pc| ops.get(pc as usize / 4).copied()) == Some(12),
+            ok
+        );
     }
 }

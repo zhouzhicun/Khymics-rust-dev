@@ -601,3 +601,110 @@ fn guarded_default_tracks_the_pointer_copied_into_the_call_register() {
         }
     }
 }
+
+#[test]
+fn class_and_area_reloaded_together_need_two_closed_uses() {
+    for (slow, extra, k, v, expected) in [
+        (0xf9400280, 0xd503201f, 1, 1, true),
+        (0xf94002a0, 0xd503201f, 1, 1, false), // mixed class slots
+        (0xf9400280, 0xaa0803f6, 1, 1, false), // area escapes
+        (0xf9400280, 0xaa0003f6, 1, 1, false), // class escapes
+        (0xf9400280, 0xd503201f, 0, 1, false),
+        (0xf9400280, 0xd503201f, 1, 0, false),
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xf9405c08, 0xb940e009, 0x35000089, // class, area, flag, cbnz
+            0x94000030, slow, 0xf9405c08, // helper, reload class and area
+            0xf940010a, 0xf9405c0b, 0xf940016c, extra, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let joined = g.steps[7].read(8).unwrap();
+        let direct = g.steps[8].written(11).unwrap();
+        let p = plan(
+            &g,
+            &[(0, 0), (5, 0)],
+            HashMap::from([(joined, k), (direct, v)]),
+        );
+        assert_eq!(p.heads.contains(&0), expected, "{}", g.dump());
+        if expected {
+            assert_eq!(p.retired_phis.len(), 2);
+            for (index, r) in [(0, 0), (1, 8), (5, 0), (6, 8), (8, 11)] {
+                assert!(p.consumed.contains(&g.steps[index].written(r).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn static_address_chain_after_user_calls_preserves_actual_loads() {
+    let g = graph(&[
+        0xf9400280, 0xf9405c08, 0x34000081, // class, area, cbz
+        0x94000030, 0xf9400280, 0xf9405c08, 0xf9400109, 0x34000093, 0x94000030, 0xf9400280,
+        0xf9405c08, 0xf940010a, 0xaa1303fe, 0xd65f03c0,
+    ]);
+    let a = g.steps[6].read(8).unwrap();
+    let b = g.steps[11].read(8).unwrap();
+    for (n, ok) in [(0, false), (1, true)] {
+        let p = plan(
+            &g,
+            &[(0, 0), (4, 0), (9, 0)],
+            HashMap::from([(a, 1), (b, n)]),
+        );
+        assert!(p.heads.is_empty() && p.loads.is_empty());
+        assert_eq!(p.retired_phis.contains(&a), ok, "{}", g.dump());
+        // Both address joins retire, independently of the call target.
+        assert_eq!(p.area_copies.len(), 2 * usize::from(ok));
+        assert_eq!(p.retired_phis.contains(&b), ok);
+        for i in [1, 5, 10] {
+            assert_eq!(p.consumed.contains(&g.steps[i].written(8).unwrap()), ok);
+        }
+    }
+}
+
+#[test]
+fn mutable_value_keeps_both_incoming_paths_when_address_joins_retire() {
+    for (off, source, escape, same_slot) in [
+        (0xbd400900, 88, 0xd503201f, true),
+        (0xbd400d00, 88, 0xd503201f, true),
+        (0xbd400900, 96, 0xd503201f, false),
+        (0xbd400900, 88, 0xaa0803f5, false),
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xf9405c08, 0xbd400900, 0xb940e009, 0x350000a9, 0x94000030, 0xf9400280,
+            0xf9405c08, off, 0xf9405c0a, 0xf940014b, 0xf940010c, escape, 0x1e202801, 0xaa1303fe,
+            0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        for (step, slot) in [(0, 88), (6, source)] {
+            let id = g.steps[step].written(0).unwrap();
+            f.classes.insert(id, 7);
+            f.class_slots.insert(id, slot);
+        }
+        let uses = HashMap::from([
+            (g.steps[2].read(8).unwrap(), 1),
+            (g.steps[8].read(8).unwrap(), 1),
+            (g.steps[10].read(10).unwrap(), 1),
+            (g.steps[11].read(8).unwrap(), 1),
+        ]);
+        let a = Addresses::collect(&g, &f, uses, Some(184));
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (
+                |_| Some(7),
+                |_: &Step, _| Some(reload::Source::Static(7, 4)),
+            ),
+            |_, _| false,
+        );
+        // The fast edge uses the original scalar. A second read could
+        // observe a different value, even with an identical address.
+        assert!(!p.heads.contains(&0), "{}", g.dump());
+        assert!(!p.loads.contains(&2) && !p.loads.contains(&8));
+        if same_slot {
+            assert_eq!(p.retired_phis.len(), 2);
+            assert!(!p.expanded_arms.contains(&0));
+        }
+    }
+}

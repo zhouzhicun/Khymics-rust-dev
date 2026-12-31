@@ -1,6 +1,7 @@
 //! Local protected calls (local) and complete-method catches with a shared, side-effect-free return tail.
 //! Exception values and the normal result of a call never share SSA ids.
 mod local;
+mod terminal;
 mod whole;
 use crate::{
     arm64::Flow,
@@ -30,22 +31,36 @@ fn frame(ops: &[Step]) -> Option<(usize, u32)> {
     }
     let first = ops.first()?.ins.word;
     let lr = 1 << 30;
-    if first & !PAIR == 0xa9bf03e0 {
-        let mask = saved(first)?;
-        return (mask & lr != 0
-            && ops[last.checked_sub(1)?].ins.word == 0xa8c103e0 | (first & PAIR))
-            .then_some((1, mask));
-    }
-    if first != 0xf81e0ffe {
+    // At most six disjoint pairs fit X19..X30. A leading STR of LR
+    // leaves its second slot unused, but still allocates a full pair.
+    let (n, mut mask, pop) = (1u32..=6).find_map(|n| {
+        if first & !PAIR == 0xa98003e0 | ((128 - 2 * n) << 15) {
+            Some((
+                n as usize,
+                saved(first)?,
+                0xa8c003e0 | (n << 16) | (first & PAIR),
+            ))
+        } else if first == 0xf8000ffe | ((512 - 16 * n) << 12) {
+            Some((n as usize, lr, 0xf84007fe | (n << 16)))
+        } else {
+            None
+        }
+    })?;
+    if last <= 2 * n || mask & lr == 0 || ops[last - 1].ins.word != pop {
         return None;
     }
-    let pair = ops.get(1)?.ins.word;
-    let mask = saved(pair)?;
-    (mask & lr == 0
-        && pair & !PAIR == 0xa90103e0
-        && ops[last.checked_sub(2)?].ins.word == 0xa94103e0 | (pair & PAIR)
-        && ops[last - 1].ins.word == 0xf84207fe)
-        .then_some((2, mask | lr))
+    for k in 1..n {
+        let w = ops[k].ins.word;
+        let pair = saved(w)?;
+        if mask & pair != 0
+            || w & !PAIR != (0xa90003e0 | ((k as u32) << 16))
+            || ops[last - 1 - k].ins.word != w | 0x400000
+        {
+            return None;
+        }
+        mask |= pair;
+    }
+    Some((n, mask))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -303,6 +318,49 @@ mod tests {
         assert_eq!(frame(&g.steps), Some((1, (1 << 30) | (1 << 19))));
         for bad in [0xa8c153fe, 0xa8c24ffe, 0xa9414ffe] {
             assert!(frame(&graph(&[0xa9bf4ffe, CALL, bad, RET]).steps).is_none());
+        }
+    }
+}
+
+#[test]
+fn restore_two_full_pairs_requires_disjoint_exact_slots() {
+    for (pair, load, ok) in [
+        (0xa9014ff4, 0xa9414ff4, true),
+        (0xa9014ff4, 0xa94153f3, false),
+        (0xa90157f4, 0xa94157f4, false),
+        (0xa9004ff4, 0xa9404ff4, false),
+    ] {
+        let words: [u32; 6] = [0xa9be57fe, pair, 0x94000100, load, 0xa8c257fe, RET];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+        assert_eq!(frame(&g.steps).is_some(), ok);
+    }
+}
+#[test]
+fn saved_registers_follow_frame_size_and_reverse_slot_order() {
+    for (first, pop) in [(0xf81d0ffe, 0xf84307fe), (0xa9bd5ffe, 0xa8c35ffe)] {
+        for (index, change, valid) in [
+            (0, 0, true),
+            (0, 0x10000, false),
+            (1, 0x10000, false),
+            (2, 0x10000, false),
+            (4, 1, false),
+            (5, 0x10000, false),
+            (6, 0x10000, false),
+        ] {
+            let mut words = [
+                first, 0xa90157f6, 0xa9024ff4, 0x94000100, 0xa9424ff4, 0xa94157f6, pop, RET,
+            ];
+            words[index] ^= change;
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+            assert_eq!(frame(&g.steps).is_some(), valid);
         }
     }
 }

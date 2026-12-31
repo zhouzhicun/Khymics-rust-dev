@@ -187,8 +187,12 @@ mod tests {
     use super::*;
     use crate::input::Inputs;
 
-    // 0x4200 is a synthetic PLT address. All models and words are local.
     fn plan(name: &str, words: &[u32]) -> Plan {
+        plan_and_base(name, words).0
+    }
+
+    // 0x4200 is a synthetic PLT address. All models and words are local.
+    fn plan_and_base(name: &str, words: &[u32]) -> (Plan, Id) {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         let data = Inputs {
@@ -209,7 +213,23 @@ mod tests {
             1 << V0,
         )
         .unwrap();
-        Plan::build(&g, |_| Some(0), Some((&m, &Analysis::default())))
+        let p = Plan::build(&g, |_| Some(0), Some((&m, &Analysis::default())));
+        (p, g.steps[0].written(SP).unwrap())
+    }
+
+    #[test]
+    fn consumed_math_pointer_retires_only_an_unobserved_frame_base() {
+        let mut words = [
+            0xd10083ff, 0xf9000bfe, 0x910023e0, 0x9400003d, 0xfd4007e0, 0xd503201f, 0xf9400bfe,
+            0x910083ff, 0xd65f03c0,
+        ];
+        let (p, sp) = plan_and_base("modf", &words);
+        assert_eq!(p.action(0x410c, 0), Action::MathCall);
+        assert!(p.silent(sp));
+        words[5] = 0xf94013e9; // ldr x9, [sp,#32] still uses this frame address
+        let (p, sp) = plan_and_base("modf", &words);
+        assert_eq!(p.action(0x410c, 0), Action::MathCall);
+        assert!(!p.silent(sp));
     }
 
     #[test]

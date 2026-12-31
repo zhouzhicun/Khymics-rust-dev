@@ -1174,6 +1174,7 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         breaks: vec![],
         pinned: 0,
         extended: false,
+        compact: false,
         more_cascades: false,
     }
 }
@@ -1832,4 +1833,66 @@ fn planned_wide_join_preserves_each_conditional_edge() {
     branches.push(vec![]);
     let edges = branches.iter().map(Vec::as_slice).collect::<Vec<_>>();
     check(&edges);
+}
+
+#[test]
+fn outlined_arm_rejoins_a_private_chain_at_its_real_phi() {
+    // The taken arm lives after a shared continuation in address order.
+    let (mut g, mut code, values) = graph(&[&[4, 1], &[2], &[3], &[], &[3]]);
+    g.blocks[1].phis.clear();
+    code[1].body.clear();
+    g.blocks[2].phis.clear();
+    let body = structure(&g, &code, &values);
+    assert!(!body.contains("goto L_"), "{body}");
+    assert!(
+        body.contains("p3 = v4;") && body.contains("p3 = v2;"),
+        "{body}"
+    );
+    check(&[&[4, 1], &[2], &[3], &[], &[3]]);
+}
+
+#[test]
+fn outlined_diamond_rejects_secondary_entries_and_conditional_arms() {
+    for edges in [
+        [&[4, 1][..], &[2], &[3], &[2], &[3]],
+        [&[4, 1][..], &[2], &[3], &[4], &[3]],
+        [&[4, 1][..], &[2], &[3], &[], &[3, 1]],
+    ] {
+        let (g, c, v) = graph(&edges);
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Brief;
+        w.compact = true;
+        let r = Region {
+            depth: 1,
+            end: 5,
+            then: None,
+            enclosing: None,
+        };
+        assert!(w.outlined_diamond(0, 4, 1, "flag", r).is_none());
+        assert!(w.out.is_empty());
+        assert!(w.inline.iter().all(|b| !*b));
+    }
+}
+
+#[test]
+fn retired_address_copies_can_shorten_a_guard_without_moving_its_block() {
+    let (g, mut c, v) = shared_array_exit(8, 0x123456);
+    let original = structure(&g, &c, &v);
+    c[0].area_copies = 64;
+    let result = structure(&g, &c, &v);
+    assert!(
+        result.matches("goto ").count() < original.matches("goto ").count(),
+        "{result}"
+    );
+    assert!(result.len() <= original.len() + 64);
+    assert!(result.lines().count() <= original.lines().count());
+    assert_eq!(
+        result.replace(ARRAY_THROW, "goto L_123456;"),
+        original.replace(ARRAY_THROW, "goto L_123456;")
+    );
 }

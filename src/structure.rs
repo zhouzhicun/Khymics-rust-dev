@@ -33,6 +33,8 @@ pub(crate) struct Code {
     pub indexed_marks: u8,
     /// Lower bound on removed text available for spelling out short exits.
     pub folded_bytes: u16,
+    /// Bytes freed by eliminating proven static-area address copies.
+    pub area_copies: u16,
     pub body: Vec<String>,
     pub switch: Option<String>,
     pub switch_default: Option<String>,
@@ -231,6 +233,7 @@ struct Writer<'a> {
     // Retry with parameter and cast guards only when a candidate
     // encountered a pair the ordinary guard merger left separate.
     extended: bool,
+    compact: bool,
     more_cascades: bool,
 }
 
@@ -434,6 +437,11 @@ impl Writer<'_> {
     fn branch(&mut self, i: usize, cond: &str, t: usize, fall: u64, r: Region) -> Option<usize> {
         let g = self.graph;
         let taken = g.blocks[t].start;
+        if self.compact
+            && let Some(k) = self.outlined_diamond(i, t, fall, cond, r)
+        {
+            return Some(k);
+        }
         if self.style >= Style::Cascade
             && let Some(k) = self.cascade(i, cond, t, fall, r)
         {
@@ -464,6 +472,7 @@ impl Writer<'_> {
         // on the actual throw sites. The measured method remains the gate.
         let span = match (self.style, self.track_guards) {
             (Style::Cascade, true) => MAX_ARM / 3,
+            (Style::Brief, _) if self.compact => 1,
             (Style::Brief, true) => MAX_ARM * 2 / 3,
             _ => MAX_ARM,
         };
@@ -1404,7 +1413,7 @@ fn render_layout(
     // One label per block plus any deferred body and potential transfer.
     // Private and inlined blocks may emit fewer marks.
     let mark_capacity = n + bodies + if track_guards { conditions } else { 0 };
-    let render = |inline, style, capacity: usize, extended| {
+    let render = |inline, style, capacity: usize, extended, compact| {
         let mut writer = Writer {
             graph,
             codes,
@@ -1424,6 +1433,7 @@ fn render_layout(
             breaks: Vec::new(),
             pinned: 0,
             extended,
+            compact,
             more_cascades: false,
             labels: vec![0; n],
             stops: Vec::new(),
@@ -1446,7 +1456,7 @@ fn render_layout(
         );
         writer
     };
-    let write = |inline, style, capacity| render(inline, style, capacity, false);
+    let write = |inline, style, capacity| render(inline, style, capacity, false, false);
     // A cleanup splits one layout decision in two. A compact guarded
     // throw can cost more bytes than a shared cold block in one half.
     // Bound the allowance by one throw expression per removed jump.
@@ -1554,21 +1564,25 @@ fn render_layout(
         }
         any
     });
+    // Keep the established switch-only layout when there is no
+    // conditional chain to flatten around the dispatch.
+    let compact = baseline_jumps > 0 && n <= MAX_RETRY_BLOCKS && conditions > usize::from(cases);
     let retry =
-        (baseline_jumps > 1 && n <= MAX_RETRY_BLOCKS && (may_relocate || track_guards || cases))
-            .then(|| inline.clone());
+        baseline_jumps > 1 && n <= MAX_RETRY_BLOCKS && (may_relocate || track_guards || cases);
+    let initial = (compact || retry).then(|| inline.clone());
     // Compare the actual final texts after all guard and label savings.
     // Jump counts come from live edges, never from strings or comments.
     let choose = |writer: Writer<'_>, bytes: usize| {
-        if alternative.is_none() && retry.is_none() {
+        if alternative.is_none() && initial.is_none() {
             return writer.finish(bytes);
         }
         let mut winner = writer.measured(bytes, true);
         if let Some(other) = alternative {
             winner = choose_compact(winner, other);
         }
-        if let Some(selection) = retry
+        if retry
             && winner.1 > 0
+            && let Some(selection) = initial.as_ref()
         {
             // Keep a tie separate: spending bytes on a shorter source too
             // soon could disqualify a later layout with fewer jumps.
@@ -1584,7 +1598,7 @@ fn render_layout(
                     winner = previous;
                 }
                 let limit = winner.0.len();
-                let mut next = render(blocks, style, limit, extended);
+                let mut next = render(blocks, style, limit, extended, false);
                 let more = next.more_cascades;
                 if next.pinned != open {
                     return more;
@@ -1627,10 +1641,32 @@ fn render_layout(
                 compare(selection.clone(), Style::Cascade, false);
             }
             if (conditions > 1 || cases) && compare(selection.clone(), Style::Brief, false) {
-                compare(selection, Style::Brief, true);
+                compare(selection.clone(), Style::Brief, true);
             }
             if let Some(other) = tie {
                 winner = other;
+            }
+        }
+        // Taking only one-block conventional arms leaves more room for
+        // private out-of-line joins. Measure after guard and label cleanup.
+        if compact
+            && winner.1 > 0
+            && let Some(selection) = initial
+        {
+            let limit = winner.0.len();
+            let mut next = render(selection, Style::Brief, limit, true, true);
+            if next.pinned == open {
+                next.schedule();
+                let (_, cost) = next.cost();
+                // For a final lone transfer, keep the existing target
+                // unless we can remove the transfer altogether.
+                let tied = retry && winner.1 > 1;
+                if let Some(other) = next.with_limit(cost, true, Some((limit, winner.1, tied)))
+                    && (better(&winner, &other, false) || (tied && shorter(&winner, &other)))
+                    && other.0.shape().labels <= winner.0.shape().labels
+                {
+                    winner = other;
+                }
             }
         }
         winner.0.render()

@@ -260,7 +260,32 @@ impl<'a> Candidate<'a> {
         shape.lines -= removed + w.layout.as_ref().map_or(0, |layout| layout.removed_lines);
         shape
     }
-    pub(super) fn render(self) -> String {
+    pub(super) fn render(mut self) -> String {
+        // Reclaim address copies only in the winning layout. Raising
+        // the budget earlier can invite longer, deeper alternatives.
+        // Keep the same guarded exits and only expand more of them.
+        if self.w.track_guards && self.w.labels.iter().any(|&n| n >= 2) {
+            let credit = self
+                .w
+                .codes
+                .iter()
+                .map(|c| usize::from(c.area_copies))
+                .sum::<usize>();
+            if credit != 0 {
+                let (bytes, plans) = self.w.compact_guards(self.w.cost().1, self.bytes + credit);
+                if plans.values().map(|p| p.copies).sum::<usize>()
+                    > self.expansions.values().map(|p| p.copies).sum::<usize>()
+                    && self
+                        .expansions
+                        .iter()
+                        .all(|(i, old)| plans.get(i).is_some_and(|p| p.copies >= old.copies))
+                {
+                    self.bytes = bytes;
+                    self.expansions = plans;
+                    self.shape.take();
+                }
+            }
+        }
         #[cfg(test)]
         let expected = self.shape();
         let Self {

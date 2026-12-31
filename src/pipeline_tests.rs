@@ -2383,7 +2383,7 @@ fn variable_bit_mask_keeps_the_shift_register_width() {
         assert_eq!(src.contains("1L <<"), wide, "{src}");
         assert!(
             src.contains(if wide {
-                "1L << unchecked((int)(arg))"
+                "unchecked(1L << (int)(long)(arg))"
             } else {
                 "1 << arg"
             }),
@@ -2442,4 +2442,183 @@ fn runtime_type_token_requires_the_exact_core_signature_and_a_loaded_handle() {
             assert!(src.contains("typeof(int)"), "{src}");
         }
     }
+}
+
+#[test]
+fn variable_right_shift_counts_pass_through_a_full_word() {
+    for op in [0x9ac12500u32, 0x9ac12900, 0x1ac12500, 0x1ac12900] {
+        let text = run(&[0x52800028, op, 0xd65f03c0]).source;
+        assert!(text.contains(">> (int)(long)(arg)"), "{text}");
+    }
+    let immediate = run(&[0x53017c20, 0xd65f03c0]).source;
+    assert!(immediate.contains(">> 1"), "{immediate}");
+}
+
+#[test]
+fn typed_bit_masks_require_unsigned_width_and_exclusive_use() {
+    let render = |kind: u64, shift: u32, op: u32, extra: u32| {
+        let wide = kind >= 10;
+        let words = [
+            0x52800029, // mov w9,#1
+            shift,      // lsl w9,w9,w1 or lsl x9,x9,x1
+            extra,
+            if wide { 0xf940100a } else { 0xb940200a }, // element zero
+            op,
+            if wide { 0xf9001009 } else { 0xb9002009 },
+            0xd65f03c0,
+        ];
+        let mut data = example(&words);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x830, 0x840),
+            (0x838, 0x1d0000),
+            (0x848, kind << 16),
+            (0x7d0, 0x860),
+            (0x868, 0x10000),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        let mut count = f.parameters[0].clone();
+        count.name = "count".into();
+        f.parameters[0].type_index = 17;
+        f.parameters.push(count);
+        f.return_type = 18;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    const NOP: u32 = 0xd503201f;
+    for (kind, shift, op, suffix) in [
+        (11, 0x9ac12129, 0xca090149, "1UL"), // eor x9,x10,x9
+        (11, 0x9ac12129, 0xaa0a0129, "1UL"), // orr x9,x9,x10
+        (9, 0x1ac12129, 0x0a090149, "1U"),   // and w9,w10,w9
+    ] {
+        let typed = render(kind, shift, op, NOP);
+        assert!(
+            typed.contains(&format!("{suffix} << (int)(long)(count)"))
+                && !typed.contains("Native."),
+            "{typed}"
+        );
+        for rejected in [
+            render(kind - 1, shift, op, NOP),           // signed element
+            render(kind, shift ^ 0x8000_0000, op, NOP), // differing width
+            render(kind, shift, op, 0xf9001c09),        // additional observer of mask
+            render(kind, shift, op | 0x400, NOP),       // shifted second operand
+        ] {
+            assert!(
+                !rejected.contains("1UL <<") && !rejected.contains("1U <<"),
+                "{rejected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn register_mask_needs_matching_result_and_operand_signedness() {
+    let render = |kind: u64, result: u64, extra: u32| {
+        let mut data = example(&[
+            0x528000a9, // mov w9,#5
+            0x9ac12129, // lsl x9,x9,x1
+            0xca090000, // eor x0,x0,x9
+            extra, 0xd65f03c0,
+        ]);
+        for (at, word) in [
+            (0x7c8, 0x830u64),
+            (0x838, kind << 16),
+            (0x7d0, 0x840),
+            (0x848, result << 16),
+        ] {
+            data.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        let mut count = f.parameters[0].clone();
+        count.name = "count".into();
+        f.parameters[0].type_index = 17;
+        f.parameters.push(count);
+        f.return_type = 18;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    const NOP: u32 = 0xd503201f;
+    let good = render(11, 11, NOP);
+    assert!(
+        good.contains("5UL <<") && !good.contains("Native."),
+        "{good}"
+    );
+    for rejected in [
+        render(10, 11, NOP),        // signed input
+        render(11, 10, NOP),        // signed destination
+        render(11, 11, 0xf9000180), // result shared with another use
+    ] {
+        assert!(!rejected.contains("5UL <<"), "{rejected}");
+    }
+}
+
+#[test]
+fn overflow_formal_requires_the_exact_incoming_stack_word_and_class() {
+    let source = |ops: &[u32], fp: bool, count: usize| {
+        let mut input = example(ops);
+        if fp {
+            input.elf[0x818..0x820].copy_from_slice(&0x0c0000u64.to_le_bytes());
+        }
+        let mut model = Model::load(&input).unwrap();
+        let method = &mut model.md.methods[0];
+        method.flags |= 16;
+        method.generic_container = -1;
+        let p = method.parameters[0].clone();
+        method.parameters = (0..count)
+            .map(|n| {
+                let mut v = p.clone();
+                v.name = format!("value{n}").into();
+                v
+            })
+            .collect();
+        recover(&model, 0, 128, false).unwrap().source
+    };
+    for (load, fp) in [(0xb94003e0, false), (0xbd4003e0, true)] {
+        let text = source(&[load, 0xd65f03c0], fp, 9);
+        assert!(
+            text.contains("return value8;") && !text.contains("Native."),
+            "{text}"
+        );
+        assert!(source(&[load, 0xd65f03c0], fp, 8).contains("Native."));
+        assert!(source(&[0xb90003e2, load, 0xd65f03c0], fp, 9).contains("Native."));
+        assert!(source(&[load, 0xd65f03c0], !fp, 9).contains("Native."));
+    }
+    let framed = [0xd10043ff, 0xb9401be0, 0x910043ff, 0xd65f03c0];
+    let text = source(&framed, false, 10);
+    assert!(
+        text.contains("return value9;") && !text.contains("Native."),
+        "{text}"
+    );
+    assert!(source(&framed, false, 9).contains("Native."));
+    // A store through an independent copy of entry SP invalidates the read,
+    // even if the write changes only a single byte of the nominal slot.
+    let alias = [0x910003ea, 0x39000141, 0xb94003e0, 0xd65f03c0];
+    assert!(source(&alias, false, 9).contains("Native."));
+    for load in [
+        0xf94003e0, // wrong width
+        0xb94007e0, // middle of a slot
+        0x294007e0, // pair of words, one eight-byte slot
+    ] {
+        assert!(source(&[load, 0xd65f03c0], false, 10).contains("Native."));
+    }
+    // An unresolved call may write its stack arguments. Only a load in
+    // the unique entry prefix can be proved to precede it without a CFG walk.
+    let mut call = [
+        0xb94003f3, // ldr w19,[sp]
+        0xd63f0180, // blr x12
+        0x2a1303e0, // mov w0,w19
+        0xd65f03c0,
+    ];
+    let before = source(&call, false, 9);
+    assert!(
+        before.contains("value8") && !before.contains("Native.Input(\"sp\")"),
+        "{before}"
+    );
+    call.swap(0, 1);
+    let after = source(&call, false, 9);
+    assert!(after.contains("Native.Input(\"sp\")"), "{after}");
 }

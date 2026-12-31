@@ -31,6 +31,32 @@ fn transfer(
     (to, dst): (Site, i64),
     bytes: i64,
 ) -> Option<Vec<usize>> {
+    // A by-value call may consume its producer's X8 destination directly.
+    // Neither a field projection nor a second physical copy is involved.
+    if src == dst {
+        let memory = g.steps[from.i].written(MEM)?;
+        if from.n != 8
+            || to.n >= 8
+            || !(17..=255).contains(&bytes)
+            || src & 3 != 0
+            || src.checked_add(bytes)? > 0
+            || from.block != to.block
+            || !(1..=32).contains(&to.i.checked_sub(from.i)?)
+            || g.steps[to.i].read(MEM) != Some(memory)
+            || g.steps[from.i + 1..to.i].iter().any(|s| {
+                !matches!(
+                    s.ins.mnemonic.as_str(),
+                    "mov" | "movz" | "movn" | "add" | "fmov"
+                ) || s.ins.flow != Flow::Next
+                    || s.written(SP).is_some()
+                    || s.written(MEM).is_some()
+                    || s.read(MEM).is_some()
+            })
+        {
+            return None;
+        }
+        return Some(Vec::new());
+    }
     if from.n != 8
         || to.n >= 8
         || !(3..=32).contains(&to.i.checked_sub(from.i)?)
@@ -196,7 +222,7 @@ impl Scan {
         let mut offsets = HashSet::new();
         let mut pending = vec![];
         for &[(from, src), (to, dst)] in self.arguments.as_chunks::<2>().0 {
-            if !(sp..=-32).contains(&src) || !(sp..=-32).contains(&dst) || (src | dst) & 7 != 0 {
+            if src < sp || dst < sp || (src != dst && (src | dst) & 7 != 0) {
                 return None;
             }
             if from.n != 8 || to.n >= 8 {
@@ -275,8 +301,20 @@ impl Scan {
             }
             let bytes = indirect_bytes(m, ty)?;
             let pair = transfer(g, p, (from, src), (to, dst), bytes)?;
-            for base in [src, dst] {
-                offsets.extend((0..bytes).step_by(16).map(|offset| base + offset));
+            if src == dst {
+                // No other frame access may observe even a single byte,
+                // including a pair crossing into the buffer from below.
+                if self
+                    .slots
+                    .range(src.saturating_sub(15)..src.checked_add(bytes)?)
+                    .any(|(_, slot)| slot.end > src)
+                {
+                    return None;
+                }
+            } else {
+                for base in [src, dst] {
+                    offsets.extend((0..bytes).step_by(16).map(|offset| base + offset));
+                }
             }
             let id = consumer.read(r)?;
             pending.push((producer.ins.pc, consumer.ins.pc, r, id, ty));
@@ -359,6 +397,36 @@ mod tests {
         };
         transfer(&g, &p, from, to, bytes).is_some()
     }
+    #[test]
+    fn same_buffer_must_survive_to_the_by_value_call() {
+        let sequence = [
+            0xd10103ff, // sub sp,sp,#64
+            0x910033e8, // add x8,sp,#12
+            0x94000100, // producer
+            0x910033e1, // add x1,sp,#12
+            0xaa1303e0, // receiver
+            0x94000100, // consumer
+            0x910103ff, // add sp,sp,#64
+            0xd65f03c0,
+        ];
+        assert!(check_size(&sequence, 52, |_, _| {}));
+        assert!(!check_size(&sequence, 56, |_, _| {})); // runs into caller frame
+        assert!(!check_size(&sequence, 16, |_, _| {})); // direct result
+        for (n, word) in [
+            (3, 0x910043e1), // interior address
+            (4, 0xf9000be3), // overwrites a result word
+            (4, 0xf9400be3), // reads a result word
+            (3, 0x94000012), // intervening call
+        ] {
+            let mut changed = sequence;
+            changed[n] = word;
+            assert!(!check_size(&changed, 52, |_, _| {}), "{word:x}");
+        }
+        assert!(!check_size(&sequence, 52, |g, _| g.steps[5]
+            .inputs
+            .retain(|&(r, _)| r != MEM)));
+    }
+
     #[test]
     fn preserve_result_even_when_consumer_is_guarded() {
         assert!(check(&WORDS, |_, _| {}));

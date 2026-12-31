@@ -444,6 +444,14 @@ bin=./target/release/khymics
 - [栈保存区](src/stack/plan/unwind.rs)在有展开记录时按索引的扩展方式、步长与实际访问宽度检查重叠。保留带索引的读取和相邻应用数据。
 - [布局候选](src/structure/edges.rs)复用当前控制流图的边目标和按前驱区分的并行赋值。布局确定后再应用缩进。前驱顺序变化时重新按编号匹配，跳转表仍按实际目标查询。
 
+### 静态存储地址、栈参数与异常分支
+
+- [静态存储地址](src/guard/class.rs)按类、元数据槽和实际前驱合并。逆向统计所有使用者，只删除已经被字段访问或初始化吸收的地址计算。地址相同并不能保证两次读取的值相同。可变字段的合流和初始化分支需要单独证明。
+- [移位表达式](src/emit/scalar.rs)通过完整字长转换寄存器移位量。常量掩码只用于一次按位运算，且另一操作数和结果有同宽无符号类型证据时，使用 U 或 UL 后缀。
+- [栈上传入参数](src/stack/plan/incoming.rs)根据参数声明、入口 SP 和实际加载宽度确定。对[大值类型转发](src/stack/plan/forward.rs)，验证 X8 返回区、类型、内存版本和重叠访问，保留生产者的求值顺序。
+- [异常分派](src/emit/catch/whole.rs)检查受保护区、类型过滤、清理与重抛路径。[尾调用报告异常](src/emit/catch/terminal.rs)还要验证保存寄存器的恢复、报告目标和原异常对象。
+- [分支合并](src/structure/diamonds.rs)允许独占分支位于汇合点之后，保留进出分支时的 SSA 赋值。[布局](src/structure/schedule.rs)选定后，才按删除地址复制所节省的字节数展开共享的异常出口。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。
