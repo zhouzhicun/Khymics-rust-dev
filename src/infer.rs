@@ -223,6 +223,7 @@ pub(crate) struct Analysis {
     // values, on the other hand, must still be checked at the match site.
     pub(crate) has_registered_static: bool,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
+    pub(crate) shared_results: HashMap<u64, shared_refs::ResultCall>,
     pub invokers: HashMap<u64, invoker::Invocation>,
     pub invoker_reads: HashMap<Id, Id>,
     context_classes: HashMap<Id, crate::layout::ContextClass>,

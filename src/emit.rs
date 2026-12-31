@@ -118,8 +118,14 @@ pub(crate) fn recover_member(
     let facts = crate::usage::analyze(&graph, model);
     let mut analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
     analysis.direct_pairs(&mut graph, model, id, &facts);
+    analysis.bind_shared_results(&graph, model, &facts);
     let incoming = model.param_mask(&model.md.methods[id]);
     let unresolved = graph.refine_arguments(incoming, |s| {
+        if analysis.shared_results.contains_key(&s.ins.pc) {
+            // X0 is the unboxed receiver, X1 the destination. The fixed
+            // MethodInfo in X2 is already part of the binding.
+            return Some((bit(0) | bit(1), 0));
+        }
         if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
             return Some((
                 model.param_mask(def)
@@ -453,6 +459,7 @@ impl<'a> Writer<'a> {
         let mut consumed = analysis.consumed_dispatch(g, &facts);
         consumed.extend(&analysis.context_reads);
         consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
+        consumed.extend(analysis.shared_results.values().map(|b| b.metadata));
         let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
         consumed.extend(lookup.retired.iter().copied());
         let cursors = cursors::plan(g, model, &analysis, &mut consumed);
@@ -1852,6 +1859,22 @@ impl<'a> Writer<'a> {
         (!p.is_empty() && !p.starts_with("Native.After(")).then_some(p)
     }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if let Some(binding) = self.analysis.shared_results.get(&s.ins.pc) {
+            let method = ident(&self.model.md.methods[binding.method].name);
+            let ptr = |r, ty: &str| {
+                format!(
+                    "global::System.Runtime.CompilerServices.Unsafe.AsRef<{ty}>((void*)(nint)({}))",
+                    self.get(s, r)
+                )
+            };
+            let receiver = ptr(0, &binding.owner);
+            let result = ptr(1, &binding.result);
+            // Keep the receiver an lvalue. A throwing invocation must
+            // leave the destination alone and preserve receiver mutations.
+            c.body
+                .push(format!("unsafe {{ {result} = {receiver}.{method}(); }}"));
+            return;
+        }
         if let Some(binding) = self.analysis.shared_refs.get(&s.ins.pc) {
             let mid = self.analysis.calls[&s.ins.pc];
             let method = ident(&self.model.md.methods[mid].name);
@@ -2410,6 +2433,16 @@ impl<'a> Writer<'a> {
                                 continue;
                             }
                         }
+                    }
+                    Action::BoxInput(ty) => {
+                        // Keep the conversion at the spill and box only at
+                        // the following helper. In particular, never repeat
+                        // a dynamic expression at a second call site.
+                        let local = format!("__result_{:X}", ins.pc);
+                        let _ = writeln!(self.decls, "    {ty} {local};");
+                        c.body
+                            .push(format!("{local} = unchecked(({ty})({}));", self.arg(s, n)));
+                        continue;
                     }
                     Action::SaveWord(k) => {
                         c.body.push(format!(

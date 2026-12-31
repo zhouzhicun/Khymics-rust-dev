@@ -15,6 +15,7 @@ pub(crate) struct MethodBody<'a> {
     pub frame: Result<FunctionFrame, ExceptionError>,
 }
 
+mod float_record;
 type Hfa = (u8, u8);
 
 #[derive(Default)]
@@ -838,9 +839,11 @@ impl<'a> Model<'a> {
         let owner = t.definition?;
         let d = self.md.types.get(owner as usize)?;
         let bytes = u32::from(bits / 8);
-        if t.kind != 0x11
-            || d.generic_container != -1
-            || self.boxed_size(owner)? != 16 + bytes * u32::from(count)
+        let generic = t.kind == 0x15 && float_record::shape(self, t) == Some((bits, count));
+        if !generic
+            && (t.kind != 0x11
+                || d.generic_container != -1
+                || self.boxed_size(owner)? != 16 + bytes * u32::from(count))
         {
             return None;
         }
@@ -853,8 +856,10 @@ impl<'a> Model<'a> {
             }
             if f.attributes & 7 != 6
                 || f.by_ref
-                || !matches!((bits, f.kind), (32, 12) | (64, 13))
-                || self.native.field_offset(owner, i)? != 16 + bytes as i32 * names.len() as i32
+                || !generic
+                    && (!matches!((bits, f.kind), (32, 12) | (64, 13))
+                        || self.native.field_offset(owner, i)?
+                            != 16 + bytes as i32 * names.len() as i32)
             {
                 return None;
             }
@@ -876,7 +881,7 @@ impl<'a> Model<'a> {
             .md
             .types
             .get(self.info(ty as u32)?.definition? as usize)?;
-        if def.flags & 0x18 != 8 || def.bitfield & 3 != 1 {
+        if (def.flags & 0x18 != 8 && self.info(ty as u32)?.kind != 0x15) || def.bitfield & 3 != 1 {
             return None;
         }
         for field in self
@@ -922,10 +927,15 @@ impl<'a> Model<'a> {
         let definition = info.definition?;
         // Cache only completed top-level queries. Nested definitions never
         // take a second lock and cyclic metadata cannot deadlock workers.
-        *self
+        let fixed = *self
             .hfas
             .get(definition as usize)?
-            .get_or_init(|| self.aggregate(definition, &mut [0; 8], 0))
+            .get_or_init(|| self.aggregate(definition, &mut [0; 8], 0));
+        if fixed.is_none() && info.kind == 0x15 {
+            float_record::shape(self, info)
+        } else {
+            fixed
+        }
     }
 
     fn aggregate(&self, definition: u32, path: &mut [u32; 8], depth: usize) -> Option<Hfa> {

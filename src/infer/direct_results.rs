@@ -11,6 +11,36 @@ struct PairSignature {
     suffix: String,
 }
 
+fn fp_result_matches(
+    m: &Model<'_>,
+    g: &Graph,
+    call: &Step,
+    sig: &MethodDef<'_>,
+    widths: &std::collections::HashMap<Id, u8>,
+) -> bool {
+    use crate::graph::V0;
+    let bits = match m.info(sig.return_type as u32).map(|t| t.kind) {
+        Some(12) => 32,
+        Some(13) => 64,
+        _ => match m.hfa(sig.return_type) {
+            Some((bits, _)) => bits,
+            None => return false,
+        },
+    };
+    let mask = m.result_mask(sig);
+    let mut live = false;
+    for &(r, id) in &call.outputs {
+        if g.uses[id as usize] == 0 || r > 1 && !(V0..V0 + 8).contains(&r) {
+            continue;
+        }
+        if mask & bit(r) == 0 || widths.get(&id) != Some(&bits) {
+            return false;
+        }
+        live = true;
+    }
+    live
+}
+
 impl Analysis {
     pub(crate) fn local_method_spec(
         &self,
@@ -47,8 +77,17 @@ impl Analysis {
         mid: usize,
         wrappers: bool,
     ) -> Option<MethodDef<'static>> {
+        Self::class_result_on(m, self.ty(call.read(0)?)?, spec, mid, wrappers)
+    }
+
+    fn class_result_on(
+        m: &Model<'_>,
+        ty: i32,
+        spec: u32,
+        mid: usize,
+        wrappers: bool,
+    ) -> Option<MethodDef<'static>> {
         let f = m.md.methods.get(mid)?;
-        let ty = self.ty(call.read(0)?)?;
         let receiver = m.info(ty as u32)?;
         let d = m.md.types.get(f.declaring_type as usize)?;
         let c = m.md.generic_containers.get(d.generic_container as usize)?;
@@ -63,6 +102,35 @@ impl Analysis {
         }
         let args = crate::layout::arguments(m, receiver, d)?;
         crate::specialize::class_call_with(m, ty, mid, &args, wrappers)
+    }
+
+    // A non-generic derived class can inherit a closed generic base.
+    // Stop at the first constructed type. Walking past it would require
+    // substituting a new set of type arguments at every level.
+    fn inherited_fp(
+        m: &Model<'_>,
+        mut ty: i32,
+        spec: u32,
+        mid: usize,
+    ) -> Option<MethodDef<'static>> {
+        for _ in 0..16 {
+            let t = m.info(ty as u32)?;
+            let d = m.md.types.get(t.definition? as usize)?;
+            if t.by_ref
+                || t.kind != 0x12
+                || d.generic_container >= 0
+                || d.bitfield & 1 != 0
+                || d.flags & 0x20 != 0
+            {
+                return None;
+            }
+            ty = d.parent_type;
+            if m.info(ty as u32)?.kind == 0x15 {
+                let f = Self::class_result_on(m, ty, spec, mid, true)?;
+                return (m.result_mask(&f) & bit(crate::graph::V0) != 0).then_some(f);
+            }
+        }
+        None
     }
 
     // Seeing two words is insufficient: x1 can be the undefined clobber
@@ -148,7 +216,12 @@ impl Analysis {
                 (closed, String::new(), Some(owner))
             } else {
                 (
-                    self.class_result(m, step, spec, mid, true)?,
+                    self.class_result(m, step, spec, mid, true).or_else(|| {
+                        if !result || hidden != high || !matches!(step.ins.flow, Flow::Call(_)) {
+                            return None;
+                        }
+                        Self::inherited_fp(m, self.ty(step.read(0)?)?, spec, mid)
+                    })?,
                     String::new(),
                     None,
                 )
@@ -172,8 +245,10 @@ impl Analysis {
         if result
             && let Some((signature, suffix, owner)) = resolve(high)
             && (m.result_mask(&signature) == 3
-                || matches!(step.ins.flow, Flow::Jump(_))
-                    && m.result_mask(&signature) & bit(crate::graph::V0) != 0)
+                || m.result_mask(&signature) & bit(crate::graph::V0) != 0
+                    && (matches!(step.ins.flow, Flow::Jump(_))
+                        || Self::local_definition(prior, high)
+                            .is_some_and(|id| facts.fixed_specs.contains(&self.root(id)))))
             && m.param_mask(&signature) == mask
         {
             return Some(PairSignature {
@@ -226,6 +301,7 @@ impl Analysis {
         if facts.specs.is_empty() {
             return;
         }
+        let mut floating = Vec::new();
         for block in &g.blocks {
             for i in block.ops.clone() {
                 let (earlier, rest) = g.steps.split_at_mut(i);
@@ -247,10 +323,33 @@ impl Analysis {
                 else {
                     continue;
                 };
+                if extra.is_none()
+                    && matches!(step.ins.flow, Flow::Call(_))
+                    && m.result_mask(&signature) & bit(crate::graph::V0) != 0
+                {
+                    floating.push((i, owner, signature, suffix));
+                    continue;
+                }
                 if let Some((high, id)) = extra {
                     step.inputs.push((high, id));
                     g.uses[id as usize] += 1;
                 }
+                if let Some(ty) = owner {
+                    self.static_owners.insert(step.ins.pc, ty);
+                }
+                self.specialized.insert(step.ins.pc, (signature, suffix));
+            }
+        }
+        if floating.is_empty() {
+            return;
+        }
+        // Demand analysis walks the graph once for all candidates. The exact
+        // MethodInfo gives us the type. Every live result must agree with it,
+        // including uses reached through scalar copies and phi nodes.
+        let widths = crate::graph::scalar::scalar_views(g, m, caller);
+        for (i, owner, signature, suffix) in floating {
+            let step = &g.steps[i];
+            if fp_result_matches(m, g, step, &signature, &widths) {
                 if let Some(ty) = owner {
                     self.static_owners.insert(step.ins.pc, ty);
                 }
@@ -498,15 +597,45 @@ mod tests {
     }
 
     #[test]
-    fn fp_tail_requires_exact_local_spec_receiver_and_result() {
-        let check = |between, branch, receiver, spec, ret| {
+    fn fp_calls_require_matching_receiver_specialization_and_result_uses() {
+        let site = |between, branch, receiver, spec, ret, fixed, uses: &[u32]| {
             let mut input = fixture(false, 0x6b0);
             input.elf[0x6b8..0x6c0].copy_from_slice(&0x0c0000u64.to_le_bytes());
+            let mut put = |offset: usize, bits: u64| {
+                input.elf[offset..offset + 8].copy_from_slice(&bits.to_le_bytes())
+            };
+            put(0x530, 6);
+            put(0x538, 0x800);
+            for (i, offset) in [0x680, 0x690, 0x6a0, 0x6b0, 0x740, 0x750]
+                .into_iter()
+                .enumerate()
+            {
+                put(0x800 + 8 * i, offset);
+            }
+            put(0x740, 1);
+            put(0x748, 0x120000);
+            put(0x750, 2);
+            put(0x758, 0x120000);
+            put(0x550, 3);
+            put(0x558, 0x830);
+            put(0x560, 3);
+            put(0x568, 0x848);
+            for i in 0..6 {
+                put(0x830 + i * 8, (0x880 + i * 16) as u64);
+            }
             let mut m = Model::load(&input).unwrap();
             let d = &mut m.md.types[0];
             d.byval_type = 0;
             d.generic_container = 0;
             d.bitfield = 0;
+            let mut derived = d.clone();
+            derived.generic_container = -1;
+            derived.byval_type = 4;
+            derived.parent_type = 1;
+            m.md.types.push(derived.clone());
+            derived.byval_type = 5;
+            derived.parent_type = 5; // malformed cycle
+            m.md.types.push(derived);
             let f = &mut m.md.methods[0];
             f.generic_container = -1;
             f.parameters.clear();
@@ -532,11 +661,25 @@ mod tests {
             // ldr x1,[x2]; ... ; b 0x4100
             let bytes = [0xf9400041u32, between, branch]
                 .into_iter()
+                .chain(uses.iter().copied())
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>();
-            let mut g = Graph::build(0x4000, &bytes, |_| 1, bit(crate::graph::V0)).unwrap();
+            let mut g = Graph::build(
+                0x4000,
+                &bytes,
+                |_| 1,
+                if branch == 0x1400003e {
+                    bit(crate::graph::V0)
+                } else {
+                    0
+                },
+            )
+            .unwrap();
             let mut facts = Facts::default();
             facts.specs.insert(g.steps[0].written(1).unwrap(), spec);
+            if fixed {
+                facts.fixed_specs.insert(g.steps[0].written(1).unwrap());
+            }
             let mut a = Analysis {
                 tags: vec![Tag::Unknown; g.uses.len()],
                 ..Default::default()
@@ -546,6 +689,9 @@ mod tests {
             a.direct_pairs(&mut g, &m, 1, &facts);
             a.specialized.get(&0x4008).map(|(f, _)| f.return_type)
         };
+        let check = |between, branch, receiver, spec, ret| {
+            site(between, branch, receiver, spec, ret, false, &[])
+        };
         let nop = 0xd503201f;
         let jump = 0x1400003e;
         assert_eq!(check(nop, jump, 1, 0, 3), Some(3));
@@ -553,7 +699,23 @@ mod tests {
         assert_eq!(check(nop, jump, 1, 1, 3), None);
         assert_eq!(check(nop, jump, 1, 0, 0), None);
         assert_eq!(check(0xaa1f03e1, jump, 1, 0, 3), None);
-        assert_eq!(check(nop, 0x9400003e, 1, 0, 3), None);
+        let call = 0x9400003e;
+        let single = 0x1e202803; // fadd s3,s0,s0
+        let double = 0x1e602803; // fadd d3,d0,d0
+        let ret = 0xd65f03c0;
+        assert_eq!(check(nop, call, 1, 0, 3), None);
+        assert_eq!(site(nop, call, 4, 0, 0, true, &[single, ret]), Some(3));
+        assert_eq!(site(nop, call, 5, 0, 0, true, &[single, ret]), None);
+        assert_eq!(site(nop, call, 1, 0, 0, true, &[single, ret]), Some(3));
+        assert_eq!(site(nop, call, 1, 0, 0, false, &[single, ret]), None);
+        assert_eq!(site(nop, call, 1, 0, 0, true, &[ret]), None);
+        assert_eq!(site(nop, call, 1, 0, 0, true, &[double, ret]), None);
+        assert_eq!(site(nop, call, 1, 0, 0, true, &[single, double, ret]), None);
+        assert_eq!(
+            site(nop, call, 1, 0, 0, true, &[single, 0xaa0003e8, ret]),
+            None
+        );
+        assert_eq!(site(nop, call, 1, 1, 0, true, &[single, ret]), None);
     }
 
     fn resolve_site(

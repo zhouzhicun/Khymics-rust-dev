@@ -160,3 +160,105 @@ pub(crate) fn context_type(m: &Model<'_>, spec: u32, slot: u32) -> Option<Contex
         arguments,
     })
 }
+
+/// Concrete values only. Keep the storage footprint independent of the
+/// register ABI for an ordinary (non-shared) method returning the same type.
+pub(crate) struct Buffer {
+    pub ty: String,
+    pub size: i64,
+    pub align: i64,
+}
+
+pub(crate) fn shared_buffers(m: &Model<'_>, mid: usize, spec: u32) -> Option<[Buffer; 2]> {
+    let f = m.md.methods.get(mid)?;
+    let d = m.md.types.get(f.declaring_type as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    let &(arity, 0) = m.fully_shared_methods.get(mid)? else {
+        return None;
+    };
+    let raw = m.info(f.return_type as u32)?;
+    if arity == 0
+        || u32::from(arity) != c.parameter_count
+        || c.owner != f.declaring_type
+        || c.is_method
+        || d.bitfield & 3 != 1
+        || d.flags & 0x30 != 0
+        || f.generic_container != -1
+        || f.flags & 0xc57 != 6
+        || f.impl_flags & 0x20 != 0
+        || !f.parameters.is_empty()
+        || m.native.method_spec(spec)? as usize != mid
+        || raw.by_ref
+        || !matches!(raw.kind, 0x13 | 0x15)
+        || closed_element(m, raw)
+        || raw.kind == 0x15 && m.md.types.get(raw.definition? as usize)?.bitfield & 3 != 1
+    {
+        return None;
+    }
+    let ptrs = m.native.owner_arguments(spec, c.parameter_count)?;
+    let ids = m.type_ids.get_or_init(|| m.native.type_indices());
+    let args = ptrs
+        .iter()
+        .map(|addr| {
+            let ty = *ids.get(addr)?;
+            let arg = m.info(ty as u32)?;
+            (!arg.by_ref && closed_element(m, arg)).then_some(ty)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut walker = Walker::new(m);
+    walker.bound_auto_size = true;
+    // Stripping can remove the constructed type index while retaining
+    // the concrete MethodSpec. Measure the definition with these exact
+    // arguments. Never reuse open offsets or invent a type index.
+    let (owner, area) = if let Some(index) = constructed_type(m, Some(f.declaring_type), &args) {
+        let t = m.info(index as u32)?;
+        if t.kind != 0x15
+            || t.by_ref
+            || t.definition != Some(f.declaring_type)
+            || m.native.class_arguments(t, c.parameter_count)? != ptrs
+        {
+            return None;
+        }
+        (m.ty(index), walker.measure(t, None)?)
+    } else {
+        let t = m.info(d.byval_type as u32)?;
+        if t.kind != 0x11 || t.by_ref || t.definition != Some(f.declaring_type) {
+            return None;
+        }
+        for n in 0..c.parameter_count {
+            let p =
+                m.md.generic_parameters
+                    .get(c.parameter_start.checked_add(n)? as usize)?;
+            if p.owner != d.generic_container as u32 || u32::from(p.number) != n {
+                return None;
+            }
+        }
+        let names = args
+            .iter()
+            .map(|&ty| m.ty(ty))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = format!("{}<{names}>", crate::model::bare(&d.name));
+        (name, walker.measure_with(t, Some(&args), None)?)
+    };
+    let Resolved::Type(result) = walker.substitute(d, &args, f.return_type, 0)? else {
+        return None;
+    };
+    let t = m.info(result as u32)?;
+    if t.by_ref || !closed_element(m, t) {
+        return None;
+    }
+    let out = scalar(m, t).or_else(|| walker.measure(t, None))?;
+    Some([
+        Buffer {
+            ty: owner,
+            size: area.bytes,
+            align: area.align,
+        },
+        Buffer {
+            ty: m.ty(result),
+            size: out.bytes,
+            align: out.align,
+        },
+    ])
+}

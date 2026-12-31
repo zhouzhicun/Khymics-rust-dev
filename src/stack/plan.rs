@@ -26,6 +26,7 @@ pub(crate) enum Action {
     Borrow(usize),
     Save(usize),
     SaveWord(usize),
+    BoxInput(&'static str),
     Load(usize),
     Result {
         local: usize,
@@ -436,8 +437,11 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
-        if let (Some(id), Some((m, a)), Some(facts)) = (id, managed, facts) {
-            self.boxed_argument(g, plan, m, a, id, facts);
+        if let (Some(id), Some((m, a)), Some(facts)) = (id, managed, facts)
+            && self.boxed_argument(g, plan, m, a, id, facts).is_none()
+            && !facts.default_classes.is_empty()
+        {
+            self.boxed_expressions(g, plan, m, a, id, facts);
         }
         if !self.slots.is_empty()
             && let Some((m, a)) = managed

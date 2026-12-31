@@ -25,10 +25,7 @@ impl Arguments {
     // Record each context separately. A partially specialized class or
     // method has a different ABI even if the other half is fully shared.
     fn shared_method(self, method: Self) -> (u16, u16) {
-        if self.total == self.placeholders
-            && method.total == method.placeholders
-            && method.total != 0
-        {
+        if self.total == self.placeholders && method.total == method.placeholders {
             (self.total as u16, method.total as u16)
         } else {
             (0, 0)
@@ -263,7 +260,8 @@ fn shared_byref_requires_fully_erased_contexts() {
     assert_eq!(erased(0).shared_method(erased(2)), (0, 2));
     assert_eq!(erased(1).shared_method(erased(2)), (1, 2));
     assert_eq!(erased(2).shared_method(erased(1)), (2, 1));
-    assert_eq!(erased(1).shared_method(erased(0)), (0, 0));
+    assert_eq!(erased(1).shared_method(erased(0)), (1, 0));
+    assert_eq!(concrete.shared_method(erased(0)), (0, 0));
     assert_eq!(concrete.shared_method(erased(2)), (0, 0));
     assert_eq!(erased(1).shared_method(concrete), (0, 0));
 }

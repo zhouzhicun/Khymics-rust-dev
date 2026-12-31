@@ -141,22 +141,35 @@ impl Writer<'_> {
     }
 
     pub(super) fn measured(self, bytes: usize, count: bool) -> (String, usize) {
-        self.with_limit(bytes, count, 0)
+        self.with_limit(bytes, count, None)
+            .expect("unbounded layout")
     }
 
-    pub(super) fn with_limit(mut self, bytes: usize, count: bool, limit: usize) -> (String, usize) {
+    pub(super) fn with_limit(
+        mut self,
+        bytes: usize,
+        count: bool,
+        bounds: Option<(usize, usize)>,
+    ) -> Option<(String, usize)> {
+        let limit = bounds.map_or(0, |b| b.0);
         let bytes = self.actual_size(bytes);
         if self.layout.is_none() && self.extra_bytes == 0 && bytes == self.out.len() {
-            return (self.out, 0);
+            return Some((self.out, 0));
         }
         // Compaction can exactly pay for all the live labels. Check
         // the raw-buffer fast path above, before subtracting its savings.
         let (bytes, mut expansions) = self.compact_guards(bytes, limit);
-        let jumps = if count {
+        let jumps = if count || bounds.is_some() {
             self.labels.iter().sum::<usize>() - expansions.values().map(|p| p.copies).sum::<usize>()
         } else {
             0
         };
+        // Labels, scheduled fallthroughs and guarded throws have
+        // reached their final sizes. Avoid copying deferred statements
+        // for a layout that can no longer win either comparison.
+        if bounds.is_some_and(|(budget, current)| bytes > budget || jumps >= current) {
+            return None;
+        }
         let mut result = String::with_capacity(bytes);
         let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
             for &(pos, mark) in marks {
@@ -215,7 +228,7 @@ impl Writer<'_> {
             append(0, self.out.len(), &self.marks);
         }
         debug_assert_eq!(result.len(), bytes);
-        (result, jumps)
+        Some((result, jumps))
     }
 }
 

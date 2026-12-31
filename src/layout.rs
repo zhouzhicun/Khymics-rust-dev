@@ -11,7 +11,7 @@ use crate::{
 mod auto;
 pub(crate) use auto::{indirect_prefix, input_width, reference_record};
 mod closed;
-pub(crate) use closed::{ContextClass, context_type};
+pub(crate) use closed::{Buffer, ContextClass, context_type, shared_buffers};
 mod invariant;
 use closed::Resolved;
 pub(crate) use invariant::{generic_reference_field, shared_fields, shared_reference_pair};
@@ -382,6 +382,7 @@ struct Walker<'m, 'a> {
     m: &'m Model<'a>,
     path: Vec<(u8, u64)>,
     remaining: u32,
+    bound_auto_size: bool,
 }
 
 impl<'m, 'a> Walker<'m, 'a> {
@@ -390,6 +391,7 @@ impl<'m, 'a> Walker<'m, 'a> {
             m,
             path: Vec::new(),
             remaining: 4096,
+            bound_auto_size: false,
         }
     }
 
@@ -443,6 +445,8 @@ impl<'m, 'a> Walker<'m, 'a> {
         let mut end = HEADER;
         let mut align = if class { 8 } else { 1 };
         let mut count = 0;
+        let check_order = self.bound_auto_size && d.generic_container >= 0 && d.flags & 0x18 == 0;
+        let mut upper = 0i64;
         for i in 0..d.field_count {
             let number = d.field_start.checked_add(i)? as usize;
             let index = m.md.fields.get(number)?.type_index;
@@ -472,6 +476,11 @@ impl<'m, 'a> Walker<'m, 'a> {
                 Resolved::Anonymous(s) if d.bitfield & 2 == 0 => (None, s),
                 Resolved::Anonymous(_) => return None,
             };
+            if check_order {
+                // Each field fits an independently rounded slot. This
+                // bounds any reordering without assuming field offsets.
+                upper = upper.checked_add(align_up(s.bytes, pack.min(8))?)?;
+            }
             let alignment = s.align.min(pack);
             let offset = align_up(end, alignment)?;
             if let Some(registered) = m.native.field_offset(id, i)
@@ -499,6 +508,13 @@ impl<'m, 'a> Walker<'m, 'a> {
             return None;
         }
         let bytes = align_up((end - HEADER).max(1), align)?;
+        // Only disjoint-frame proofs request the bound. They emit
+        // a typed lvalue, never a byte copy of the conservative size.
+        let bytes = if check_order && count > 1 {
+            bytes.max(upper)
+        } else {
+            bytes
+        };
         if bytes > i64::from(i32::MAX)
             || (d.generic_container < 0 && registered_size(m, id).is_some_and(|n| n != bytes))
         {

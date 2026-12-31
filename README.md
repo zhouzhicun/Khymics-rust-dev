@@ -399,6 +399,14 @@ bin=./target/release/khymics
 - [栈上输出参数](src/stack/plan/borrow/records.rs)依据字段布局和内存版本恢复包含两个引用的值类型。区分调用前的初始化、调用写入和之后的覆盖。额外的地址逃逸、窄位读取或不一致的合流会中止替换。
 - [分支布局](src/structure.rs)比较共享异常出口与 switch 分支的多种排版。只有排除了其他入口、隐式落入和回边，才将独立的短分支移入对应的 case。跳往后续块时先完成必要的合流赋值，再生成 break。
 
+### 泛型浮点返回值、栈上装箱和分支汇合
+
+- [直接调用](src/infer/direct_results.rs)先核对固定的 MethodInfo 和调用签名，再用[标量读取分析](src/graph/scalar.rs)检查浮点结果。普通调用的所有活跃返回分量都必须与声明宽度一致。派生类可以沿非泛型父类找到具体化的基类。遇到混合宽度、未知向量读取或额外的整数返回值时保留原生操作。
+- [同构浮点聚合](src/model/float_record.rs)按具体泛型实例验证 2 至 4 个同类型浮点字段。逐项核对类型参数、公开字段和构造参数，要求完整构造函数只把每个输入分量写入对应位置一次并返回。这个结论仅用于匹配的实例。
+- [共享泛型返回缓冲区](src/infer/shared_refs/results.rs)结合固定的 MethodInfo、已注册的函数体和栈帧范围识别接收者及返回地址。两块存储必须对齐、位于当前栈帧内且互不重叠。自动布局的大小上界只用于范围检查。
+- [栈槽复用与装箱](src/stack/plan/boxing/expressions.rs)按内存版本配对每次写入和装箱。保留写入时的类型转换及装箱时的求值顺序。存在其他别名、额外读取或覆盖时，停止替换。
+- [分支汇合](src/structure/diamonds.rs)识别两个独立分支的共同出口，保留每条边上的合流赋值。对没有其他入口的 switch 分支和较长的自然循环尝试减少跳转，同时检查输出长度、行数和最大缩进。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

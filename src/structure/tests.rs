@@ -1135,3 +1135,185 @@ fn extra_throw_budget_cannot_hide_a_longer_or_deeper_result() {
         assert!(!better(&old, &other, false));
     }
 }
+
+fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -> Writer<'a> {
+    let n = g.blocks.len();
+    Writer {
+        graph: g,
+        codes,
+        values,
+        loop_ends: &[0; 16],
+        inline: vec![false; n],
+        cleanup: false,
+        style: Style::Diamonds,
+        track_guards: false,
+        out: String::new(),
+        marks: vec![],
+        sizes: &[],
+        extra_bytes: 0,
+        extra_lines: 0,
+        deepest: 0,
+        labels: vec![0; n],
+        stops: vec![],
+        layout: None,
+        breaks: vec![],
+    }
+}
+
+#[test]
+fn separated_diamond_moves_only_exclusive_edges() {
+    let edges: &[&[usize]] = &[&[3, 1], &[4, 2], &[5], &[6], &[5], &[6], &[]];
+    check(edges);
+    for shape in 0..6 {
+        let (mut g, mut c, v) = graph(edges);
+        let mut r = Region {
+            end: 3,
+            then: Some(3),
+            enclosing: None,
+            depth: 2,
+        };
+        match shape {
+            1 => g.blocks[4].preds.push(3),
+            2 => g.blocks[2].edges = vec![6],
+            3 => c[4].metadata_guard = true,
+            4 => {
+                r.enclosing = Some(Loop {
+                    header: 0,
+                    after: Some(6),
+                    through_inline: None,
+                })
+            }
+            5 => g.blocks[5].preds.push(3),
+            _ => {}
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut writer = detached_writer(&view, &c, &v);
+        let result = writer.separated_diamond(1, 4, 2, "C1", r);
+        if (1..=4).contains(&shape) {
+            assert_eq!(result, None);
+            assert!(writer.out.is_empty() && writer.inline.iter().all(|v| !*v));
+            continue;
+        }
+        assert_eq!(result, Some(3));
+        let text = writer.out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.starts_with("if (C1) { p4 = v1; B4; p5 = v4; } else { p2 = v1; B2; p5 = v2; }"),
+            "{text}"
+        );
+        assert!(writer.inline[4]);
+        assert_eq!(writer.inline[5], shape == 0);
+        if shape == 0 {
+            assert!(text.ends_with("B5; p6 = v5; goto L_6;"));
+        } else {
+            assert!(text.ends_with("} goto L_5;"));
+        }
+    }
+}
+
+#[test]
+fn short_tail_needs_both_terminators_and_private_entries() {
+    for shape in 0..5 {
+        let (mut g, mut c, v) = graph(&[&[2, 1], &[5], &[6]]);
+        c[2].body.clear();
+        match shape {
+            1 => c[2].external[0].1 = "MayReturn();".into(),
+            2 => c[1].external[0].1 = "Invoke(); // return;".into(),
+            3 => g.blocks[2].preds.push(1),
+            4 => c[2].external[0].0 = 7,
+            _ => {}
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut writer = detached_writer(&view, &c, &v);
+        let r = Region {
+            end: 3,
+            then: None,
+            enclosing: None,
+            depth: 1,
+        };
+        let result = writer.short_tail(0, 2, 1, "C0", r);
+        if shape == 0 {
+            assert_eq!(result, Some(3));
+            assert_eq!(
+                writer.out.split_whitespace().collect::<Vec<_>>().join(" "),
+                "if (C0) { p2 = v0; return E6; } p1 = v0; B1; return E5;"
+            );
+        } else {
+            assert!(result.is_none() && writer.out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_bare_single_statements_omit_the_branch_braces() {
+    let (mut g, mut c, v) = graph(&[&[2, 1], &[2], &[]]);
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let region = Region {
+        end: 2,
+        then: Some(2),
+        enclosing: None,
+        depth: 1,
+    };
+    for (s, ok) in [
+        ("__x.Call();", true),
+        ("__x = Restore();", true),
+        ("__x.Run(); Other();", false),
+        ("__x = 1; // comment", false),
+        ("__x /* trace */ = value;", false),
+        ("dynamic __x = value;", false),
+        ("if (flag) __x.Call();", false),
+        ("__x.Call(\narg);", false),
+    ] {
+        c[1].body = vec![s.to_owned()];
+        let writer = detached_writer(&view, &c, &v);
+        assert_eq!(writer.embedded_arm(0, 1, 2, region), ok, "{s}");
+    }
+}
+
+#[test]
+fn switch_edge_to_outer_continuation_stays_explicit() {
+    let (g, c, v) = table_with_forward_stub();
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let region = Region {
+        end: 3,
+        then: Some(3),
+        enclosing: None,
+        depth: 1,
+    };
+    let mut writer = detached_writer(&view, &c, &v);
+    assert_eq!(writer.private_case(1, 4, region), Some(()));
+    assert!(writer.inline[4]);
+    assert_eq!(
+        writer.out.split_whitespace().collect::<Vec<_>>().join(" "),
+        "B4; p6 = v4; goto L_6;"
+    );
+    let mut writer = detached_writer(&view, &c, &v);
+    let loop_region = Region {
+        enclosing: Some(Loop {
+            header: 0,
+            after: Some(6),
+            through_inline: None,
+        }),
+        ..region
+    };
+    assert_eq!(writer.private_case(1, 4, loop_region), None);
+    assert!(writer.out.is_empty());
+}

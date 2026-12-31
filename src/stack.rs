@@ -307,6 +307,30 @@ pub(crate) fn indirect_frames(g: &Graph) -> HashMap<u64, (i64, [Option<i64>; 9])
     result
 }
 
+/// Incoming frame and both argument addresses, only at fully shared
+/// candidates. The fixed-point walk rejects differing predecessor offsets.
+pub(crate) fn result_frames(g: &Graph) -> HashMap<u64, [i64; 3]> {
+    let mut result = HashMap::new();
+    walk(g, |_, i, state, _| {
+        let step = &g.steps[i];
+        if matches!(step.ins.flow, crate::arm64::Flow::Call(_))
+            && let (Some(sp), Some(a), Some(b)) = (
+                state.offsets[SP as usize],
+                state.offsets[0],
+                state.offsets[1],
+            )
+            && sp <= a
+            && sp <= b
+            && a < 0
+            && b < 0
+            && a != b
+        {
+            result.insert(step.ins.pc, [sp, a, b]);
+        }
+    });
+    result
+}
+
 /// At direct calls only, the number of bytes between an in-frame X1
 /// address and the incoming SP. Offset agreement is required on all paths.
 /// The caller still has to prove the full width of its byref argument.

@@ -1,6 +1,7 @@
 //! Structure only single-entry regions. Keep edge-specific parallel copies
 //! on the original path, including branches that become breaks or continues.
 pub(crate) mod cleanup;
+mod diamonds;
 mod islands;
 mod schedule;
 use crate::graph::{Block, Graph};
@@ -185,6 +186,7 @@ enum Style {
     Guarded, // Compact branch braces and inline shared throw guards.
     Tight,
     Forward, // Tight guards and private arms, with cold blocks shared.
+    Diamonds,
 }
 
 // Only the first line of each statement gets the layout indentation.
@@ -310,9 +312,16 @@ impl Writer<'_> {
         if end <= head {
             return None;
         }
+        // The extra candidate already runs on bounded graphs. Give
+        // longer natural loops a chance without changing the closure test.
+        let span = if self.style == Style::Diamonds {
+            4 * MAX_LOOP
+        } else {
+            MAX_LOOP
+        };
         let mut i = head + 1;
         while i < end {
-            if end > limit || end - head > MAX_LOOP {
+            if end > limit || end - head > span {
                 return None;
             }
             for &p in &self.graph.blocks[i].preds {
@@ -382,13 +391,18 @@ impl Writer<'_> {
         false
     }
 
-    fn arm(&mut self, owner: usize, start: usize, end: usize, region: Region) {
+    // Return whether a closing brace can be joined to a following else.
+    fn arm(&mut self, owner: usize, start: usize, end: usize, region: Region) -> bool {
         let d = region.depth;
+        if self.embedded_arm(owner, start, end, region) {
+            self.write_block(start, d + 1);
+            return false;
+        }
         // arm() always immediately follows its own guard or else.
         // Join their opening brace without touching user statements.
         if matches!(
             self.style,
-            Style::CompactArms | Style::Forward | Style::Guarded
+            Style::CompactArms | Style::Forward | Style::Guarded | Style::Diamonds
         ) {
             let newline = self.out.pop();
             debug_assert_eq!(newline, Some('\n'));
@@ -406,11 +420,32 @@ impl Writer<'_> {
             },
         );
         line(&mut self.out, d, "}");
+        true
     }
 
     fn branch(&mut self, i: usize, cond: &str, t: usize, fall: u64, r: Region) -> Option<usize> {
         let g = self.graph;
         let taken = g.blocks[t].start;
+        if self.style == Style::Diamonds {
+            if let Some(end) = self.short_tail(i, t, fall, cond, r) {
+                return Some(end);
+            }
+            if let Some(end) = self.separated_diamond(i, t, fall, cond, r) {
+                return Some(end);
+            }
+            // A guard can jump to a common throw instead of nesting
+            // the entire remaining region under its inverse condition.
+            if g.blocks[t].preds.len() >= 2
+                && g.blocks[t].edges.is_empty()
+                && self.codes[t].body.is_empty()
+                && matches!(
+                    self.codes[t].exit.as_deref(),
+                    Some(NULL_THROW | ARRAY_THROW | RANGE_THROW)
+                )
+            {
+                return None;
+            }
+        }
         let a = i + 1;
         if r.depth >= MAX_DEPTH
             || t <= a
@@ -444,8 +479,13 @@ impl Writer<'_> {
                 reverse: false,
             }
             .emit(&mut self.out, d, None);
-            self.arm(i, t, join, arms);
-            if matches!(self.style, Style::Forward | Style::Guarded) {
+            let braced = self.arm(i, t, join, arms);
+            if braced
+                && matches!(
+                    self.style,
+                    Style::Forward | Style::Guarded | Style::Diamonds
+                )
+            {
                 self.out.pop();
                 self.out.push_str(" else\n");
             } else {
@@ -615,17 +655,19 @@ impl Writer<'_> {
 
     // A non-adjacent private case can be spliced into the switch even
     // when other arms have different continuations. Keep its explicit
-    // outgoing jump and the copies from that exact predecessor. Do not
-    // claim fallthrough blocks or move anything across a region boundary.
+    // outgoing jump and the copies from that exact predecessor. The
+    // last candidate also handles an outlined private block beyond an
+    // if arm. A loop, secondary entry or fallthrough still blocks motion.
+    // Reaching the physical arm end never implies a shared continuation.
     fn private_case(&mut self, i: usize, pc: u64, r: Region) -> Option<()> {
         let g = self.graph;
         let a = *g.index.get(&pc)?;
-        let compact = matches!(self.style, Style::Cases | Style::Forward);
+        let compact = matches!(self.style, Style::Cases | Style::Forward | Style::Diamonds);
         let depth = r.depth + if compact { 1 } else { 2 };
         if depth > MAX_DEPTH
             || r.enclosing.is_some()
             || a <= i + 1
-            || a >= r.end
+            || a >= r.end && self.style != Style::Diamonds
             || self.inline[a]
             || self.labels[a] != 0
         {
@@ -641,7 +683,7 @@ impl Writer<'_> {
             || end == a
             || end == a + 1
             || (!compact && end < a)
-            || end >= r.end
+            || end >= r.end && self.style != Style::Diamonds
             || self.inline[end]
             || b.preds != [i]
             || !b.phis.is_empty() && (!compact || b.phis.iter().any(|p| p.reg != crate::graph::MEM))
@@ -813,12 +855,13 @@ impl Writer<'_> {
                 let next = arms.as_ref().map(|(j, _)| *j).or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
-                let label_depth =
-                    if arms.is_none() && matches!(self.style, Style::Cases | Style::Forward) {
-                        d
-                    } else {
-                        d + 1
-                    };
+                let label_depth = if arms.is_none()
+                    && matches!(self.style, Style::Cases | Style::Forward | Style::Diamonds)
+                {
+                    d
+                } else {
+                    d + 1
+                };
                 let body_depth = label_depth + 1;
                 for (pc, labels) in &dispatch.cases {
                     for case in labels {
@@ -963,7 +1006,10 @@ impl Writer<'_> {
                     self.out.push(' ');
                 }
                 if !bare {
-                    if matches!(self.style, Style::Forward | Style::Guarded) {
+                    if matches!(
+                        self.style,
+                        Style::Forward | Style::Guarded | Style::Diamonds
+                    ) {
                         self.out.pop();
                         self.out.push_str(" {\n");
                     } else {
@@ -1425,18 +1471,23 @@ fn render_layout(
                 let mut next = write(blocks, style, limit);
                 next.schedule();
                 let (_, cost) = next.cost();
-                let other = next.with_limit(cost, true, limit);
-                if better(&winner, &other, false) {
+                if let Some(other) = next.with_limit(cost, true, Some((limit, winner.1)))
+                    && better(&winner, &other, false)
+                {
                     winner = other;
                 }
             };
-            if let Some(expand) = guards {
-                compare(expand, Style::Guarded);
+            if let Some(expand) = &guards {
+                compare(expand.clone(), Style::Guarded);
             }
             if cases {
                 compare(selection.clone(), Style::Cases);
             }
-            compare(selection, Style::Forward);
+            compare(selection.clone(), Style::Forward);
+            compare(selection, Style::Diamonds);
+            if let Some(expand) = guards {
+                compare(expand, Style::Diamonds);
+            }
         }
         winner.0
     };
