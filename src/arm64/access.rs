@@ -90,7 +90,7 @@ impl Op {
             "csel" | "cset" | "csetm" | "csinc" | "csinv" | "csneg" | "cinc" | "cinv" | "cneg"
             | "fcsel" => Self::Select,
             "scvtf" | "ucvtf" | "fadd" | "fsub" | "fdiv" | "fmul" | "fneg" | "fabs" | "fsqrt"
-            | "fmadd" | "fmsub" | "fnmul" | "fnmadd" | "fnmsub" => Self::Float,
+            | "fabd" | "fmadd" | "fmsub" | "fnmul" | "fnmadd" | "fnmsub" => Self::Float,
             _ if m.starts_with("fcvt")
                 || m.starts_with("frint")
                 || m.starts_with("fmax")

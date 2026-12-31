@@ -71,6 +71,42 @@ fn returned_reference(m: &Model<'_>, call: &Step, load: &Step, state: &State) ->
     .then_some((out, field.ty))
 }
 
+// Beyond a basic block, an address computed from a different frame
+// must never inherit the field type. Require the same SP SSA name and
+// the exact post-call memory version, including both sides of a join.
+fn candidates(g: &Graph, b: usize, i: usize) -> impl Iterator<Item = &Step> {
+    let block = &g.blocks[b];
+    let call = &g.steps[i];
+    let sp = g.steps[block.ops.start..i]
+        .iter()
+        .rev()
+        .take(12)
+        .find_map(|s| s.written(SP).or_else(|| s.read(SP)));
+    // The short scan is only a search bound. The SSA check, not
+    // adjacency in the decoded stream, rules out other reaching writes.
+    g.steps[i + 1..]
+        .iter()
+        .take(32)
+        .take_while(|s| {
+            s.written(SP).is_none()
+                && s.written(MEM).is_none()
+                && !matches!(
+                    s.ins.op,
+                    crate::arm64::Op::Opaque | crate::arm64::Op::Atomic
+                )
+        })
+        .enumerate()
+        .filter_map(move |(n, s)| {
+            if s.ins.word & 0xffc0_03e0 != 0xf940_03e0
+                || s.read(MEM)? != call.written(MEM)?
+                || (i + 1 + n >= block.ops.end && s.read(SP)? != sp?)
+            {
+                return None;
+            }
+            Some(s)
+        })
+}
+
 pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
     let mut types = HashMap::new();
     if !g
@@ -82,20 +118,12 @@ pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
     }
     walk(g, |b, i, state, _| {
         let call = &g.steps[i];
-        if !matches!(call.ins.flow, Flow::Call(_)) {
+        if !matches!(call.ins.flow, Flow::Call(_))
+            || (state.offsets[0].is_none() && state.offsets[1].is_none())
+        {
             return;
         }
-        for load in g.steps[i + 1..g.blocks[b].ops.end].iter().take(12) {
-            if load.ins.flow != Flow::Next
-                || matches!(
-                    load.ins.op,
-                    crate::arm64::Op::Opaque | crate::arm64::Op::Atomic
-                )
-                || load.written(SP).is_some()
-                || load.written(MEM).is_some()
-            {
-                break;
-            }
+        for load in candidates(g, b, i) {
             if let Some((id, ty)) = returned_reference(m, call, load, state)
                 && crate::infer::delegate_invoke(m, ty).is_some()
             {
@@ -110,6 +138,35 @@ pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
 mod tests {
     use super::*;
     use crate::{input::Inputs, model::AddressMethods};
+    #[test]
+    fn joined_reload_requires_the_calls_memory_and_stack_versions() {
+        let check = |left: u32, right: u32| {
+            // Prepare a ref parameter, call, branch and merge at LDR.
+            let words = [
+                0xd10083ff_u32,
+                0x910023e1,
+                0x9400003e,
+                0xb4000060,
+                left,
+                0x14000002,
+                right,
+                0xf94007e8,
+                0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 3, 0).unwrap();
+            candidates(&g, 0, 2).map(|s| s.ins.pc).collect::<Vec<_>>()
+        };
+        const NOP: u32 = 0xd503201f;
+        assert_eq!(check(NOP, 0xaa0003f3), [0x101c]);
+        for op in [0xf90007ff, 0xd10043ff, 0xd63f0120, 0x94000030, 0xffff_ffff] {
+            assert!(check(op, NOP).is_empty());
+            assert!(check(NOP, op).is_empty());
+        }
+    }
     #[test]
     fn ref_call_recovers_the_post_call_type_only_inside_the_record() {
         let mut elf = crate::native::tests::example();

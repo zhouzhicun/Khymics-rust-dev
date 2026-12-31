@@ -139,6 +139,25 @@ fn companions<'a>(rx: Id, ids: [Id; 3], read: impl Fn(Id) -> Option<(Id, &'a str
     read(ids[1]) == Some((rx, "method_code")) && read(ids[2]) == Some((rx, "method"))
 }
 
+// A second load of a delegate field after a known parameterless
+// invocation still reads a fresh reference. Match exact SP-relative
+// words and require both memory edges; no value is substituted.
+fn subsequent_load(prior: &[Step], call: &Step, next: &Step, source: Id) -> Option<Id> {
+    let load = prior
+        .iter()
+        .rev()
+        .find(|s| s.outputs.iter().any(|&(_, id)| id == source))?;
+    if call.ins.flow != Flow::CallIndirect
+        || load.ins.word & 0xffc0_03e0 != 0xf940_03e0
+        || next.ins.word & !31 != load.ins.word & !31
+        || load.read(SP)? != next.read(SP)?
+        || load.read(MEM)? != call.read(MEM)?
+        || call.written(MEM)? != next.read(MEM)?
+    {
+        return None;
+    }
+    next.written(reg(next.ins.operands.first()?)?)
+}
 impl Analysis {
     // A scheduler may hold method_code or MethodInfo in a scratch
     // register during argument setup. Require one exact 64-bit
@@ -381,6 +400,27 @@ impl Analysis {
                         Some(site)
                     });
                 if let Some(site) = site {
+                    // No managed arguments or indirect result buffer can
+                    // designate this stack word. The receiver must already
+                    // be a proven delegate from a typed ref-record reload.
+                    if !self.returned_delegates.is_empty()
+                        && let Some(&ty) = self.returned_delegates.get(&site.2)
+                        && site.1.parameters.is_empty()
+                        && !self.buffered_delegates.contains_key(&pc)
+                        && m.info(site.1.return_type as u32)
+                            .is_some_and(|t| !t.by_ref && matches!(t.kind, 1..=14 | 0x1c))
+                        && i + 1 < block.ops.end
+                        && let Some(output) = subsequent_load(
+                            &g.steps[i.saturating_sub(32)..i],
+                            s,
+                            &g.steps[i + 1],
+                            site.2,
+                        )
+                        && self.tags[output as usize] == Tag::Unknown
+                    {
+                        self.returned_delegates.insert(output, ty);
+                        self.tags[output as usize] = Tag::Value(ty);
+                    }
                     self.record_delegate(g, pc, site);
                 }
             }
@@ -438,6 +478,36 @@ impl Analysis {
 mod tests {
     use super::*;
     use crate::graph::{V0, bit};
+
+    #[test]
+    fn fresh_delegate_word_requires_both_memory_edges_and_the_same_frame() {
+        let check = |middle: u32, reload: u32, change: usize| {
+            let words = [0xf94007e8_u32, middle, 0xd63f0120, reload, 0xd65f03c0];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+            if change != 0 {
+                for (r, id) in &mut g.steps[change].inputs {
+                    if *r == MEM {
+                        *id = 9000;
+                    }
+                }
+            }
+            let source = g.steps[0].written(8).unwrap();
+            subsequent_load(&g.steps[..2], &g.steps[2], &g.steps[3], source)
+        };
+        const NOP: u32 = 0xd503201f;
+        const SAME: u32 = 0xf94007ea; // ldr x10,[sp,#8]
+        assert!(check(NOP, SAME, 0).is_some());
+        assert!(check(NOP, SAME, 2).is_none());
+        assert!(check(NOP, SAME, 3).is_none());
+        assert!(check(0xd10083ff, SAME, 0).is_none());
+        assert!(check(0xf90007ff, SAME, 0).is_none());
+        assert!(check(NOP, 0xf9400bea, 0).is_none());
+        assert!(check(NOP, 0xb9400bea, 0).is_none());
+    }
 
     fn graph(intervening: u32) -> Graph {
         let words = [

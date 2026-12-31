@@ -226,3 +226,70 @@ fn scheduled_field_access_requires_independent_storage() {
         assert!(!a.loads.contains(&2));
     }
 }
+
+#[test]
+fn shared_completion_read_is_retired_only_after_both_uses() {
+    let shared = |second| {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x340000a1, // class, completion, independent CBZ
+            0x35000048, 0x94000030, 0xaa1303fe, 0xd65f03c0, second, 0x94000030, 0xaa1303fe,
+            0xd65f03c0,
+        ]);
+        let p = plan(&g, &[(0, 0)], HashMap::new());
+        let klass = g.steps[0].written(0).unwrap();
+        let flag = g.steps[1].written(8).unwrap();
+        (
+            p.heads.len(),
+            p.loads.contains(&1),
+            p.consumed.contains(&flag),
+            p.consumed.contains(&klass),
+        )
+    };
+    assert_eq!(shared(0x35000048), (2, true, true, true));
+    // A second use testing the opposite polarity still needs its original
+    // read. A wrong target or an alternate entry cannot supply a proof.
+    assert_eq!(shared(0x34000048), (1, false, false, false));
+}
+
+#[test]
+fn scheduled_flag_crosses_only_pure_register_calculations() {
+    for (interposed, accepted) in [
+        (0x1e20cc29, true),  // FCSEL
+        (0x1e212800, true),  // FADD
+        (0x6b0a027f, true),  // CMP
+        (0xd5033bbf, false), // DMB ISH
+        (0x88dffe69, false), // LDAR
+        (0x910003e0, false), // overwrites helper argument
+        (0xf9000261, false), // possible alias
+        (0x94000030, false), // independent BL
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, interposed, 0x35000048, 0x94000030, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let p = plan(&g, &[(0, 0)], HashMap::new());
+        assert_eq!(p.heads.contains(&0), accepted, "{}", g.dump());
+    }
+}
+
+#[test]
+fn identical_class_slot_after_conditional_reload_consumes_only_the_phi() {
+    for (slot, expected) in [(0xf9400280, true), (0xf94002a0, false)] {
+        let g = graph(&[
+            0xf9400280, 0x34000061, 0x94000044, slot, // reload after a user call
+            0xb940e008, 0x35000048, 0x94000030, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let p = plan(&g, &[(0, 0), (3, 0)], HashMap::new());
+        assert_eq!(p.heads.contains(&2), expected, "{}", g.dump());
+        assert!(!p.heads.contains(&0));
+        assert_eq!(p.retired_phis.len(), usize::from(expected));
+        // The first pointer is also an observable argument to the
+        // independent user call. The reload only supplies the merge.
+        let original = g.steps[0].written(0).unwrap();
+        assert_eq!(g.steps[2].read(0), Some(original));
+        assert!(!p.consumed.contains(&original));
+        assert_eq!(
+            p.consumed.contains(&g.steps[3].written(0).unwrap()),
+            expected
+        );
+    }
+}

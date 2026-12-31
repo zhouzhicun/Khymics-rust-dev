@@ -2167,3 +2167,89 @@ fn converted_selection_observes_zero_extension_of_w_writes() {
     let text = run(&wide).source;
     assert!(!text.contains("int.MinValue"), "{text}");
 }
+
+#[test]
+fn typed_fp_math_and_fixed_conversion_keep_scalar_shapes() {
+    for (op, expected) in [
+        (0x7ea1d400, "float.Abs("),
+        (0x7ee1d400, "double.Abs("),
+        (0x1e218800, "-((float)"),
+        (0x1f010800, "float.FusedMultiplyAdd("),
+        (0x1e21c000, "float.Sqrt("),
+        (0x1e438000, "double.ScaleB("),
+        (0x1e02e400, "float.ScaleB("),
+        (0x9e030000, "-64)"),
+        (0x1e18e400, "float.ConvertToInteger<int>(float.ScaleB("),
+        (0x9e590000, "double.ConvertToInteger<ulong>(double.ScaleB("),
+    ] {
+        let mut pair = example(&[op, 0xd65f03c0]);
+        let kind = if matches!(op, 0x7ee1d400 | 0x1e438000) {
+            13u64
+        } else if matches!(op, 0x1e18e400 | 0x9e590000) {
+            8
+        } else {
+            12
+        };
+        pair.elf[0x818..0x820].copy_from_slice(&(kind << 16).to_le_bytes());
+        let model = Model::load(&pair).unwrap();
+        let text = recover(&model, 0, 128, true).unwrap().source;
+        assert!(text.contains(expected), "{op:x} {text}");
+    }
+    for op in [0x5f39fc00, 0x5f39e400, 0x0f39e400] {
+        let text = run(&[op, 0xd65f03c0]).source;
+        assert!(!text.contains("ScaleB("), "{text}");
+    }
+}
+
+#[test]
+fn divides_form_remainders_only_for_an_exact_single_use() {
+    for (div, mul) in [(0x1ac10c02, 0x1b018040), (0x9ac10802, 0x9b028020)] {
+        let text = run(&[div, mul, 0xd65f03c0]).source;
+        assert!(text.contains(" % ") && !text.contains("Native."), "{text}");
+        for bad in [
+            mul ^ 0x80000000,
+            mul ^ (1 << 10),
+            mul ^ (1 << 16),
+            mul ^ (1 << 5),
+        ] {
+            let text = run(&[div, bad, 0xd65f03c0]).source;
+            assert!(!text.contains(" % "), "{bad:x} {text}");
+        }
+        let text = run(&[div, mul, 0x0b020000, 0xd65f03c0]).source;
+        assert!(!text.contains(" % ") && text.contains(" / "), "{text}");
+    }
+}
+
+#[test]
+fn divided_words_survive_copy_widening_and_signed_comparison() {
+    let emit = |div, ops: &[u32], kind: u64| {
+        let mut words = vec![div];
+        words.extend_from_slice(ops);
+        words.push(0xd65f03c0);
+        let mut pair = example(&words);
+        pair.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        pair.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut m = Model::load(&pair).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        f.return_type = 17;
+        let mut p = f.parameters[0].clone();
+        p.name = "divisor".into();
+        f.parameters.push(p);
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    for op in [0x1ac10c08, 0x1ac10808] {
+        for copy in [0x2a0803e0, 0xaa0803e0, 0xd37ff900] {
+            let text = emit(op, &[copy], 10);
+            assert!(
+                text.contains("(long)(uint)") && !text.contains("Native."),
+                "{text}"
+            );
+        }
+    }
+    let text = emit(0x1ac10808, &[0x7100011f, 0x1a9fa7e0], 8);
+    assert!(
+        text.contains("unchecked((int)") && text.contains(" < 0"),
+        "{text}"
+    );
+}

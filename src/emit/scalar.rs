@@ -13,6 +13,12 @@ pub(super) fn float_inputs(op: &str) -> bool {
             | "fdiv"
             | "fneg"
             | "fabs"
+            | "fabd"
+            | "fnmul"
+            | "fmadd"
+            | "fmsub"
+            | "fnmadd"
+            | "fnmsub"
             | "fsqrt"
             | "fcsel"
             | "fmin"
@@ -426,6 +432,25 @@ impl Writer<'_> {
         let [to, from] = s.ins.operands.as_slice() else {
             return;
         };
+        // Keep the actual C# representation as well as the architectural
+        // width. A W read of X truncates. An X read of W zero-extends.
+        if !self.arithmetic_types.is_empty()
+            && let Some(input) = reg(from).and_then(|src| s.read(src))
+            && let Some(&kind) = self.arithmetic_types.get(&input)
+            && let Some(out) = s.written(r)
+        {
+            let wide = to.starts_with('x');
+            let copied = match (wide, kind) {
+                (true, 8 | 9) => 10,
+                (false, 10 | 11) => 8,
+                _ => kind,
+            };
+            self.arithmetic_types.insert(out, copied);
+            self.raw_integers.insert(out);
+            if wide {
+                self.wide_results.insert(out);
+            }
+        }
         // A W copy preserves a canonical Boolean, including a result
         // kept in a callee-saved register across another call.
         if to.starts_with('w')
@@ -696,6 +721,15 @@ impl Writer<'_> {
             .is_some_and(|id| self.managed_bools.contains(&self.analysis.root(id)))
         {
             return format!("({value} ? 1 : 0)");
+        }
+        if !self.arithmetic_types.is_empty()
+            && let Some(kind) = s.read(r).and_then(|id| self.arithmetic_types.get(&id))
+        {
+            return match (s.ins.word >> 31 != 0, kind) {
+                (false, 9) => format!("unchecked((int)({value}))"),
+                (true, 11) => format!("unchecked((long)({value}))"),
+                _ => value,
+            };
         }
         // These are register values, not addresses of boxed objects. Keep
         // the entry type separate from pointer/field propagation.

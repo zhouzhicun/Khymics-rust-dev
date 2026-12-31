@@ -2,6 +2,7 @@
 //! Recover a method group only for an exact closed signature and a known
 //! receiver. Do not turn an open delegate into a closed one.
 use super::*;
+mod singleton;
 
 fn signature(m: &Model<'_>, a: &MethodDef, b: &MethodDef) -> bool {
     let same = |x, y, result| {
@@ -121,7 +122,9 @@ impl Writer<'_> {
                 && receiver == "this"
             {
                 "this".to_string()
-            } else if self.constructed.contains(&rx) && self.values.get(rx as usize)? == receiver {
+            } else if self.values.get(rx as usize)? == receiver
+                && (self.constructed.contains(&rx) || self.readonly_receiver(rx, owner).is_some())
+            {
                 // Bind statically even when the SSA temporary is dynamic.
                 format!("(({})(object)({receiver}))", m.ty(ty))
             } else {

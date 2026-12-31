@@ -2,7 +2,7 @@
 //! Require a runtime-confirmed flag displacement and the exact class value
 //! on both paths. Never move a user load across the initialization call.
 use crate::{
-    arm64::Flow,
+    arm64::{Flow, Op},
     graph::{Graph, Id, MEM, Step, reg},
     infer::Analysis,
     model::Model,
@@ -48,6 +48,9 @@ pub(crate) fn initializers(
                 .and_then(|t| m.info(t as u32))
                 .is_some_and(|t| crate::infer::reference(m, t)),
             Some(crate::infer::Access::Static(_, _)) => true,
+            Some(crate::infer::Access::Length(_) | crate::infer::Access::Index { .. }) => {
+                step.ins.op == Op::Load
+            }
             _ => false,
         },
     );
@@ -255,22 +258,45 @@ fn scheduled(s: &Step, field: &impl Fn(&Step, i64) -> bool) -> bool {
         && ((mem.base == "sp" && mem.offset >= 0) || field(s, bytes))
 }
 
+// Clang can hoist the completed-state read across ordinary calculations
+// and into the immediate predecessor of two different guards. We leave
+// every managed effect and the init helper at its original location.
 fn flag(
     g: &Graph,
-    end: usize,
-    start: usize,
+    block: usize,
     offset: i64,
     facts: &Facts,
     field: &impl Fn(&Step, i64) -> bool,
-) -> Option<(usize, Id)> {
-    let test = &g.steps[end - 1];
+) -> Option<(usize, Id, Id)> {
+    let head = &g.blocks[block];
+    let test = &g.steps[head.ops.end - 1];
     let dst = test.ins.operands.first().filter(|r| r.starts_with('w'))?;
     let r = reg(dst)?;
     let id = test.read(r)?;
-    if test.ins.mnemonic != "cbnz" || g.uses[id as usize] != 1 {
+    if test.ins.mnemonic != "cbnz" {
         return None;
     }
-    for index in (start..end - 1).rev().take(8) {
+    // Never cross an alternate entry or a back edge. The shared parent
+    // ends in a branch, not a store or a call. Both the flag and the
+    // class used by the helper must be the exact SSA values.
+    let pred = match head.preds.as_slice() {
+        &[p] if p < block && head.phis.is_empty() => {
+            let parent = &g.blocks[p];
+            if parent.ops.is_empty()
+                || !matches!(g.steps[parent.ops.end - 1].ins.flow, Flow::Conditional(_))
+            {
+                0..0
+            } else {
+                parent.ops.start..parent.ops.end - 1
+            }
+        }
+        _ => 0..0,
+    };
+    for index in (head.ops.start..head.ops.end - 1)
+        .rev()
+        .chain(pred.rev())
+        .take(24)
+    {
         let s = &g.steps[index];
         if s.written(r) == Some(id) {
             let m = s.ins.memory.as_ref()?;
@@ -283,16 +309,37 @@ fn flag(
             {
                 return None;
             }
-            return Some((index, s.read(reg(&m.base)?)?));
+            return Some((index, s.read(reg(&m.base)?)?, id));
         }
-        // Scheduling may interleave register setup and metadata reads.
         // No call, barrier, or unproved memory alias may intervene.
-        if !matches!(
-            s.ins.mnemonic.as_str(),
-            "mov" | "movz" | "movk" | "adrp" | "adr" | "add" | "sub" | "fmov"
-        ) && !pointer(s).is_some_and(|(id, _, _)| {
-            facts.slots.contains_key(&id) || facts.derefs.contains_key(&id)
-        }) && !scheduled(s, field)
+        let pure = s.ins.flow == Flow::Next
+            && s.ins.memory.is_none()
+            && s.read(MEM).is_none()
+            && s.written(MEM).is_none()
+            && matches!(
+                s.ins.op,
+                Op::Copy
+                    | Op::Address
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Logical
+                    | Op::Shift
+                    | Op::Bitfield
+                    | Op::Extend
+                    | Op::Compare
+                    | Op::Select
+                    | Op::Float
+                    | Op::Vector
+                    | Op::VectorShift
+                    | Op::BitManipulation
+            );
+        if !pure
+            && !pointer(s).is_some_and(|(id, _, _)| {
+                facts.slots.contains_key(&id) || facts.derefs.contains_key(&id)
+            })
+            && !scheduled(s, field)
         {
             return None;
         }
@@ -312,25 +359,37 @@ fn recognize(
     let mut proof = Initializers::default();
     // Visit later guards first. A use of a joined pointer counts only
     // after the downstream access has been fully accounted for.
-    for (i, window) in g.blocks.windows(3).enumerate().rev() {
-        let [head, arm, join] = window else {
-            unreachable!()
-        };
+    for i in (0..g.blocks.len()).rev() {
         let Some(offset) = offset.filter(|_| !a.classes.is_empty()) else {
             break;
+        };
+        // A class phi can join paths other than the guard diamond, for
+        // example a conditional call followed by reloading the same slot.
+        // Propagate coverage only after every consumer was proved.
+        if let Some(next) = g.blocks.get(i + 1) {
+            for phi in &next.phis {
+                if a.classes.contains_key(&phi.id) && a.retired(g, phi.id) {
+                    for &(_, arg) in &phi.args {
+                        a.cover(arg, 1);
+                    }
+                    proof.retired_phis.push(phi.id);
+                }
+            }
+        }
+        let [head, arm, join, ..] = &g.blocks[i..] else {
+            continue;
         };
         if head.edges != [join.start, arm.start]
             || arm.edges != [join.start]
             || arm.preds != [i]
             || !arm.phis.is_empty()
             || !(1..=4).contains(&arm.ops.len())
-            || head.ops.len() < 2
+            || head.ops.is_empty()
             || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(join.start)
         {
             continue;
         }
-        let Some((index, klass)) = flag(g, head.ops.end, head.ops.start, offset, facts, &field)
-        else {
+        let Some((index, klass, condition)) = flag(g, i, offset, facts, &field) else {
             continue;
         };
         let Some(&slot) = a.classes.get(&klass) else {
@@ -383,8 +442,12 @@ fn recognize(
                     continue;
                 }
                 match reload {
-                    [_] if fast == klass && slow == after && a.retired(g, phi.id) => {
-                        a.cover(klass, 1);
+                    [_] if fast == klass
+                        && slow == after
+                        && a.classes.get(&phi.id) == Some(&slot)
+                        && a.retired(g, phi.id) =>
+                    {
+                        // Both incoming edges were covered when visiting the join.
                     }
                     [_, last]
                         if a.retired(g, phi.id)
@@ -393,6 +456,8 @@ fn recognize(
                             && pointer(last).is_some_and(|(id, _, _)| id == slow)
                             && g.uses[slow as usize] == 1 =>
                     {
+                        proof.retired_phis.push(phi.id);
+                        a.cover(after, 1);
                         a.cover(fast, 1);
                         a.cover(slow, 1);
                         if a.retired(g, fast) {
@@ -401,13 +466,17 @@ fn recognize(
                     }
                     _ => continue,
                 }
-                proof.retired_phis.push(phi.id);
-                a.cover(after, 1);
             }
             _ => continue,
         }
-        a.cover(klass, 2);
-        proof.loads.insert(index);
+        // The class argument is consumed once per helper. Count the
+        // flag address only once, after the last use of the loaded word.
+        a.cover(klass, 1);
+        a.cover(condition, 1);
+        if a.retired(g, condition) {
+            a.cover(klass, 1);
+            proof.loads.insert(index);
+        }
         proof.heads.insert(i);
     }
     proof.consumed = a

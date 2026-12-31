@@ -1,4 +1,5 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
+mod arithmetic;
 mod barrier;
 mod condition;
 mod constructors;
@@ -249,6 +250,7 @@ struct Writer<'a> {
     field_copies: std::collections::HashMap<(u64, usize), String>,
     scaled_fields: std::collections::HashMap<(u64, usize), String>,
     wide_results: std::collections::HashSet<Id>,
+    arithmetic_types: std::collections::HashMap<Id, u8>,
     bool_masks: std::collections::HashMap<Id, String>,
     live_in: Vec<bool>,
     argument_types: [Option<i32>; 8],
@@ -384,6 +386,7 @@ impl<'a> Writer<'a> {
             field_copies: Default::default(),
             scaled_fields: Default::default(),
             wide_results: Default::default(),
+            arithmetic_types: Default::default(),
             bool_masks: Default::default(),
             live_in,
             argument_types,
@@ -729,6 +732,14 @@ impl<'a> Writer<'a> {
                 return format!("unchecked((int)({bits}))");
             }
             let v = self.get(s, r);
+            if a.starts_with('x')
+                && !self.arithmetic_types.is_empty()
+                && s.read(r)
+                    .and_then(|id| self.arithmetic_types.get(&id))
+                    .is_some_and(|k| *k <= 9)
+            {
+                return format!("unchecked((long)(uint)({v}))");
+            }
             if a.starts_with('w')
                 && !self.wide_results.is_empty()
                 && s.read(r).is_some_and(|id| self.wide_results.contains(&id))
@@ -917,6 +928,19 @@ impl<'a> Writer<'a> {
             && let Some(info) = self.model.info(ty as u32).filter(|v| !v.by_ref)
         {
             match info.kind {
+                8..=11
+                    if s.read(first).and_then(|v| self.arithmetic_types.get(&v))
+                        == Some(&info.kind) =>
+                {
+                    return value;
+                }
+                10 | 11
+                    if s.read(first)
+                        .and_then(|v| self.arithmetic_types.get(&v))
+                        .is_some_and(|k| *k <= 9) =>
+                {
+                    return format!("unchecked(({})(uint)({value}))", self.model.ty(ty));
+                }
                 2 => return format!("(unchecked((byte){value}) != 0)"),
                 3..=11 => return format!("unchecked(({}){value})", self.model.ty(ty)),
                 _ => {}
@@ -2334,6 +2358,9 @@ impl<'a> Writer<'a> {
                 self.assign(s, r, value, false, c);
                 return;
             }
+            if matches!(op, "sdiv" | "udiv" | "msub") && self.integer_divide(s, r, c) {
+                return;
+            }
             let a = self.arg(s, 1);
             if op == "ubfx"
                 && let Some(expr) = self.unsigned_extract(s, &a)
@@ -2374,6 +2401,18 @@ impl<'a> Writer<'a> {
                 && let Some(expr) = scalar::rounding(ins, &a)
             {
                 Some(expr)
+            } else if ins.op == Op::Float
+                && matches!(op, "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu")
+                && ins.operands.len() == 3
+            {
+                arithmetic::fixed(ins, &a)
+            } else if ins.op == Op::Float
+                && matches!(
+                    op,
+                    "fsqrt" | "fabd" | "fnmul" | "fmadd" | "fmsub" | "fnmadd" | "fnmsub"
+                )
+            {
+                arithmetic::floating(ins, &a, &b, third)
             } else if long_product {
                 Some(scalar::long_product(op, &a, &b, third))
             } else if matches!(ins.op, Op::Vector | Op::VectorShift)
@@ -2520,7 +2559,7 @@ impl<'a> Writer<'a> {
                             },
                             self.shifted(s, 2)
                         )),
-                        "udiv" | "sdiv" | "ror" => Some(format!(
+                        "ror" => Some(format!(
                             "Native.{op}({}, {a}, {b})",
                             if dest.starts_with('w') { 32 } else { 64 }
                         )),
@@ -2531,7 +2570,6 @@ impl<'a> Writer<'a> {
                         )),
                         "neg" | "fneg" => Some(format!("(-{})", self.shifted(s, 1))),
                         "fabs" => Some(format!("Math.Abs({a})")),
-                        "fsqrt" => Some(format!("Math.Sqrt({a})")),
                         "sxtb" | "uxtb" | "sxth" | "uxth" | "sxtw" | "uxtw" => Some(format!(
                             "({})({a})",
                             match op {
@@ -2589,7 +2627,16 @@ impl<'a> Writer<'a> {
                 }
             };
             if let Some(expr) = val {
-                if (long_product || matches!(op, "lsr" | "asr") || op.starts_with("fcvt"))
+                let widened = dest.starts_with('x')
+                    && matches!(op, "lsl" | "add" | "sub" | "mul")
+                    && !self.arithmetic_types.is_empty()
+                    && s.inputs
+                        .iter()
+                        .any(|(_, v)| self.arithmetic_types.contains_key(v));
+                if (long_product
+                    || widened
+                    || matches!(op, "lsr" | "asr")
+                    || op.starts_with("fcvt"))
                     && r < crate::graph::SP
                     && !(op == "lsr" && returns_bool())
                     && let Some(id) = s.written(r)
@@ -2597,6 +2644,12 @@ impl<'a> Writer<'a> {
                     self.raw_integers.insert(id);
                     if dest.starts_with('x') {
                         self.wide_results.insert(id);
+                    }
+                    if matches!(op, "fcvtzs" | "fcvtzu") && ins.operands.len() == 3 {
+                        self.arithmetic_types.insert(
+                            id,
+                            8 + 2 * u8::from(dest.starts_with('x')) + u8::from(op == "fcvtzu"),
+                        );
                     }
                 }
                 self.assign(s, r, expr, false, c);

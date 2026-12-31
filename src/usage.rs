@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
-fn unpack(word: u64, version: u32) -> Option<(u32, u32)> {
+pub(crate) fn unpack(word: u64, version: u32) -> Option<(u32, u32)> {
     let token = u32::try_from(word).ok()?;
     if version < 27 || token & 1 == 0 {
         return None;
