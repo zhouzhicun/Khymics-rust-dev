@@ -140,21 +140,12 @@ fn managed_bytes(
 }
 
 impl Scan {
-    pub(super) fn unwind_saves(
-        &self,
-        g: &Graph,
-        m: &Model<'_>,
-        plan: &mut Plan,
-        a: &Analysis,
-        facts: Option<&crate::usage::Facts>,
-    ) {
-        let (Some(first), Some(sp)) = (self.first_call, self.call_sp) else {
-            return;
-        };
+    pub(super) fn frame_offsets(&self, g: &Graph, m: &Model<'_>) -> Option<[Option<i64>; 20]> {
+        let (first, sp) = (self.first_call?, self.call_sp?);
         let calls = g.steps[first..].iter().filter_map(|s| {
             matches!(s.ins.flow, Flow::Call(_) | Flow::CallIndirect).then_some(s.ins.pc)
         });
-        let offsets = m.native.common_frame(g.steps[0].ins.pc, calls, |row| {
+        m.native.common_frame(g.steps[0].ins.pc, calls, |row| {
             let CfaRule::RegisterAndOffset {
                 register: Register(31),
                 offset,
@@ -174,8 +165,18 @@ impl Scan {
                     _ => None,
                 }
             }))
-        });
-        if let Some(offsets) = offsets {
+        })
+    }
+
+    pub(super) fn unwind_saves(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        plan: &mut Plan,
+        a: &Analysis,
+        facts: Option<&crate::usage::Facts>,
+    ) {
+        if let Some(offsets) = self.frame_offsets(g, m) {
             self.saved_area(g, plan, &offsets, |site| {
                 argument_bytes(g, m, site).or_else(|| managed_bytes(g, m, a, facts?, site))
             });

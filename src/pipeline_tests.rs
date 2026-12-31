@@ -1473,6 +1473,69 @@ fn typed_boolean_consumers_preserve_the_low_bit() {
 }
 
 #[test]
+fn scalar_demands_follow_only_unanimous_copies_and_conversions() {
+    let fp = |code: &[u32], kind: u64| {
+        let mut data = example(code);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].return_type = 17;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    const RET: u32 = 0xd65f03c0;
+    for (kind, mov, conv, expected) in [
+        (12, 0x1e204020, 0x1e624020, "Int32BitsToSingle"),
+        (13, 0x1e604020, 0x1e22c020, "Int64BitsToDouble"),
+    ] {
+        // sub sp,#16; ldr q1,[sp]; fmov s0,s1 or d0,d1; add sp,#16; ret
+        let text = fp(&[0xd10043ff, 0x3dc003e1, mov, 0x910043ff, RET], kind);
+        assert_eq!(
+            text.matches("Native.StackRead_ldr16(-16)").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains(expected) && !text.contains("Native.Lane_"),
+            "{text}"
+        );
+        let mixed = fp(
+            &[0xd10043ff, 0x3dc003e1, 0x3d800001, mov, 0x910043ff, RET],
+            kind,
+        );
+        assert!(!mixed.contains(expected), "{mixed}");
+        let zero = fp(&[0x2f00e401, conv, RET], kind);
+        assert!(!zero.contains("Native.Neon_movi"), "{zero}");
+    }
+    // D0 read as two Singles. Reading the result as a Double or
+    // writing the whole register must keep the original vector.
+    let mut pair = vec![
+        0xd10043ff, 0xfd4003e0, 0x0e20d401, 0x5e0c0422, 0x7ea2d420, 0x910043ff, RET,
+    ];
+    let text = fp(&pair, 12);
+    assert!(
+        text.contains("Vector2") && text.contains(".Y") && text.contains(".X"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("Native.StackRead_ldr8(-16)").count(),
+        1,
+        "{text}"
+    );
+    pair.insert(4, 0x3d800001);
+    let mixed = fp(&pair, 12);
+    assert!(mixed.contains("Native.Neon_fadd_2s"), "{mixed}");
+    // ldr q0, [x0]; fmul v0.2s,v0.2s,v0.s[1]
+    let code = [0x3dc00000, 0x0fa09000, 0x1e202008, RET];
+    let low = fp(&code, 12);
+    assert!(
+        !low.contains("Neon_fmul") && low.contains(", 1)") && low.contains(", 0)"),
+        "{low}"
+    );
+    let mixed = fp(&code, 13);
+    assert!(mixed.contains("Neon_fmul"), "{mixed}");
+}
+
+#[test]
 fn movi_zero_is_typed_at_each_memory_or_fp_use() {
     const ZERO: u32 = 0x6f00e400; // movi v0.2d,#0
     const RET: u32 = 0xd65f03c0;

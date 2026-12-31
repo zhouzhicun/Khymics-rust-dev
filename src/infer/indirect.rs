@@ -1,5 +1,7 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
+mod outgoing;
+pub(crate) use outgoing::Outgoing;
 mod tails;
 mod values;
 
@@ -689,9 +691,12 @@ impl Analysis {
     }
     pub(super) fn bind_calls(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts, method: usize) {
         let interfaces = self.interfaces(g, m, facts);
-        for s in &g.steps {
+        let frames = std::cell::OnceCell::new();
+        for (i, s) in g.steps.iter().enumerate() {
             if s.ins.flow == Flow::CallIndirect
-                && let Some(id) = self.dispatch(m, s, facts, &interfaces)
+                && let Some(id) = self
+                    .dispatch(m, s, facts, &interfaces)
+                    .or_else(|| self.stack_dispatch(g, m, i, &interfaces, &frames))
             {
                 self.calls.insert(s.ins.pc, id);
             }

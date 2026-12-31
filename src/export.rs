@@ -372,7 +372,12 @@ pub(crate) fn prepare(output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_fields(model: &Model<'_>, tid: usize, writer: &mut impl Write) -> Result<()> {
+fn write_fields(
+    model: &Model<'_>,
+    tid: usize,
+    writer: &mut impl Write,
+    initial: &emit::Initializers,
+) -> Result<()> {
     let ty = &model.md.types[tid];
     for ordinal in 0..ty.field_count {
         let f = &model.md.fields[(ty.field_start + ordinal) as usize];
@@ -400,9 +405,12 @@ fn write_fields(model: &Model<'_>, tid: usize, writer: &mut impl Write) -> Resul
         } else {
             ""
         };
+        let assignment = initial
+            .get(&ordinal)
+            .map_or_else(String::new, |value| format!(" = {value}"));
         writeln!(
             writer,
-            "    {visibility} {static_modifier}{readonly}{} {}; // 0x{:08X}{offset}{literal}",
+            "    {visibility} {static_modifier}{readonly}{} {}{assignment}; // 0x{:08X}{offset}{literal}",
             model.ty(f.type_index),
             ident(&f.name),
             f.token
@@ -435,6 +443,14 @@ impl<'a, 'data> Batch<'a, 'data> {
 
     // Keep the permit until the potentially large source has been written.
     pub(crate) fn recover(&self, id: usize, save: impl FnOnce(&str) -> Result<()>) -> Result<Row> {
+        self.recover_member(id, None, save)
+    }
+    fn recover_member(
+        &self,
+        id: usize,
+        initial: Option<&mut emit::Initializers>,
+        save: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<Row> {
         let model = self.model;
         let start = Instant::now();
         let address = model.addresses[id];
@@ -466,7 +482,7 @@ impl<'a, 'data> Batch<'a, 'data> {
                         permit = Some(self.large.lock().unwrap_or_else(|e| e.into_inner()));
                     }
                     let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        emit::recover_body(model, id, self.limit, false, body)
+                        emit::recover_member(model, id, self.limit, false, body, initial)
                     }))
                     .map_err(|_| anyhow::anyhow!("method recovery panicked"))??;
                     ensure!(!recovered.source.trim().is_empty(), "no source emitted");
@@ -510,7 +526,12 @@ impl<'a, 'data> Batch<'a, 'data> {
         Ok(row)
     }
 
-    fn method(&self, id: usize, writer: &mut impl Write) -> Result<Row> {
+    fn method(
+        &self,
+        id: usize,
+        writer: &mut impl Write,
+        initial: Option<&mut emit::Initializers>,
+    ) -> Result<Row> {
         let model = self.model;
         let address = model.addresses[id];
         let token = model.md.methods[id].token;
@@ -519,7 +540,7 @@ impl<'a, 'data> Batch<'a, 'data> {
             "\n    // Method {id}, token 0x{token:08X}{}",
             address.map_or(String::new(), |a| format!(", VA 0x{a:X}"))
         )?;
-        let row = self.recover(id, |source| {
+        let row = self.recover_member(id, initial, |source| {
             for line in source.lines() {
                 writer.write_all(b"    ")?;
                 writer.write_all(line.as_bytes())?;
@@ -582,10 +603,38 @@ impl<'a, 'data> Batch<'a, 'data> {
             model.generic(ty.generic_container),
             bases::suffix(model, tid)
         )?;
-        write_fields(model, tid, &mut out)?;
+        // Buffer at most one small constructor. Never run a second
+        // recovery pass or alter method order in the type and manifest.
+        let mut initial = emit::Initializers::new();
+        let mut staged = None;
+        let range = ty.method_start..ty.method_start + ty.method_count;
+        if kind == "class" && ty.field_count > 0 && ty.generic_container < 0 {
+            let mut constructors = range
+                .clone()
+                .filter(|&i| model.md.methods[i as usize].name == ".ctor");
+            if let Some(id) = constructors.next()
+                && constructors.next().is_none()
+                && model.md.methods[id as usize].declaring_type as usize == tid
+                && model.md.methods[id as usize].parameters.is_empty()
+                && model.body(id as usize, self.limit.min(1024)).is_ok()
+            {
+                let mut text = Vec::new();
+                let row = self.method(id as usize, &mut text, Some(&mut initial))?;
+                if !matches!(row.status, Status::Emitted | Status::Partial) {
+                    initial.clear();
+                }
+                staged = Some((id, text, row));
+            }
+        }
+        write_fields(model, tid, &mut out, &initial)?;
         let mut rows = Vec::with_capacity(ty.method_count as usize);
-        for id in ty.method_start..ty.method_start + ty.method_count {
-            rows.push(self.method(id as usize, &mut out)?);
+        for id in range {
+            if let Some((_, text, row)) = staged.take_if(|(i, _, _)| *i == id) {
+                out.write_all(&text)?;
+                rows.push(row);
+            } else {
+                rows.push(self.method(id as usize, &mut out, None)?);
+            }
         }
         writeln!(out, "}}")?;
         out.flush()?;

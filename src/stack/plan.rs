@@ -6,6 +6,7 @@ mod outgoing;
 mod tests_unwind;
 mod unwind;
 mod views;
+mod wrapped;
 use super::{Effect, State, layout, walk};
 use crate::arm64::{Flow, register_bits};
 use crate::graph::{Graph, Id, Reg, SP, reg};
@@ -37,6 +38,7 @@ pub(crate) struct Plan {
     silent: HashSet<Id>,
     locals: usize,
     pub(crate) typed: HashMap<usize, i32>,
+    pub(crate) retired_links: Vec<Id>,
     pub(crate) reference_loads: HashSet<Id>,
 }
 impl Plan {
@@ -446,6 +448,11 @@ impl Scan {
         }
         plan.silent
             .extend(self.addresses.keys().filter(|id| !self.live.contains(id)));
+        if let Some((m, _)) = managed
+            && self.wrapped(g, plan, || self.frame_offsets(g, m)).is_some()
+        {
+            return;
+        }
         // Keep calls in the same definite-assignment dataflow as local loads.
         // Even an out call may throw before writing to the slot.
         let borrowed = managed.and_then(|(m, a)| self.borrowed(g, m, a));

@@ -682,3 +682,47 @@ fn two_stage_initializer_requires_the_same_private_call_result_and_object() {
     m.md.methods[2].flags = 6;
     assert!(source(&m, &site, true).contains("Native.Constructor"));
 }
+
+fn staged(m: &Model<'_>, words: &[u32]) -> (Initializers, String) {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
+    let f = crate::usage::Facts::default();
+    let a = crate::infer::Analysis::new(&g, m, 0, &f);
+    let mut init = Initializers::new();
+    let text = Writer::new(m, &g, 0, f, a)
+        .render(Some(&mut init))
+        .unwrap()
+        .0;
+    (init, text)
+}
+
+#[test]
+fn pre_base_store_requires_a_matching_declaration_and_complete_type_export() {
+    let words = [0x52800068, 0xb9001008, THUNK[0], 0x1400002d];
+    let data = extended(&words);
+    let mut m = with_int(&data);
+    assert!(staged(&m, &words).0.is_empty());
+    m.md.methods[0].parameters.clear();
+    let plain = source(&m, &words, false);
+    assert!(
+        plain.contains("Native.Constructor") && plain.contains("this.Field = 3;"),
+        "{plain}"
+    );
+    let (init, text) = staged(&m, &words);
+    assert_eq!(init, Initializers::from([(0, "3".into())]), "{text}");
+    assert!(
+        text.contains(" : base()") && !text.contains("this.Field"),
+        "{text}"
+    );
+    for wrong in [
+        &[0x52800068, 0xb9001408, THUNK[0], 0x1400002d][..],
+        &[0x52800068, 0xb9001008, 0xaa0203e1, 0x1400002d],
+        &[0x52800068, 0xb9001008, 0xb9001008, THUNK[0], 0x1400002c],
+        &[0xb9001001, THUNK[0], 0x1400002e],
+        &[0x52800068, 0xf9000808, THUNK[0], 0x1400002d],
+    ] {
+        assert!(staged(&m, wrong).0.is_empty(), "{wrong:x?}");
+    }
+    m.md.types[0].flags |= 0x10;
+    assert!(staged(&m, &words).0.is_empty());
+}

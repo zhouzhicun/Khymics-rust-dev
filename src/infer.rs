@@ -190,6 +190,7 @@ pub(crate) struct Analysis {
     loads: HashMap<Id, Origin>,
     integer_conversions: HashMap<Id, (bool, i64)>,
     indexed_constants: HashMap<Id, u64>,
+    pub stack_interfaces: HashMap<u64, indirect::Outgoing>,
     pub calls: HashMap<u64, usize>,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub invokers: HashMap<u64, invoker::Invocation>,
@@ -247,6 +248,12 @@ impl Analysis {
             s.written(base)?,
             self.origin(s.read(base)?).plus(mem.offset)?,
         ))
+    }
+    /// Effective byte offset from the incoming receiver. An indexed
+    /// address is insufficient evidence for a fixed field initializer.
+    pub(crate) fn receiver_offset(&self, s: &Step) -> Option<i64> {
+        let a = self.memory(s, 0, 1)?;
+        (a.root == 0 && a.index.is_none()).then_some(a.offset)
     }
     fn memory(&self, s: &Step, n: usize, bytes: i64) -> Option<Origin> {
         let mem = s.ins.memory.as_ref()?;

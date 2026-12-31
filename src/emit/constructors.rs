@@ -2,6 +2,7 @@
 //! call on the original receiver. A derived allocation is stronger evidence
 //! only if its own constructor is a verified forwarding thunk.
 mod capture;
+mod initializers;
 mod inline;
 use super::*;
 use crate::metadata::MethodDef;

@@ -46,7 +46,21 @@ pub(crate) fn recover_body(
     id: usize,
     limit: usize,
     dump: bool,
+    body: (u64, &[u8]),
+) -> Result<Recovered> {
+    recover_member(model, id, limit, dump, body, None)
+}
+
+// Type export can place proven initializers on declarations; a standalone
+// method must keep its original pre-base effects.
+pub(crate) type Initializers = std::collections::BTreeMap<u32, String>;
+pub(crate) fn recover_member(
+    model: &Model<'_>,
+    id: usize,
+    limit: usize,
+    dump: bool,
     (start, bytes): (u64, &[u8]),
+    fields: Option<&mut Initializers>,
 ) -> Result<Recovered> {
     let mut graph = Graph::build_with_tables(
         start,
@@ -117,7 +131,11 @@ pub(crate) fn recover_body(
             || analysis.calls.contains_key(&pc)
             || facts.init.contains(&target)
     });
-    let (source, opaque, unresolved_calls) = render(model, &graph, id, facts, analysis)?;
+    let (source, opaque, unresolved_calls) = if let Some(fields) = fields {
+        Writer::new(model, &graph, id, facts, analysis).render(Some(fields))?
+    } else {
+        render(model, &graph, id, facts, analysis)?
+    };
     let gotos = source.matches("goto L_").count();
     Ok(Recovered {
         ssa: if dump { graph.dump() } else { String::new() },
@@ -145,7 +163,7 @@ pub(crate) fn render(
     facts: crate::usage::Facts,
     analysis: crate::infer::Analysis,
 ) -> Result<(String, usize, usize)> {
-    Writer::new(model, g, id, facts, analysis).render()
+    Writer::new(model, g, id, facts, analysis).render(None)
 }
 
 fn imm(text: &str) -> Option<i64> {
@@ -241,6 +259,8 @@ struct Writer<'a> {
     calls: usize,
     comparisons: std::collections::HashMap<Id, condition::Source>,
     repeated: std::collections::HashSet<Id>,
+    raw_d_words: std::collections::HashSet<Id>,
+    float_pairs: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
     scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
     mixed_fmoves: std::collections::HashMap<Id, u8>,
@@ -352,6 +372,9 @@ impl<'a> Writer<'a> {
             Some((model, &analysis)),
             Some(&facts),
         );
+        for &id in &stack.retired_links {
+            values[id as usize].clear();
+        }
         for n in 0..stack.locals() {
             let ty = stack.typed.get(&n).map(|&ty| model.ty(ty));
             let ty = ty.as_deref().unwrap_or("dynamic");
@@ -377,6 +400,8 @@ impl<'a> Writer<'a> {
             calls: 0,
             comparisons: Default::default(),
             repeated: repeated_inputs(g),
+            raw_d_words: Default::default(),
+            float_pairs: Default::default(),
             vector_defs: Default::default(),
             scalar_views: Default::default(),
             mixed_fmoves: Default::default(),
@@ -397,7 +422,7 @@ impl<'a> Writer<'a> {
             analysis,
         }
     }
-    fn render(mut self) -> Result<(String, usize, usize)> {
+    fn render(mut self, fields: Option<&mut Initializers>) -> Result<(String, usize, usize)> {
         let mut codes: Vec<Code> = Vec::with_capacity(self.g.blocks.len());
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
         let initializer = self.base_initializer(guard.as_ref());
@@ -664,6 +689,15 @@ impl<'a> Writer<'a> {
         }
         self.boolean_returns();
         self.array_interval(&mut codes);
+        if let Some(fields) = fields
+            && !initialized
+            && phis.is_empty()
+            && let Some(plan) = self.pre_base_initializers(&codes)
+        {
+            let source = format!("{} : base()\n{{\n}}\n", self.model.signature(self.id));
+            *fields = plan;
+            return Ok((source, self.opaque, self.calls));
+        }
         let body = projected(self.g, codes, &self.values, &self.lookup);
         let source = format!(
             "{}{}\n{{\n{phis}{}{}\n}}\n",
@@ -745,6 +779,16 @@ impl<'a> Writer<'a> {
                 && s.read(r).is_some_and(|id| self.wide_results.contains(&id))
             {
                 return format!("unchecked((int)({v}))");
+            }
+            if !self.float_pairs.is_empty()
+                && s.read(r).is_some_and(|id| self.float_pairs.contains(&id))
+            {
+                if a.starts_with('s') || a.ends_with(".s[0]") {
+                    return format!("{v}.X");
+                }
+                if a.ends_with(".s[1]") {
+                    return format!("{v}.Y");
+                }
             }
             if a.starts_with(['s', 'd', 'h', 'b'])
                 && s.read(r).is_some_and(|id| self.vector_defs.contains(&id))
@@ -1022,6 +1066,34 @@ impl<'a> Writer<'a> {
                 )
             } else if r < 64 {
                 self.pack(s, r, ty)
+            } else if let Some(frame) = self.analysis.stack_interfaces.get(&s.ins.pc) {
+                let i = args.len() - 7;
+                match frame.sources[i] {
+                    None => "0".into(),
+                    Some(id) => {
+                        let value = &self.values[id as usize];
+                        // The original store already evaluated this value.
+                        // Never replay an expression with side effects.
+                        let literal = value
+                            .strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .is_some_and(|v| !v.contains('"'));
+                        if literal
+                            || value.starts_with("__x")
+                                && value
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            value.clone()
+                        } else {
+                            format!(
+                                "Native.StackRead8<{}>({})",
+                                self.model.ty(ty),
+                                frame.sp + 8 * i as i64
+                            )
+                        }
+                    }
+                }
             } else if let Some(text) = self.stack.arguments.get(&(s.ins.pc, args.len())) {
                 text.clone()
             } else {
@@ -1881,7 +1953,36 @@ impl<'a> Writer<'a> {
                 if load {
                     let expr = format!("Native.StackRead_{}{}({offset})", ins.mnemonic, bytes);
                     if let Some(r) = target {
-                        self.assign(s, r, expr, true, c)
+                        if bytes == 8
+                            && ins.operands[n].starts_with('d')
+                            && let Some(id) = s.written(r)
+                        {
+                            self.raw_d_words.insert(id);
+                        }
+                        // Keep the real Q read even when only low S or D
+                        // is observed. The raw stack word is little-endian.
+                        if bytes == 16
+                            && ins.operands[n].starts_with('q')
+                            && let Some(id) = s.written(r)
+                            && self.g.uses[id as usize] > 0
+                            && let Some(&bits) = self
+                                .scalar_views
+                                .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
+                                .get(&id)
+                        {
+                            let (conv, ty) = if bits == 32 {
+                                ("Int32BitsToSingle", "int")
+                            } else {
+                                ("Int64BitsToDouble", "long")
+                            };
+                            let low = format!(
+                                "global::System.BitConverter.{conv}(unchecked(({ty})(global::System.UInt128){expr}))"
+                            );
+                            self.vector_defs.remove(&id);
+                            self.assign(s, r, low, true, c)
+                        } else {
+                            self.assign(s, r, expr, true, c)
+                        }
                     } else {
                         c.body.push(format!("_ = {expr};"))
                     }
@@ -1994,6 +2095,65 @@ impl<'a> Writer<'a> {
         }
         true
     }
+    // A D word can also hold two independent Singles. Decode only
+    // captured raw memory words and prove every consumer can take an
+    // actual component. A phi or a use outside this window fails closed.
+    fn float_pair(&self, s: &Step, r: Reg, id: Id) -> Option<String> {
+        let op = match s.ins.mnemonic.as_str() {
+            "fadd" => "+",
+            "fsub" => "-",
+            "fmul" => "*",
+            "fdiv" => "/",
+            _ => return None,
+        };
+        let [_, x, y] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        let input = |name: &str| {
+            if !name.ends_with(".2s") {
+                return None;
+            }
+            let src = reg(name)?;
+            let v = s.read(src)?;
+            if !self.raw_d_words.contains(&v) || self.get(s, src) != ident_of(src, v) {
+                return None;
+            }
+            Some(ident_of(src, v))
+        };
+        let (a, b) = (input(x)?, input(y)?);
+        let mut uses = 0;
+        for step in self.g.steps[self.at + 1..].iter().take(16) {
+            if step.read(r) != Some(id) {
+                continue;
+            }
+            let args = &step.ins.operands;
+            if step.ins.mnemonic == "dup" {
+                if !args.first()?.starts_with('s')
+                    || !(args.get(1)?.ends_with(".s[0]") || args.get(1)?.ends_with(".s[1]"))
+                {
+                    return None;
+                }
+            } else if !scalar::float_inputs(&step.ins.mnemonic)
+                || !args.first()?.starts_with('s')
+                || args
+                    .iter()
+                    .any(|a| reg(a) == Some(r) && !a.starts_with('s'))
+            {
+                return None;
+            }
+            uses += 1;
+        }
+        if uses == 0 || uses != self.g.uses[id as usize] {
+            return None;
+        }
+        let pair = |v: &str| {
+            format!(
+                "new global::System.Numerics.Vector2(global::System.BitConverter.Int32BitsToSingle(unchecked((int)(ulong){v})), global::System.BitConverter.Int32BitsToSingle(unchecked((int)((ulong){v} >> 32))))"
+            )
+        };
+        Some(format!("({} {op} {})", pair(&a), pair(&b)))
+    }
+
     fn vector(&self, s: &Step, r: Reg) -> Option<String> {
         let ins = &s.ins;
         let op = ins.mnemonic.as_str();
@@ -2317,6 +2477,46 @@ impl<'a> Writer<'a> {
                         .is_some_and(|v| self.vector_defs.contains(&v)))
             {
                 self.vector_defs.insert(id);
+            }
+            if dest.ends_with(".2s")
+                && let Some(id) = s.written(r)
+                && let Some(expr) = self.float_pair(s, r, id)
+            {
+                self.float_pairs.insert(id);
+                self.vector_defs.remove(&id);
+                self.assign(s, r, expr, true, c);
+                return;
+            }
+            // An indexed FMUL multiplies each element independently.
+            // Only the low product is live if every user reads S or D of
+            // that exact width. Require an already captured left operand.
+            if op == "fmul"
+                && dest.starts_with('v')
+                && let [_, x, y] = ins.operands.as_slice()
+                && let Some((_, layout)) = dest.split_once('.')
+                && matches!(layout, "2s" | "4s" | "2d")
+                && x.split_once('.').is_some_and(|(_, shape)| shape == layout)
+                && let Some((_, element)) = y.split_once('.')
+                && element.starts_with(&layout[1..])
+                && element.ends_with(']')
+                && let Some(id) = s.written(r)
+                && self.g.uses[id as usize] > 1
+                && let Some(lhs) = reg(x)
+                && let Some(input) = s.read(lhs)
+                && self.vector_defs.contains(&input)
+                && self.get(s, lhs) == ident_of(lhs, input)
+                && let Some(&bits) = self
+                    .scalar_views
+                    .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
+                    .get(&id)
+                && bits == if layout == "2d" { 64 } else { 32 }
+            {
+                let ty = if bits == 64 { "double" } else { "float" };
+                let low = format!("Native.Lane_{}({}, 0)", &layout[1..], self.get(s, lhs));
+                let rhs = self.arg(s, 2);
+                self.vector_defs.remove(&id);
+                self.assign(s, r, format!("(({ty})({low}) * ({ty})({rhs}))"), false, c);
+                return;
             }
             let mut folded = self.constants.fold(s, r);
             if op == "fmov"

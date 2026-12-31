@@ -1,0 +1,254 @@
+//! Class export can express effects before the base call on the actual
+//! field declarations. Keep the method body intact unless the complete
+//! block consists of proven field values in declaration order.
+use super::*;
+
+// Do not allow a general C# expression here. In particular an identifier
+// or cast could capture a parameter, a temporary or another instance.
+fn constant(kind: u8, value: &str) -> Option<String> {
+    match kind {
+        2 if matches!(value, "true" | "false") => Some(value.to_owned()),
+        14 if value
+            .strip_prefix('"')?
+            .strip_suffix('"')?
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b" _-.".contains(&c)) =>
+        {
+            Some(value.to_owned())
+        }
+        4..=11 => {
+            let bits = 8u32 << ((kind - 4) / 2);
+            let unsigned = kind & 1 == 1;
+            let n = if let Some(hex) = value.strip_prefix("0x") {
+                let raw = i128::from_str_radix(hex, 16).ok()?;
+                if raw < 0 || raw >= (1i128 << bits) {
+                    return None;
+                }
+                if !unsigned && raw >= 1i128 << (bits - 1) {
+                    raw - (1i128 << bits)
+                } else {
+                    raw
+                }
+            } else {
+                value.parse::<i128>().ok()?
+            };
+            let limit = 1i128 << (bits - u32::from(!unsigned));
+            let lower = if unsigned { 0 } else { -limit };
+            (lower..limit).contains(&n).then(|| n.to_string())
+        }
+        12 if value
+            .strip_suffix(['f', 'F'])?
+            .parse::<f32>()
+            .ok()?
+            .is_finite() =>
+        {
+            Some(value.to_owned())
+        }
+        13 if value
+            .strip_suffix(['d', 'D'])?
+            .parse::<f64>()
+            .ok()?
+            .is_finite() =>
+        {
+            Some(value.to_owned())
+        }
+        _ => None,
+    }
+}
+
+impl Writer<'_> {
+    pub(in crate::emit) fn pre_base_initializers(&self, codes: &[Code]) -> Option<Initializers> {
+        let m = self.model;
+        let ctor = m.md.methods.get(self.id)?;
+        if !instance(m, ctor)
+            || !ctor.parameters.is_empty()
+            || self.opaque != 0
+            || self.calls != 0
+            || self.g.steps.len() > 1024
+            || self.g.steps.iter().any(|s| s.ins.mnemonic == ".word")
+        {
+            return None;
+        }
+        let code = match codes {
+            [body] => body,
+            [head, _, body]
+                if head.metadata_guard
+                    && head.body.len() == 1
+                    && self.g.blocks[2].preds.len() == 2 =>
+            {
+                body
+            }
+            _ => return None,
+        };
+        let [(addr, tail)] = code.external.as_slice() else {
+            return None;
+        };
+        let last = self.g.steps.last()?;
+        if tail != "Native.Constructor(this); return;"
+            || last.ins.flow != Flow::Jump(*addr)
+            || last.read(0).map(|v| self.analysis.root(v)) != Some(0)
+            || code.exit.is_some()
+            || code.condition.is_some()
+            || code.switch.is_some()
+        {
+            return None;
+        }
+        let target = m.md.methods.get(m.unique(*addr)?)?;
+        if !target.parameters.is_empty() {
+            return None;
+        }
+        direct_base(m, ctor.declaring_type, target)
+            .or_else(|| inlined_parent(m, ctor.declaring_type, target, *addr))?;
+        // Null MethodInfo must reach the branch on every path.
+        let block = self.g.blocks.last()?;
+        let x1 = self.g.steps[block.ops.start..block.ops.end - 1]
+            .iter()
+            .rev()
+            .find(|s| s.written(1).is_some())?;
+        if !null_context(x1.ins.word) {
+            return None;
+        }
+
+        let ty = m.typedef(ctor.declaring_type);
+        if ty.generic_container >= 0
+            || ty.flags & 0x18 == 0x10
+            || ty.field_count == 0
+            || ty.field_count > 4096
+        {
+            return None;
+        }
+        let mut names = std::collections::HashMap::new();
+        for n in 0..ty.field_count {
+            let f = m.md.fields.get(ty.field_start.checked_add(n)? as usize)?;
+            if names.insert(ident(&f.name), (n, f)).is_some() {
+                return None;
+            }
+        }
+        // Walk native stores independently from the member names. A
+        // shadowed field must never match a different declaration. One
+        // wide store may cover multiple fields, but no holes or overlap.
+        let mut stores = self.g.steps[block.ops.clone()].iter().filter(|s| {
+            s.ins.op == Op::Store && s.ins.memory.as_ref().is_none_or(|mem| mem.base != "sp")
+        });
+        let mut remaining = 0;
+        let mut values = Initializers::new();
+        let mut declarations = self.decls.lines();
+        let mut lines = code.body.iter();
+        let mut end = 16i64;
+        let mut record = |name: &str, value: &str, allocated: Option<Id>| {
+            let &(n, f) = names.get(name)?;
+            let info = m.info(f.type_index as u32)?;
+            if info.by_ref
+                || info.attributes & 0x50 != 0
+                || values
+                    .last_key_value()
+                    .is_some_and(|(&prior, _)| prior >= n)
+            {
+                return None;
+            }
+            let offset = m.native.field_offset(ctor.declaring_type, n)? as i64;
+            if remaining == 0 {
+                let store = stores.next()?;
+                let (width, count) = crate::stack::layout(&store.ins)?;
+                remaining = width.checked_mul(count as i64)?;
+                if offset < end || self.analysis.receiver_offset(store)? != offset {
+                    return None;
+                }
+            } else if offset != end {
+                return None;
+            }
+            let width = crate::layout::width(m, info)?;
+            if width <= 0 || width > remaining {
+                return None;
+            }
+            remaining -= width;
+            end = offset.checked_add(width)?;
+            let text = if let Some(id) = allocated {
+                let actual = m.info(self.analysis.ty(id)? as u32)?;
+                if !crate::infer::reference(m, actual)
+                    || actual.kind != info.kind
+                    || actual.data != info.data
+                {
+                    return None;
+                }
+                let ty = m.ty(f.type_index);
+                if self.constructed.contains(&id) && value == format!("new {ty}()") {
+                    value.to_owned()
+                } else {
+                    let element = ty.strip_suffix("[]")?;
+                    let count = value
+                        .strip_prefix(&format!("new {element}[(uint)("))?
+                        .strip_suffix(")]")?
+                        .parse::<u32>()
+                        .ok()?;
+                    let base = element.trim_end_matches("[]");
+                    format!("new {base}[{count}]{}", &element[base.len()..])
+                }
+            } else {
+                constant(info.kind, value)?
+            };
+            if text.contains("Native.") {
+                return None;
+            }
+            values.insert(n, text);
+            Some(())
+        };
+        while let Some(statement) = lines.next() {
+            let (lhs, rhs) = statement.strip_suffix(';')?.split_once(" = ")?;
+            if let Some(member) = lhs.strip_prefix("this.") {
+                record(member, rhs, None)?;
+            } else if let Some(tuple) = lhs.strip_prefix('(') {
+                let mut right = rhs.strip_prefix('(')?.strip_suffix(')')?.split(", ");
+                for member in tuple.strip_suffix(')')?.split(", ") {
+                    record(member.strip_prefix("this.")?, right.next()?, None)?;
+                }
+                if right.next().is_some() {
+                    return None;
+                }
+            } else {
+                // Accept only a single freshly constructed reference used
+                // immediately by its own store, never a parameter or alias.
+                let id = lhs.strip_prefix("__x0_")?.parse::<Id>().ok()?;
+                if self.values.get(id as usize)? != lhs
+                    || declarations.next()?.trim() != format!("dynamic {lhs};")
+                {
+                    return None;
+                }
+                let (store, local) = lines.next()?.strip_suffix(';')?.split_once(" = ")?;
+                if local != lhs {
+                    return None;
+                }
+                record(store.strip_prefix("this.")?, rhs, Some(id))?;
+            }
+        }
+        (!values.is_empty()
+            && remaining == 0
+            && stores.next().is_none()
+            && declarations.next().is_none())
+        .then_some(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant;
+
+    #[test]
+    fn initializer_constants_are_width_checked_and_cannot_capture_locals() {
+        assert_eq!(constant(8, "0xffffffff").as_deref(), Some("-1"));
+        assert_eq!(constant(9, "0xffffffff").as_deref(), Some("4294967295"));
+        assert_eq!(constant(14, "\"en\"").as_deref(), Some("\"en\""));
+        for (kind, value) in [
+            (8, "0x100000000"),
+            (8, "2147483648"),
+            (5, "-1"),
+            (2, "1"),
+            (14, "\"a\" + local + \"b\""),
+            (12, "NaNF"),
+            (13, "1e999D"),
+            (8, "x"),
+        ] {
+            assert!(constant(kind, value).is_none(), "{value}");
+        }
+    }
+}
