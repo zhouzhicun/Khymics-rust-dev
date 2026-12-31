@@ -324,3 +324,104 @@ fn edge_overrides_survive_renumbering_and_parallel_copies() {
     assert!(src.contains("(p6, other) = (false, v4);"), "{src}");
     assert!(src.contains("(p6, other) = (v5, v5);"), "{src}");
 }
+
+// A switch reached on the fallthrough of a branch. Its second and third
+// arms are physically separated from the first by the taken branch's body.
+fn separated_table() -> (Graph, Vec<Code>, Vec<String>) {
+    let (mut g, mut code, values) =
+        graph(&[&[3, 1], &[2, 4, 5], &[6], &[7], &[6], &[6], &[7], &[]]);
+    let bytes = [
+        0x2a0003e1u32,
+        0x71000c3f,
+        0x54000108, // cmp w1,#3; b.hi default
+        0x10000808,
+        0x10000089,
+        0x3861690a,
+        0x8b0a0929,
+        0xd61f0120,
+        0x52800020,
+        0x14000004,
+        0x52800040,
+        0x14000002,
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let mut machine = Graph::build_with_tables(
+        0x4000,
+        &bytes,
+        |_| 0,
+        1,
+        |_| false,
+        |_| None,
+        |base, len| ((base, len) == (0x410c, 4)).then_some(&[0, 2, 4, 0]),
+    )
+    .unwrap();
+    // Give each decoded destination a marker and edge-visible parallel copies.
+    let mut sw = machine.blocks[1].switch.take().unwrap();
+    for (pc, _) in &mut sw.cases {
+        *pc = match *pc {
+            0x4020 => 2,
+            0x4028 => 4,
+            0x4030 => 5,
+            _ => unreachable!(),
+        };
+    }
+    g.blocks[1].switch = Some(sw);
+    code[1].switch = Some("selector".into());
+    (g, code, values)
+}
+
+#[test]
+fn separated_cases_keep_switch_and_join_copies_on_their_edges() {
+    let (g, code, values) = separated_table();
+    let out = structure(&g, &code, &values);
+    let arms = out
+        .split_once("case 0:")
+        .unwrap()
+        .1
+        .split_once("default:")
+        .unwrap()
+        .0;
+    let rows = arms.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        rows.trim(),
+        "case 3: p2 = v1; B2; p6 = v2; break; case 1: p4 = v1; B4; p6 = v4; break; case 2: p5 = v1; B5; p6 = v5; break;"
+    );
+    for n in 0..8 {
+        assert_eq!(out.matches(&format!("B{n};")).count(), 1, "{out}");
+    }
+    assert!(
+        out.contains("goto L_6;") && out.contains("L_6:") && out.contains("p7 = v3;"),
+        "{out}"
+    );
+}
+
+#[test]
+fn separated_cases_reject_secondary_entries_and_distinct_exits() {
+    for cause in 0..6 {
+        let (mut g, mut code, values) = separated_table();
+        match cause {
+            0 => g.blocks[4].preds.push(3),
+            1 => g.blocks[5].edges = vec![7],
+            2 => g.blocks[1].switch.as_mut().unwrap().residual = true,
+            3 => code[4].condition = Some("C4".into()),
+            4 => g.blocks[4].edges = vec![1],
+            _ => code[4].exit = Some("return;".into()),
+        }
+        code[1].switch_default = Some("throw new Exception();".into());
+        let out = structure(&g, &code, &values);
+        let arms = out
+            .split_once("case 0:")
+            .unwrap()
+            .1
+            .split_once("default:")
+            .unwrap()
+            .0;
+        assert!(
+            !arms.contains("B4;") && arms.contains("goto L_4;"),
+            "{cause}: {out}"
+        );
+    }
+}

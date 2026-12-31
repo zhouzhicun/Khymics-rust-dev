@@ -318,6 +318,56 @@ impl Writer<'_> {
         Some((join, arms))
     }
 
+    // Instruction scheduling may place an unrelated block between cases
+    // (e.g. the resume path of an async method). Claim just the single-block
+    // arms owned by this switch, without moving that other path or the join.
+    fn scattered_arms(&self, i: usize, r: Region) -> Option<(usize, HashMap<usize, usize>)> {
+        let g = self.graph;
+        let sw = g.blocks[i].switch.as_ref()?;
+        if r.depth + 2 > MAX_DEPTH
+            || r.enclosing.is_some()
+            || sw.residual
+            || !(2..=MAX_LOOP).contains(&sw.cases.len())
+        {
+            return None;
+        }
+        let [target] = g.blocks.get(i + 1)?.edges.as_slice() else {
+            return None;
+        };
+        let join = *g.index.get(target)?;
+        // A gap must separate at least two private destinations. Use the
+        // existing region rule for a contiguous run ending at its join.
+        // Unlike a contiguous switch, this emits an explicit jump to
+        // the join. The enclosing guard may end at the start of the gap.
+        // Only claim blocks with no predecessors outside this dispatch.
+        if join <= i || join - i > MAX_LOOP || join - i <= sw.cases.len() + 1 || self.inline[join] {
+            return None;
+        }
+        let mut arms = HashMap::with_capacity(sw.cases.len());
+        for (pc, _) in &sw.cases {
+            let a = *g.index.get(pc)?;
+            let b = &g.blocks[a];
+            let code = &self.codes[a];
+            if !(i + 1..join).contains(&a)
+                || b.edges != [*target]
+                || self.inline[a]
+                || b.preds != [i]
+                || b.switch.is_some()
+                || code.exit.is_some()
+                || code.condition.is_some()
+                || code.metadata_guard
+                || code.class_guard
+            {
+                return None;
+            }
+            arms.insert(a, a + 1);
+        }
+        if !arms.contains_key(&(i + 1)) || arms.len() != sw.cases.len() {
+            return None;
+        }
+        Some((join, arms))
+    }
+
     // The range test and dispatch can become a single switch only if
     // selecting the default never runs any part of the dispatch block.
     // Keep its predecessor identity for all default-side parallel copies.
@@ -435,7 +485,9 @@ impl Writer<'_> {
                     &format!("switch (unchecked((uint)({value})))"),
                 );
                 line(&mut self.out, d, "{");
-                let arms = self.switch_arms(i, r);
+                let contiguous = self.switch_arms(i, r);
+                let scattered = contiguous.is_none();
+                let arms = contiguous.or_else(|| self.scattered_arms(i, r));
                 let next = arms.as_ref().map(|(j, _)| *j).or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
@@ -498,8 +550,23 @@ impl Writer<'_> {
                     );
                 }
                 line(&mut self.out, d, "}");
-                if let Some((join, _)) = arms {
-                    i = join;
+                if let Some((join, ends)) = arms {
+                    if scattered {
+                        // Per-edge copies are already in each case. Transfer
+                        // directly to the join without re-running any copy.
+                        for a in ends.into_keys() {
+                            self.inline[a] = true;
+                        }
+                        self.labels[join] = true;
+                        line(
+                            &mut self.out,
+                            d,
+                            &format!("goto L_{:X};", g.blocks[join].start),
+                        );
+                        i += 1;
+                    } else {
+                        i = join;
+                    }
                     continue;
                 }
             } else if let (Some(cond), [taken, fall]) =

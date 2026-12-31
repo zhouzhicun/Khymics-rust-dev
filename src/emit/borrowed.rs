@@ -81,6 +81,73 @@ impl Writer<'_> {
         };
         Some(format!("({} ? {a} : {b})", self.branch(s)))
     }
+    // A loop may keep the selected reference in a callee-saved register.
+    // Change the initial edge only when the loop result is returned
+    // through a single full-width move and has no other consumers.
+    pub(super) fn enumeration_nulls(&self, edges: &mut EdgeValues) {
+        let Some(e) = &self.analysis.enumeration else {
+            return;
+        };
+        if self.model.md.methods[self.id].return_type != e.element {
+            return;
+        }
+        for b in &self.g.blocks {
+            let ret = &self.g.steps[b.ops.end - 1];
+            let Some(id) = ret
+                .read(0)
+                .filter(|&v| ret.ins.flow == Flow::Return && self.g.uses[v as usize] == 1)
+            else {
+                continue;
+            };
+            let Some(mv) = self.g.steps[b.ops.clone()]
+                .iter()
+                .rev()
+                .take(12)
+                .find(|s| s.written(0) == Some(id) && s.ins.word & 0xffe0_ffff == 0xaa00_03e0)
+            else {
+                continue;
+            };
+            let src = mv.read(((mv.ins.word >> 16) & 31) as Reg);
+            for p in self
+                .g
+                .blocks
+                .iter()
+                .flat_map(|b| &b.phis)
+                .filter(|p| Some(p.id) == src)
+            {
+                let other = p.args.iter().filter(|&&(_, v)| v == p.id).count();
+                if self.g.uses[p.id as usize] as usize != other + 1
+                    || !p
+                        .args
+                        .iter()
+                        .any(|&(_, v)| self.analysis.root(v) == e.current)
+                    || !p.args.iter().all(|&(_, v)| {
+                        v == p.id
+                            || self.analysis.root(v) == e.current
+                            || self.values[v as usize] == "0"
+                    })
+                {
+                    continue;
+                }
+                for &(pred, v) in &p.args {
+                    if let Some(pred) = pred
+                        && self.values[v as usize] == "0"
+                        && self.g.steps[self.g.blocks[pred].ops.clone()]
+                            .iter()
+                            .any(|s| {
+                                s.ins.word & 0xffff_ffe0 == 0xaa1f_03e0
+                                    && s.written(p.reg) == Some(v)
+                            })
+                    {
+                        edges.insert(
+                            (self.g.blocks[pred].start, p.id),
+                            format!("({})null", self.model.ty(e.element)),
+                        );
+                    }
+                }
+            }
+        }
+    }
     pub(super) fn borrowed_nulls(&self, edges: &mut EdgeValues) {
         if self.stack.reference_loads.is_empty() || self.borrowed_outputs().is_empty() {
             return;

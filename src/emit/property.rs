@@ -1,0 +1,206 @@
+//! C# does not permit calling a property accessor as an ordinary
+//! method. Require the CLR property row in addition to the method name.
+use super::*;
+use crate::infer::Field;
+use crate::metadata::{MethodDef, PropertyDef, TypeDef};
+
+fn properties<'a>(model: &'a Model<'_>, d: &TypeDef) -> Option<&'a [PropertyDef]> {
+    let start = d.property_start as usize;
+    model
+        .md
+        .properties
+        .get(start..start + d.property_count as usize)
+}
+
+fn property(method: &MethodDef<'_>, index: usize, props: &[PropertyDef]) -> Option<(bool, String)> {
+    if method.flags & 0x817 != 0x806 || method.generic_container != -1 {
+        return None;
+    }
+    let (set, name) = if let Some(name) = method.name.strip_prefix("get_") {
+        (false, name)
+    } else {
+        (true, method.name.strip_prefix("set_")?)
+    };
+    let index = i32::try_from(index).ok()?;
+    if name.is_empty()
+        || !props
+            .iter()
+            .any(|p| p.name == name && (if set { p.set } else { p.get }) == index)
+    {
+        return None;
+    }
+    Some((set, ident(name)))
+}
+
+fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
+    matches!(
+        model.image(id),
+        "mscorlib.dll" | "System.Private.CoreLib.dll"
+    ) && d.namespace == "System.Collections.Generic"
+        && matches!(d.name.as_ref(), "List`1" | "Dictionary`2")
+}
+
+fn size_leaf(bytes: &[u8], offset: i64) -> bool {
+    if bytes.len() != 8 || offset % 4 != 0 || !(0..16384).contains(&offset) {
+        return false;
+    }
+    let ldr = 0xb9400000u32 | ((offset as u32 / 4) << 10);
+    bytes[..4] == ldr.to_le_bytes() && bytes[4..] == 0xd65f03c0u32.to_le_bytes()
+}
+
+impl Writer<'_> {
+    pub(super) fn accessor(
+        &self,
+        s: &Step,
+        id: usize,
+        receiver: &str,
+        args: &[String],
+    ) -> Option<String> {
+        if s.ins.flow != Flow::CallIndirect && !self.analysis.specialized.contains_key(&s.ins.pc) {
+            return None;
+        }
+        let m = &self.model.md.methods[id];
+        if m.flags & 0x817 != 0x806 || m.parameters.len() != args.len() {
+            return None;
+        }
+        let d = self.model.md.types.get(m.declaring_type as usize)?;
+        let index = id.checked_sub(d.method_start as usize)?;
+        if index >= d.method_count as usize {
+            return None;
+        }
+        let (set, name) = property(m, index, properties(self.model, d)?)?;
+        let ret = self.model.info(m.return_type as u32)?;
+        if ret.by_ref || (ret.kind == 1) != set {
+            return None;
+        }
+        let discard = if !set
+            && matches!(s.ins.flow, Flow::Jump(_) | Flow::JumpIndirect)
+            && self.model.return_mask(self.id) == 0
+        {
+            "_ = "
+        } else {
+            ""
+        };
+        match (set, args) {
+            (false, []) => Some(format!("{discard}{receiver}.{name}")),
+            (true, [value])
+                if self
+                    .model
+                    .info(m.parameters[0].type_index as u32)
+                    .is_some_and(|t| !t.by_ref) =>
+            {
+                Some(format!("{receiver}.{name} = {value}"))
+            }
+            (false, [index]) if name == "Item" && collection(self.model, id, d) => {
+                Some(format!("{discard}{receiver}[{index}]"))
+            }
+            _ => None,
+        }
+    }
+
+    // Only the read side of List<T>'s private size has this public
+    // representation. Verify the entire property body against the field.
+    pub(super) fn list_count(&self, root: Id, f: Field) -> Option<String> {
+        let model = self.model;
+        if f.width != 4 || f.is_static || model.md.fields.get(f.number)?.name != "_size" {
+            return None;
+        }
+        let ty = model.info(self.analysis.ty(root)? as u32)?;
+        let owner = ty.definition?;
+        let d = model.md.types.get(owner as usize)?;
+        if d.name != "List`1"
+            || ty.kind != 0x15
+            || ty.by_ref
+            || !crate::layout::closed_element(model, ty)
+            || f.number.checked_sub(d.field_start as usize)? >= d.field_count as usize
+        {
+            return None;
+        }
+        let p = properties(model, d)?.iter().find(|p| p.name == "Count")?;
+        let index = u32::try_from(p.get).ok()?;
+        if index >= d.method_count {
+            return None;
+        }
+        let id = d.method_start.checked_add(index)? as usize;
+        let method = model.md.methods.get(id)?;
+        if method.declaring_type != owner
+            || method.name != "get_Count"
+            || method.flags & 0x817 != 0x806
+            || !method.parameters.is_empty()
+            || method.generic_container != -1
+            || model.info(method.return_type as u32)?.kind != 8
+            || model.info(method.return_type as u32)?.by_ref
+            || !collection(model, id, d)
+        {
+            return None;
+        }
+        let (pc, bytes) = model.body(id, 2).ok()?;
+        if model.unique(pc) != Some(id) || !size_leaf(bytes, f.offset) {
+            return None;
+        }
+        let value = self.values.get(root as usize).filter(|v| !v.is_empty())?;
+        Some(format!("{}.Count", guarded(value)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessor_requires_owner_relative_row_and_public_special_name() {
+        let mut method = MethodDef {
+            name: "get_Value".into(),
+            declaring_type: 1,
+            token: 0,
+            return_type: 1,
+            flags: 0x806,
+            impl_flags: 0,
+            slot: 0,
+            generic_container: -1,
+            parameter_start: 0,
+            parameters: vec![],
+        };
+        let props = [PropertyDef {
+            name: "Value".into(),
+            get: 2,
+            set: 7,
+            attributes: 0,
+            token: 0,
+        }];
+        assert_eq!(
+            property(&method, 2, &props),
+            Some((false, "Value".to_owned()))
+        );
+        assert!(property(&method, 7, &props).is_none());
+        method.name = "set_Value".into();
+        assert!(property(&method, 2, &props).is_none());
+        assert_eq!(
+            property(&method, 7, &props),
+            Some((true, "Value".to_owned()))
+        );
+        for f in [0x804, 0x816, 6] {
+            method.flags = f;
+            assert!(property(&method, 7, &props).is_none());
+        }
+        method.flags = 0x806;
+        method.name = "set_Another".into();
+        assert!(property(&method, 7, &props).is_none());
+    }
+
+    #[test]
+    fn count_requires_the_complete_leaf_body_and_exact_field_offset() {
+        let mut bytes = [0xb9401800u32, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(size_leaf(&bytes, 24));
+        assert!(!size_leaf(&bytes, 28));
+        assert!(!size_leaf(&bytes, 25));
+        assert!(!size_leaf(&bytes, 16408));
+        bytes.extend(0xd503201fu32.to_le_bytes());
+        assert!(!size_leaf(&bytes, 24));
+        bytes[0] = 1;
+        assert!(!size_leaf(&bytes[..8], 24));
+    }
+}

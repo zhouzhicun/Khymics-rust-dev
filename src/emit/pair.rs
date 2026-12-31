@@ -492,7 +492,7 @@ impl Writer<'_> {
         let Some(group) = s.written(0).filter(|_| {
             (0..2).any(|r| s.written(r).is_some_and(|id| self.g.uses[id as usize] != 0))
         }) else {
-            c.body.push(format!("{text};"));
+            c.body.push(format!("_ = {text};"));
             return;
         };
         let result = format!("__result_{:X}", s.ins.pc);

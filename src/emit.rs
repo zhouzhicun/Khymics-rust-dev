@@ -9,6 +9,7 @@ mod cursors;
 mod elements;
 mod packed;
 mod pair;
+mod property;
 mod receiver;
 mod runtime;
 mod scalar;
@@ -597,6 +598,37 @@ impl<'a> Writer<'a> {
                 }
                 self.at = i;
                 let op = &self.g.steps[i];
+                if let Some(e) = &self.analysis.enumeration {
+                    if e.hidden.contains(&i) {
+                        continue;
+                    }
+                    if i == e.create {
+                        let local = format!("__enumerator{}", e.current);
+                        let _ = writeln!(
+                            self.decls,
+                            "    {}.Enumerator {local};",
+                            self.model.ty(e.list)
+                        );
+                        c.body
+                            .push(format!("{local} = {}.GetEnumerator();", self.get(op, 0)));
+                        continue;
+                    }
+                    if e.receiver.contains(&i) {
+                        self.values[op.written(0).unwrap() as usize] =
+                            format!("__enumerator{}", e.current);
+                        continue;
+                    }
+                    if i == e.read {
+                        self.assign(
+                            op,
+                            (op.ins.word & 31) as Reg,
+                            format!("__enumerator{}.Current", e.current),
+                            true,
+                            &mut c,
+                        );
+                        continue;
+                    }
+                }
                 if base == Some(i)
                     && !scan
                     && !class_head
@@ -721,6 +753,7 @@ impl<'a> Writer<'a> {
         let mut edge_values = self.boolean_returns();
         self.signed_copies(&mut edge_values);
         self.borrowed_nulls(&mut edge_values);
+        self.enumeration_nulls(&mut edge_values);
         self.array_interval(&mut codes);
         if let Some(fields) = fields
             && !initialized
@@ -888,6 +921,7 @@ impl<'a> Writer<'a> {
                 .is_some();
         if effect
             || !packed_return
+                && (r != crate::graph::SP || self.analysis.enumeration.is_none())
                 && (r != FLAGS || self.g.uses[i] != 1)
                 && (expr.len() > 128
                     || (expr.len() > 26 && (self.g.uses[i] > 1 || self.repeated.contains(&id))))
@@ -1118,6 +1152,8 @@ impl<'a> Writer<'a> {
                     self.model.ty(ty),
                     slot.offset
                 )
+            } else if let Some(k) = self.stack.copied_args.get(&(s.ins.pc, r)) {
+                format!("__stack{k}")
             } else if r < 64 {
                 self.pack(s, r, ty)
             } else if let Some(frame) = self.analysis.stack_interfaces.get(&s.ins.pc) {
@@ -1277,6 +1313,9 @@ impl<'a> Writer<'a> {
                 "(({receiver})({})({arg}))",
                 self.model.ty(formal.type_index)
             );
+        }
+        if let Some(expr) = self.accessor(s, id, &receiver, &args) {
+            return expr;
         }
         if let Some(expr) = self.equality(id, &args) {
             return expr;
@@ -1661,6 +1700,10 @@ impl<'a> Writer<'a> {
                 return;
             }
             let text = self.invocation(s, id);
+            if let Some(k) = self.stack.returned_copies.get(&s.ins.pc) {
+                c.body.push(format!("__stack{k} = {text};"));
+                return;
+            }
             let m = self.analysis.specialized.get(&s.ins.pc).map_or(m, |v| &v.0);
             if let Some(slot) = self
                 .analysis
@@ -1713,7 +1756,7 @@ impl<'a> Writer<'a> {
                         );
                     }
                 } else {
-                    c.body.push(format!("{text};"));
+                    c.body.push(format!("_ = {text};"));
                 }
             } else if mask != 0 {
                 let r = mask.trailing_zeros() as Reg;
@@ -1768,6 +1811,12 @@ impl<'a> Writer<'a> {
                 )?;
                 let value = self.values.get(root as usize).filter(|v| !v.is_empty())?;
                 return Some((format!("{}.{}", guarded(value), member), f.ty));
+            }
+            if s.ins.op == Op::Load
+                && let crate::infer::Access::Member(root, f) = access
+                && let Some(name) = self.list_count(root, f)
+            {
+                return Some((name, f.ty));
             }
             return self.render_access(access, bytes);
         }

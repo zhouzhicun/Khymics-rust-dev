@@ -124,7 +124,7 @@ fn align_up(value: i64, alignment: i64) -> Option<i64> {
     Some(value.checked_add(alignment - 1)? & -alignment)
 }
 
-fn pack(d: &TypeDef) -> Option<i64> {
+pub(crate) fn pack(d: &TypeDef) -> Option<i64> {
     match (d.bitfield >> 6) & 15 {
         0 => Some(8),
         n @ 1..=8 => Some(1 << (n - 1)),

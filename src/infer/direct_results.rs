@@ -22,7 +22,7 @@ impl Analysis {
         facts.specs.get(&self.root(id)).copied()
     }
 
-    fn local_definition(steps: &[Step], reg: u8) -> Option<Id> {
+    pub(super) fn local_definition(steps: &[Step], reg: u8) -> Option<Id> {
         if reg >= 8 {
             return None;
         }
@@ -168,10 +168,14 @@ impl Analysis {
             Some((signature, suffix, owner))
         };
         // A closed result may occupy both words even when every input
-        // remains unchanged. Keep the original argument vector in that case.
+        // remains unchanged. A tail branch can also forward an exact FP
+        // scalar or HFA through v0..v3 without defining new SSA outputs.
+        // Ordinary calls require separate tracking of the produced lanes.
         if result
             && let Some((signature, suffix, owner)) = resolve(high)
-            && m.result_mask(&signature) == 3
+            && (m.result_mask(&signature) == 3
+                || matches!(step.ins.flow, Flow::Jump(_))
+                    && m.result_mask(&signature) & bit(crate::graph::V0) != 0)
             && m.param_mask(&signature) == mask
         {
             return Some(PairSignature {
@@ -253,7 +257,9 @@ impl Analysis {
     }
 
     pub(super) fn direct_results(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
-        if facts.specs.is_empty() || !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
+        // A shared direct call can feed a field access without any indirect
+        // call in its caller. Prove the result from the local MethodInfo.
+        if facts.specs.is_empty() {
             return;
         }
         for block in &g.blocks {
@@ -419,12 +425,72 @@ mod tests {
         assert!(!borrow(0x6b0, 0, nop, init, 1, 4, 0x0a0000)); // integer out
     }
 
-    fn resolve(
+    #[test]
+    fn fp_tail_requires_exact_local_spec_receiver_and_result() {
+        let check = |between, branch, receiver, spec, ret| {
+            let mut input = fixture(false, 0x6b0);
+            input.elf[0x6b8..0x6c0].copy_from_slice(&0x0c0000u64.to_le_bytes());
+            let mut m = Model::load(&input).unwrap();
+            let d = &mut m.md.types[0];
+            d.byval_type = 0;
+            d.generic_container = 0;
+            d.bitfield = 0;
+            let f = &mut m.md.methods[0];
+            f.generic_container = -1;
+            f.parameters.clear();
+            f.flags = 0;
+            f.return_type = 2;
+            let mut caller = f.owned_signature();
+            caller.return_type = ret;
+            m.md.methods.push(caller);
+            m.md.generic_containers = vec![GenericContainer {
+                owner: 0,
+                is_method: false,
+                parameter_start: 0,
+                parameter_count: 1,
+            }];
+            m.md.generic_parameters = vec![GenericParameter {
+                owner: 0,
+                number: 0,
+                name: "T".into(),
+                constraint_start: 0,
+                constraint_count: 0,
+                flags: 0,
+            }];
+            // ldr x1,[x2]; ... ; b 0x4100
+            let bytes = [0xf9400041u32, between, branch]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x4000, &bytes, |_| 1, bit(crate::graph::V0)).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(g.steps[0].written(1).unwrap(), spec);
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.track(&g);
+            a.tags[0] = Tag::Value(receiver);
+            a.direct_pairs(&mut g, &m, 1, &facts);
+            a.specialized.get(&0x4008).map(|(f, _)| f.return_type)
+        };
+        let nop = 0xd503201f;
+        let jump = 0x1400003e;
+        assert_eq!(check(nop, jump, 1, 0, 3), Some(3));
+        assert_eq!(check(nop, jump, 0, 0, 3), None);
+        assert_eq!(check(nop, jump, 1, 1, 3), None);
+        assert_eq!(check(nop, jump, 1, 0, 0), None);
+        assert_eq!(check(0xaa1f03e1, jump, 1, 0, 3), None);
+        assert_eq!(check(nop, 0x9400003e, 1, 0, 3), None);
+    }
+
+    fn resolve_site(
         method: bool,
         actual: u64,
         between: u32,
         spec: u32,
         receiver: i32,
+        consumer: &[u32],
     ) -> Option<(i32, String)> {
         let input = fixture(method, actual);
         let mut m = Model::load(&input).unwrap();
@@ -451,18 +517,13 @@ mod tests {
             constraint_count: 0,
             flags: 0,
         }];
-        // ldr x1,[x2] ; ... ; bl 0x4100 ; ldr x9,[x0] ; blr x9 ; ret
-        let bytes = [
-            0xf9400041u32,
-            between,
-            0x9400003e,
-            0xf9400009,
-            0xd63f0120,
-            0xd65f03c0,
-        ]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
+        // ldr x1,[x2] ; ... ; bl 0x4100 ; consume x0 ; ret
+        let bytes = [0xf9400041u32, between, 0x9400003e]
+            .into_iter()
+            .chain(consumer.iter().copied())
+            .chain([0xd65f03c0])
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
         let g = Graph::build(0x4000, &bytes, |_| 1, 0).unwrap();
         let mut facts = Facts::default();
         facts.specs.insert(g.steps[0].written(1)?, spec);
@@ -476,6 +537,44 @@ mod tests {
         a.specialized
             .remove(&0x4008)
             .map(|(f, s)| (f.return_type, s))
+    }
+
+    fn resolve(
+        method: bool,
+        actual: u64,
+        between: u32,
+        spec: u32,
+        receiver: i32,
+    ) -> Option<(i32, String)> {
+        // ldr x9,[x0] ; blr x9
+        resolve_site(
+            method,
+            actual,
+            between,
+            spec,
+            receiver,
+            &[0xf9400009, 0xd63f0120],
+        )
+    }
+
+    #[test]
+    fn direct_field_load_needs_matching_spec_but_no_indirect_call() {
+        // ldr w0,[x0,24]
+        let check = |actual, between, spec, receiver| {
+            resolve_site(false, actual, between, spec, receiver, &[0xb9401800])
+        };
+        let nop = 0xd503201f;
+        assert_eq!(check(0x6b0, nop, 0, 1), Some((3, String::new())));
+        assert_eq!(check(0x680, nop, 0, 1), None); // conflicting class arguments
+        assert_eq!(check(0x6b0, nop, 0, 0), None); // open receiver
+        assert_eq!(check(0x6b0, nop, 1, 1), None); // missing MethodSpec
+        assert_eq!(check(0x6b0, 0xaa1f03e1, 0, 1), None); // overwritten x1
+        assert_eq!(check(0x6b0, 0x94000020, 0, 1), None); // clobbered by a call
+        assert_eq!(resolve_site(false, 0x6b0, nop, 0, 1, &[]), None); // unused x0
+        assert_eq!(
+            resolve_site(true, 0x6b0, nop, 0, 0, &[0xb9401800]),
+            Some((3, "<object>".into()))
+        );
     }
 
     #[test]

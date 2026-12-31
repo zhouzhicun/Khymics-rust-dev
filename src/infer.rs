@@ -8,6 +8,7 @@ mod delegate;
 pub(crate) use delegate::{declaration as delegate_declaration, invoke as delegate_invoke};
 mod direct_results;
 mod elements;
+mod enumeration;
 pub(crate) use elements::ScalarPath;
 mod generic;
 pub(crate) use generic::Indirect;
@@ -180,6 +181,7 @@ impl Origin {
 }
 #[derive(Default)]
 pub(crate) struct Analysis {
+    pub(crate) enumeration: Option<Box<enumeration::Enumeration>>,
     tags: Vec<Tag>,
     offsets: HashMap<Id, Id>,
     returned_delegates: HashMap<Id, i32>,
@@ -899,6 +901,10 @@ impl Analysis {
                         {
                             if let Some(&t) = facts.classes.get(&out) {
                                 self.tags[out as usize] = Class(t)
+                            } else if let Some(e) =
+                                self.enumeration.as_ref().filter(|e| e.current == out)
+                            {
+                                self.tags[out as usize] = Value(e.element);
                             } else if let Some(&ty) = self.returned_delegates.get(&out) {
                                 self.tags[out as usize] = Value(ty);
                             } else if let Some(&src) = self.reference_spills.get(&out) {
@@ -1042,6 +1048,10 @@ impl Analysis {
             a.reference_spills = stack::reference_spills(g, m);
         }
         a.solve(g, m, method, facts);
+        if let Some(e) = a.enumeration(g, m, facts) {
+            a.enumeration = Some(e);
+            a.solve(g, m, method, facts);
+        }
         a.bind_calls(g, m, facts, method);
         a.bind_context_methods(g, m, facts);
         a.bind_invokers(g, m, method);

@@ -1,5 +1,6 @@
 mod borrow;
 mod dynamic;
+mod forward;
 mod locals;
 mod outgoing;
 #[cfg(test)]
@@ -37,6 +38,8 @@ pub(crate) struct Plan {
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,
     locals: usize,
+    pub(crate) returned_copies: HashMap<u64, usize>,
+    pub(crate) copied_args: HashMap<(u64, Reg), usize>,
     pub(crate) typed: HashMap<usize, i32>,
     pub(crate) retired_links: Vec<Id>,
     pub(crate) reference_loads: HashSet<Id>,
@@ -432,6 +435,9 @@ impl Scan {
             if slot.blocked || slot.sites.iter().any(|s| s.load(g)) {
                 return;
             }
+        }
+        if let Some((m, a)) = managed {
+            self.forwarded(g, m, a, plan);
         }
         for b in &g.blocks {
             for phi in &b.phis {
