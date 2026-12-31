@@ -579,49 +579,6 @@ impl Writer<'_> {
         }
     }
 
-    // Retype the incoming edge copies of a return-only Boolean phi.
-    // Keep the terminal as a plain local so the structurer can still
-    // share the return. Every changed word must be private to this phi.
-    pub(super) fn boolean_returns(&mut self) {
-        if self.bool_outputs.is_empty() {
-            return;
-        }
-        for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
-            if !self.bool_outputs.contains(&p.id) || p.reg != 0 {
-                continue;
-            }
-            let mut changes = std::collections::HashMap::<Id, (u32, String)>::new();
-            let known = p.args.iter().all(|&(pred, input)| {
-                let word = &self.values[input as usize];
-                if pred.is_none() || word.is_empty() {
-                    return false;
-                }
-                if let Some((count, _)) = changes.get_mut(&input) {
-                    *count += 1;
-                    return true;
-                }
-                let expr = if let Some(predicate) = self.bool_masks.get(&input) {
-                    predicate.clone()
-                } else if let Some(bit @ (0 | 1)) = imm(word) {
-                    (bit == 1).to_string()
-                } else {
-                    return self.managed_bool(input);
-                };
-                changes.insert(input, (1, expr));
-                true
-            });
-            if known
-                && changes
-                    .iter()
-                    .all(|(&id, (count, _))| id > MEM as Id && self.g.uses[id as usize] == *count)
-            {
-                for (id, (_, expr)) in changes {
-                    self.values[id as usize] = expr;
-                }
-            }
-        }
-    }
-
     // CSET produces exactly 0 or 1. An AND with one canonical operand
     // observes only bit zero of the other. ORR and EOR require both
     // inputs to be canonical. Use eager C# operators to preserve reads.

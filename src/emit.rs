@@ -1,6 +1,7 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 mod arithmetic;
 mod barrier;
+mod boolean;
 mod condition;
 mod constructors;
 mod cursors;
@@ -96,7 +97,7 @@ pub(crate) fn recover_member(
     let mut analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
     analysis.direct_pairs(&mut graph, model, id, &facts);
     let incoming = model.param_mask(&model.md.methods[id]);
-    graph.refine_arguments(incoming, |s| {
+    let unresolved = graph.refine_arguments(incoming, |s| {
         if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
             return Some((
                 model.param_mask(def)
@@ -126,11 +127,7 @@ pub(crate) fn recover_member(
         }
         None
     });
-    graph.limit_unknown_inputs(model, |pc, target| {
-        analysis.specialized.contains_key(&pc)
-            || analysis.calls.contains_key(&pc)
-            || facts.init.contains(&target)
-    });
+    graph.limit_unknown_inputs(model, &unresolved);
     let (source, opaque, unresolved_calls) = if let Some(fields) = fields {
         Writer::new(model, &graph, id, facts, analysis).render(Some(fields))?
     } else {
@@ -687,7 +684,7 @@ impl<'a> Writer<'a> {
             }
             phis.push_str(";\n");
         }
-        self.boolean_returns();
+        let edge_values = self.boolean_returns();
         self.array_interval(&mut codes);
         if let Some(fields) = fields
             && !initialized
@@ -698,7 +695,7 @@ impl<'a> Writer<'a> {
             *fields = plan;
             return Ok((source, self.opaque, self.calls));
         }
-        let body = projected(self.g, codes, &self.values, &self.lookup);
+        let body = projected(self.g, codes, &self.values, &self.lookup, &edge_values);
         let source = format!(
             "{}{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),

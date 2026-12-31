@@ -33,16 +33,31 @@ pub(super) fn member(
     start: i64,
     bytes: i64,
     load: bool,
+    addressable: bool,
 ) -> Option<Access> {
     let object = m.info(ty as u32)?;
     let class = m.md.types.get(object.definition? as usize)?;
-    if start < 16
-        || !matches!(bytes, 1 | 2 | 4 | 8)
-        || !matches!(object.kind, 0x12 | 0x15)
-        || !reference(m, object)
-        || class.flags & 0x30 != 0
-        || class.bitfield & 1 != 0
+    let unboxed = class.bitfield & 1 != 0;
+    let start = if unboxed {
+        // Native offsets are relative to the unboxed payload, registration
+        // offsets include the header. Never adjust twice at either level.
+        if !addressable
+            || start < 0
+            || class.bitfield & 3 != 1
+            || class.flags & 0x18 != 8
+            || object.by_ref
+            || !matches!(object.kind, 0x11 | 0x15)
+        {
+            return None;
+        }
+        start.checked_add(16)?
+    } else if matches!(object.kind, 0x12 | 0x15) && reference(m, object) && class.flags & 0x30 == 0
     {
+        start
+    } else {
+        return None;
+    };
+    if start < 16 || !matches!(bytes, 1 | 2 | 4 | 8) {
         return None;
     }
     let parent = container(fields(m, ty)?, start, bytes)?;
@@ -51,6 +66,12 @@ pub(super) fn member(
     }
     let inner = m.info(parent.ty as u32)?;
     if !matches!(inner.kind, 0x11 | 0x15) || inner.by_ref {
+        return None;
+    }
+    if unboxed
+        && (!crate::layout::complete_value(m, object, width(m, object)?)
+            || !crate::layout::complete_value(m, inner, parent.width))
+    {
         return None;
     }
     let record = m.md.types.get(inner.definition? as usize)?;
@@ -70,6 +91,28 @@ pub(super) fn member(
             || reference(m, value) && crate::layout::closed_element(m, value))
     {
         return None;
+    }
+    if unboxed {
+        for (owner, field) in [(class, parent), (record, leaf)] {
+            let declared = m.md.fields.get(field.number)?;
+            let ty = m.info(declared.type_index as u32)?;
+            if ty.attributes & 0x57 != 6 || owner.field_count > 1024 {
+                return None;
+            }
+            let members = m.md.fields.get(
+                owner.field_start as usize
+                    ..owner.field_start.checked_add(owner.field_count)? as usize,
+            )?;
+            let name = crate::model::ident(&declared.name);
+            if members
+                .iter()
+                .filter(|f| crate::model::ident(&f.name) == name)
+                .count()
+                != 1
+            {
+                return None;
+            }
+        }
     }
     // A readonly outer struct may be copied by C# on mutation. Never
     // synthesize a write through a path that cannot denote mutable storage.

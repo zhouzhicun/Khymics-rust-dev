@@ -36,6 +36,24 @@ fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> Option<
     {
         return None;
     }
+    let pc = pair_constructor(m, owner, a, b, first, second)?;
+    let code = m.native.bytes_at(pc, 64)?;
+    writes(code, pc, a.width, b.width, |to| {
+        m.helpers
+            .get(&to)
+            .is_some_and(|h| h.name == "il2cpp_codegen_write_barrier_dirty")
+    })
+    .then_some(())
+}
+
+fn pair_constructor(
+    m: &Model<'_>,
+    owner: u32,
+    a: &Field,
+    b: &Field,
+    first: TypeInfo,
+    second: TypeInfo,
+) -> Option<u64> {
     let ctors = m.layout_ctors.get(&owner)?;
     let mut found = None;
     // Check the exact MethodSpec or the canonical reference-sharing form.
@@ -77,14 +95,155 @@ fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> Option<
             return None;
         }
     }
-    let pc = found?;
-    let code = m.native.bytes_at(pc, 64)?;
-    writes(code, pc, a.width, b.width, |to| {
+    found
+}
+
+/// A two-parameter generic may place a large indirect record before
+/// an integer. Do not infer the order of an auto-layout instantiation
+/// from its size. Require its closed constructor to prove both offsets.
+pub(crate) fn indirect_prefix(
+    m: &Model<'_>,
+    ty: i32,
+    result: TypeInfo,
+    bytes: i64,
+) -> Option<usize> {
+    let t = m.info(ty as u32)?;
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    if t.by_ref
+        || t.kind != 0x15
+        || d.flags & 0x18 != 0
+        || d.bitfield & 3 != 1
+        || d.field_count != 2
+        || pack(d)? != 8
+        || !closed_element(m, t)
+        || !m.layout_ctors.contains_key(&owner)
+        || !(24..=64).contains(&bytes)
+        || bytes % 8 != 0
+    {
+        return None;
+    }
+    let [a, b] = fields(m, ty)? else { return None };
+    let first = m.info(a.ty as u32)?;
+    let second = m.info(b.ty as u32)?;
+    let raw = m.info(m.md.fields.get(a.number)?.type_index as u32)?;
+    if first.kind != 0x11
+        || first.by_ref
+        || result.by_ref
+        || result.kind != first.kind
+        || result.data != first.data
+        || first.definition != result.definition
+        || !complete_value(m, first, bytes)
+        || !matches!(second.kind, 8 | 9)
+        || second.by_ref
+        || raw.attributes & 0x57 != 6
+        || [a.ty, b.ty] != arguments(m, t, d)?.as_slice()
+        || [a.width, b.width] != [bytes, 4]
+        || [a.offset, b.offset] != [HEADER, HEADER + bytes]
+    {
+        return None;
+    }
+    let pc = pair_constructor(m, owner, a, b, first, second)?;
+    let code = m.native.bytes_at(pc, 96)?;
+    prefix_writes(code, pc, bytes, |to| {
         m.helpers
             .get(&to)
             .is_some_and(|h| h.name == "il2cpp_codegen_write_barrier_dirty")
     })
-    .then_some(())
+    .then_some(a.number)
+}
+
+// The constructor receives a copy in X1 and the scalar in W2. Track
+// register identity through scheduling, and match every destination
+// byte exactly once. A barrier may separate the two member stores.
+fn prefix_writes(code: &[u8], pc: u64, bytes: i64, barrier: impl Fn(u64) -> bool) -> bool {
+    use Value::*;
+    let mut regs = [Unknown; 64];
+    regs[0] = This(0);
+    regs[1] = First;
+    regs[2] = Second;
+    let mut words = 0u16;
+    let mut scalar = false;
+    for (i, w) in code.as_chunks::<4>().0.iter().take(24).enumerate() {
+        let word = u32::from_le_bytes(*w);
+        let ins = decode(word, pc + 4 * i as u64);
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let rm = ((word >> 16) & 31) as usize;
+        let rt2 = ((word >> 10) & 31) as usize;
+        match ins.flow {
+            Flow::Return if word == 0xd65f03c0 => return scalar && words == (1 << (bytes / 8)) - 1,
+            Flow::Call(to) if barrier(to) && regs[0] == This(0) => {
+                regs[..19].fill(Unknown);
+                regs[30..].fill(Unknown);
+            }
+            Flow::Next if word & 0xffe0_ffe0 == 0xaa00_03e0 && rd != 31 => regs[rd] = regs[rm],
+            Flow::Next if word & 0xffe0_ffe0 == 0x2a00_03e0 && rd != 31 && regs[rm] == Second => {
+                regs[rd] = Second
+            }
+            Flow::Next
+                if rn == 31
+                    && ins.memory.is_some()
+                    && ins.operands.first().is_some_and(|s| s.starts_with('x'))
+                    && matches!(ins.mnemonic.as_str(), "str" | "stp" | "ldr" | "ldp") =>
+            {
+                if ins.mnemonic.starts_with('l') {
+                    regs[rd] = Unknown;
+                    if ins.mnemonic == "ldp" {
+                        regs[rt2] = Unknown;
+                    }
+                }
+            }
+            Flow::Next => {
+                let Some(mem) = ins.memory.as_ref() else {
+                    return false;
+                };
+                if mem.index.is_some() || mem.writeback || mem.post_index || mem.offset < 0 {
+                    return false;
+                }
+                if word & 0xffc0_0000 == 0xb900_0000
+                    && regs[rn] == This(0)
+                    && regs[rd] == Second
+                    && mem.offset == bytes
+                    && !scalar
+                {
+                    scalar = true;
+                    continue;
+                }
+                let Some((width, n)) = crate::stack::layout(&ins) else {
+                    return false;
+                };
+                let load = matches!(ins.mnemonic.as_str(), "ldr" | "ldp");
+                if !load && !matches!(ins.mnemonic.as_str(), "str" | "stp")
+                    || regs[rn] != if load { First } else { This(0) }
+                    || mem.offset % 8 != 0
+                    || mem.offset + width * n as i64 > bytes
+                    || n == 2 && rd == rt2
+                {
+                    return false;
+                }
+                for (j, &r) in [rd, rt2].iter().take(n).enumerate() {
+                    let r = match (width, ins.operands[j].as_bytes().first()) {
+                        (8, Some(b'x')) if r < 31 && r != rn => r,
+                        (16, Some(b'q')) => 32 + r,
+                        _ => return false,
+                    };
+                    let off = mem.offset + j as i64 * width;
+                    if load {
+                        regs[r] = Chunk(off);
+                    } else {
+                        let mask = ((1u16 << (width / 8)) - 1) << (off / 8);
+                        if regs[r] != Chunk(off) || words & mask != 0 {
+                            return false;
+                        }
+                        words |= mask;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -422,4 +581,32 @@ fn mixed_records_follow_the_abi_and_require_the_reference_store() {
         [12, 8]
     ));
     assert!(check(&[0x29000801, 0xf8008c03, 0x1400003e], [9, 8]));
+}
+
+#[test]
+fn indirect_prefix_requires_exact_chunk_map_and_trailing_scalar() {
+    let words = [
+        0xad400021, 0x2a0203f3, 0xf9401028, 0xaa1f03e1, 0xaa0003f4, 0xf9001008, 0xad000001,
+        0x94000001, 0xb9002a93, 0xd65f03c0,
+    ];
+    let check = |ops: &[u32], bytes, allowed| {
+        let code = ops.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        prefix_writes(&code, 0x1000, bytes, |_| allowed)
+    };
+    assert!(check(&words, 40, true));
+    assert!(!check(&words, 32, true));
+    assert!(!check(&words, 40, false));
+    for (i, w) in [
+        (0, 0xad400401),
+        (1, 0x2a0303f3),
+        (2, 0xf9400c28),
+        (4, 0xaa0103f4),
+        (5, 0xf9000c08),
+        (6, 0xad000400),
+        (8, 0xb9002693),
+    ] {
+        let mut bad = words;
+        bad[i] = w;
+        assert!(!check(&bad, 40, true), "{w:x}");
+    }
 }

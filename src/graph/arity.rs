@@ -207,18 +207,15 @@ impl Graph {
     pub(crate) fn ignores_context(m: &Model<'_>, addr: u64) -> bool {
         inputs(m, addr).is_some_and(|s| s.reads & bit(1) == 0)
     }
-    pub(crate) fn limit_unknown_inputs(&mut self, m: &Model<'_>, bound: impl Fn(u64, u64) -> bool) {
+    pub(crate) fn limit_unknown_inputs(&mut self, m: &Model<'_>, unresolved: &[usize]) {
         let mut cache = HashMap::new();
         let mut changed = false;
-        for s in &mut self.steps {
+        for &i in unresolved {
+            let s = &mut self.steps[i];
             let Flow::Call(addr) = s.ins.flow else {
                 continue;
             };
-            if m.helpers.contains_key(&addr)
-                || m.unique(addr).is_some()
-                || bound(s.ins.pc, addr)
-                || !s.inputs.iter().any(|&(r, _)| BANK & bit(r) != 0)
-            {
+            if !s.inputs.iter().any(|&(r, _)| BANK & bit(r) != 0) {
                 continue;
             }
             if cache.len() >= 64 && !cache.contains_key(&addr) {

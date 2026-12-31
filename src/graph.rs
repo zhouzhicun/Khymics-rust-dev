@@ -534,15 +534,58 @@ impl Graph {
         &mut self,
         incoming: u128,
         signature: impl Fn(&Step) -> Option<(u128, u128)>,
-    ) {
+    ) -> Vec<usize> {
+        // Resolve each call once, before pruning any of its operands.
+        // A fully bound method needs no definition bitmap, no scan over
+        // call clobbers and no worklist for speculative argument phis.
+        let mut returns = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut changed = false;
+        for (i, step) in self.steps.iter_mut().enumerate() {
+            let mask = match step.ins.flow {
+                Flow::Call(_) | Flow::CallIndirect => {
+                    let sig = signature(step);
+                    returns.push(sig.map_or(bit(0) | bit(V0), |x| x.1));
+                    let Some((args, _)) = sig else {
+                        unresolved.push(i);
+                        continue;
+                    };
+                    args | bit(MEM)
+                }
+                Flow::JumpIndirect => signature(step).map_or(0, |x| x.0),
+                _ => continue,
+            } | step.ins.register_masks().0;
+            let original = step.inputs.len();
+            step.inputs.retain(|&(r, _)| mask & bit(r) != 0);
+            changed |= original != step.inputs.len();
+        }
+        if !unresolved.is_empty() {
+            let defined = self.argument_definitions(incoming, &returns);
+            for &i in &unresolved {
+                let step = &mut self.steps[i];
+                let required = step.ins.register_masks().0 | bit(MEM);
+                let original = step.inputs.len();
+                step.inputs
+                    .retain(|&(r, id)| required & bit(r) != 0 || defined[id as usize]);
+                changed |= original != step.inputs.len();
+            }
+        }
+        if changed {
+            self.uses = retain_live(&mut self.blocks, &self.steps, self.uses.len());
+        }
+        unresolved
+    }
+
+    fn argument_definitions(&self, incoming: u128, returns: &[u128]) -> Vec<bool> {
         let mut defined = vec![false; self.uses.len()];
         for r in regs(incoming) {
             defined[r as usize] = true
         }
+        let mut returns = returns.iter();
         for step in &self.steps {
             let call = matches!(step.ins.flow, Flow::Call(_) | Flow::CallIndirect);
             let results = if call {
-                signature(step).map_or(bit(0) | bit(V0), |x| x.1)
+                *returns.next().expect("one output mask per call")
             } else {
                 u128::MAX
             };
@@ -577,29 +620,9 @@ impl Graph {
                 }
             }
         }
-        let mut changed = false;
-        for s in &mut self.steps {
-            let mask = match s.ins.flow {
-                Flow::Call(_) | Flow::CallIndirect => signature(s).map(|x| x.0),
-                Flow::JumpIndirect => Some(signature(s).map_or(0, |x| x.0)),
-                _ => continue,
-            };
-            let required = s.ins.register_masks().0
-                | if s.ins.flow == Flow::JumpIndirect {
-                    0
-                } else {
-                    bit(MEM)
-                };
-            let original = s.inputs.len();
-            s.inputs.retain(|&(r, id)| {
-                required & bit(r) != 0 || mask.map_or(defined[id as usize], |m| m & bit(r) != 0)
-            });
-            changed |= original != s.inputs.len();
-        }
-        if changed {
-            self.uses = retain_live(&mut self.blocks, &self.steps, self.uses.len());
-        }
+        defined
     }
+
     pub fn dump(&self) -> String {
         let mut out = String::new();
         for (b, block) in self.blocks.iter().enumerate() {
@@ -827,6 +850,40 @@ mod tests {
         let g = graph(&[0xd2800020, 0xffffffff, 0xd65f03c0]);
         assert_eq!(g.steps[1].ins.mnemonic, ".word");
         assert_eq!(g.steps[2].read(0), g.steps[1].written(0));
+    }
+
+    #[test]
+    fn resolve_each_signature_once_and_keep_only_possible_unknown_arguments() {
+        let words = [0xd63f0020, 0xd63f0040, 0xd65f03c0];
+        for known in [true, false] {
+            let mut g = graph(&words);
+            let calls = std::cell::Cell::new(0);
+            let unknown = g.refine_arguments(0, |s| {
+                calls.set(calls.get() + 1);
+                if s.ins.word == words[0] {
+                    Some((bit(0), bit(3)))
+                } else if known {
+                    Some((bit(4), 0))
+                } else {
+                    None
+                }
+            });
+            assert_eq!(calls.get(), 2);
+            assert_eq!(unknown, if known { vec![] } else { vec![1] });
+            assert!(g.steps[0].read(0).is_some() && g.steps[0].read(1).is_some());
+            assert_eq!(g.steps[1].read(2), g.steps[0].written(2));
+            assert_eq!(g.steps[1].read(3).is_some(), !known);
+            assert_eq!(g.steps[1].read(4).is_some(), known);
+            assert_eq!(g.steps[1].read(MEM), g.steps[0].written(MEM));
+            assert!(g.steps[1].read(0).is_none());
+            for r in 0..8 {
+                let id = g.steps[0].written(r).unwrap();
+                assert_eq!(
+                    g.uses[id as usize],
+                    u32::from(g.steps[1].read(r) == Some(id))
+                );
+            }
+        }
     }
 
     #[test]

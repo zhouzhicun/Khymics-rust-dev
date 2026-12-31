@@ -267,7 +267,7 @@ fn projection_preserves_an_interleaved_business_branch_and_its_phi() {
         redirect: HashMap::from([(1, 5)]),
         ..Default::default()
     };
-    let src = projected(&g, codes, &values, &plan);
+    let src = projected(&g, codes, &values, &plan, &EdgeValues::new());
     for text in ["B0;", "B1;", "B4;", "B5;", "B6;", "p6 = v4;", "p6 = v5;"] {
         assert_eq!(src.matches(text).count(), 1, "{src}");
     }
@@ -302,4 +302,25 @@ fn metadata_guard_keeps_its_shared_plain_return_including_inside_an_arm() {
             assert_eq!(text.matches("B4;").count(), 1, "{text}");
         }
     }
+}
+
+#[test]
+fn edge_overrides_survive_renumbering_and_parallel_copies() {
+    let (mut g, mut codes, mut values) = graph(&[&[1, 4], &[2, 3], &[5], &[5], &[6], &[6], &[]]);
+    codes[1].condition = None;
+    g.blocks[6].phis.push(Phi {
+        reg: 1,
+        id: 14,
+        args: vec![(Some(4), 11), (Some(5), 12)],
+    });
+    values.push("other".into());
+    let plan = crate::infer::lookup::LookupPlan {
+        skip: vec![false, false, true, true, false, false, false],
+        redirect: HashMap::from([(1, 5)]),
+        ..Default::default()
+    };
+    let edges = EdgeValues::from([((4, 6), "false".into())]);
+    let src = projected(&g, codes, &values, &plan, &edges);
+    assert!(src.contains("(p6, other) = (false, v4);"), "{src}");
+    assert!(src.contains("(p6, other) = (v5, v5);"), "{src}");
 }

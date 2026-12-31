@@ -191,6 +191,9 @@ pub(crate) struct Analysis {
     integer_conversions: HashMap<Id, (bool, i64)>,
     indexed_constants: HashMap<Id, u64>,
     pub stack_interfaces: HashMap<u64, indirect::Outgoing>,
+    // Exact incoming addresses only. A value-type tag alone could instead
+    // name a scalar, a register aggregate, or the result of a previous load.
+    addressable_values: [bool; 8],
     pub calls: HashMap<u64, usize>,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub invokers: HashMap<u64, invoker::Invocation>,
@@ -461,7 +464,18 @@ impl Analysis {
                     {
                         return Some(Access::Member(0, f));
                     }
-                    nested::member(m, a.root, t, offset, bytes, load)
+                    nested::member(
+                        m,
+                        a.root,
+                        t,
+                        offset,
+                        bytes,
+                        load,
+                        self.addressable_values
+                            .get(a.root as usize)
+                            .copied()
+                            .unwrap_or(false),
+                    )
                 } else {
                     None
                 }
@@ -750,6 +764,9 @@ impl Analysis {
                     .info(t as u32)
                     .and_then(|i| crate::layout::referenced_struct(m, i))
             {
+                if r < 8 && m.info(t as u32).is_some_and(|i| i.attributes & 3 == 0) {
+                    self.addressable_values[r as usize] = true;
+                }
                 self.tags[r as usize] = Value(storage);
                 continue;
             }
@@ -763,6 +780,14 @@ impl Analysis {
                                 && width(m,i).is_some_and(|size|size>16) && m.hfa(t).is_none())
                     }))
             {
+                if r < 8
+                    && m.info(t as u32).is_some_and(|i| {
+                        matches!(i.kind, 0x11 | 0x15)
+                            && (label == "this" || crate::layout::indirect_size(m, i).is_some())
+                    })
+                {
+                    self.addressable_values[r as usize] = true;
+                }
                 self.tags[r as usize] = Value(t)
             } else if r < 7 {
                 for (i, ty) in reference_words(t).into_iter().enumerate() {

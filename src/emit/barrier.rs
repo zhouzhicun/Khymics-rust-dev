@@ -250,25 +250,76 @@ impl Writer<'_> {
             .is_some_and(|(slot, tail)| self.paired_store(block, index, slot, tail).is_some())
     }
 
+    // A primitive write to another field of this receiver neither
+    // publishes a reference nor reaches a safepoint. Require the actual
+    // member access and the exact byte interval, including writebacks.
+    fn scalar_store_range(&self, s: &Step) -> Option<std::ops::Range<i64>> {
+        if s.ins.op != Op::Store || self.stack.get(&s.ins.pc).is_some() {
+            return None;
+        }
+        let (bytes, 1) = crate::stack::layout(&s.ins)? else {
+            return None;
+        };
+        let Access::Member(0, field) = self.analysis.access(self.model, s, 0, bytes)? else {
+            return None;
+        };
+        let info = self.model.info(field.ty as u32)?;
+        if info.by_ref
+            || !matches!(info.kind, 2..=13)
+            || field.width != bytes
+            || field.offset != self.analysis.receiver_offset(s)?
+            || field.offset < 16
+            || self.managed_access(s, 0, bytes).is_none()
+        {
+            return None;
+        }
+        Some(field.offset..field.offset.checked_add(bytes)?)
+    }
+
     fn paired_store(&self, block: &Block, index: usize, slot: Id, tail: bool) -> Option<&Step> {
         let call = &self.g.steps[index];
-        // No intervening observable access, call, or branch. Argument
-        // preparation and the actual write are still emitted.
-        let store = self.g.steps[block.ops.start..index]
-            .iter()
-            .rev()
-            .find(|s| {
-                !(matches!(
-                    s.ins.mnemonic.as_str(),
-                    "mov" | "movz" | "movn" | "movk" | "add" | "sub" | "nop"
-                ) || tail && self.private_restore(s))
-            })?;
+        // Keep the stores in their original order. Do not cross reads,
+        // calls, other references, or a break in the memory SSA chain.
+        // An external B itself has no implicit MEM input.
+        let mut reaching = if tail { None } else { Some(call.read(MEM)?) };
+        let mut scalars = Vec::new();
+        let mut prior = self.g.steps[block.ops.start..index].iter().rev();
+        let store = loop {
+            let s = prior.next()?;
+            if matches!(
+                s.ins.mnemonic.as_str(),
+                "mov" | "movz" | "movn" | "movk" | "add" | "sub" | "nop"
+            ) || tail && self.private_restore(s)
+            {
+                continue;
+            }
+            let written = s.written(MEM)?;
+            if reaching.is_some_and(|id| id != written) {
+                return None;
+            }
+            let Some(range) = self.scalar_store_range(s) else {
+                break s;
+            };
+            if scalars.len() >= 8 {
+                return None;
+            }
+            scalars.push(range);
+            reaching = Some(s.read(MEM)?);
+        };
+        if !scalars.is_empty() {
+            let start = self.analysis.receiver_offset(store)?;
+            let end = start.checked_add(8)?;
+            if start < 16
+                || !matches!(
+                    self.analysis.access(self.model, store, 0, 8)?,
+                    Access::Member(0, _)
+                )
+                || scalars.iter().any(|r| r.start < end && r.end > start)
+            {
+                return None;
+            }
+        }
         if !matches!(store.ins.mnemonic.as_str(), "str" | "stur")
-            // An external B has no implicit MEM input. Its immediately
-            // preceding store is the reaching definition because the
-            // intervening instructions cannot write memory.
-            || store.written(MEM).is_none()
-            || (!tail && store.written(MEM) != call.read(MEM))
             || !store
                 .ins
                 .operands
@@ -324,7 +375,7 @@ mod tests {
 
     const DIRTY: Helper = Helper::new("il2cpp_codegen_write_barrier_dirty", 1, false);
     fn source(sequence: &[u32], helper: Option<Helper>, reference: bool, live: bool) -> String {
-        fixture(sequence, helper, reference, live, false)
+        fixture(sequence, helper, reference, live, false, false)
     }
     fn fixture(
         sequence: &[u32],
@@ -332,6 +383,7 @@ mod tests {
         reference: bool,
         live: bool,
         static_field: bool,
+        extra_scalar: bool,
     ) -> String {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
@@ -342,11 +394,21 @@ mod tests {
             elf[if reference { 0x688 } else { 0x6a8 }] |= 0x10; // FIELD_ATTRIBUTE_STATIC
             elf[0x780..0x788].copy_from_slice(&0x2000_0003u64.to_le_bytes()); // TypeInfo #1
         }
+        if extra_scalar {
+            elf[0x6f4..0x6f8].copy_from_slice(&24u32.to_le_bytes());
+        }
         let pair = Inputs {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
         };
         let mut model = Model::load(&pair).unwrap();
+        if extra_scalar {
+            let mut f = model.md.fields[0].clone();
+            f.name = "Number".into();
+            f.type_index = 2;
+            model.md.fields.insert(1, f);
+            model.md.types[0].field_count = 2;
+        }
         model.md.types[0].byval_type = 1;
         model.md.fields[0].type_index = if reference { 0 } else { 2 };
         model.md.methods[0].parameters[0].type_index = 0;
@@ -382,7 +444,8 @@ mod tests {
     const ADD: u32 = 0x91004000; // add x0,x0,#16
     #[test]
     fn static_reference_needs_the_same_storage_and_offset() {
-        let src = |seq: &[u32], reference, live| fixture(seq, Some(DIRTY), reference, live, true);
+        let src =
+            |seq: &[u32], reference, live| fixture(seq, Some(DIRTY), reference, live, true, false);
         for seq in [
             &[STORE, ADD][..],
             &[ADD, 0xf9000001], // store through a computed address
@@ -428,7 +491,7 @@ mod tests {
             // in both chains, with different registers for their results.
             let mut seq = vec![0xd0ffffe9, 0xf943c128, 0xf9405d00, STORE];
             seq.extend_from_slice(middle);
-            fixture(&seq, Some(DIRTY), reference, live, true)
+            fixture(&seq, Some(DIRTY), reference, live, true, false)
         };
         let matched = [0xf943c128, 0xf9405d00, ADD];
         let src = run(&matched, true, false);
@@ -449,6 +512,27 @@ mod tests {
         }
         assert!(run(&matched, false, false).contains(DIRTY.name));
         assert!(run(&matched, true, true).contains(DIRTY.name));
+    }
+
+    #[test]
+    fn card_mark_can_follow_a_disjoint_primitive_member_of_this() {
+        let src = |words: &[u32]| fixture(words, Some(DIRTY), true, false, false, true);
+        let code = src(&[STORE, 0xf9000c1f, ADD]);
+        assert!(
+            code.contains("this.Number =")
+                && code.contains("this.Field =")
+                && !code.contains(DIRTY.name),
+            "{code}"
+        );
+        for seq in [
+            &[STORE, 0xf9400c08, ADD][..],    // read
+            &[STORE, 0xb900181f, ADD],        // partial primitive
+            &[STORE, 0xf9000c1f, 0x91006000], // mismatched mark
+            &[STORE, 0xf9000c3f, ADD],        // other receiver
+            &[STORE, 0xb900101f, ADD],        // overlaps reference
+        ] {
+            assert!(src(seq).contains(DIRTY.name), "{seq:x?}");
+        }
     }
 
     #[test]

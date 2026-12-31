@@ -491,6 +491,35 @@ fn guarded_bounds(ins: &Decoded, guard: usize, entry: u64, cross_block: bool) ->
     })
 }
 
+// Relative offsets can be extended either by the indexed load or by
+// the address ADD, before scaling. For extended-register ADD accept
+// only an exact-width extension of a raw W load. A narrower extension
+// would discard part of the row; a wider one can change its sign.
+fn relative_row(load: u32, sum: u32) -> Option<(usize, bool, u32)> {
+    let (width, signed) = match load & 0xffe0_0c00 {
+        0x3860_0800 => (1, false), // LDRB W
+        0x7860_0800 => (2, false), // LDRH W
+        0xb860_0800 => (4, false), // LDR W
+        0x38a0_0800 => (1, true),  // LDRSB X
+        0x78a0_0800 => (2, true),  // LDRSH X
+        0xb8a0_0800 => (4, true),  // LDRSW X
+        _ => return None,
+    };
+    let (signed, shift) = match sum & 0xffe0_0000 {
+        0x8b00_0000 => (signed, (sum >> 10) & 63), // ADD Xd,Xn,Xm,LSL
+        0x8b20_0000 if !signed => {
+            // UXTB/H/W and SXTB/H/W encode log2(row bytes) in option[1:0].
+            let option = (sum >> 13) & 7;
+            if 1 << (option & 3) != width {
+                return None;
+            }
+            (option & 4 != 0, (sum >> 10) & 7)
+        }
+        _ => return None,
+    };
+    matches!(shift, 0 | 2).then_some((width, signed, shift))
+}
+
 pub(super) fn recognize<'a>(
     ins: &Decoded,
     (guard, block): (Option<usize>, std::ops::Range<usize>),
@@ -530,27 +559,14 @@ pub(super) fn recognize<'a>(
     };
     let add = d.def(branch, rn(br.word))?;
     let sum = ins.get(add)?.word;
-    let shift = (sum >> 10) & 63;
-    if sum & 0xffe0_0000 != 0x8b00_0000 || !matches!(shift, 0 | 2) {
-        return None;
-    }
     let anchor = d.address(add, rn(sum))?;
     let load = d.def(add, rm(sum))?;
     if load < start {
         return None;
     }
     let word = ins.get(load)?.word;
-    // Integer LDRB/H/W or sign-extended LDRSB/H/SW into X, register
-    // offset form only. Stride must match the exact element width.
-    let (width, signed) = match word & 0xffe0_0c00 {
-        0x3860_0800 => (1, false),
-        0x7860_0800 => (2, false),
-        0xb860_0800 => (4, false),
-        0x38a0_0800 => (1, true),
-        0x78a0_0800 => (2, true),
-        0xb8a0_0800 => (4, true),
-        _ => return None,
-    };
+    let (width, signed, shift) = relative_row(word, sum)?;
+    // Register offset form only. Stride must match the exact row width.
     let extend = (word >> 13) & 7;
     let index = rm(word);
     if index == 31
@@ -882,6 +898,84 @@ mod tests {
             .flat_map(i32::to_le_bytes)
             .collect();
         assert_eq!(build(&signed, &table).blocks[1].edges, dispatch.edges);
+    }
+
+    #[test]
+    fn relative_offsets_extend_at_the_add_before_scaling() {
+        // LDRB/H/W reads a raw row. ADD X9,X9,W10,{S,U}XT{B,H,W}
+        // determines signedness, even though the load zero-extends.
+        for (width, load, add) in [
+            (1, 0x3861690a, 0x8b2a0129),
+            (2, 0x7861790a, 0x8b2a2129),
+            (4, 0xb861790a, 0x8b2a4129),
+        ] {
+            for scale in [0, 2] {
+                for signed in [false, true] {
+                    let mut words = WORDS;
+                    let mut delta = 8i32 >> scale;
+                    if signed {
+                        words[4] = 0x100000c9; // adr x9,default
+                        delta = -delta;
+                    }
+                    words[5] = load;
+                    words[6] = add | (u32::from(signed) << 15) | (scale << 10);
+                    let table: Vec<_> = [delta, 0, delta]
+                        .into_iter()
+                        .flat_map(|row| row.to_le_bytes().into_iter().take(width))
+                        .collect();
+                    let g = build(&words, &table);
+                    let b = &g.blocks[1];
+                    let (first, second) = if signed {
+                        (0x4020, 0x4028)
+                    } else {
+                        (0x4028, 0x4020)
+                    };
+                    let sw = b.switch.as_ref().unwrap();
+                    assert_eq!(sw.cases, [(first, vec![0, 2]), (second, vec![1])]);
+                    assert!(b.ops.clone().all(|i| sw.skip(i)));
+                    preserved(&build(&words, &table[1..]));
+                    if signed {
+                        // With unsigned extension, a negative row escapes the method.
+                        words[6] ^= 1 << 15;
+                        preserved(&build(&words, &table));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_offsets_require_a_matching_row_and_safe_dispatch() {
+        // These bytes would map to the same valid targets if a decoder
+        // ignored the opcode, extension width or write to the row register.
+        for add in [
+            0x8b2a2929, // UXTH applied to LDRB
+            0x8b2aa929, // SXTH applied to LDRB
+            0x8b2a6929, // UXTX
+            0x8b2ae929, // SXTX
+            0x8b2a0529, // shift 1
+            0x8b2a0d29, // shift 3
+            0x0b2a0929, // W destination
+            0xab2a0929, // ADDS writes flags
+            0xcb2a0929, // SUB
+            0x8b2b0929, // unrelated row register
+            0x8b2a0be9, // SP base
+        ] {
+            let mut words = WORDS;
+            words[6] = add;
+            preserved(&build(&words, &[0, 2, 2]));
+        }
+        let mut words = WORDS;
+        words[6] = 0x8b2a0929;
+        preserved(&build(&words, &[0, 2, 255])); // out of method
+        words[5] = 0x7861790a;
+        preserved(&build(&words, &[0, 0, 2, 0, 2, 0])); // truncating UXTB
+        words[5] = 0x38a1690a; // LDRSB X10 and a conflicting unsigned ADD
+        preserved(&build(&words, &[0, 2, 2]));
+        let mut clobber = scheduled(&[], &[], &[0xd503201f]);
+        clobber[7] = 0x8b2a0929;
+        clobber[6] = 0x2a0003ea; // mov w10,w0 after the load
+        preserved(&build(&clobber, &[0, 2, 2]));
     }
 
     // Insert unrelated instructions while keeping the table at 0x410c

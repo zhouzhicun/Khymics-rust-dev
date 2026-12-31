@@ -5,7 +5,12 @@ use std::collections::HashMap;
 
 type Labels = dyn std::ops::Index<usize, Output = String>;
 
+/// Key by original predecessor address and destination SSA id. Both
+/// survive block renumbering when a lookup region is projected away.
+pub(crate) type EdgeValues = HashMap<(u64, crate::graph::Id), String>;
+
 struct View<'a> {
+    edge_values: &'a EdgeValues,
     blocks: &'a [Block],
     index: &'a HashMap<u64, usize>,
 }
@@ -53,7 +58,11 @@ fn copies(
         let Some((_, arg)) = phi.args.iter().find(|(p, _)| *p == Some(from)) else {
             continue;
         };
-        let (left, right) = (&values[phi.id as usize], &values[*arg as usize]);
+        let left = &values[phi.id as usize];
+        let right = g
+            .edge_values
+            .get(&(g.blocks[from].start, phi.id))
+            .unwrap_or_else(|| &values[*arg as usize]);
         if left != right && !left.is_empty() {
             lhs.push(left.as_str());
             rhs.push(right.as_str())
@@ -388,11 +397,13 @@ impl Writer<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &Labels) -> String {
     render(
         &View {
             blocks: &graph.blocks,
             index: &graph.index,
+            edge_values: &EdgeValues::new(),
         },
         codes,
         values,
@@ -406,9 +417,18 @@ pub(crate) fn projected(
     codes: Vec<Code>,
     values: &Labels,
     plan: &crate::infer::lookup::LookupPlan,
+    edge_values: &EdgeValues,
 ) -> String {
     if plan.redirect.is_empty() {
-        return structure(g, &codes, values);
+        return render(
+            &View {
+                blocks: &g.blocks,
+                index: &g.index,
+                edge_values,
+            },
+            &codes,
+            values,
+        );
     }
     let mut remap = vec![usize::MAX; g.blocks.len()];
     let mut blocks = Vec::new();
@@ -445,6 +465,7 @@ pub(crate) fn projected(
         &View {
             blocks: &blocks,
             index: &index,
+            edge_values,
         },
         &kept,
         values,

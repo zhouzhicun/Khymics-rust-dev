@@ -1406,3 +1406,33 @@ fn direct_enum_argument_requires_the_registered_underlying_field() {
     m.md.fields[0].name = "mask".into();
     assert!(call(&m, 0x52800080).contains(".Select(4)"));
 }
+
+#[test]
+fn unboxed_nested_generic_requires_addressable_storage_and_public_leaves() {
+    let mut input = fixture();
+    // Index 9 is a managed reference to Marker<Marker<int>>.
+    input.elf[0x810..0x818].copy_from_slice(&0x880u64.to_le_bytes());
+    input.elf[0x818..0x820].copy_from_slice(&0xa0150000u64.to_le_bytes());
+    input.elf[0x798] = 6;
+    let build = |m: &mut Model<'_>| {
+        m.md.types[0].flags = 8;
+        m.md.fields[0].name = "flag".into();
+        m.md.fields[1].name = "item".into();
+    };
+    let mut m = model(&input, &[2, 1]);
+    build(&mut m);
+    let path = ".item.item";
+    for word in [0xb9400800, 0xb900081f] {
+        let source = access_source(&mut m, 9, &[word, 0xd65f03c0]);
+        assert!(source.contains(path), "{source}");
+        // Same managed type in X0/X1 is a by-value pair, not a pointer.
+        assert!(!access_source(&mut m, 7, &[word, 0xd65f03c0]).contains(path));
+    }
+    for word in [0xb9400400, 0x79401000, 0xb9401800] {
+        assert!(!access_source(&mut m, 9, &[word, 0xd65f03c0]).contains(path));
+    }
+    input.elf[0x798] = 1;
+    let mut m = model(&input, &[2, 1]);
+    build(&mut m);
+    assert!(!access_source(&mut m, 9, &[0xb9400800, 0xd65f03c0]).contains(path));
+}

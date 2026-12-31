@@ -8,6 +8,7 @@ enum Shape {
     PairGet,
     PairSet,
     IndirectGet,
+    ArgumentGet(u8),
     IndirectSet,
 }
 
@@ -65,7 +66,8 @@ fn transfer(ops: &[Step], shape: Shape, size: i64) -> Option<(i64, Option<(Id, i
         let base = reg(&mem.base)?;
         let expected = match (load, shape) {
             (true, Shape::PairGet | Shape::IndirectGet) | (false, Shape::PairSet) => 0,
-            (false, Shape::IndirectGet) => 8,
+            (true, Shape::ArgumentGet(r)) => r,
+            (false, Shape::IndirectGet | Shape::ArgumentGet(_)) => 8,
             (true, Shape::IndirectSet) => 1,
             (false, Shape::IndirectSet) => 0,
             _ => return None,
@@ -240,10 +242,42 @@ impl Writer<'_> {
         let (ret, ops) = self.g.steps.split_last()?;
         if self.g.blocks.len() != 1
             || !matches!(ret.ins.flow, Flow::Jump(_)) && ret.ins.word != 0xd65f03c0
-            || f.flags & 0x2410 != 0
+            || f.flags & 0x2400 != 0
             || f.generic_container != -1
             || f.name.starts_with('.')
         {
+            return None;
+        }
+        // A leaf can project an entire record from a by-value argument
+        // directly to X8, without reading the receiver. Check both the
+        // caller's byte map and the constructor's independent layout.
+        if ret.ins.flow == Flow::Return
+            && let [p] = f.parameters.as_slice()
+            && let Some(result) = m.info(f.return_type as u32)
+            && let Some(t) = m.info(p.type_index as u32)
+            && t.kind == 0x15
+            && !t.by_ref
+            && let Some(n) = indirect_size(m, result).map(i64::from)
+            && let Some((r, label, _)) = m.params(f).pop()
+            && r < 2
+            && transfer(ops, Shape::ArgumentGet(r), n) == Some((0, None))
+            && let Some(field) = crate::layout::indirect_prefix(m, p.type_index, result, n)
+        {
+            let name = ident(&m.md.fields.get(field)?.name);
+            let d = m.typedef(t.definition?);
+            let members = m
+                .md
+                .fields
+                .get(d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize)?;
+            if members.iter().filter(|x| ident(&x.name) == name).count() != 1 {
+                return None;
+            }
+            return Some(Code {
+                exit: Some(format!("return {label}.{name};")),
+                ..Default::default()
+            });
+        }
+        if f.flags & 16 != 0 {
             return None;
         }
         let owner = m.md.types.get(f.declaring_type as usize)?;
