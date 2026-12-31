@@ -1473,6 +1473,64 @@ fn typed_boolean_consumers_preserve_the_low_bit() {
 }
 
 #[test]
+fn movi_zero_is_typed_at_each_memory_or_fp_use() {
+    const ZERO: u32 = 0x6f00e400; // movi v0.2d,#0
+    const RET: u32 = 0xd65f03c0;
+    let code = [ZERO, 0x3d800000, 0xfd000000, 0xbd000000, RET];
+    let body = run(&code).source;
+    for store in [
+        "Native.str16(this, default(global::System.UInt128))",
+        "Native.str8(this, 0UL)",
+        "Native.str4(this, 0U)",
+    ] {
+        assert!(body.contains(store), "{body}");
+    }
+    // STP Q0,Q0 consumes both lanes twice, at distinct frame offsets.
+    let frame = run(&[0xd10083ff, ZERO, 0xad0003e0, 0x94000100, 0x910083ff, RET]).source;
+    for offset in [-32, -16] {
+        assert!(
+            frame.contains(&format!(
+                "Native.StackWrite16({offset}, default(global::System.UInt128))"
+            )),
+            "{frame}"
+        );
+    }
+    // D0 with a mixed use must keep the independent scalar observation.
+    for (kind, fp) in [(12, "0.0F"), (13, "0.0D")] {
+        let src = spilled_scalar_call(&[0x2f00e400, 0xfd000000], &[], kind, 9).source;
+        assert!(
+            src.contains(&format!("Use({fp},")) && src.contains("Native.str8(this, 0UL)"),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn vector_store_cannot_guess_a_zero_or_hide_another_use() {
+    const ZERO: u32 = 0x6f00e400;
+    const RET: u32 = 0xd65f03c0;
+    for code in [
+        vec![0x6f07e7e0, 0x3d800000, RET],                   // all ones
+        vec![0x6f00e420, 0x3d800000, RET],                   // one nonzero byte in each half
+        vec![ZERO, 0x3dc00000, 0x3d800000, RET],             // unknown vector overwrites zero
+        vec![ZERO, 0x94000100, 0x3d800000, RET],             // clobbered by a call
+        vec![ZERO, 0x34000041, 0x6f07e7e0, 0x3d800000, RET], // conflicting phi
+    ] {
+        let text = run(&code).source;
+        assert!(
+            text.contains("Native.str16(") && !text.contains("System.UInt128"),
+            "{code:x?} {text}"
+        );
+    }
+    // One store sees known bits, the subsequent vector arithmetic still
+    // needs the entire register. Do not substitute a scalar at the producer.
+    let body = run(&[ZERO, 0x3d800000, 0x4e20d400, 0x3d800000, RET]).source;
+    assert_eq!(body.matches("System.UInt128").count(), 1, "{body}");
+    assert_eq!(body.matches("Native.str16").count(), 2, "{body}");
+    assert!(body.contains("Native.Neon_movi_2d(0)"), "{body}");
+}
+
+#[test]
 fn scalar_consumers_narrow_movi_through_phi_only_at_known_width() {
     let recover_fp = |code: &[u32], kind: u64| {
         let mut data = example(code);

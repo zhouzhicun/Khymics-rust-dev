@@ -1,0 +1,181 @@
+//! A ref to a stack record can be mutated by the call. Only the declared
+//! field type survives it. Always retain the subsequent physical load.
+use super::*;
+use crate::arm64::Flow;
+use crate::graph::{Id, MEM};
+use crate::model::Model;
+
+fn returned_reference(m: &Model<'_>, call: &Step, load: &Step, state: &State) -> Option<(Id, i32)> {
+    let Flow::Call(target) = call.ins.flow else {
+        return None;
+    };
+    // An ordinary aligned LDR Xd,[SP,#imm], not a pointer alias or
+    // writeback. The first memory version after the call is required.
+    if load.ins.word & 0xffc0_03e0 != 0xf940_03e0
+        || load.read(MEM)? != call.written(MEM)?
+        || m.helpers.contains_key(&target)
+    {
+        return None;
+    }
+    let out = load.written(reg(load.ins.operands.first()?)?)?;
+    let id = m.unique(target)?;
+    let method = m.md.methods.get(id)?;
+    let [p] = method.parameters.as_slice() else {
+        return None;
+    };
+    let class = m.md.types.get(method.declaring_type as usize)?;
+    let arg = m.info(p.type_index as u32)?;
+    let ret = m.info(method.return_type as u32)?;
+    if method.generic_container != -1
+        || class.generic_container != -1
+        || method.flags & 0x2400 != 0
+        || ret.by_ref
+        || !matches!(ret.kind, 1..=14 | 0x1c)
+        || !arg.by_ref
+        || arg.kind != 0x11
+        || m.addresses.get(id).copied()?? != target
+    {
+        return None;
+    }
+    let r = usize::from(method.flags & 16 == 0);
+    call.read(r as u8)?;
+    let base = state.offsets[r]?;
+    let sp = state.offsets[SP as usize]?;
+    let d = m.md.types.get(arg.definition? as usize)?;
+    let t = m.info(d.byval_type as u32)?;
+    if sp >= 0
+        || sp % 16 != 0
+        || base < sp
+        || base % 8 != 0
+        || t.kind != 0x11
+        || t.by_ref
+        || t.definition != arg.definition
+        || d.bitfield & 3 != 1
+        || d.flags & 0x10 != 0
+        || d.generic_container != -1
+    {
+        return None;
+    }
+    let bytes = crate::layout::width(m, t)?;
+    let place = sp.checked_add(load.ins.memory.as_ref()?.offset)?;
+    let end = base.checked_add(bytes)?;
+    if place < base || place.checked_add(8)? > end || end > 0 {
+        return None;
+    }
+    let offset = place.checked_sub(base)?.checked_add(16)?;
+    let fs = crate::layout::fields(m, d.byval_type)?;
+    let field = crate::infer::container(fs, offset, 8)?;
+    (field.width == 8
+        && field.offset == offset
+        && crate::infer::reference(m, m.info(field.ty as u32)?))
+    .then_some((out, field.ty))
+}
+
+pub(crate) fn returned_delegates(g: &Graph, m: &Model<'_>) -> HashMap<Id, i32> {
+    let mut types = HashMap::new();
+    if !g
+        .steps
+        .iter()
+        .any(|s| s.ins.word & 0xffc0_03e0 == 0xf940_03e0)
+    {
+        return types;
+    }
+    walk(g, |b, i, state, _| {
+        let call = &g.steps[i];
+        if !matches!(call.ins.flow, Flow::Call(_)) {
+            return;
+        }
+        for load in g.steps[i + 1..g.blocks[b].ops.end].iter().take(12) {
+            if load.ins.flow != Flow::Next
+                || matches!(
+                    load.ins.op,
+                    crate::arm64::Op::Opaque | crate::arm64::Op::Atomic
+                )
+                || load.written(SP).is_some()
+                || load.written(MEM).is_some()
+            {
+                break;
+            }
+            if let Some((id, ty)) = returned_reference(m, call, load, state)
+                && crate::infer::delegate_invoke(m, ty).is_some()
+            {
+                types.insert(id, ty);
+            }
+        }
+    });
+    types
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{input::Inputs, model::AddressMethods};
+    #[test]
+    fn ref_call_recovers_the_post_call_type_only_inside_the_record() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        for (at, word) in [
+            (0x688, 0x80110000u64),
+            (0x698, 0x20110000),
+            (0x6a0, 0),
+            (0x6a8, 0x1c0000),
+            (0x6b8, 0x10000),
+            (0x6e0, 24),
+        ] {
+            elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let input = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&input).unwrap();
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].flags = 8;
+        m.md.types[0].generic_container = -1;
+        m.md.types[0].byval_type = 0;
+        m.md.types[0].field_count = 1;
+        m.md.fields[0].type_index = 2;
+        m.md.methods[0].flags = 6;
+        m.md.methods[0].return_type = 3;
+        m.md.methods[0].parameters[0].type_index = 1;
+        m.md.methods[0].generic_container = -1;
+        m.addresses[0] = Some(0x1100);
+        m.address_map.insert(0x1100, AddressMethods::Single(0));
+        let run = |m: &Model<'_>, ptr, op, read| {
+            let words = [0xd10083ffu32, ptr, 0x9400003e, op, read, 0xd65f03c0];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 3, 0).unwrap();
+            let mut result = None;
+            walk(&g, |_, i, state, _| {
+                if i == 2 {
+                    result = returned_reference(m, &g.steps[i], &g.steps[4], state);
+                }
+            });
+            result.map(|(id, t)| {
+                assert_eq!(Some(id), g.steps[4].written(8));
+                t
+            })
+        };
+        const PTR: u32 = 0x910023e1; // add x1,sp,#8
+        const NOP: u32 = 0xd503201f;
+        const LOAD: u32 = 0xf94007e8; // ldr x8,[sp,#8]
+        assert_eq!(run(&m, PTR, NOP, LOAD), Some(2));
+        for (pointer, op, read) in [
+            (PTR, NOP, 0xf94003e8),        // preceding word
+            (PTR, NOP, 0xf9400be8),        // past end
+            (PTR, NOP, 0xb9400be8),        // truncated pointer
+            (PTR, 0xf90007ff, LOAD),       // memory no longer from BL
+            (0x910083e1, NOP, 0xf94013e8), // outside frame
+        ] {
+            assert_eq!(run(&m, pointer, op, read), None);
+        }
+        m.md.methods[0].parameters[0].type_index = 0;
+        assert_eq!(run(&m, PTR, NOP, LOAD), None);
+        m.md.methods[0].parameters[0].type_index = 1;
+        m.md.types[0].flags = 16;
+        assert_eq!(run(&m, PTR, NOP, LOAD), None);
+    }
+}

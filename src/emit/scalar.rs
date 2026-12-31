@@ -296,7 +296,41 @@ pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Optio
     if number == 0 && crate::layout::single_gpr_fields(model, t).is_some() {
         return Some(format!("default({})", model.ty(ty)));
     }
-    crate::infer::enum_storage(model, ty).map(|_| format!("unchecked(({}){value})", model.ty(ty)))
+    let backing = crate::infer::enum_storage(model, ty)?;
+    let kind = model.info(backing as u32)?.kind;
+    Some(enum_argument(&model.ty(ty), value, number, kind))
+}
+
+// C# hex literals with the high bit set are unsigned. Test the numeric
+// literal before the signed interpretation performed by imm(), and only
+// request unchecked conversion when the underlying type would overflow.
+fn enum_argument(name: &str, value: &str, number: i64, kind: u8) -> String {
+    let n = if value.starts_with("0x") {
+        i128::from(number as u64)
+    } else {
+        i128::from(number)
+    };
+    let fits = match kind {
+        4 => i8::try_from(n).is_ok(),
+        5 => u8::try_from(n).is_ok(),
+        6 => i16::try_from(n).is_ok(),
+        7 => u16::try_from(n).is_ok(),
+        8 => i32::try_from(n).is_ok(),
+        9 => u32::try_from(n).is_ok(),
+        10 => i64::try_from(n).is_ok(),
+        11 => u64::try_from(n).is_ok(),
+        _ => false,
+    };
+    let cast = if value.starts_with('-') {
+        format!("({name})({value})")
+    } else {
+        format!("({name}){value}")
+    };
+    if fits {
+        cast
+    } else {
+        format!("unchecked({cast})")
+    }
 }
 
 impl Writer<'_> {
@@ -721,6 +755,30 @@ mod tests {
         assert!(extract(high, 8).is_none());
         for word in [0x13083c20, 0x53081820, 0x53087c20] {
             assert!(extract(word, 8).is_none()); // signed, wrapped or full shift
+        }
+    }
+
+    #[test]
+    fn enum_argument_uses_the_literal_range_in_checked_contexts() {
+        for (raw, kind, expected) in [
+            ("127", 4, "(Mode)127"),
+            ("128", 4, "unchecked((Mode)128)"),
+            ("128", 5, "(Mode)128"),
+            ("-1", 6, "(Mode)(-1)"),
+            ("-1", 7, "unchecked((Mode)(-1))"),
+            ("0xffffffff", 8, "unchecked((Mode)0xffffffff)"),
+            ("0xffffffff", 9, "(Mode)0xffffffff"),
+            (
+                "0xffffffffffffffff",
+                10,
+                "unchecked((Mode)0xffffffffffffffff)",
+            ),
+            ("0xffffffffffffffff", 11, "(Mode)0xffffffffffffffff"),
+        ] {
+            assert_eq!(
+                enum_argument("Mode", raw, imm(raw).unwrap(), kind),
+                expected
+            );
         }
     }
 

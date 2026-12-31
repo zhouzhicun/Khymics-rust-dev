@@ -1,6 +1,8 @@
 //! Reachable ARM64 instructions, explicit external exits and register SSA.
 //! No recursive function discovery. Direct calls ask the metadata index for ABI facts.
 mod arity;
+mod decoded;
+use decoded::Decoded;
 mod switch;
 use crate::arm64::{Flow, Instruction, decode};
 use anyhow::{Result, ensure};
@@ -262,8 +264,7 @@ impl Graph {
         let mut tables = HashMap::new();
         // Keep the incoming conditional for dispatches on either branch.
         let mut todo = vec![(entry, None)];
-        let mut decoded: Vec<Option<Instruction>> =
-            std::iter::repeat_with(|| None).take(count).collect();
+        let mut decoded = Decoded::new(count);
         let mut leaders = vec![false; count];
         let mut islands = HashSet::new();
         let mut occupied = HashSet::new();
@@ -292,7 +293,7 @@ impl Graph {
                                 for ins in body {
                                     occupied.insert(ins.pc);
                                     leaders.push(ins.pc == pc);
-                                    decoded.push(Some(ins));
+                                    decoded.append(ins);
                                 }
                                 todo.push((back, None));
                             }
@@ -307,12 +308,12 @@ impl Graph {
             leaders[begin] = true;
             while local(pc) {
                 let i = ((pc - entry) / 4) as usize;
-                if decoded[i].is_some() {
+                if decoded.get(i).is_some() {
                     break;
                 }
                 let inst = decode(u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into()?), pc);
                 let flow = inst.flow;
-                decoded[i] = Some(inst);
+                decoded.insert(i, inst);
                 pc += 4;
                 match flow {
                     Flow::Call(t) if stops(t) => break,
@@ -345,17 +346,17 @@ impl Graph {
         }
         let mut blocks: Vec<Block> = Vec::new();
         let mut index = HashMap::new();
-        let mut steps = Vec::new();
+        let mut steps = decoded.finish(&mut leaders);
         let mut reads = Vec::new();
         let mut writes = Vec::new();
-        for (i, item) in decoded.into_iter().enumerate() {
-            let Some(ins) = item else { continue };
+        for (i, step) in steps.iter_mut().enumerate() {
+            let ins = &step.ins;
             if leaders[i] {
                 index.insert(ins.pc, blocks.len());
                 blocks.push(Block {
                     switch: None,
                     start: ins.pc,
-                    ops: steps.len()..steps.len(),
+                    ops: i..i,
                     edges: vec![],
                     preds: vec![],
                     phis: vec![],
@@ -364,7 +365,7 @@ impl Graph {
                 writes.push(0u128);
             }
             let b = blocks.len() - 1;
-            let (mut r, w) = effects(&ins, &args, returns);
+            let (mut r, w) = effects(ins, &args, returns);
             if let Flow::Jump(t) | Flow::Conditional(t) = ins.flow
                 && !local(t)
                 && !islands.contains(&t)
@@ -382,12 +383,9 @@ impl Graph {
             }
             reads[b] |= r & !writes[b];
             writes[b] |= w;
-            steps.push(Step {
-                ins,
-                inputs: slots(r),
-                outputs: slots(w),
-            });
-            blocks[b].ops.end = steps.len();
+            step.inputs = slots(r);
+            step.outputs = slots(w);
+            blocks[b].ops.end = i + 1;
         }
         for b in 0..blocks.len() {
             let last = &steps[blocks[b].ops.end - 1].ins;
@@ -514,6 +512,7 @@ impl Graph {
                 }
             }
         }
+        drop(ends);
         let uses = simplify(&mut blocks, &mut steps, next);
         for block in &mut blocks {
             if let Some(sw) = &mut block.switch {

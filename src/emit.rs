@@ -9,6 +9,7 @@ mod pair;
 mod receiver;
 mod runtime;
 mod scalar;
+mod values;
 use crate::{
     arm64::{Flow, Op},
     graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, label as name, reg},
@@ -225,7 +226,7 @@ struct Writer<'a> {
     g: &'a Graph,
     id: usize,
     at: usize,
-    values: Vec<String>,
+    values: values::Values,
     aggregates: std::collections::HashMap<Id, (i32, String)>,
     parts: std::collections::HashMap<Id, (Id, u8)>,
     consumed: std::collections::HashSet<Id>,
@@ -264,11 +265,7 @@ impl<'a> Writer<'a> {
         mut facts: crate::usage::Facts,
         analysis: crate::infer::Analysis,
     ) -> Self {
-        // Calls define all clobbered registers, so most of these slots
-        // remain empty. Construct empty strings without calling clone.
-        let mut values = Vec::with_capacity(g.uses.len());
-        values.resize_with(g.uses.len(), String::new);
-
+        let mut values = values::Values::new(&g.uses);
         let mut aggregates = std::collections::HashMap::new();
         let mut parts = std::collections::HashMap::new();
         let mut live_in = vec![false; 66];
@@ -327,6 +324,7 @@ impl<'a> Writer<'a> {
             }
         }
         let mut consumed = analysis.consumed_dispatch(g, &facts);
+        consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
         let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
         consumed.extend(lookup.retired.iter().copied());
         let cursors = cursors::plan(g, model, &analysis, &mut consumed);
@@ -340,7 +338,7 @@ impl<'a> Writer<'a> {
                 values[p.id as usize] = label;
             }
         }
-        let stack = crate::stack::Plan::build(
+        let stack = crate::stack::Plan::build_with_facts(
             g,
             |target| {
                 if model.helpers.contains_key(&target) || facts.init.contains(&target) {
@@ -349,6 +347,7 @@ impl<'a> Writer<'a> {
                 model.outgoing_stack(target)
             },
             Some((model, &analysis)),
+            Some(&facts),
         );
         for n in 0..stack.locals() {
             let ty = stack.typed.get(&n).map(|&ty| model.ty(ty));
@@ -795,6 +794,17 @@ impl<'a> Writer<'a> {
     // AAPCS64 passes scalar arguments and each HFA element in the low
     // portion of its own SIMD register. A splat is not a scalar float.
     fn scalar_arg(&self, s: &Step, r: Reg, width: u8) -> String {
+        // MOVI Dn clears a whole register but does not establish a
+        // float vs double view. Once the parameter or HFA lane width
+        // is known, a zero bit pattern is +0 at either width. Preserve
+        // all other uses, even when the register also feeds a raw store.
+        if matches!(
+            s.ins.flow,
+            Flow::Call(_) | Flow::CallIndirect | Flow::Jump(_) | Flow::JumpIndirect
+        ) && s.read(r).is_some_and(|id| self.constants.is_zero(id))
+        {
+            return if width == 32 { "0.0F" } else { "0.0D" }.into();
+        }
         if let Some(id) = s.read(r)
             && self.vector_defs.contains(&id)
         {
@@ -1031,14 +1041,24 @@ impl<'a> Writer<'a> {
                 });
                 continue;
             }
-            // A direct BL also needs a managed bool, including when a
-            // dynamic receiver defers overload resolution until runtime.
-            let boolean = matches!(val.as_str(), "0" | "1")
-                && self
-                    .model
-                    .info(ty as u32)
-                    .is_some_and(|t| !t.by_ref && t.kind == 2);
-            if (boolean || self.analysis.calls.contains_key(&s.ins.pc))
+            // A zero word can be an absent optional value, not a
+            // conversion from numeric zero. Reuse the ABI proof for
+            // small closed records. Enum constants need their declared
+            // type, including at dynamic call sites.
+            let direct = r < 8
+                && val
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|c| c.is_ascii_digit() || *c == b'-')
+                && self.model.info(ty as u32).is_some_and(|t| {
+                    !t.by_ref
+                        && match t.kind {
+                            2 | 0x11 => true,
+                            0x15 => val == "0" && !crate::infer::reference(self.model, t),
+                            _ => false,
+                        }
+                });
+            if (direct || self.analysis.calls.contains_key(&s.ins.pc))
                 && let Some(arg) = scalar::argument_literal(self.model, ty, &val)
             {
                 args.push(arg);
@@ -1345,6 +1365,15 @@ impl<'a> Writer<'a> {
         (!p.is_empty() && !p.starts_with("Native.After(")).then_some(p)
     }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if let Some(binding) = self.analysis.shared_refs.get(&s.ins.pc) {
+            let mid = self.analysis.calls[&s.ins.pc];
+            let method = ident(&self.model.md.methods[mid].name);
+            let field = ident(&self.model.md.fields[binding.field].name);
+            let [first, last] = binding.types.map(|t| self.model.ty(t));
+            let pointer = self.get(s, 1);
+            c.body.push(format!("this.{field}.{method}<{first}, {last}>(ref Native.ByRef<{first}>((nint)({pointer})), ref this);"));
+            return;
+        }
         if addr.is_none()
             && let Some(binding) = self.analysis.invokers.get(&s.ins.pc)
             && let Some(pointer) = self.invoker_buffer(binding.buffer)
@@ -1619,6 +1648,24 @@ impl<'a> Writer<'a> {
             }
         })
     }
+    // A raw write consumes register bits, not a typed float or a
+    // managed aggregate. Keep each store at its original address and
+    // width, and do not change the definition seen by other users.
+    fn stored_value(&self, s: &Step, n: usize, bytes: i64) -> String {
+        if let Some(source) = s.ins.operands.get(n)
+            && source.starts_with(['q', 'd', 's'])
+            && self.constants.stored_bits(s, n) == Some(0)
+        {
+            match (source.as_bytes()[0], bytes) {
+                (b'q', 16) => return "default(global::System.UInt128)".into(),
+                (b'd', 8) => return "0UL".into(),
+                (b's', 4) => return "0U".into(),
+                _ => {}
+            }
+        }
+        self.arg(s, n)
+    }
+
     fn memory(&mut self, s: &Step, c: &mut Code) -> bool {
         let ins = &s.ins;
         let Some(mem) = &ins.memory else { return false };
@@ -1777,7 +1824,7 @@ impl<'a> Writer<'a> {
                 } else {
                     c.body.push(format!(
                         "Native.StackWrite{bytes}({offset}, {});",
-                        self.arg(s, n)
+                        self.stored_value(s, n, bytes)
                     ));
                 }
                 continue;
@@ -1873,7 +1920,7 @@ impl<'a> Writer<'a> {
                 } else {
                     c.body.push(format!(
                         "Native.{mode}{bytes}({address}, {});",
-                        self.arg(s, n)
+                        self.stored_value(s, n, bytes)
                     ))
                 }
             }

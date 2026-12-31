@@ -290,3 +290,22 @@ fn unwind_at_sp_requires_zero_outgoing_bytes() {
         );
     }
 }
+
+#[test]
+fn unwind_uses_separate_proofs_for_dead_reloads_and_observable_saves() {
+    let words = [0x9100a3e0, CALL]; // Only the address of LR's 8-byte gap escapes.
+    let (_, p) = check(&words, None, |_| {});
+    for n in 0..2 {
+        assert_eq!(p.action(PC + 8, n), Keep);
+        assert_eq!(p.action(PC + 24, n), Drop);
+    }
+    assert_eq!(p.action(PC + 4, 0), Keep);
+    assert_eq!(p.action(PC + 28, 0), Keep);
+    let (_, wrong) = check(&words, None, |o| o[1] = o[0]);
+    assert_eq!(wrong.action(PC + 24, 1), Keep);
+    // An extra read or write of the saved word keeps it observable.
+    for op in [0xf9401be3, 0xf9001be3] {
+        let (_, q) = check(&[words[0], CALL, op], None, |_| {});
+        assert_eq!(q.action(PC + 28, 0), Keep);
+    }
+}

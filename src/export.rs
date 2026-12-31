@@ -15,6 +15,7 @@ use std::{
 };
 
 mod bases;
+mod enums;
 
 const LARGE_METHOD: usize = 16_384;
 // File bodies stream to disk. Bound the pending manifest by row count
@@ -566,6 +567,10 @@ impl<'a, 'data> Batch<'a, 'data> {
         writeln!(out, "// Type {tid}, token 0x{:08X}", ty.token)?;
         if ty.declaring_type >= 0 {
             writeln!(out, "// Nested inside {}", model.ty(ty.declaring_type))?;
+        }
+        if enums::write(model, tid, access, &mut out)? {
+            out.flush()?;
+            return Ok((relative, Vec::new()));
         }
         if ty.bitfield & 2 != 0 {
             writeln!(out, "// Enum storage, literal values omitted")?;

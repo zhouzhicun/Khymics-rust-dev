@@ -1358,3 +1358,51 @@ fn constant_vector_store_checks_each_closed_member_before_writing() {
         input.elf[index] = old;
     }
 }
+
+#[test]
+fn direct_zero_record_requires_a_closed_single_register_layout() {
+    let mut input = fixture();
+    input.elf[0x7ba] = 12; // float
+    let mut m = pair_model(&input);
+    m.md.types[0].name = "Optional`1".into();
+    let run = |m: &mut Model<'_>, ty, op| {
+        m.md.methods[0].parameters[0].type_index = ty;
+        m.md.methods[0].return_type = 2;
+        pair_source(m, &[op, 0x9400003f, 0xd65f03c0])
+    };
+    let body = run(&mut m, 5, 0xaa1f03e0);
+    assert!(body.contains("Relay(default(Optional<float>))"), "{body}");
+    for (ty, op) in [
+        (5, 0x52800020), // hasValue alone does not recover the payload
+        (7, 0xaa1f03e0), // another register supplies the upper part
+        (8, 0xaa1f03e0), // recursive (invalid) instantiation
+        (1, 0xaa1f03e0), // open variable
+    ] {
+        let body = run(&mut m, ty, op);
+        assert!(!body.contains("Relay(default("), "{body}");
+    }
+}
+
+#[test]
+fn direct_enum_argument_requires_the_registered_underlying_field() {
+    let input = fixture();
+    let mut m = model(&input, &[3]);
+    let d = &mut m.md.types[0];
+    d.name = "Mode".into();
+    d.bitfield = 3;
+    d.generic_container = -1;
+    m.md.fields[0].name = "value__".into();
+    let f = &mut m.md.methods[0];
+    f.flags = 16;
+    f.generic_container = -1;
+    f.name = "Select".into();
+    f.parameters[0].type_index = 0;
+    f.return_type = 2;
+    m.address_map
+        .insert(0x1100, crate::model::AddressMethods::Single(0));
+    let call = |m: &Model<'_>, op| pair_source(m, &[op, 0x9400003f, 0xd65f03c0]);
+    let small = call(&m, 0x52800080);
+    assert!(small.contains(".Select((Mode)4)"), "{small}");
+    m.md.fields[0].name = "mask".into();
+    assert!(call(&m, 0x52800080).contains(".Select(4)"));
+}

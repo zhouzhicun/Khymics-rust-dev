@@ -3,6 +3,8 @@
 use crate::graph::{Block, Graph};
 use std::collections::HashMap;
 
+type Labels = dyn std::ops::Index<usize, Output = String>;
+
 struct View<'a> {
     blocks: &'a [Block],
     index: &'a HashMap<u64, usize>,
@@ -40,7 +42,7 @@ fn copies(
     from: usize,
     index: usize,
     g: &View<'_>,
-    values: &[String],
+    values: &Labels,
 ) {
     let mut lhs = vec![];
     let mut rhs = vec![];
@@ -102,7 +104,7 @@ impl Region {
 struct Writer<'a> {
     graph: &'a View<'a>,
     codes: &'a [Code],
-    values: &'a [String],
+    values: &'a Labels,
     loop_ends: Vec<usize>,
     inline: Vec<bool>,
     out: String,
@@ -386,7 +388,7 @@ impl Writer<'_> {
     }
 }
 
-pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &[String]) -> String {
+pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &Labels) -> String {
     render(
         &View {
             blocks: &graph.blocks,
@@ -402,7 +404,7 @@ pub(crate) fn structure(graph: &Graph, codes: &[Code], values: &[String]) -> Str
 pub(crate) fn projected(
     g: &Graph,
     codes: Vec<Code>,
-    values: &[String],
+    values: &Labels,
     plan: &crate::infer::lookup::LookupPlan,
 ) -> String {
     if plan.redirect.is_empty() {
@@ -449,7 +451,7 @@ pub(crate) fn projected(
     )
 }
 
-fn render(graph: &View<'_>, codes: &[Code], values: &[String]) -> String {
+fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
     let n = graph.blocks.len();
     let mut loop_ends = vec![0; n];
     let mut inline = vec![false; n];

@@ -17,6 +17,7 @@ pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
 mod nested;
 pub(crate) use nested::container;
+mod shared_refs;
 mod span;
 use crate::layout::{fields, width};
 use crate::{
@@ -179,6 +180,7 @@ impl Origin {
 #[derive(Default)]
 pub(crate) struct Analysis {
     tags: Vec<Tag>,
+    returned_delegates: HashMap<Id, i32>,
     shared_fields: Vec<Field>,
     static_joins: HashMap<Id, i32>,
     copies: HashMap<Id, Id>,
@@ -187,6 +189,7 @@ pub(crate) struct Analysis {
     integer_conversions: HashMap<Id, (bool, i64)>,
     indexed_constants: HashMap<Id, u64>,
     pub calls: HashMap<u64, usize>,
+    pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub invokers: HashMap<u64, invoker::Invocation>,
     pub invoker_reads: HashMap<Id, Id>,
     context_classes: HashMap<Id, crate::layout::ContextClass>,
@@ -837,6 +840,8 @@ impl Analysis {
                         {
                             if let Some(&t) = facts.classes.get(&out) {
                                 self.tags[out as usize] = Class(t)
+                            } else if let Some(&ty) = self.returned_delegates.get(&out) {
+                                self.tags[out as usize] = Value(ty);
                             } else if let Some(a) = self.memory(s, n, bytes) {
                                 rules.push((out, Expr::Memory(a, bytes)))
                             }
@@ -949,6 +954,9 @@ impl Analysis {
                 crate::layout::shared_fields(m, method, first.start).unwrap_or_default();
         }
         a.track(g);
+        if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
+            a.returned_delegates = stack::returned_delegates(g, m);
+        }
         a.solve(g, m, method, facts);
         a.bind_calls(g, m, facts, method);
         a.bind_context_methods(g, m, facts);

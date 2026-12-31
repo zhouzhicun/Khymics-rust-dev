@@ -12,7 +12,12 @@ struct PairSignature {
 }
 
 impl Analysis {
-    fn local_method_spec(&self, steps: &[Step], hidden: u8, facts: &Facts) -> Option<u32> {
+    pub(crate) fn local_method_spec(
+        &self,
+        steps: &[Step],
+        hidden: u8,
+        facts: &Facts,
+    ) -> Option<u32> {
         let id = Self::local_definition(steps, hidden)?;
         facts.specs.get(&self.root(id)).copied()
     }

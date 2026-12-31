@@ -67,6 +67,14 @@ impl Plan {
         outgoing: impl Fn(u64) -> Option<u64>,
         managed: Option<(&Model<'_>, &Analysis)>,
     ) -> Self {
+        Self::build_with_facts(g, outgoing, managed, None)
+    }
+    pub(crate) fn build_with_facts(
+        g: &Graph,
+        outgoing: impl Fn(u64) -> Option<u64>,
+        managed: Option<(&Model<'_>, &Analysis)>,
+        facts: Option<&crate::usage::Facts>,
+    ) -> Self {
         let mut plan = Self::default();
         let mut scan = Scan::default();
         walk(g, |block, i, state, e| {
@@ -82,7 +90,7 @@ impl Plan {
                 managed.map(|(m, _)| m),
             );
         });
-        scan.finish(g, &mut plan, managed);
+        scan.finish(g, &mut plan, managed, facts);
         plan
     }
 }
@@ -364,7 +372,13 @@ impl Scan {
         }
     }
 
-    fn finish(mut self, g: &Graph, plan: &mut Plan, managed: Option<(&Model<'_>, &Analysis)>) {
+    fn finish(
+        mut self,
+        g: &Graph,
+        plan: &mut Plan,
+        managed: Option<(&Model<'_>, &Analysis)>,
+        facts: Option<&crate::usage::Facts>,
+    ) {
         if self.invalid {
             if let Some((m, _)) = managed {
                 dynamic::restores(g, m, plan);
@@ -380,9 +394,9 @@ impl Scan {
         if self.returns == 0
             && g.blocks.len() == 1
             && self.slots.len() == 2
-            && let Some((m, _)) = managed
+            && let Some((m, a)) = managed
         {
-            self.unwind_saves(g, m, plan);
+            self.unwind_saves(g, m, plan, a, facts);
         }
         // Resolve complete register signatures before treating the whole
         // outgoing argument window as a possible reader of the frame.
@@ -403,8 +417,8 @@ impl Scan {
         if !self.pointer_slots.is_empty()
             && (!self.unbounded.is_empty() || self.highest_escape.is_some())
         {
-            if let Some((m, _)) = managed {
-                self.unwind_saves(g, m, plan);
+            if let Some((m, a)) = managed {
+                self.unwind_saves(g, m, plan, a, facts);
             }
             return;
         }
@@ -518,8 +532,8 @@ impl Scan {
             let floor = managed
                 .and_then(|(m, _)| self.read_floor(g, m))
                 .unwrap_or_else(|| {
-                    if let Some((m, _)) = managed {
-                        self.unwind_saves(g, m, plan);
+                    if let Some((m, a)) = managed {
+                        self.unwind_saves(g, m, plan, a, facts);
                     }
                     i64::MIN
                 });

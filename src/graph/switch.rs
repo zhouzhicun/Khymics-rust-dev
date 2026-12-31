@@ -1,6 +1,6 @@
 //! Recover bounded, relative AArch64 jump tables. The machine instructions
 //! stay in SSA, including the selector read and any live address arithmetic.
-use super::{Block, FLAGS, Id, Reg, Step, bit, reg};
+use super::{Block, Decoded, FLAGS, Id, Reg, Step, bit, reg};
 use crate::arm64::{Flow, Instruction};
 use std::collections::HashMap;
 
@@ -269,12 +269,12 @@ fn rm(word: u32) -> Reg {
 }
 
 // Find the reaching definition inside a single straight-line window.
-fn definition(ins: &[Option<Instruction>], start: usize, end: usize, r: Reg) -> Option<usize> {
+fn definition(ins: &Decoded, start: usize, end: usize, r: Reg) -> Option<usize> {
     if r == 31 {
         return None;
     }
     for i in (start..end).rev() {
-        let op = ins[i].as_ref()?;
+        let op = ins.get(i)?;
         if op.flow != Flow::Next || op.mnemonic == ".word" {
             return None;
         }
@@ -311,13 +311,13 @@ const LOCAL_GUARD_WINDOW: usize = 16;
 // Prove the bounds branch reads this CMP's flags, and the selector
 // arriving at the branch is still the value compared. Candidate::bind
 // rejects any newly discovered edge bypassing the comparison.
-fn bounds_cmp(ins: &[Option<Instruction>], guard: usize, cross_block: bool) -> Option<usize> {
+fn bounds_cmp(ins: &Decoded, guard: usize, cross_block: bool) -> Option<usize> {
     let mut changed = 0;
     // Stack initialization may schedule a long run of stores here. This
     // scan is independent of the suppression mask for the dispatch below.
     let window = if cross_block { 32 } else { LOCAL_GUARD_WINDOW };
     for i in (guard.saturating_sub(window)..guard).rev() {
-        let op = ins[i].as_ref()?;
+        let op = ins.get(i)?;
         if op.word & 0x7fc0_001f == 0x7100_001f {
             return (changed & (bit(FLAGS) | bit(rn(op.word))) == 0).then_some(i);
         }
@@ -345,17 +345,17 @@ fn relative_address(op: &Instruction, offset: u64) -> Option<u64> {
 // An optimizer may hoist ADRP + ADD outside the dispatch loop. This is
 // only a proposal. Bind must find this exact ADD on every incoming path
 // and prove that its basic block still contains the page definition.
-fn hoisted_base(ins: &[Option<Instruction>], guard: usize, r: Reg) -> Option<(u64, Hoisted)> {
+fn hoisted_base(ins: &Decoded, guard: usize, r: Reg) -> Option<(u64, Hoisted)> {
     if !(19..=29).contains(&r) {
         return None;
     }
     let add = (guard.saturating_sub(256)..guard).rev().find(|&i| {
-        ins[i].as_ref().is_some_and(|op| {
+        ins.get(i).is_some_and(|op| {
             op.word & 0xff80_001f == 0x9100_0000 | u32::from(r) && rn(op.word) == r
         })
     })?;
     let page = definition(ins, add.saturating_sub(16), add, r)?;
-    let (page, add) = (ins[page].as_ref()?, ins[add].as_ref()?);
+    let (page, add) = (ins.get(page)?, ins.get(add)?);
     Some((
         relative_address(page, page_offset(add.word))?,
         Hoisted {
@@ -367,7 +367,7 @@ fn hoisted_base(ins: &[Option<Instruction>], guard: usize, r: Reg) -> Option<(u6
 }
 
 struct Dispatch<'a> {
-    ins: &'a [Option<Instruction>],
+    ins: &'a Decoded,
     start: usize,
     branch: usize,
     mask: u32,
@@ -380,12 +380,12 @@ impl Dispatch<'_> {
     }
     fn address(&mut self, before: usize, r: Reg) -> Option<u64> {
         let pos = self.def(before, r)?;
-        let mut op = self.ins[pos].as_ref()?;
+        let mut op = self.ins.get(pos)?;
         let mut off = 0;
         if op.word & 0xff80_0000 == 0x9100_0000 {
             off = page_offset(op.word);
             let page = self.def(pos, rn(op.word))?;
-            op = self.ins[page].as_ref()?;
+            op = self.ins.get(page)?;
         }
         relative_address(op, off)
     }
@@ -422,19 +422,19 @@ struct Bounds {
     guard: Option<Guard>,
 }
 
-fn local_bounds(ins: &[Option<Instruction>], block: std::ops::Range<usize>) -> Option<Bounds> {
+fn local_bounds(ins: &Decoded, block: std::ops::Range<usize>) -> Option<Bounds> {
     // Start with the value used by BR and work back to the index at
     // the load. A closer mask can feed an entirely unrelated operation.
     // recognize still validates each opcode, width and address below.
     let start = block.start.max(block.end.saturating_sub(31));
-    let word = |i: usize| Some(ins.get(i)?.as_ref()?.word);
+    let word = |i: usize| Some(ins.get(i)?.word);
     let add = definition(ins, start, block.end, rn(word(block.end)?))?;
     let load = definition(ins, start, add, rm(word(add)?))?;
     let mut checked = rm(word(load)?);
     let mut before = load;
     loop {
         let i = definition(ins, start, before, checked)?;
-        let op = ins[i].as_ref()?;
+        let op = ins.get(i)?;
         if let Some(count) = selector_count(op) {
             return Some(Bounds {
                 count,
@@ -452,18 +452,13 @@ fn copy_source(word: u32) -> Option<Reg> {
     (word & 0x7fe0_ffe0 == 0x2a00_03e0 && rm(word) != 31).then(|| rm(word))
 }
 
-fn guarded_bounds(
-    ins: &[Option<Instruction>],
-    guard: usize,
-    entry: u64,
-    cross_block: bool,
-) -> Option<Bounds> {
-    let check = ins[guard].as_ref()?;
+fn guarded_bounds(ins: &Decoded, guard: usize, entry: u64, cross_block: bool) -> Option<Bounds> {
+    let check = ins.get(guard)?;
     let Flow::Conditional(target) = check.flow else {
         return None;
     };
     let cmp = bounds_cmp(ins, guard, cross_block)?;
-    let test = ins[cmp].as_ref()?;
+    let test = ins.get(cmp)?;
     let limit = ((test.word >> 10) & 0xfff) as usize;
     // Unsigned HI/HS put the bounded path on fallthrough. LS/LO put
     // it on the taken edge, possibly far away from the comparison.
@@ -497,7 +492,7 @@ fn guarded_bounds(
 }
 
 pub(super) fn recognize<'a>(
-    ins: &[Option<Instruction>],
+    ins: &Decoded,
     (guard, block): (Option<usize>, std::ops::Range<usize>),
     entry: u64,
     end: u64,
@@ -506,7 +501,7 @@ pub(super) fn recognize<'a>(
     cross_block: bool,
 ) -> Option<Candidate> {
     let branch = block.end;
-    let br = ins[branch].as_ref()?;
+    let br = ins.get(branch)?;
     if br.word & 0xffff_fc1f != 0xd61f_0000 {
         return None;
     }
@@ -534,7 +529,7 @@ pub(super) fn recognize<'a>(
         mask: 1,
     };
     let add = d.def(branch, rn(br.word))?;
-    let sum = ins[add].as_ref()?.word;
+    let sum = ins.get(add)?.word;
     let shift = (sum >> 10) & 63;
     if sum & 0xffe0_0000 != 0x8b00_0000 || !matches!(shift, 0 | 2) {
         return None;
@@ -544,7 +539,7 @@ pub(super) fn recognize<'a>(
     if load < start {
         return None;
     }
-    let word = ins[load].as_ref()?.word;
+    let word = ins.get(load)?.word;
     // Integer LDRB/H/W or sign-extended LDRSB/H/SW into X, register
     // offset form only. Stride must match the exact element width.
     let (width, signed) = match word & 0xffe0_0c00 {
@@ -565,8 +560,8 @@ pub(super) fn recognize<'a>(
     {
         return None;
     }
-    for (i, slot) in ins.iter().enumerate().take(branch).skip(start) {
-        let op = slot.as_ref()?;
+    for i in start..branch {
+        let op = ins.get(i)?;
         if i != load && !interleaved(op) && selector_count(op).is_none() {
             return None;
         }
@@ -580,7 +575,7 @@ pub(super) fn recognize<'a>(
     let mut zero_extended = false;
 
     while let Some(i) = definition(ins, start, before, source) {
-        let copy = ins[i].as_ref()?.word;
+        let copy = ins.get(i)?.word;
         // Only the first dispatch instruction may reload a spilled selector.
         // Preserve the load and any MOVs in SSA and emit the actual index.
         if cross_block && i == start && copy & 0xffc0_03e0 == 0xb940_03e0 {
@@ -602,9 +597,9 @@ pub(super) fn recognize<'a>(
         && !zero_extended
     {
         let cmp = usize::try_from((g.proof - entry) / 4).ok()?;
-        if ins[cmp].as_ref()?.word >> 31 == 0 {
+        if ins.get(cmp)?.word >> 31 == 0 {
             if let Some(pos) = definition(ins, cmp.saturating_sub(16), cmp, checked) {
-                let op = ins[pos].as_ref()?;
+                let op = ins.get(pos)?;
                 let dst = op.operands.first()?;
                 if !dst.starts_with('w') || reg(dst) != Some(checked) {
                     return None;
@@ -660,9 +655,7 @@ pub(super) fn recognize<'a>(
         return None;
     }
     Some(Candidate {
-        start: ins[if guard.is_some() { start } else { begin }]
-            .as_ref()?
-            .pc,
+        start: ins.get(if guard.is_some() { start } else { begin })?.pc,
         guard,
         branch: br.pc,
         data: Switch {

@@ -714,5 +714,6 @@ impl Analysis {
             self.solve(g, m, method, facts);
         }
         self.bind_tails(g, m, facts, &interfaces, method, tails);
+        self.bind_shared_refs(g, m, facts, method);
     }
 }

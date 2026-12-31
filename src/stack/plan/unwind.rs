@@ -52,8 +52,102 @@ fn argument_bytes(g: &Graph, m: &Model<'_>, site: Site) -> Option<i64> {
     crate::layout::width(m, t)
 }
 
+// A stack address can name an inline value placed in the upper half of
+// a save unit. Its extent comes from the actual receiver type or from
+// a closed method argument, never from the width of a neighboring store.
+fn managed_bytes(
+    g: &Graph,
+    m: &Model<'_>,
+    a: &Analysis,
+    facts: &crate::usage::Facts,
+    site: Site,
+) -> Option<i64> {
+    let s = &g.steps[site.i];
+    let Flow::Call(target) = s.ins.flow else {
+        return None;
+    };
+    s.read(site.n as Reg)?;
+    if m.helpers.contains_key(&target) {
+        return None;
+    }
+    let id = m.unique(target)?;
+    let f = m.md.methods.get(id)?;
+    let d = m.md.types.get(f.declaring_type as usize)?;
+    let ret = m.info(f.return_type as u32)?;
+    if d.generic_container != -1 || ret.by_ref || !matches!(ret.kind, 1..=14) {
+        return None;
+    }
+    let instance = usize::from(f.flags & 16 == 0);
+    let t = if instance == 1 && site.n == 0 {
+        if f.generic_container != -1 || !f.parameters.is_empty() || m.addresses[id] != Some(target)
+        {
+            return None;
+        }
+        let t = m.info(d.byval_type as u32)?;
+        if t.definition != Some(f.declaring_type) {
+            return None;
+        }
+        t
+    } else {
+        // Every managed parameter here is a pointer. The hidden
+        // MethodInfo must occupy the next X register, in this block.
+        let owner = u32::try_from(f.generic_container).ok()?;
+        let c = m.md.generic_containers.get(owner as usize)?;
+        let hidden = instance + f.parameters.len();
+        if ret.kind != 1
+            || hidden >= 8
+            || !c.is_method
+            || c.owner as usize != id
+            || !(1..=32).contains(&c.parameter_count)
+            || f.parameters
+                .iter()
+                .any(|p| !m.info(p.type_index as u32).is_some_and(|t| t.by_ref))
+        {
+            return None;
+        }
+        let p = f.parameters.get(site.n.checked_sub(instance)?)?;
+        let formal = m.info(p.type_index as u32)?;
+        if formal.kind != 0x1e {
+            return None;
+        }
+        let index = u32::try_from(formal.data).ok()?;
+        let arg = m.md.generic_parameters.get(index as usize)?;
+        if arg.owner != owner || c.parameter_start.checked_add(u32::from(arg.number))? != index {
+            return None;
+        }
+        let steps = &g.steps[g.blocks[site.block].ops.start..site.i];
+        let spec = a.local_method_spec(steps, hidden as u8, facts)?;
+        if m.native.method_spec(spec)? as usize != id {
+            return None;
+        }
+        let args = m.native.method_arguments(spec, c.parameter_count)?;
+        let ptr = args.get(arg.number as usize)?;
+        let idx = *m
+            .type_ids
+            .get_or_init(|| m.native.type_indices())
+            .get(ptr)?;
+        m.info(idx as u32)?
+    };
+    if t.by_ref
+        || t.kind != 0x11
+        || !crate::layout::closed_element(m, t)
+        || m.md.types.get(t.definition? as usize)?.bitfield & 3 != 1
+    {
+        return None;
+    }
+    let n = crate::layout::width(m, t)?;
+    matches!(n, 1 | 2 | 4 | 8).then_some(n)
+}
+
 impl Scan {
-    pub(super) fn unwind_saves(&self, g: &Graph, m: &Model<'_>, plan: &mut Plan) {
+    pub(super) fn unwind_saves(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        plan: &mut Plan,
+        a: &Analysis,
+        facts: Option<&crate::usage::Facts>,
+    ) {
         let (Some(first), Some(sp)) = (self.first_call, self.call_sp) else {
             return;
         };
@@ -82,7 +176,9 @@ impl Scan {
             }))
         });
         if let Some(offsets) = offsets {
-            self.saved_area(g, plan, &offsets, |site| argument_bytes(g, m, site));
+            self.saved_area(g, plan, &offsets, |site| {
+                argument_bytes(g, m, site).or_else(|| managed_bytes(g, m, a, facts?, site))
+            });
         }
     }
 
@@ -100,6 +196,10 @@ impl Scan {
         if self.try_area(g, plan, offsets, &bytes).is_some() {
             return;
         }
+        // Even if an escaped pointer can observe a save, it cannot
+        // observe a dead, plain reload into the same callee-saved
+        // register. Keep the store and LR unless the full proof succeeds.
+        self.dead_restores(g, plan, offsets);
         // A pointer may reach a D-register spill or adjacent padding but
         // stay strictly below the GPR saves. Prove the top region separately,
         // rejecting any conflicting unwind rule inside that region.
@@ -109,6 +209,52 @@ impl Scan {
             && simd.iter().flatten().all(|&d| d % 8 == 0 && d < base)
         {
             self.try_area(g, plan, gpr, &bytes);
+        }
+    }
+
+    fn dead_restores(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>; 20]) {
+        let Some(sp) = self.call_sp.filter(|sp| *sp < 0 && *sp % 16 == 0) else {
+            return;
+        };
+        let Some(link) = offsets[11] else {
+            return;
+        };
+        let mut slots = Vec::new();
+        for (idx, off) in offsets.iter().enumerate() {
+            let Some(start) = *off else {
+                continue;
+            };
+            let reg = if idx < 12 { 19 + idx } else { 40 + idx - 12 };
+            if start % 8 != 0 || !(sp..0).contains(&start) || offsets[..idx].contains(off) {
+                return;
+            }
+            let Some(slot) = self.slots.get(&start) else {
+                return;
+            };
+            if slot.blocked || slot.end != start + 8 || self.preserved(g, slot) != Some(reg as u8) {
+                return;
+            }
+            slots.push((start, slot, true));
+        }
+        slots.sort_unstable_by_key(|&(p, _, _)| std::cmp::Reverse(p));
+        if slots.len() < 2 || uninitialized(g, &slots, &self.pops) != 0 {
+            return;
+        }
+        for (start, slot, _) in slots {
+            if start == link {
+                continue;
+            }
+            for site in &slot.sites[1..] {
+                let step = &g.steps[site.i];
+                if step
+                    .ins
+                    .memory
+                    .as_ref()
+                    .is_some_and(|m| m.base == "sp" && !m.writeback && m.index.is_none())
+                {
+                    plan.actions.insert((step.ins.pc, site.n), Action::Drop);
+                }
+            }
         }
     }
 
@@ -338,4 +484,92 @@ impl Scan {
         }
         Some(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn method_spec_extent_is_tied_to_the_call_and_method_variable() {
+    use crate::{
+        input::Inputs,
+        metadata::{GenericContainer, GenericParameter},
+        model::AddressMethods,
+        usage::Facts,
+    };
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    let mut put = |i: usize, v: u64| elf[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    put(0x640, 0xffff_ffff_0000_0000);
+    put(0x688, 0x80110000);
+    put(0x698, 0x10000);
+    put(0x6a0, 0);
+    put(0x6a8, 0x201e0000); // ref MVAR(0)
+    put(0x6e0, 24);
+    let data = Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let mut m = Model::load(&data).unwrap();
+    m.md.types[0].bitfield = 1;
+    m.md.types[0].byval_type = 0;
+    m.md.types[0].generic_container = -1;
+    m.md.methods[0].return_type = 1;
+    m.md.methods[0].parameters[0].type_index = 2;
+    m.md.methods[0].flags = 6;
+    m.md.methods[0].generic_container = 0;
+    m.md.generic_containers = vec![GenericContainer {
+        owner: 0,
+        is_method: true,
+        parameter_start: 0,
+        parameter_count: 1,
+    }];
+    m.md.generic_parameters = vec![GenericParameter {
+        owner: 0,
+        name: "T".into(),
+        constraint_start: 0,
+        constraint_count: 0,
+        number: 0,
+        flags: 0,
+    }];
+    m.address_map.insert(0x1100, AddressMethods::Single(0));
+    let extent = |m: &Model<'_>, word: u32, spec: Option<u32>| {
+        // ldr x2,[x0]; ...; bl 0x1100; ret
+        let bytes = [0xf9400002u32, word, 0x9400003e, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 3, 0).unwrap();
+        let mut facts = Facts::default();
+        if let Some(spec) = spec {
+            facts.specs.insert(g.steps[0].written(2).unwrap(), spec);
+        }
+        let block = g.blocks.iter().position(|b| b.ops.contains(&2)).unwrap();
+        managed_bytes(
+            &g,
+            m,
+            &Analysis::default(),
+            &facts,
+            Site { block, i: 2, n: 1 },
+        )
+    };
+    let nop = 0xd503201f;
+    assert_eq!(extent(&m, nop, Some(0)), Some(8));
+    assert_eq!(extent(&m, nop, None), None);
+    assert_eq!(extent(&m, nop, Some(1)), None);
+    for w in [0xaa0003e2, 0x94000320, 0xb4000020] {
+        // overwrite, call, block edge
+        assert_eq!(extent(&m, w, Some(0)), None);
+    }
+    m.md.generic_parameters[0].number = 1;
+    assert_eq!(extent(&m, nop, Some(0)), None);
+    m.md.generic_parameters[0].number = 0;
+    m.md.generic_parameters[0].owner = 1;
+    assert_eq!(extent(&m, nop, Some(0)), None);
+    m.md.generic_parameters[0].owner = 0;
+    m.md.generic_containers[0].owner = 1;
+    assert_eq!(extent(&m, nop, Some(0)), None);
+    m.md.generic_containers[0].owner = 0;
+    m.md.methods.push(m.md.methods[0].clone());
+    m.md.generic_containers[0].owner = 1;
+    m.address_map.insert(0x1100, AddressMethods::Single(1));
+    assert_eq!(extent(&m, nop, Some(0)), None);
 }

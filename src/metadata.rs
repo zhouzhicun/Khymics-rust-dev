@@ -3,10 +3,12 @@
 //! Definition ranges and method.declaring_type are local table indices.
 use anyhow::{Context, Result, bail, ensure};
 use std::ops::Range;
+mod defaults;
 
 #[derive(Debug)]
 pub struct Metadata {
     pub version: u32,
+    defaults: defaults::Defaults,
     /// One copy of the literal heap, including embedded NULs. A range may
     /// be shared by several entries in the old length/offset format.
     pub literal_data: Vec<u8>,
@@ -852,6 +854,8 @@ impl Metadata {
         ensure!(next_parameter == param_len, "unreferenced parameters");
         Ok(Self {
             version,
+            defaults: defaults::Defaults::read(tables[7], tables[8].bytes, type_idx)
+                .unwrap_or_default(),
             literal_data: tables[1].bytes.to_vec(),
             literal_ranges,
             field_refs,

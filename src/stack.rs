@@ -1,7 +1,9 @@
 //! First solve frame-relative addresses, then separately prove lifetime and
 //! non-escape before replacing stack memory. Offsets are relative to entry SP.
 mod plan;
+mod returned;
 pub(crate) use plan::{Action, Plan};
+pub(crate) use returned::returned_delegates;
 
 use crate::arm64::{Instruction, Memory, register_bits};
 use crate::graph::{Graph, Reg, SP, Step, reg};
