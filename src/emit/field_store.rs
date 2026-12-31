@@ -7,7 +7,7 @@ use super::exact::public_type;
 
 // The layout proof identifies the physical slot. Also check that the
 // C# name denotes a unique mutable instance field on the same declaration.
-fn mutable_field(m: &Model<'_>, d: &TypeDef, number: usize) -> Option<String> {
+pub(super) fn mutable_field(m: &Model<'_>, d: &TypeDef, number: usize) -> Option<String> {
     let members = d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize;
     if !members.contains(&number) || d.field_count > 1024 {
         return None;

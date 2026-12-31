@@ -319,6 +319,25 @@ impl Writer<'_> {
         folded
     }
 
+    // A pre-indexed store gives the runtime barrier the field address.
+    // Treat the original receiver as a managed reference only when that
+    // exact address has no other readers or live-out uses.
+    pub(super) fn barrier_writeback(&self, index: usize, address: Id) -> bool {
+        if self.g.uses[address as usize] != 1 {
+            return false;
+        }
+        let b = self.g.blocks.partition_point(|b| b.ops.end <= index);
+        let Some(block) = self.g.blocks.get(b) else {
+            return false;
+        };
+        for i in (index + 1..block.ops.end).take(8) {
+            if let Some((slot, _)) = self.dirty(block, i) {
+                return slot == address;
+            }
+        }
+        false
+    }
+
     pub(super) fn paired_barrier(&self, block: &Block, index: usize, c: &mut Code) -> bool {
         let Some((slot, tail)) = self.dirty(block, index) else {
             return false;

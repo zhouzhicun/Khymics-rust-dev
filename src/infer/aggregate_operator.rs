@@ -5,7 +5,7 @@ use super::*;
 use crate::graph::{MEM, V0, bit};
 mod hfa;
 
-fn operator(name: &str) -> Option<&'static str> {
+pub(crate) fn operator(name: &str) -> Option<&'static str> {
     Some(match name {
         "op_Addition" => "+",
         "op_Subtraction" => "-",

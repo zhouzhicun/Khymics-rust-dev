@@ -27,6 +27,24 @@ fn zero_edge(g: &Graph, pred: &Block, to: u64, input: Id) -> bool {
         }
 }
 
+// The zero successor may end in a bare RET rather than merging with
+// the other arm. The guard dominates a single-entry return block, and
+// the exact SSA id survives the epilogue. The other arm still owns the
+// managed reference and can use it as a call receiver.
+pub(super) fn zero_return(g: &Graph, ret: usize) -> bool {
+    let idx = g.blocks.partition_point(|b| b.ops.end <= ret);
+    let Some(b) = g.blocks.get(idx) else {
+        return false;
+    };
+    if idx == 0 || b.ops.end != ret + 1 || b.preds.len() != 1 {
+        return false;
+    }
+    let s = &g.steps[ret];
+    s.ins.flow == Flow::Return
+        && s.read(0)
+            .is_some_and(|id| zero_edge(g, &g.blocks[b.preds[0]], b.start, id))
+}
+
 // Only shifting the most significant bit all the way down produces an
 // unconditionally canonical 0/1 for every input. Require its exact SSA id.
 fn high_bit(g: &Graph, pred: &Block, input: Id) -> bool {
@@ -286,6 +304,21 @@ mod tests {
             .flat_map(|w| w.to_le_bytes())
             .collect::<Vec<_>>();
         Graph::build(PC, &bytes, |_| 0, 1).unwrap()
+    }
+
+    #[test]
+    fn bare_return_requires_an_exclusive_zero_edge() {
+        // cbnz x0,other; ret; other: mov w0,1; ret
+        let g = graph(&[0xb5000040, RET, ONE, RET]);
+        assert!(zero_return(&g, 1));
+        assert!(!zero_return(&g, 3));
+        // Both arms reach the same RET, even though X0 is unmodified.
+        let g = graph(&[0xb4000040, 0xd503201f, RET]);
+        assert!(!zero_return(&g, 2));
+        for guard in [0xb4000061, 0x36000060, 0xb4000020] {
+            let g = graph(&[guard, ONE, RET, RET]);
+            assert!(g.steps.iter().enumerate().all(|(i, _)| !zero_return(&g, i)));
+        }
     }
 
     fn check(g: &Graph) -> Option<EdgeValues> {

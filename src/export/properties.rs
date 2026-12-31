@@ -11,13 +11,13 @@ pub(crate) struct Property<'a> {
 impl Model<'_> {
     pub(crate) fn projected_property(&self, id: usize) -> Option<Property<'_>> {
         let f = self.md.methods.get(id)?;
-        if f.flags & 0xc47 != 0x806 || f.generic_container != -1 {
+        if !matches!(f.flags & 0xc47, 0x801 | 0x804 | 0x806) || f.generic_container != -1 {
             return None;
         }
         let d = self.md.types.get(f.declaring_type as usize)?;
         if d.generic_container != -1
             || d.flags & 0x20 != 0
-            || d.declaring_type != -1
+            || d.declaring_type != -1 && (f.flags & 7 != 1 || ident(&d.name) != d.name)
             || d.property_count > 1024
             || d.bitfield & 1 != 0
         {
@@ -50,7 +50,7 @@ impl Model<'_> {
             || get.name.strip_prefix("get_") != Some(&p.name)
             || !get.parameters.is_empty()
             || get.generic_container != -1
-            || get.flags & 0xc47 != 0x806
+            || get.flags & 0xc57 != f.flags & 0xc57
             || output.by_ref
             || !matches!(output.kind, 2..=14 | 0x11 | 0x12 | 0x15 | 0x1c | 0x1d)
         {
@@ -90,7 +90,12 @@ impl Property<'_> {
     pub(super) fn header(&self, model: &Model<'_>) -> String {
         let f = &model.md.methods[self.first];
         let modifier = if f.flags & 16 != 0 { "static " } else { "" };
-        format!("public {modifier}{} {}", model.ty(f.return_type), self.name)
+        let access = crate::model::access(f.flags);
+        format!(
+            "{access} {modifier}{} {}",
+            model.ty(f.return_type),
+            self.name
+        )
     }
 }
 

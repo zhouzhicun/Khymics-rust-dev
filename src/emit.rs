@@ -25,7 +25,9 @@ mod inline_static;
 mod lane;
 mod list_add;
 mod list_clear;
+pub(crate) mod math;
 pub(crate) mod native_refs;
+mod operators;
 mod packed;
 mod pair;
 mod property;
@@ -377,6 +379,7 @@ struct Writer<'a> {
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
     array_types: std::collections::HashMap<Id, String>,
+    reference_types: std::collections::HashMap<Id, i32>,
     array_expansion: usize,
     fixed_arrays: std::collections::HashMap<Id, u32>,
     allocation: Option<(Id, i32, usize)>,
@@ -601,6 +604,7 @@ impl<'a> Writer<'a> {
             lookup,
             cursors,
             array_types: Default::default(),
+            reference_types: Default::default(),
             array_expansion: 4096,
             fixed_arrays: Default::default(),
             allocation: None,
@@ -1959,6 +1963,9 @@ impl<'a> Writer<'a> {
         if let Some(expr) = self.reference_bool(id, &args) {
             return expr;
         }
+        if let Some(expr) = self.direct_operator(s, id, &args) {
+            return expr;
+        }
         if let Some(expr) = self.equality(id, &args) {
             return expr;
         }
@@ -2084,8 +2091,8 @@ impl<'a> Writer<'a> {
         let arg = |r| self.math_operand(s, fp, r);
         let a = arg(V0)?;
         Some(match fp.op {
-            Unary(name) => format!("{ty}.{name}({a})"),
-            Binary(name) => format!("{ty}.{name}({a}, {})", arg(V0 + 1)?),
+            Unary(name) => self.math_api().call(ty, name, &[&a]),
+            Binary(name) => self.math_api().call(ty, name, &[&a, &arg(V0 + 1)?]),
             RoundAway => format!("{ty}.Round({a}, System.MidpointRounding.AwayFromZero)"),
             Scale => format!("{ty}.ScaleB({a}, unchecked((int)({})))", self.get(s, 0)),
             Remainder => format!("({a} % {})", arg(V0 + 1)?),
@@ -2417,7 +2424,12 @@ impl<'a> Writer<'a> {
             && let Some(inv) = self.math_call(s, h)
         {
             if h.returns {
-                self.assign(s, V0, inv, true, c);
+                let ty = if h.math.is_some_and(|fp| fp.single) {
+                    "float"
+                } else {
+                    "double"
+                };
+                self.assign_value(s, V0, inv, Some(ty), c);
             } else {
                 c.body.push(format!("{inv};"));
             }
@@ -2647,6 +2659,14 @@ impl<'a> Writer<'a> {
                         })
                     });
                 let reference = self.reference_snapshot(s, r, m.return_type);
+                if reference.is_some()
+                    && known.is_none()
+                    && let Some(id) = s.written(r)
+                    && !self.array_types.contains_key(&id)
+                    && !self.stack.boxed_types.contains_key(&id)
+                {
+                    self.reference_types.insert(id, m.return_type);
+                }
                 self.assign_value(
                     s,
                     r,
@@ -3615,6 +3635,9 @@ impl<'a> Writer<'a> {
                             c.return_kind = Some(t.kind);
                         }
                         val = match (val.as_str(), t.kind) {
+                            (_, 2) if r == 0 && boolean::zero_return(self.g, self.at) => {
+                                "false".into()
+                            }
                             ("1", 2) => "true".into(),
                             ("0", 2) => "false".into(),
                             ("0", _) if crate::infer::reference(self.model, t) => "null".into(),
@@ -4021,7 +4044,7 @@ impl<'a> Writer<'a> {
                 scalar::extrema(ins, &a, &b)
             } else if (op.starts_with("frint") || op.starts_with("fcvt") && op != "fcvt")
                 && ins.op == Op::Float
-                && let Some(expr) = scalar::rounding(ins, &a)
+                && let Some(expr) = scalar::rounding(ins, &a, self.math_api())
             {
                 Some(expr)
             } else if ins.op == Op::Float
@@ -4035,7 +4058,7 @@ impl<'a> Writer<'a> {
                     "fsqrt" | "fabd" | "fnmul" | "fmadd" | "fmsub" | "fnmadd" | "fnmsub"
                 )
             {
-                arithmetic::floating(ins, &a, &b, third)
+                arithmetic::floating(ins, &a, &b, third, self.math_api())
             } else if long_product {
                 Some(scalar::long_product(op, &a, &b, third))
             } else if matches!(ins.op, Op::Vector | Op::VectorShift)
@@ -4218,7 +4241,11 @@ impl<'a> Writer<'a> {
                         }
                         "csetm" => Some(format!("({} ? -1 : 0)", self.branch(s))),
                         "csel" | "fcsel" => {
-                            if op == "csel"
+                            if op == "fcsel"
+                                && let Some(expr) = self.clamp(s)
+                            {
+                                Some(expr)
+                            } else if op == "csel"
                                 && let Some(expr) = self
                                     .converted_select(s, &a, &b)
                                     .or_else(|| self.borrowed_select(s, &a, &b))

@@ -10,6 +10,7 @@ pub(super) fn floating(
     a: &str,
     b: &str,
     third: impl FnOnce() -> String,
+    api: math::Api<'_>,
 ) -> Option<String> {
     let dst = ins.operands.first()?;
     let lane = dst.as_bytes().first()?;
@@ -27,8 +28,8 @@ pub(super) fn floating(
     }
     let op = ins.mnemonic.as_str();
     match (op, ins.operands.len()) {
-        ("fsqrt", 2) => Some(format!("{fp}.Sqrt(({fp})({a}))")),
-        ("fabd", 3) => Some(format!("{fp}.Abs(({fp})({a}) - ({fp})({b}))")),
+        ("fsqrt", 2) => Some(api.call(fp, "Sqrt", &[&format!("({fp})({a})")])),
+        ("fabd", 3) => Some(api.call(fp, "Abs", &[&format!("({fp})({a}) - ({fp})({b})")])),
         ("fnmul", 3) => Some(format!("(-(({fp})({a}) * ({fp})({b})))")),
         ("fmadd" | "fmsub" | "fnmadd" | "fnmsub", 4) => {
             let x = if matches!(op, "fmsub" | "fnmadd") {

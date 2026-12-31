@@ -33,7 +33,11 @@ pub(super) fn extrema(ins: &crate::arm64::Instruction, a: &str, b: &str) -> Opti
 /// Only scalar S/D instructions with an explicit rounding rule. Fixed-point
 /// scales, FPCR-selected modes and vector lane conversions are distinct.
 /// ConvertToInteger saturates at the destination width and maps NaN to zero.
-pub(super) fn rounding(ins: &crate::arm64::Instruction, value: &str) -> Option<String> {
+pub(super) fn rounding(
+    ins: &crate::arm64::Instruction,
+    value: &str,
+    api: math::Api<'_>,
+) -> Option<String> {
     let [dst, src] = ins.operands.as_slice() else {
         return None;
     };
@@ -61,13 +65,13 @@ pub(super) fn rounding(ins: &crate::arm64::Instruction, value: &str) -> Option<S
     };
     let v = format!("({fp})({value})");
     let rounded = match op {
-        "frintn" | "fcvtns" | "fcvtnu" => format!("{fp}.Round({v})"),
+        "frintn" | "fcvtns" | "fcvtnu" => api.call(fp, "Round", &[&v]),
         "frinta" | "fcvtas" | "fcvtau" => {
             format!("{fp}.Round({v}, System.MidpointRounding.AwayFromZero)")
         }
-        "frintm" | "fcvtms" | "fcvtmu" => format!("{fp}.Floor({v})"),
-        "frintp" | "fcvtps" | "fcvtpu" => format!("{fp}.Ceiling({v})"),
-        "frintz" => format!("{fp}.Truncate({v})"),
+        "frintm" | "fcvtms" | "fcvtmu" => api.call(fp, "Floor", &[&v]),
+        "frintp" | "fcvtps" | "fcvtpu" => api.call(fp, "Ceiling", &[&v]),
+        "frintz" => api.call(fp, "Truncate", &[&v]),
         "fcvtzs" | "fcvtzu" => v,
         _ => return None,
     };
@@ -1097,7 +1101,7 @@ impl Writer<'_> {
                 .info(i as u32)
                 .is_some_and(|t| !t.by_ref && t.kind == kind)
         };
-        for op in self.g.steps.get(self.at + 1..)?.iter().take(48) {
+        for (offset, op) in self.g.steps.get(self.at + 1..)?.iter().take(48).enumerate() {
             if op.read(r) != Some(id) {
                 continue;
             }
@@ -1127,6 +1131,20 @@ impl Writer<'_> {
                     "tbz" | "tbnz" => {
                         kind == 2 && op.ins.operands.get(1).and_then(|s| imm(s)) == Some(0)
                     }
+                    "and" | "eor" if kind == 2 && self.managed_bool(id) => discrete::bit_reader(op),
+                    // The emitter uses the Boolean directly only when the
+                    // entire NZCV live range selects EQ or NE.
+                    "cmp" | "tst" if kind == 2 && self.managed_bool(id) => {
+                        let [lhs, rhs] = op.ins.operands.as_slice() else {
+                            return None;
+                        };
+                        lhs.starts_with('w')
+                            && imm(rhs) == Some(i64::from(op.ins.mnemonic == "tst"))
+                            && matches!(
+                                self.common_test(self.at + 1 + offset, op.written(FLAGS)?),
+                                Some(crate::arm64::Condition::Eq | crate::arm64::Condition::Ne)
+                            )
+                    }
                     "cmp" | "cmn" => matches!(kind, 8..=11),
                     "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" | "fabs" | "fsqrt" | "fcmp"
                     | "fcmpe" | "fcsel" | "fmin" | "fmax" | "fmadd" | "fmsub" => {
@@ -1148,7 +1166,7 @@ impl Writer<'_> {
                 return Some(name);
             }
         }
-        // Unknown, phi, or out-of-window use.
-        None
+        (kind == 2 && self.managed_bool(id) && discrete::joined_reads(self.g, self.at, id, r, left))
+            .then_some(name)
     }
 }

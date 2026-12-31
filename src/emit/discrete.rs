@@ -5,6 +5,38 @@ use crate::graph::{Block, Phi};
 use crate::structure::EdgeValues;
 use std::collections::HashMap;
 
+// The mask emitter converts only these canonical W operations to a
+// predicate while preserving a word result for any integer readers.
+pub(super) fn bit_reader(s: &Step) -> bool {
+    matches!(s.ins.mnemonic.as_str(), "and" | "eor")
+        && matches!(s.ins.operands.as_slice(), [dst, src, mask]
+            if dst.starts_with('w') && src.starts_with('w') && imm(mask) == Some(1))
+}
+
+// Phi arguments are uses too, though they do not appear in steps.
+// Count each incoming edge, including repeated values on distinct arms.
+// Only narrow a managed source when every outstanding use is accounted
+// for by a join with Boolean-compatible consumers.
+pub(super) fn joined_reads(g: &Graph, at: usize, id: Id, reg: Reg, mut left: u32) -> bool {
+    let start = g.blocks.partition_point(|b| b.ops.start <= at);
+    for b in g.blocks.iter().skip(start).take(16) {
+        let Some(p) = b.phis.iter().find(|p| p.reg == reg && p.args.len() <= 16) else {
+            continue;
+        };
+        let n = p.args.iter().filter(|&&(_, arg)| arg == id).count() as u32;
+        if n != 0 {
+            if n > left || !branch_users(g, b, p) {
+                return false;
+            }
+            left -= n;
+            if left == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn branch_users(g: &Graph, b: &Block, p: &Phi) -> bool {
     let mut left = g.uses[p.id as usize];
     if left == 0 || left > 16 {
@@ -14,7 +46,9 @@ fn branch_users(g: &Graph, b: &Block, p: &Phi) -> bool {
         if s.read(p.reg) != Some(p.id) {
             continue;
         }
-        if !matches!(s.ins.mnemonic.as_str(), "cbz" | "cbnz") || !s.ins.operands[0].starts_with('w')
+        if !(matches!(s.ins.mnemonic.as_str(), "cbz" | "cbnz")
+            && s.ins.operands[0].starts_with('w')
+            || bit_reader(s))
         {
             return false;
         }
@@ -37,6 +71,9 @@ impl Writer<'_> {
             }
             if self.managed_bool(id) {
                 typed = true;
+            } else if let Some(expr) = self.bool_masks.get(&id) {
+                typed = true;
+                changes.insert((self.g.blocks[pred?].start, p.id), expr.clone());
             } else {
                 let replacement = match text.as_str() {
                     "0" => "false",
@@ -46,7 +83,7 @@ impl Writer<'_> {
                 changes.insert((self.g.blocks[pred?].start, p.id), replacement.into());
             }
         }
-        (typed && !changes.is_empty() && branch_users(self.g, b, p)).then_some(changes)
+        (typed && branch_users(self.g, b, p)).then_some(changes)
     }
 
     // A private argument join may select a different enum constant on
@@ -126,6 +163,9 @@ fn branch_joins_exclude_integer_consumers_and_backing_word_tests() {
         (0x35000048, true),  // cbnz w8, +8
         (0x34000048, true),  // cbz w8, +8
         (0xb4000048, false), // cbz x8, +8
+        (0x12000100, true),  // and w0, w8, #1
+        (0x52000100, true),  // eor w0, w8, #1
+        (0x12000500, false), // and w0, w8, #3
         (0x7100051f, false), // cmp w8, #1
         (0x11000500, false), // add w0, w8, #1
     ] {

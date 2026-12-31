@@ -48,6 +48,15 @@ bin=./target/release/khymics
 6. [生成器](src/emit.rs) 只合并同一块内可证明连续的对象分配和对应构造调用。确认[元数据初始化保护块](src/guard.rs)没有其他效果或逃逸值时，伪代码保留初始化注释。--ssa 仍保留原始初始化路径。
 7. [结构化](src/structure.rs) 在验证区域入口和出口后生成条件、循环、break 和 continue。沿原控制流边执行并行赋值。不能证明等价时保留 goto 和显式机器操作。
 
+### 浮点精度、条件返回与资源释放
+
+- [数学函数](src/emit/math.rs)在已绑定的 libm 调用或已解码的标量运算上选择 C# 写法。参考 xdec 的 `recordCallFpArgs` 和 zword 的 `aarch64_fp_ir`，浮点实参与通用寄存器独立，按 S/D 宽度约束输入、结果和[合流变量](src/emit/flow_types.rs)。调用结果保留在原来的求值位置。
+- 当当前程序集引用了可确认的 UnityEngine.CoreModule，且存在相应的公有静态单精度签名时，优先输出 `Mathf`。对 `exp2f(x)` 选择 `Mathf.Pow(2.0F, x)` 属于面向托管源码的推断。Unity 可能用双精度中间值，结果与单精度原生函数有舍入差异。仅凭原生符号无法唯一确定原始 API。缺少签名时不引入该 Unity 调用。融合乘加、向零取整和中点远离零仍分别建模。
+- [限幅识别](src/emit/math.rs)核对比较、最小值和条件选择所消费的同一个 SSA 值，验证上下界、零的符号和 NaN 分支。测试覆盖错误的比较寄存器、不同的下界、屏蔽 NaN 的 `FMINNM` 和不等价的条件码。见[合成 ELF 测试](src/pipeline_tests/unity_math.rs)。
+- [条件返回](src/emit/boolean.rs)参考 xdec 的 `dom_conditions`，只在完整指针判零支配单入口返回路径、返回值仍为同一 SSA 定义且签名返回布尔值时输出 `false`。[引用局部变量](src/emit/snapshot.rs)参考 zword 的 `propagated_types`，检查复制、成员访问、调用、委托与返回等读者。冲突或逃逸保留原形式。
+- [成员访问](src/emit/property.rs)核对值类型的可写引用、索引器和属性元数据。[运算符](src/emit/operators.rs)检查已绑定方法、重载以及参数和返回值的布局。对有副作用的接收者保留原求值次数。[属性声明](src/export/properties.rs)保留受支持的私有、受保护和公开可见性。
+- [资源清理](src/emit/finally/resource.rs)借鉴 xdec 的 `rewriteManagedControlFlow` 与 zword 的 `macho_cleanup`，在 IL2CPP 异常表上核对正常退出、托管异常与独立的[异常清理块](src/emit/finally/resource/pad.rs)。只有同一资源、同一释放调用且异常继续传播时才恢复 `try/finally`。没有对应处理器时不引入 `catch`。
+
 ### 绑定与布局的判定条件
 
 - 前索引访存按调整后的地址访问，后索引按原地址访问，两者分别把新基址写入独立的 SSA 值。基址与数据寄存器重叠时停止字段推断。只有实际托管引用字段赋值和已知[写屏障](src/emit/barrier.rs)指向同一槽、期间无其他副作用且调用输出没有活跃用途时，才由赋值表达屏障语义。

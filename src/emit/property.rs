@@ -40,7 +40,8 @@ fn property_row(
     Some((set, ident(name)))
 }
 
-// Only a bound, nonvirtual direct call can be expressed this way.
+// A final virtual method (e.g. an implicit interface implementation)
+// cannot dispatch to an override. Ordinary virtual calls need slot proof.
 // The setter/getter token, arity and signature must all describe the
 // same non-indexed property. Never infer a property from its name alone.
 fn direct_property(
@@ -49,7 +50,9 @@ fn direct_property(
     props: &[PropertyDef],
     returns_void: bool,
 ) -> Option<(bool, String)> {
-    if m.flags & 0x847 != 0x806 || m.generic_container != -1 {
+    if !matches!(m.flags & 0xc47, 0x801 | 0x804 | 0x806) && m.flags & 0xd77 != 0x966
+        || m.generic_container != -1
+    {
         return None;
     }
     let (set, name) = property_row(m, index, props)?;
@@ -445,7 +448,23 @@ impl Writer<'_> {
     }
 }
 
+// Use the caller's declaration, not a downstream constraint inferred from
+// the same call. An in parameter or a copied value may require a defensive
+// copy and cannot be used as an alias of the original mutable struct.
+fn ref_place(t: crate::native::TypeInfo, owner: u32) -> bool {
+    t.kind == 0x11 && t.by_ref && t.attributes & 1 == 0 && t.definition == Some(owner)
+}
+
 impl Writer<'_> {
+    fn original_receiver(&self, s: &Step, receiver: &str) -> Option<crate::native::TypeInfo> {
+        let root = self.analysis.root(s.read(0)?) as usize;
+        let declared = (*self.argument_types.get(root)?)?;
+        if receiver.is_empty() || self.values.get(root)? != receiver {
+            return None;
+        }
+        self.model.info(declared as u32)
+    }
+
     fn direct_accessor(
         &self,
         s: &Step,
@@ -470,7 +489,63 @@ impl Writer<'_> {
         if index >= d.method_count as usize || d.flags & 0x20 != 0 || ret.by_ref {
             return None;
         }
-        let (set, name) = direct_property(m, index, properties(model, d)?, ret.kind == 1)?;
+        let props = properties(model, d)?;
+        if d.generic_container != -1 {
+            // An exact input declaration fixes the closed collection type.
+            // The open setter's T may be a pointer to a struct copy; do not
+            // treat that address as the value being assigned.
+            let declared = self.original_receiver(s, receiver)?;
+            if !collection(model, id, d)
+                || d.name != "List`1"
+                || declared.by_ref
+                || declared.kind != 0x15
+                || declared.definition != Some(m.declaring_type)
+                || !crate::layout::closed_element(model, declared)
+                || crate::layout::arguments(model, declared, d)?.len() != 1
+            {
+                return None;
+            }
+            let (set, name) = property(m, index, props)?;
+            let discard = if matches!(s.ins.flow, Flow::Jump(_)) && model.return_mask(self.id) == 0
+            {
+                "_ = "
+            } else {
+                ""
+            };
+            let int_arg = m
+                .parameters
+                .first()
+                .and_then(|p| model.info(p.type_index as u32))
+                .is_some_and(|v| !v.by_ref && v.kind == 8)
+                && s.read(1).is_some();
+            return match (name.as_str(), set, args) {
+                ("Item", false, [key])
+                    if m.flags & 0xd77 == 0x966
+                        && int_arg
+                        && ret.kind == 0x13
+                        && ret.data
+                            == u64::from(
+                                model
+                                    .md
+                                    .generic_containers
+                                    .get(d.generic_container as usize)?
+                                    .parameter_start,
+                            ) =>
+                {
+                    Some(format!("{discard}{receiver}[unchecked((int)({key}))]"))
+                }
+                ("Capacity", false, []) if m.flags & 0xc47 == 0x806 && ret.kind == 8 => {
+                    Some(format!("{discard}{receiver}.Capacity"))
+                }
+                ("Capacity", true, [value])
+                    if m.flags & 0xc47 == 0x806 && ret.kind == 1 && int_arg =>
+                {
+                    Some(format!("{receiver}.Capacity = unchecked((int)({value}))"))
+                }
+                _ => None,
+            };
+        }
+        let (set, name) = direct_property(m, index, props, ret.kind == 1)?;
         let image = model
             .md
             .images
@@ -478,12 +553,52 @@ impl Writer<'_> {
         if crate::model::user_image(&image.name) && model.projected_property(id).is_none() {
             return None;
         }
-        let owner = exact::public_type(d)?;
-        let target = if m.flags & 16 != 0 {
-            owner
-        } else if let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, 0)
-            && self.stack.typed.get(&k) == Some(&d.byval_type)
-            && model.info(d.byval_type as u32)?.kind == 0x11
+        let caller = &model.md.methods[self.id];
+        let same = caller.declaring_type == m.declaring_type;
+        let info = model.info(d.byval_type as u32)?;
+        let target = if m.flags & 7 == 4 && !same {
+            // A cast to the base type is illegal for a protected member.
+            // Use base only on the original this and the immediate parent.
+            let child = model.typedef(caller.declaring_type);
+            let parent = model.info(child.parent_type as u32)?;
+            if m.flags & 16 != 0
+                || caller.flags & 16 != 0
+                || receiver != "this"
+                || self.analysis.root(s.read(0)?) != 0
+                || parent.by_ref
+                || parent.kind != 0x12
+                || parent.definition != Some(m.declaring_type)
+                || info.kind != 0x12
+                || exact::public_type(d).is_none()
+            {
+                return None;
+            }
+            "base".to_owned()
+        } else if m.flags & 7 != 6 {
+            if !same || info.kind != 0x12 || d.name.is_empty() || ident(&d.name) != d.name {
+                return None;
+            }
+            if m.flags & 16 != 0 {
+                exact::public_type(d).unwrap_or_else(|| d.name.clone())
+            } else if receiver == "this"
+                && caller.flags & 16 == 0
+                && self.analysis.root(s.read(0)?) == 0
+            {
+                "this".to_owned()
+            } else if !receiver.is_empty() && receiver != "0" {
+                format!("(({})(object)({receiver}))", d.name)
+            } else {
+                return None;
+            }
+        } else if m.flags & 16 != 0 {
+            exact::public_type(d)?
+        } else if info.kind == 0x11
+            && (matches!(
+                self.stack.action(s.ins.pc, 0),
+                crate::stack::Action::Borrow(k) if self.stack.typed.get(&k) == Some(&d.byval_type)
+            ) || self
+                .original_receiver(s, receiver)
+                .is_some_and(|t| ref_place(t, m.declaring_type)))
         {
             // Take the property on the place itself. A cast would copy
             // a mutable value type and silently lose writes by its getter.
@@ -491,7 +606,7 @@ impl Writer<'_> {
         } else {
             // A value-type receiver may be an interior address. An
             // object cast would box a copy and lose mutations.
-            let info = model.info(d.byval_type as u32)?;
+            let owner = exact::public_type(d)?;
             if info.kind != 0x12
                 || info.by_ref
                 || info.definition != Some(m.declaring_type)
@@ -541,6 +656,44 @@ impl Writer<'_> {
             && s.ins.flow != Flow::CallIndirect
             && !self.analysis.specialized.contains_key(&s.ins.pc)
         {
+            if s.ins.flow == Flow::JumpIndirect {
+                // A virtual tail call must still dispatch using the declaring
+                // slot, including an override hidden by a derived member.
+                let d = self.model.typedef(m.declaring_type);
+                if m.flags & 0x857 != 0x846
+                    || m.generic_container != -1
+                    || d.flags & 0x20 != 0
+                    || m.slot == u16::MAX
+                    || self.analysis.calls.get(&s.ins.pc) != Some(&id)
+                    || self.original_receiver(s, receiver)?.kind != 0x12
+                    || self.model.info(d.byval_type as u32)?.kind != 0x12
+                {
+                    return None;
+                }
+                let owner = exact::public_type(d)?;
+                let index = id.checked_sub(d.method_start as usize)?;
+                if index >= d.method_count as usize || m.parameters.len() != args.len() {
+                    return None;
+                }
+                let (set, name) = property(m, index, properties(self.model, d)?)?;
+                let ret = self.model.info(m.return_type as u32)?;
+                if ret.by_ref || (ret.kind == 1) != set {
+                    return None;
+                }
+                let member = format!("(({owner})(object)({receiver})).{name}");
+                return match (set, args) {
+                    (false, []) if self.model.return_mask(self.id) == 0 => {
+                        Some(format!("_ = {member}"))
+                    }
+                    (false, []) => Some(member),
+                    (true, [value])
+                        if !self.model.info(m.parameters[0].type_index as u32)?.by_ref =>
+                    {
+                        Some(format!("{member} = {value}"))
+                    }
+                    _ => None,
+                };
+            }
             return self.direct_accessor(s, id, receiver, args);
         }
         if !self.analysis.current_tails.is_empty()
@@ -917,6 +1070,10 @@ mod tests {
         );
         assert!(direct_property(&method, 2, &props, true).is_none());
         assert!(direct_property(&method, 3, &props, false).is_none());
+        for flags in [0x801, 0x804, 0x9e6] {
+            method.flags = flags;
+            assert!(direct_property(&method, 2, &props, false).is_some());
+        }
         method.flags = 0x846; // replacing a direct call by virtual dispatch is unsafe
         assert!(direct_property(&method, 2, &props, false).is_none());
         method.flags = 0x806;
@@ -1035,4 +1192,22 @@ mod item_tests {
         }
         assert_eq!(item_shape("Collection`1", false, 0), None);
     }
+}
+
+#[test]
+fn only_the_declared_mutable_struct_address_is_a_receiver_place() {
+    use crate::native::TypeInfo;
+    let t = TypeInfo {
+        kind: 0x11,
+        attributes: 0,
+        by_ref: true,
+        definition: Some(7),
+        data: 7,
+    };
+    assert!(ref_place(t, 7));
+    assert!(ref_place(TypeInfo { attributes: 2, ..t }, 7));
+    assert!(!ref_place(TypeInfo { attributes: 1, ..t }, 7));
+    assert!(!ref_place(TypeInfo { kind: 0x12, ..t }, 7));
+    assert!(!ref_place(TypeInfo { by_ref: false, ..t }, 7));
+    assert!(!ref_place(t, 8));
 }

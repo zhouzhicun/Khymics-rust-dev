@@ -1,6 +1,6 @@
-//! Recover a managed enumeration cleanup from its normal and exceptional
-//! call sites. The region begins after GetEnumerator has returned; failure
-//! during creation must never run Dispose.
+//! Recover managed cleanup from matching normal and exceptional exits.
+//! Enter the protected region only after acquisition has succeeded.
+mod resource;
 use super::{Code, Flow, Writer};
 use crate::{
     graph::{
@@ -67,7 +67,6 @@ impl Writer<'_> {
         codes: &[Code],
         edge_values: &EdgeValues,
     ) -> Option<String> {
-        let e = self.analysis.enumeration.as_ref()?;
         let ExceptionGraph::Decoded { sites, edges, .. } = eh else {
             return None;
         };
@@ -86,6 +85,9 @@ impl Writer<'_> {
             return None;
         }
         let g = self.g;
+        let Some(e) = self.analysis.enumeration.as_ref() else {
+            return self.resource_body(bytes, eh, &d, codes, edge_values);
+        };
         let region = Cleanup::find(g, e.create_block, e.dispose_block)?;
         if !covered(g, &region, eh) {
             return None;

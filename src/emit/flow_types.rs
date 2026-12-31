@@ -188,6 +188,30 @@ pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis)
             }
             continue;
         }
+        // A proven libm import has an independent FP argument bank.
+        // GP arguments (pointers, exponents) must never join that class.
+        if let Flow::Call(pc) | Flow::Jump(pc) = s.ins.flow
+            && !g.index.contains_key(&pc)
+            && let Some(helper) = m.helpers.get(&pc)
+            && let Some(fp) = helper.math
+        {
+            let lane = if fp.single { SINGLE } else { DOUBLE };
+            for (r, id) in inputs {
+                let k = if (V0..V0 + fp.op.inputs()).contains(&r) {
+                    lane
+                } else {
+                    CONFLICT
+                };
+                classes.constrain(id, k, true);
+            }
+            if helper.returns
+                && matches!(s.ins.flow, Flow::Call(_))
+                && let Some(id) = s.written(V0)
+            {
+                classes.define(id, lane, true);
+            }
+            continue;
+        }
         let call = match s.ins.flow {
             Flow::Call(pc) | Flow::Jump(pc) if !g.index.contains_key(&pc) => m.unique(pc),
             _ => None,

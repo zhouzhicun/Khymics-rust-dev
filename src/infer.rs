@@ -2,6 +2,7 @@
 //! a join kills the fact. No inference depends on emitted variable names.
 mod abstract_slots;
 mod aggregate_operator;
+pub(crate) use aggregate_operator::operator as arithmetic_symbol;
 mod checked_cast;
 pub(crate) use checked_cast::Destination as CastDestination;
 mod context;

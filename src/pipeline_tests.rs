@@ -1450,11 +1450,7 @@ fn typed_boolean_consumers_preserve_the_low_bit() {
     assert!(!source(2, &[neg[0], 0x0a210500, neg[2]]).contains("!(arg)"));
     // Alternate between an evaluated Boolean call and a numerical input.
     // Values other than 0 and 1 cannot use ordinary nonzero conversion.
-    for (literal, expected) in [
-        (0u32, "Convert.ToBoolean"),
-        (1, "Convert.ToBoolean"),
-        (2, "is bool"),
-    ] {
+    for (literal, expected) in [(0u32, "false"), (1, "true"), (2, "is bool")] {
         let code = [
             0xb4000061,
             0x9400002f,
@@ -1467,6 +1463,13 @@ fn typed_boolean_consumers_preserve_the_low_bit() {
         assert!(text.contains(expected), "{text}");
         if literal == 2 {
             assert!(text.contains(" & 1) != 0"), "{text}");
+        } else {
+            assert!(
+                text.contains("bool __x0_")
+                    && !text.contains("dynamic __x0_")
+                    && !text.contains("Convert.ToBoolean"),
+                "{text}"
+            );
         }
         assert_eq!(text.matches("this.Do(").count(), 1);
     }
@@ -3141,3 +3144,88 @@ fn discarded_bics_produces_bit_clear_flags_without_a_fictitious_destination() {
         t.source
     );
 }
+
+#[test]
+fn reference_guard_returns_false_only_on_its_exact_zero_edge() {
+    let check = |branch: u32, after: u32| {
+        let mut data = example(&[
+            0xaa0103e0, // mov x0, x1 (string argument)
+            branch,     // cbz x0, epilogue
+            0x52800020, 0xd65f03c0, after, 0xd65f03c0,
+        ]);
+        data.elf[0x81a] = 14;
+        data.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+        data.elf[0x848..0x850].copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut m = Model::load(&data).unwrap();
+        m.md.methods[0].return_type = 18;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let nop = 0xd503201f;
+    let text = check(0xb4000060, nop);
+    assert!(
+        text.contains("return false;")
+            && text.contains("return true;")
+            && text.contains("arg is null"),
+        "{text}"
+    );
+    for (guard, after) in [
+        (0x34000060, nop),        // W test does not prove reference null
+        (0xb5000060, nop),        // nonzero edge
+        (0xb4000060, 0x52800020), // clobbered x0
+    ] {
+        let text = check(guard, after);
+        assert!(!text.contains("return false;"), "{text}");
+    }
+}
+
+#[test]
+fn boolean_snapshot_follows_only_compatible_flag_readers() {
+    let render = |cmp: u32, set: u32| {
+        let mut data = example(&[0x39404008, cmp, set, 0xd65f03c0]);
+        data.elf[0x81a] = 2;
+        let m = Model::load(&data).unwrap();
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    for (cmp, set, exact) in [
+        (0x7100011f, 0x1a9f07e0, true),  // cmp w8,#0; cset ne
+        (0x7200011f, 0x1a9f17e0, true),  // tst w8,#1; cset eq
+        (0x7100051f, 0x1a9f07e0, false), // cmp w8,#1
+        (0x7100011f, 0x1a9f27e0, false), // carry test
+    ] {
+        let src = render(cmp, set);
+        assert_eq!(src.contains("bool __x8_"), exact, "{src}");
+    }
+}
+
+#[test]
+fn boolean_snapshot_through_a_guarded_join_preserves_the_call() {
+    let render = |op: u32, mask: u32| {
+        let mut data = example(&[
+            0x39404008, // ldrb w8,[x0,#16]
+            0x34000068, // cbz w8,join
+            0x9400002e, // bl Do
+            op,         // eor w8,w0,#1
+            mask,       // and w0,w8,#1
+            0xd65f03c0,
+        ]);
+        data.elf[0x81a] = 2;
+        let m = Model::load(&data).unwrap();
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let mask = 0x12000100;
+    let xor = 0x52000008;
+    let src = render(xor, mask);
+    assert!(
+        !src.contains("dynamic __x8_")
+            && !src.contains("dynamic __x0_")
+            && !src.contains("Convert.ToBoolean")
+            && src.matches("this.Do(").count() == 1,
+        "{src}"
+    );
+    let wide = render(xor, 0x12000500); // mask 3
+    assert!(wide.contains("dynamic __x8_"), "{wide}");
+    let mixed = render(0x52800048, mask); // one arm produces 2
+    assert!(mixed.contains("dynamic __x8_"), "{mixed}");
+}
+
+mod unity_math;

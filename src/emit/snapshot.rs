@@ -32,10 +32,67 @@ fn accepts(m: &Model<'_>, mut source: TypeInfo, formal: TypeInfo) -> bool {
 }
 
 impl Writer<'_> {
+    // Protected instance calls must use this (or a derived receiver).
+    // Follow only the original this and a closed inheritance chain.
+    fn visible_consumer(&self, use_site: &Step, f: &crate::metadata::MethodDef<'_>) -> bool {
+        let m = self.model;
+        let caller = &m.md.methods[self.id];
+        if f.flags & 7 == 6 || (f.flags & 7 != 0 && f.declaring_type == caller.declaring_type) {
+            return true;
+        }
+        if !matches!(f.flags & 7, 4 | 5)
+            || (caller.flags | f.flags) & 16 != 0
+            || !use_site.read(0).is_some_and(|v| self.analysis.root(v) == 0)
+        {
+            return false;
+        }
+        let class = |i| {
+            m.info(m.typedef(i).byval_type as u32)
+                .filter(|t| !t.by_ref && t.kind == 0x12 && t.definition == Some(i))
+        };
+        class(caller.declaring_type)
+            .zip(class(f.declaring_type))
+            .is_some_and(|(source, target)| accepts(m, source, target))
+    }
+
+    // A managed field assignment fixes the consumer type. Its source
+    // register cannot be serving double duty as part of the address.
+    fn typed_store(&self, s: &Step, r: Reg, t: TypeInfo) -> Option<()> {
+        let m = self.model;
+        let ins = &s.ins;
+        let mem = ins.memory.as_ref()?;
+        if !matches!(ins.mnemonic.as_str(), "str" | "stur")
+            || !ins.operands.first()?.starts_with('x')
+            || reg(&ins.operands[0]) != Some(r)
+            || reg(&mem.base) == Some(r)
+            || mem.index.as_deref().and_then(reg) == Some(r)
+            || crate::stack::layout(ins)? != (8, 1)
+        {
+            return None;
+        }
+        let crate::infer::Access::Member(root, field) = self.analysis.access(m, s, 0, 8)? else {
+            return None;
+        };
+        let formal = m.info(field.ty as u32)?;
+        (m.md.methods[self.id].flags & 16 == 0
+            && self.analysis.root(root) == 0
+            && !formal.by_ref
+            && formal.kind == t.kind
+            && formal.data == t.data)
+            .then_some(())
+    }
+
     fn typed_consumer(&self, use_site: &Step, r: Reg, t: TypeInfo) -> Option<()> {
         let m = self.model;
         let id = match use_site.ins.flow {
             Flow::Call(pc) if !m.helpers.contains_key(&pc) => m.unique(pc)?,
+            Flow::Jump(pc) if !self.g.index.contains_key(&pc) && !m.helpers.contains_key(&pc) => {
+                let callee = m.unique(pc)?;
+                if m.return_reg(self.id).is_some() && !self.tail_result(use_site, callee) {
+                    return None;
+                }
+                callee
+            }
             Flow::CallIndirect => *self.analysis.calls.get(&use_site.ins.pc)?,
             _ => return None,
         };
@@ -43,7 +100,7 @@ impl Writer<'_> {
         let owner = m.typedef(f.declaring_type);
         if f.generic_container != -1
             || owner.generic_container != -1
-            || f.flags & 7 != 6
+            || !self.visible_consumer(use_site, f)
             || self.analysis.specialized.contains_key(&use_site.ins.pc)
             || !crate::specialize::register_call(m, f)
         {
@@ -51,6 +108,20 @@ impl Writer<'_> {
         }
         let (_, receiver, ty) = m.abi_inputs(f).find(|&(p, _, _)| p == r)?;
         if receiver {
+            if t.kind == 14
+                && owner.namespace == "System"
+                && owner.name == "String"
+                && matches!(m.image(id), "mscorlib.dll" | "System.Private.CoreLib.dll")
+                && matches!(f.flags & 0x60, 0 | 0x60)
+                && f.name == "Equals"
+                && let [other] = f.parameters.as_slice()
+                && m.info(other.type_index as u32)
+                    .is_some_and(|t| t.kind == 14 && !t.by_ref)
+                && m.info(f.return_type as u32)
+                    .is_some_and(|t| t.kind == 2 && !t.by_ref)
+            {
+                return Some(());
+            }
             if matches!(f.name.as_ref(), "get_Item" | "set_Item")
                 && (use_site.ins.flow != Flow::CallIndirect || !property::object_indexer(m, id))
             {
@@ -83,6 +154,36 @@ impl Writer<'_> {
                 return None;
             }
         }
+        Some(())
+    }
+
+    // A field access constrains the base only when it is the complete
+    // address and the field is declared on that exact class. Do not let an
+    // index, address calculation, or hidden base field anchor a snapshot.
+    fn field_consumer(&self, index: usize, r: Reg, t: TypeInfo) -> Option<()> {
+        let m = self.model;
+        let s = self.g.steps.get(index)?;
+        let mem = s.ins.memory.as_ref()?;
+        let (bytes, count) = crate::stack::layout(&s.ins)?;
+        if t.kind != 0x12
+            || count != 1
+            || mem.writeback
+                && (s.ins.op != Op::Store || !self.barrier_writeback(index, s.written(r)?))
+            || mem.post_index
+            || mem.index.is_some()
+            || reg(&mem.base)? != r
+            || s.ins.op == Op::Store && reg(s.ins.operands.first()?) == Some(r)
+        {
+            return None;
+        }
+        let crate::infer::Access::Member(root, field) = self.analysis.access(m, s, 0, bytes)?
+        else {
+            return None;
+        };
+        if self.analysis.root(s.read(r)?) != root || field.offset != mem.offset || field.is_static {
+            return None;
+        }
+        field_store::mutable_field(m, m.typedef(t.definition?), field.number)?;
         Some(())
     }
 
@@ -122,8 +223,8 @@ impl Writer<'_> {
                 if !matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
                     || !s.ins.operands.first()?.starts_with('x')
                     || field.ty != ty
-                    || self.analysis.root(root) != 0
-                    || m.md.methods[self.id].flags & 16 != 0
+                    || !(self.analysis.root(root) == 0 && m.md.methods[self.id].flags & 16 == 0
+                        || self.reference_types.contains_key(&self.analysis.root(root)))
                 {
                     return None;
                 }
@@ -132,7 +233,7 @@ impl Writer<'_> {
         }
         let mut pending = vec![(self.at, r, s.written(r)?)];
         let mut budget = 32;
-        let mut calls = 0;
+        let mut anchored = false;
         while let Some((at, reg_src, id)) = pending.pop() {
             let mut left = *self.g.uses.get(id as usize)?;
             if left == 0 || left > 8 {
@@ -150,10 +251,40 @@ impl Writer<'_> {
                 if ins.word & 0xffe0ffe0 == 0xaa0003e0 && ((ins.word >> 16) & 31) as Reg == reg_src
                 {
                     let next = (ins.word & 31) as Reg;
-                    pending.push((i, next, use_site.written(next)?));
-                } else if matches!(ins.flow, Flow::Call(_) | Flow::CallIndirect) {
+                    // Call refinement can remove the last reader of a
+                    // register copy, e.g. before a GC card mark.
+                    let copy = use_site.written(next)?;
+                    if self.g.uses[copy as usize] != 0 {
+                        pending.push((i, next, copy));
+                    }
+                } else if matches!(ins.flow, Flow::Call(_) | Flow::CallIndirect | Flow::Jump(_)) {
                     self.typed_consumer(use_site, reg_src, t)?;
-                    calls += 1;
+                    anchored = true;
+                } else if matches!(ins.op, Op::Load | Op::Store)
+                    && self.field_consumer(i, reg_src, t).is_some()
+                {
+                    anchored = true;
+                } else if ins.op == Op::Store {
+                    self.typed_store(use_site, reg_src, t)?;
+                    anchored = true;
+                } else if ins.flow == Flow::Return {
+                    let result = m.info(m.md.methods[self.id].return_type as u32)?;
+                    if reg_src != 0 || result.by_ref {
+                        return None;
+                    }
+                    // A straight-line return anchors the exact reference
+                    // type. A null edge returning false merely permits the
+                    // use, and cannot supply a type to other readers.
+                    if result.kind == t.kind
+                        && result.data == t.data
+                        && self.g.steps[self.at + 1..i]
+                            .iter()
+                            .all(|s| s.ins.flow == Flow::Next)
+                    {
+                        anchored = true;
+                    } else if result.kind != 2 || !boolean::zero_return(self.g, i) {
+                        return None;
+                    }
                 } else if !(matches!(ins.mnemonic.as_str(), "cbz" | "cbnz")
                     && ins.operands.first()?.starts_with('x')
                     || ins.mnemonic == "ldr"
@@ -171,7 +302,18 @@ impl Writer<'_> {
                 return None;
             }
         }
-        if calls == 0 {
+        // Delegate Invoke consumes the delegate through its private
+        // dispatch loads, so the receiver is absent from ABI arguments.
+        if !anchored && !self.analysis.delegate_receivers.is_empty() {
+            let (invoke, _) = crate::infer::delegate_declaration(m, ty)?;
+            let id = s.written(r)?;
+            anchored = self.g.steps[self.at + 1..].iter().take(48).any(|site| {
+                let pc = site.ins.pc;
+                self.analysis.delegate_receivers.get(&pc) == Some(&id)
+                    && self.analysis.calls.get(&pc) == Some(&invoke)
+            });
+        }
+        if !anchored {
             return None;
         }
         if t.kind == 14 {
@@ -221,6 +363,12 @@ mod tests {
         assert_eq!(check(mov, nop, call).as_deref(), Some("string"));
         assert_eq!(check(0x2a0003f3, nop, call), None); // W copy
         assert_eq!(check(mov, 0x91000669, call), None); // address arithmetic
+        assert_eq!(check(mov, nop, nop).as_deref(), Some("string"));
+        assert_eq!(check(mov, nop, 0x14000001), None); // internal jump
         assert_eq!(check(mov, nop, 0x94000050), None); // unbound call
+        assert_eq!(check(mov, nop, 0x1400003c).as_deref(), Some("string")); // bound tail call
+        assert_eq!(check(mov, nop, 0x14000050), None); // unbound tail
+        assert_eq!(check(mov, nop, 0x14000001), None); // internal jump
+        assert_eq!(check(mov, 0x91000669, 0x1400003c), None); // escaping copy
     }
 }

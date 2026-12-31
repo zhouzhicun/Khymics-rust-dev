@@ -171,10 +171,10 @@ impl Writer<'_> {
     // Only replace the bundle itself if *every* use is the same
     // predicate or its exact complement. A carry, a phi, or a distant
     // consumer outside this bounded lookahead keeps the physical NZCV.
-    fn common_test(&self, id: Id) -> Option<Condition> {
+    pub(super) fn common_test(&self, at: usize, id: Id) -> Option<Condition> {
         let mut remaining = self.g.uses[id as usize];
         let mut first = None;
-        for next in self.g.steps[self.at + 1..].iter().take(24) {
+        for next in self.g.steps[at + 1..].iter().take(24) {
             if next.read(FLAGS) != Some(id) {
                 continue;
             }
@@ -216,7 +216,7 @@ impl Writer<'_> {
     // not the condition guarding the compare.
     pub(super) fn conditional_compare(&mut self, s: &Step, c: &mut Code) -> Option<()> {
         let id = s.written(FLAGS)?;
-        let cc = self.common_test(id)?;
+        let cc = self.common_test(self.at, id)?;
         let prev = s.read(FLAGS)?;
         let Source::Flags(before) = self.comparisons.get(&prev)? else {
             return None;
@@ -330,7 +330,7 @@ impl Writer<'_> {
         let b = self.shifted(s, n + 1);
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
-        let direct = self.common_test(id);
+        let direct = self.common_test(self.at, id);
         // BICS discards all bits set in the right operand. On two
         // canonical predicates only bit zero is observable. Both sides
         // retain their original eager evaluation order.
