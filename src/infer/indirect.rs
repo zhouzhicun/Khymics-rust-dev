@@ -2,6 +2,7 @@
 use super::*;
 mod loop_slot;
 mod outgoing;
+mod scheduled;
 pub(crate) use outgoing::Outgoing;
 mod forward;
 mod tails;
@@ -557,18 +558,28 @@ impl Analysis {
         Some((target, hidden))
     }
 
-    /// Retire only a complete, observed pair on the straight-line path to
-    /// a bound BLR or tail BR. Other reads, writes, barriers and control transfers end
-    /// the window. The hidden input may already have been pruned by ABI
-    /// refinement. No stand-alone dead load is evidence for elimination.
+    #[cfg(test)]
     pub(crate) fn consumed_dispatch(
         &self,
         g: &Graph,
         facts: &Facts,
     ) -> std::collections::HashSet<Id> {
+        self.dispatch_plan(g, facts).0
+    }
+
+    /// Retire only a complete, observed pair on the straight-line path to
+    /// a bound BLR or tail BR. Other reads, writes, barriers and control transfers end
+    /// the window. The hidden input may already have been pruned by ABI
+    /// refinement. No stand-alone dead load is evidence for elimination.
+    pub(crate) fn dispatch_plan(
+        &self,
+        g: &Graph,
+        facts: &Facts,
+    ) -> (std::collections::HashSet<Id>, std::collections::HashSet<Id>) {
         let mut consumed = std::collections::HashSet::new();
+        let mut scheduled = std::collections::HashSet::new();
         if self.dispatch_reads.is_empty() {
-            return consumed;
+            return (consumed, scheduled);
         }
         for (bi, block) in g.blocks.iter().enumerate() {
             let mut single = None;
@@ -617,6 +628,21 @@ impl Analysis {
                         && s.read(0).is_some_and(|r| self.root(r) == obj.root)
                     {
                         consumed.insert(class);
+                    }
+                }
+                if matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect)
+                    && let Some(&reads) = self.dispatch_reads.get(&s.ins.pc)
+                    && self.calls.contains_key(&s.ins.pc)
+                    && self
+                        .loads
+                        .get(&reads.0)
+                        .is_some_and(|slot| !consumed.contains(&slot.root))
+                    && let Some(ids) = self.scheduled_virtual(g, bi, idx, reads, facts)
+                {
+                    for id in ids {
+                        if consumed.insert(id) {
+                            scheduled.insert(id);
+                        }
                     }
                 }
                 let op = s.ins.mnemonic.as_str();
@@ -715,7 +741,7 @@ impl Analysis {
                 first_base = None;
             }
         }
-        consumed
+        (consumed, scheduled)
     }
     pub(super) fn bind_calls(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts, method: usize) {
         let interfaces = self.interfaces(g, m, facts);

@@ -354,3 +354,47 @@ fn two_slot_reads_with_a_scheduled_argument_require_a_checked_receiver() {
     words[2] = 0xf9400044; // extra use of the class
     assert_eq!(consumed(&words, true, true), 2);
 }
+
+#[test]
+fn private_virtual_reads_can_interleave_with_checked_argument_loads() {
+    // cbz x0,ret; ldr x2,[x0]; ldr x8,[x2,#24]; ldr x1,[x2,#32]; blr x8; ret
+    for (a, b) in [(0xf9400c48, 0xf9401041), (0xf9401041, 0xf9400c48)] {
+        for pos in 2..=4 {
+            let mut body = vec![0xb40000e0, 0xf9400002, a, b, CALL, RET];
+            // An independent load on each side of the selected position.
+            body.splice(pos..pos, [0xf9400064, 0xb94004a6]);
+            assert_eq!(consumed(&body, true, true), 3, "{body:x?}");
+            assert_eq!(consumed(&body, false, true), 0);
+            body[0] = 0xb40000e3;
+            assert!(consumed(&body, true, true) < 3);
+        }
+    }
+    // ldp x8,x1,[x2,#24]; fadd s10,s1,s9; fcvt s2,d9
+    let pair = [
+        0xb40000c0, 0xf9400002, 0xa9418448, 0x1e29282a, 0x1e624122, CALL, RET,
+    ];
+    assert_eq!(consumed(&pair, true, true), 3);
+}
+
+#[test]
+fn scheduled_dispatch_stops_at_writes_barriers_and_escaping_ssa_values() {
+    let mut ops = [
+        0xb40000e0, 0xf9400002, 0xf9400c48, 0xf9400064, 0xf9401041, 0xf9400064, CALL, RET,
+    ];
+    assert_eq!(consumed(&ops, true, true), 3);
+    for op in [
+        0xf9000064, // str x4,[x3]
+        0xd5033bbf, // dmb ish
+        0xc8dffc64, // ldar x4,[x3]
+        0xf8408464, // ldr x4,[x3],#8
+        0xf9400044, // ldr x4,[x2], second consumer of class
+        0xaa0803e4, // mov x4,x8, copy of target
+        0xaa0203e4, // mov x4,x2, copy of class
+    ] {
+        ops[3] = op;
+        assert_eq!(consumed(&ops, true, true), 0, "{op:x}");
+    }
+    ops[3] = 0xf9400064;
+    ops[5] = 0xaa0103e4; // mov x4,x1, copy of MethodInfo
+    assert_eq!(consumed(&ops, true, true), 0);
+}

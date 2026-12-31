@@ -201,6 +201,24 @@ impl<'a> Candidate<'a> {
             shape: Default::default(),
         }
     }
+    // Folding a publication at the deepest level removes an entire
+    // nested arm. A tighter layout may use that level for real work,
+    // provided the publication itself does not move any deeper.
+    pub(super) fn reuses_publication_arm(&self, other: &Self, jumps: usize, left: usize) -> bool {
+        if left >= jumps || other.bytes >= self.bytes {
+            return false;
+        }
+        let a = self.shape();
+        let b = other.shape();
+        if b.depth != a.depth + 4 || b.lines >= a.lines || b.labels >= a.labels {
+            return false;
+        }
+        self.w.publication_depth != 0
+            && self.w.publication_depth == a.depth
+            && other.w.publication_depth != 0
+            && other.w.publication_depth <= a.depth
+    }
+
     fn measure(&self) -> Shape {
         let w = &self.w;
         if self.bytes == 0 {
@@ -343,8 +361,11 @@ impl Writer<'_> {
             // never the inferred address length, indentation or label.
             let mark = "Native.il2cpp_codegen_write_barrier_dirty();".len();
             self.codes.iter().fold(bytes, |n, c| {
-                n + usize::from(c.reload_guard) * 2 * NULL_THROW.len()
+                // A shared metadata publication, like a class reload,
+                // removes both edges of a guarded call.
+                n + usize::from(c.reload_guard || c.shared_publication) * 2 * NULL_THROW.len()
                     + usize::from(c.indexed_marks) * mark
+                    + usize::from(c.folded_bytes)
             })
         } else {
             limit

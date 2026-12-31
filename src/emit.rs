@@ -336,6 +336,7 @@ struct Writer<'a> {
     aggregates: std::collections::HashMap<Id, (i32, String)>,
     parts: std::collections::HashMap<Id, (Id, u8)>,
     consumed: std::collections::HashSet<Id>,
+    scheduled: std::collections::HashSet<Id>,
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
     array_expansion: usize,
@@ -467,7 +468,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let mut consumed = analysis.consumed_dispatch(g, &facts);
+        let (mut consumed, scheduled) = analysis.dispatch_plan(g, &facts);
         consumed.extend(&analysis.context_reads);
         consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
         consumed.extend(analysis.shared_results.values().map(|b| b.metadata));
@@ -541,6 +542,7 @@ impl<'a> Writer<'a> {
             aggregates,
             parts,
             consumed,
+            scheduled,
             lookup,
             cursors,
             array_expansion: 4096,
@@ -623,10 +625,6 @@ impl<'a> Writer<'a> {
         class_init.heads.extend(inline.heads);
         class_init.retired_phis.extend(inline.phis);
         self.consumed.extend(inline.metadata);
-        for id in class_init.retired_phis {
-            self.values[id as usize].clear();
-        }
-        self.consumed.extend(class_init.consumed);
         if guard.is_some() {
             crate::guard::strings::resolve(self.g, &mut self.facts);
         }
@@ -640,10 +638,21 @@ impl<'a> Writer<'a> {
             &mut self.lookup,
             self.id,
         );
-        let mut internal =
-            crate::guard::interior(self.g, self.model, &self.facts, &self.stack, &self.lookup)
-                .into_iter()
-                .peekable();
+        let internal = crate::guard::interior(
+            self.g,
+            self.model,
+            &self.facts,
+            &self.stack,
+            &self.lookup,
+            &self.analysis,
+            &class_init,
+        );
+        crate::guard::published_addresses(self.g, &self.facts, &internal, &mut self.consumed);
+        let mut internal = internal.into_iter().peekable();
+        for id in class_init.retired_phis {
+            self.values[id as usize].clear();
+        }
+        self.consumed.extend(class_init.consumed);
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
@@ -744,10 +753,12 @@ impl<'a> Writer<'a> {
                     }
                     if i + 1 == b.ops.end {
                         c.metadata_guard = true;
-                        c.body.push(format!(
+                        let note = format!(
                             "// IL2CPP metadata initialization, slot count {}",
                             guard.count
-                        ));
+                        );
+                        c.shared_publication = guard.shared;
+                        c.body.push(note);
                         continue;
                     }
                 }
@@ -2531,6 +2542,11 @@ impl<'a> Writer<'a> {
                         .get(&id)
                         .is_some_and(|&v| self.invoker_buffer(v).is_some())
                 {
+                    if self.scheduled.contains(&id) {
+                        // Charge only the fixed text of the elided pointer
+                        // read, excluding its address, destination and scope.
+                        c.folded_bytes = c.folded_bytes.saturating_add("Native.ldr8".len() as u16);
+                    }
                     continue;
                 }
                 if bytes == 16

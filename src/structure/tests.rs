@@ -1162,10 +1162,14 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         extra_lines: 0,
         embedded_labels: 0,
         deepest: 0,
+        publication_depth: 0,
         labels: vec![0; n],
         stops: vec![],
         layout: None,
         breaks: vec![],
+        pinned: 0,
+        extended: false,
+        more_cascades: false,
     }
 }
 
@@ -1666,4 +1670,104 @@ fn lazy_measurement_counts_multiline_bodies_and_internal_labels() {
     assert_eq!(shape.depth, 13);
     assert_eq!(shape, plan.shape());
     assert_eq!(shape, Shape::text(&plan.render()));
+}
+
+#[test]
+fn private_open_guard_preserves_fallthrough_copies_on_layout_retry() {
+    let edges: &[&[usize]] = &[&[6, 1], &[4, 2], &[5, 3], &[], &[3], &[3], &[]];
+    for keep in [false, true] {
+        let (mut g, mut code, values) = graph(edges);
+        code[6].exit = Some("Native.Stop(); // does not return".into());
+        for (i, b) in g.blocks.iter_mut().enumerate() {
+            if !keep || !matches!(i, 1 | 6) {
+                b.phis.clear();
+            }
+        }
+        let text = structure(&g, &code, &values);
+        assert_eq!(text.matches("goto ").count(), 1, "{text}");
+        let actual = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let marker = "B6; Native.Stop(); // does not return }";
+        assert_eq!(actual.matches(marker).count(), 1, "{text}");
+        let pair = if keep {
+            format!("if (C0) {{ p6 = v0; {marker} p1 = v0; B1;")
+        } else {
+            format!("if (C0) {{ {marker} B1;")
+        };
+        assert!(actual.contains(&pair), "{actual}");
+    }
+}
+
+#[test]
+fn open_exit_rejects_successor_motion_or_nested_fallthrough() {
+    let (mut g, mut code, values) = graph(&[&[3, 1], &[2], &[], &[1]]);
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    code[2].exit = Some("Native.Stop(); // does not return".into());
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let mut w = detached_writer(&view, &code, &values);
+    let region = Region {
+        end: 4,
+        then: None,
+        enclosing: None,
+        depth: 1,
+    };
+    w.style = Style::Original;
+    w.region(0, region);
+    assert_eq!(w.pinned, 1);
+    let mut w = detached_writer(&view, &code, &values);
+    w.style = Style::Brief;
+    w.region(0, region);
+    assert!(w.inline[3]);
+    assert_eq!(w.pinned, 0);
+    let mut w = detached_writer(&view, &code, &values);
+    w.region(2, Region { depth: 2, ..region });
+    assert_eq!(w.pinned, 0);
+}
+
+#[test]
+fn adjacent_primitive_cast_guards_can_short_circuit_in_a_separate_retry() {
+    for (first, second, safe) in [
+        ("@input is null", "(uint)(__v) <= (uint)5", true),
+        ("(int)count >= (int)2", "target is not null", true),
+        ("__v == 0", "target is null", false),
+        ("(uint)Next() <= (uint)5", "target is null", false),
+        ("value is null", "(int)__v > other", false),
+    ] {
+        let (mut g, mut c, v) = graph(&[&[3, 1], &[3, 2], &[], &[]]);
+        c[1].condition = Some(second.to_owned());
+        c[1].body.clear();
+        g.blocks[1].phis.clear();
+        g.blocks[3].phis.clear();
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Brief;
+        let r = Region {
+            end: 4,
+            then: None,
+            enclosing: None,
+            depth: 1,
+        };
+        assert_eq!(w.cascade(0, first, 3, 1, r), None);
+        assert_eq!(w.more_cascades, safe);
+        assert!(w.out.is_empty());
+        w.extended = true;
+        assert_eq!(w.cascade(0, first, 3, 1, r), safe.then_some(2));
+        if safe {
+            assert_eq!(
+                w.out,
+                format!("    if (({first}) || ({second})) goto L_3;\n    p2 = v1;\n")
+            );
+        } else {
+            assert!(w.out.is_empty());
+        }
+    }
 }

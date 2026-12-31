@@ -69,7 +69,15 @@ impl<'g> Sources<'g> {
 
     // Only full-width, numeric views. A W or S store by itself is not
     // evidence that a value produced by an X or D load is the right type.
-    fn scalar(&self, m: &Model<'_>, a: &Analysis, value: Id, kind: u8, view: u8) -> Option<()> {
+    fn scalar(
+        &self,
+        m: &Model<'_>,
+        a: &Analysis,
+        value: Id,
+        kind: u8,
+        view: u8,
+        facts: Option<&crate::usage::Facts>,
+    ) -> Option<()> {
         let mut todo = vec![value];
         let mut seen = HashSet::new();
         let mut edges = Vec::new();
@@ -136,30 +144,59 @@ impl<'g> Sources<'g> {
             {
                 continue;
             }
-            if dst.as_bytes().first() != Some(&view) || step.written(reg(dst)?) != Some(id) {
-                return None;
-            }
             let op = ins.mnemonic.as_str();
-            if matches!(op, "ldr" | "ldur") {
+            if matches!(op, "ldr" | "ldur" | "ldp") {
+                use crate::infer::Access;
                 let mem = ins.memory.as_ref()?;
                 let width = if matches!(view, b'w' | b's') { 4 } else { 8 };
-                if !mem.base.starts_with('x')
-                    || mem.index.is_some()
-                    || mem.writeback
-                    || layout(ins) != Some((width, 1))
-                {
+                // LDP may read two different fields. Match the exact SSA
+                // destination to its lane before looking up the field type.
+                let lane = load_lane(step, id, width, view)?;
+                if !mem.base.starts_with('x') || mem.writeback {
                     return None;
                 }
-                let field = match a.access(m, step, 0, width)? {
-                    crate::infer::Access::Member(root, f) if !a.spilled_values.contains(&root) => f,
-                    crate::infer::Access::Static(_, f) => f,
-                    crate::infer::Access::Length(_) if matches!(kind, 8 | 10) => continue,
+                // Keep only proven read-only floating constants that
+                // already have a finite scalar representation in the emitter.
+                if op == "ldr"
+                    && matches!(view, b's' | b'd')
+                    && facts.is_some_and(|f| {
+                        f.literals.bits(id).is_some() && f.derefs.contains_key(&id)
+                    })
+                {
+                    continue;
+                }
+                let field = match a.access(m, step, lane, width)? {
+                    Access::Member(root, f) | Access::Nested(root, _, f)
+                        if !a.spilled_values.contains(&root) =>
+                    {
+                        f
+                    }
+                    Access::Static(_, f) => f,
+                    Access::Length(_) if matches!(kind, 8 | 10) => continue,
+                    Access::Index {
+                        base, member: None, ..
+                    } if !a.spilled_values.contains(&base) => {
+                        let t = m.info(a.ty(base)? as u32)?;
+                        let elem = m.native.type_at(t.data)?;
+                        if t.kind != 0x1d
+                            || t.by_ref
+                            || elem.by_ref
+                            || elem.kind != kind
+                            || crate::layout::width(m, elem)? != width
+                        {
+                            return None;
+                        }
+                        continue;
+                    }
                     _ => return None,
                 };
                 if !typed(field.ty) {
                     return None;
                 }
                 continue;
+            }
+            if dst.as_bytes().first() != Some(&view) || step.written(reg(dst)?) != Some(id) {
+                return None;
             }
             if matches!(view, b'w' | b'x') {
                 if !matches!(
@@ -210,6 +247,22 @@ impl<'g> Sources<'g> {
     }
 }
 
+fn load_lane(step: &crate::graph::Step, id: Id, width: i64, view: u8) -> Option<usize> {
+    let (size, count) = layout(&step.ins)?;
+    if width != size || count > 2 {
+        return None;
+    }
+    let mut lane = None;
+    for (n, operand) in step.ins.operands.get(..count)?.iter().enumerate() {
+        if step.written(reg(operand)?) == Some(id)
+            && (operand.as_bytes().first() != Some(&view) || lane.replace(n).is_some())
+        {
+            return None;
+        }
+    }
+    lane
+}
+
 // Test all incoming definitions above. A loop header can feed one of its
 // own backedges, but each strongly connected component must have a real
 // source. A closed cycle with no entry value proves nothing.
@@ -234,6 +287,123 @@ fn anchored(nodes: &HashSet<Id>, edges: &[(Id, Id)]) -> bool {
     }
 }
 
+// An argument can reach X0 through a different scratch register when
+// the previous X0 holds the scalar. Only retire an unshared chain of
+// full-width copies. Every other use keeps both the class and its load.
+fn box_class(
+    g: &Graph,
+    site: Site,
+    mut id: Id,
+    facts: &crate::usage::Facts,
+    removed: &mut Vec<Id>,
+) -> Option<(Option<Id>, &'static str)> {
+    let lookup = |v| {
+        facts
+            .default_classes
+            .iter()
+            .find(|&&(x, ..)| x == v)
+            .map(|&(_, base, ty)| (base, ty))
+    };
+    if let Some(found) = lookup(id) {
+        return Some(found);
+    }
+    let mut dst = 0;
+    for s in g.steps[g.blocks[site.block].ops.start..site.i]
+        .iter()
+        .rev()
+        .take(32)
+    {
+        if s.written(dst) != Some(id) {
+            continue;
+        }
+        let [d, src] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        if s.ins.mnemonic != "mov"
+            || !d.starts_with('x')
+            || !src.starts_with('x')
+            || reg(d) != Some(dst)
+        {
+            return None;
+        }
+        dst = reg(src)?;
+        id = s.read(dst)?;
+        if g.uses[id as usize] != 1 {
+            return None;
+        }
+        removed.push(id);
+        if let Some(found) = lookup(id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+// Keep the outgoing argument area separate from any borrowed scalar.
+// Include the trailing MethodInfo pointer even when it has no SSA use.
+// Do not approximate the footprint of a split or spilled aggregate.
+fn outgoing_limit(g: &Graph, i: usize, m: &Model<'_>, a: &Analysis) -> Option<i64> {
+    let call = &g.steps[i];
+    if borrow::register_only(call, m, a) {
+        return Some(0);
+    }
+    let Flow::Call(target) = call.ins.flow else {
+        return None;
+    };
+    let id = m.unique(target)?;
+    let f = m.md.methods.get(id)?;
+    if m.helpers.contains_key(&target)
+        || m.addresses.get(id).copied()?? != target
+        || f.generic_container != -1
+        || m.md.types.get(f.declaring_type as usize)?.generic_container != -1
+        || a.specialized.contains_key(&call.ins.pc)
+        || f.parameters.len() > 64
+    {
+        return None;
+    }
+    let mut bytes = 0;
+    let mut hidden = 0;
+    for (r, is_receiver, ty) in m.abi_inputs(f) {
+        if is_receiver {
+            continue;
+        }
+        if r == 7 {
+            hidden = 8;
+        }
+        let t = m.info(ty as u32)?;
+        if t.by_ref || !crate::layout::closed_element(m, t) {
+            return None;
+        }
+        if t.kind == 0x11 && m.hfa(ty).is_some() {
+            if !(V0..V0 + 8).contains(&r) {
+                return None;
+            }
+        } else if matches!(t.kind, 2..=13 | 0x18 | 0x19)
+            || crate::infer::reference(m, t)
+            || crate::infer::enum_storage(m, ty).is_some()
+        {
+            if r == u8::MAX {
+                bytes += 8;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(bytes + hidden)
+}
+
+struct BoxSite {
+    slot: i64,
+    base: Option<Id>,
+    copies: std::ops::Range<usize>,
+    store: u64,
+    label: &'static str,
+    call: u64,
+    result: Id,
+    class: Id,
+    addr: Id,
+}
+
 impl Scan {
     pub(in crate::stack::plan) fn boxed_expressions(
         &self,
@@ -247,19 +417,31 @@ impl Scan {
         if self.arguments.is_empty()
             || self.arguments.len() > 64
             || !self.pointer_slots.is_empty()
-            || !self.unbounded.is_empty()
             || self.outgoing_end.is_some()
         {
             return None;
+        }
+        let mut limit = i64::MIN;
+        for &i in &self.unbounded {
+            let bytes = outgoing_limit(g, i, m, a)?;
+            if bytes != 0 {
+                limit = limit.max(self.call_sp?.checked_add(bytes)?);
+            }
         }
         let mut sources = None;
         let mut claimed = HashSet::new();
         let mut ranges = HashSet::new();
         let mut bases = HashMap::<Id, u32>::new();
         let mut pending = Vec::new();
+        let mut copied = Vec::new();
+        let mut keep = HashSet::new();
         for &(site, start) in &self.arguments {
+            if start < limit {
+                return None;
+            }
+            let begin = copied.len();
             let (class, addr) = self.box_inputs(g, m, site)?;
-            let &(_, base, name) = facts.default_classes.iter().find(|&&(v, ..)| v == class)?;
+            let (base, name) = box_class(g, site, class, facts, &mut copied)?;
             let (kind, width, view) = primitive(name)?;
             let label = match kind {
                 8 => "int",
@@ -302,20 +484,33 @@ impl Scan {
                 if sources.is_none() {
                     sources = Some(Sources::build(g, m, caller)?);
                 }
-                sources.as_ref()?.scalar(m, a, value, kind, view)?;
+                if sources
+                    .as_ref()?
+                    .scalar(m, a, value, kind, view, Some(facts))
+                    .is_none()
+                {
+                    // Never isolate a conflicting declared parameter type.
+                    // Its copies may feed several disjoint locations.
+                    if origin(g, store, view).is_some() {
+                        return None;
+                    }
+                    // This helper still consumes a known, disjoint extent.
+                    // Leave every version of that location in memory.
+                    keep.insert(start);
+                }
             }
             ranges.insert(start);
-            if let Some(v) = base {
-                *bases.entry(v).or_default() += 1;
-            }
-            pending.push((
-                step.ins.pc,
+            pending.push(BoxSite {
+                slot: start,
+                base,
+                copies: begin..copied.len(),
+                store: step.ins.pc,
                 label,
-                call.ins.pc,
-                call.written(0)?,
+                call: call.ins.pc,
+                result: call.written(0)?,
                 class,
                 addr,
-            ));
+            });
         }
         for start in ranges {
             if self
@@ -328,13 +523,23 @@ impl Scan {
                 return None;
             }
         }
-        for (pc, ty, call, out, class, addr) in pending {
-            p.actions.insert((pc, 0), Action::BoxInput(ty));
-            p.silent.insert(addr);
-            p.boxed_arguments
-                .insert(call, BoxValue::Parameter(format!("__result_{pc:X}")));
-            p.reference_loads.insert(out);
-            p.boxed_loads.push(class);
+        for site in pending {
+            if keep.contains(&site.slot) {
+                continue;
+            }
+            if let Some(v) = site.base {
+                *bases.entry(v).or_default() += 1;
+            }
+            p.boxed_loads.extend_from_slice(&copied[site.copies]);
+            p.actions
+                .insert((site.store, 0), Action::BoxInput(site.label));
+            p.silent.insert(site.addr);
+            p.boxed_arguments.insert(
+                site.call,
+                BoxValue::Parameter(format!("__result_{:X}", site.store)),
+            );
+            p.reference_loads.insert(site.result);
+            p.boxed_loads.push(site.class);
         }
         p.boxed_loads.extend(
             bases
@@ -442,7 +647,7 @@ impl Scan {
             if op.as_bytes().first() != Some(&view) {
                 return None;
             }
-            sources.scalar(m, a, step.read(store.reg(g)?)?, kind, view)?;
+            sources.scalar(m, a, step.read(store.reg(g)?)?, kind, view, None)?;
             has_value = true;
         }
         let mut observed = Slot {
@@ -488,6 +693,142 @@ mod tests {
     use crate::{helpers::Helper, input::Inputs, usage::Facts};
 
     #[test]
+    fn pair_load_uses_the_selected_ssa_definition_and_view() {
+        let mut data = 0x29402668_u32.to_le_bytes().to_vec(); // ldp w8,w9,[x19]
+        data.extend(0xd65f03c0_u32.to_le_bytes());
+        let g = Graph::build(0x1000, &data, |_| 0, 1).unwrap();
+        let s = &g.steps[0];
+        let lo = s.written(8).unwrap();
+        let hi = s.written(9).unwrap();
+        assert_eq!(load_lane(s, lo, 4, b'w'), Some(0));
+        assert_eq!(load_lane(s, hi, 4, b'w'), Some(1));
+        assert_eq!(load_lane(s, hi, 8, b'w'), None);
+        assert_eq!(load_lane(s, lo, 4, b's'), None);
+        assert_eq!(load_lane(s, 8, 4, b'w'), None);
+    }
+
+    #[test]
+    fn box_class_copies_require_register_only_calls_and_unshared_x_values() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x688..0x690].copy_from_slice(&0x0008_0000_u64.to_le_bytes());
+        let data = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.generic_container = -1;
+        f.return_type = 0;
+        f.parameters[0].type_index = 0;
+        let mut large = f.clone();
+        large.parameters = vec![f.parameters[0].clone(); 8];
+        let other = m.md.methods.len();
+        m.md.methods.push(large);
+        m.helpers
+            .insert(0x109c, Helper::new("il2cpp_value_box", 2, true));
+        let prove = |mov, extra, resolved| {
+            let bytes = [
+                0xd10083ff, // sub sp,sp,#32
+                0xb9000be0, // str w0,[sp,#8]
+                0xf9400048, // ldr x8,[x2]
+                0xaa0803e9, // mov x9,x8
+                extra, mov, 0x910023e1, // add x1,sp,#8
+                0x94000020, // box
+                0xd63f0140, // blr x10
+                0x910083ff, 0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 3, 1).unwrap();
+            let mut facts = Facts::default();
+            facts
+                .default_classes
+                .push((g.steps[2].written(8).unwrap(), None, "Int32"));
+            let mut a = Analysis::default();
+            if let Some(mid) = resolved {
+                a.calls.insert(0x1020, mid);
+            }
+            Plan::for_method(&g, |_| Some(0), Some((&m, &a)), Some(&facts), Some(0))
+        };
+        let mov = 0xaa0903e0;
+        let nop = 0xd503201f;
+        let p = prove(mov, nop, Some(0));
+        assert_eq!(p.action(0x1004, 0), Action::BoxInput("int"));
+        assert_eq!(p.boxed_loads.len(), 3);
+        assert_eq!(p.boxed_arguments.len(), 1);
+        for rejected in [
+            prove(mov, nop, None),
+            prove(mov, nop, Some(other)), // no register left for hidden argument
+            prove(0x2a0903e0, nop, Some(0)), // mov w0,w9
+            prove(0x91002120, nop, Some(0)), // add x0,x9,#8
+            prove(mov, 0xaa0803ea, Some(0)), // second user of source
+            prove(mov, 0xaa0903ea, Some(0)), // second user of copy
+        ] {
+            assert_eq!(rejected.action(0x1004, 0), Action::Keep);
+            assert!(rejected.boxed_arguments.is_empty());
+            assert!(rejected.boxed_loads.is_empty());
+        }
+    }
+
+    #[test]
+    fn box_scratch_must_follow_the_hidden_method_argument() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x688..0x690].copy_from_slice(&0x0008_0000_u64.to_le_bytes());
+        let data = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let prove = |count| {
+            let mut m = Model::load(&data).unwrap();
+            let f = &mut m.md.methods[0];
+            m.md.types[f.declaring_type as usize].generic_container = -1;
+            f.flags = 16;
+            f.generic_container = -1;
+            f.return_type = 0;
+            f.parameters[0].type_index = 0;
+            let mut callee = f.clone();
+            callee.parameters = vec![f.parameters[0].clone(); count];
+            let id = m.md.methods.len();
+            m.md.methods.push(callee);
+            m.addresses.push(Some(0x4100));
+            m.address_map
+                .insert(0x4100, crate::model::AddressMethods::Single(id));
+            m.helpers
+                .insert(0x4090, Helper::new("il2cpp_value_box", 2, true));
+            let bytes = [
+                0xd10083ff, // sub sp,sp,#32
+                0xb9000be0, // str w0,[sp,#8]
+                0xf9400040, // ldr x0,[x2]
+                0x910023e1, // add x1,sp,#8
+                0x94000020, // box
+                0x9400003b, // call whose X7 is occupied
+                0x910083ff, 0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |addr| m.call_mask(addr), 1).unwrap();
+            let mut facts = Facts::default();
+            facts
+                .default_classes
+                .push((g.steps[2].written(0).unwrap(), None, "Int32"));
+            Plan::for_method(
+                &g,
+                |addr| (addr == 0x4090).then_some(0),
+                Some((&m, &Analysis::default())),
+                Some(&facts),
+                Some(0),
+            )
+        };
+        assert_eq!(prove(8).action(0x4004, 0), Action::BoxInput("int"));
+        assert_eq!(prove(9).action(0x4004, 0), Action::Keep);
+    }
+
+    #[test]
     fn only_entry_backed_cycles_are_valid_sources() {
         let nodes = HashSet::from([1, 2, 3]);
         assert!(anchored(&nodes, &[(1, 2), (2, 3), (3, 2)]));
@@ -512,12 +853,12 @@ mod tests {
         f.parameters[0].type_index = 0;
         m.helpers
             .insert(0x1098, Helper::new("il2cpp_value_box", 2, true));
-        let pair = |op, store, extra, kind| {
+        let check = |op, store, extra, kind, address| {
             let words = [
                 0xd10083ff, 0x2a0003f3, 0xf9400074, 0xf9402680, 0xb9000bf3, 0x910023e1,
                 0x94000020, // box saved w19
                 op, 0xf9402680, store, extra, // w8 = w19 + 1, same slot
-                0x910023e1, 0x9400001a, 0x910083ff, 0xd65f03c0,
+                address, 0x9400001a, 0x910083ff, 0xd65f03c0,
             ];
             let bytes = words
                 .into_iter()
@@ -540,9 +881,17 @@ mod tests {
                 Some(0),
             )
         };
+        let pair = |op, store, extra, kind| check(op, store, extra, kind, 0x910023e1);
         let add = 0x11000668;
         let store = 0xb9000be8;
         let nop = 0xd503201f;
+        // Invalid numeric provenance for the second input keeps that
+        // slot and the shared class table live, but not its neighbor.
+        let disjoint = check(0x91000668, 0xb9000fe8, nop, "Int32", 0x910033e1);
+        assert_eq!(disjoint.boxed_arguments.len(), 1);
+        assert_eq!(disjoint.boxed_loads.len(), 1);
+        assert_eq!(disjoint.action(0x1010, 0), Action::BoxInput("int"));
+        assert_eq!(disjoint.action(0x1024, 0), Action::Keep);
         let p = pair(add, store, nop, "Int32");
         assert_eq!(p.boxed_arguments.len(), 2);
         assert_eq!(p.action(0x1010, 0), Action::BoxInput("int"));

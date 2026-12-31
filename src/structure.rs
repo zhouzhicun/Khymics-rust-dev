@@ -26,9 +26,12 @@ pub(crate) struct Code {
     /// Only for a proven metadata guard with a private initialization block
     /// and no live non-memory values escaping that block.
     pub metadata_guard: bool,
+    pub shared_publication: bool,
     pub class_guard: bool,
     pub reload_guard: bool,
     pub indexed_marks: u8,
+    /// Lower bound on removed text available for spelling out short exits.
+    pub folded_bytes: u16,
     pub body: Vec<String>,
     pub switch: Option<String>,
     pub switch_default: Option<String>,
@@ -36,6 +39,16 @@ pub(crate) struct Code {
     pub exit: Option<String>,
     pub external: Vec<(u64, String)>,
 }
+impl Code {
+    // An ordinary call to a nonreturning native helper still has a
+    // syntactic successor in C#. Alternatives must preserve that edge.
+    fn open_exit(&self) -> bool {
+        self.exit
+            .as_deref()
+            .is_some_and(|s| s.ends_with("// does not return"))
+    }
+}
+
 // Most lines fit in the existing output buffer. Avoid a separate String for
 // their indentation, including deeply nested switch arms.
 fn indent(dst: &mut String, depth: usize) {
@@ -252,12 +265,21 @@ struct Writer<'a> {
     extra_lines: usize,
     embedded_labels: usize,
     deepest: usize,
+    publication_depth: usize,
     labels: Vec<usize>,
     stops: Vec<schedule::Stop>,
     layout: Option<schedule::Layout>,
     // Do not change the scoring of candidate layouts when a jump over
     // inlined exits can be written as a break in the selected layout.
     breaks: Vec<usize>,
+    // Only credit fallthroughs whose continuation is fixed by the CFG.
+    // Private exits are inlined at their unique predecessor in every layout.
+    // All other open exits must remain in their original outer sequence.
+    pinned: usize,
+    // Retry with parameter and cast guards only when a candidate
+    // encountered a pair the ordinary guard merger left separate.
+    extended: bool,
+    more_cascades: bool,
 }
 
 impl Writer<'_> {
@@ -268,6 +290,9 @@ impl Writer<'_> {
     // actual statements are copied only when the winning layout is known.
     fn write_block(&mut self, i: usize, depth: usize) {
         let code = &self.codes[i];
+        if code.shared_publication {
+            self.publication_depth = self.publication_depth.max(4 * depth);
+        }
         if self.sizes.is_empty() || code.body.is_empty() {
             statements(&mut self.out, depth, code);
             return;
@@ -880,6 +905,15 @@ impl Writer<'_> {
             let code = &self.codes[i];
             self.write_block(i, d);
             self.exit(d, code.exit.as_deref());
+            // No method-level stop can split this pair. Keep the original
+            // successor (or the open method tail) physically adjacent.
+            if d == 1
+                && code.open_exit()
+                && g.blocks[i].edges.is_empty()
+                && (i + 1 == r.end || !self.inline[i + 1])
+            {
+                self.pinned += 1;
+            }
             if code.metadata_guard {
                 // Preserve the original block distances for region selection.
                 // The arm is private and has no live register outputs. At a
@@ -1105,6 +1139,17 @@ impl Writer<'_> {
                     }
                 }
                 if let Some(j) = arm {
+                    // The private terminal is the guarded arm. If its
+                    // native call were to return, it would take exactly the
+                    // other edge below, including that edge's phi copies.
+                    if self.inline[j]
+                        && self.codes[j].open_exit()
+                        && g.blocks[j].edges.is_empty()
+                        && g.blocks[j].preds == [i]
+                        && yes != no
+                    {
+                        self.pinned += 1;
+                    }
                     let split = self.out.len() - 1;
                     let depth = if compact { 0 } else { d + 1 };
                     let jump = self.local_edge(i, j, depth, None, r.enclosing);
@@ -1391,7 +1436,7 @@ fn render_layout(
     // One label per block plus any deferred body and potential transfer.
     // Private and inlined blocks may emit fewer marks.
     let mark_capacity = n + bodies + if track_guards { conditions } else { 0 };
-    let write = |inline, style, capacity: usize| {
+    let render = |inline, style, capacity: usize, extended| {
         let mut writer = Writer {
             graph,
             codes,
@@ -1408,6 +1453,9 @@ fn render_layout(
             }),
             layout: None,
             breaks: Vec::new(),
+            pinned: 0,
+            extended,
+            more_cascades: false,
             labels: vec![0; n],
             stops: Vec::new(),
             marks: Vec::with_capacity(mark_capacity),
@@ -1416,6 +1464,7 @@ fn render_layout(
             extra_lines: 0,
             embedded_labels: 0,
             deepest: 0,
+            publication_depth: 0,
         };
         writer.region(
             0,
@@ -1428,6 +1477,7 @@ fn render_layout(
         );
         writer
     };
+    let write = |inline, style, capacity| render(inline, style, capacity, false);
     // A cleanup splits one layout decision in two. A compact guarded
     // throw can cost more bytes than a shared cold block in one half.
     // Bound the allowance by one throw expression per removed jump.
@@ -1457,22 +1507,20 @@ fn render_layout(
     }
     best.schedule();
     let (count, size) = best.cost();
-    // A native no-return helper expressed as an ordinary C# call
-    // lacks a syntactic terminator. Keep its following statement in
-    // place even if the machine-level control flow cannot reach it.
-    if count == 0
-        || codes.iter().any(|c| {
-            c.exit
-                .as_deref()
-                .is_some_and(|s| s.ends_with("// does not return"))
-        })
-    {
+    if count == 0 {
+        return best.finish(size);
+    }
+    // An open exit in a switch, loop or nested arm can run into a
+    // different continuation if that region is moved. Retry only if
+    // every open exit has the same provable successor on both sides.
+    let open = codes.iter().filter(|c| c.open_exit()).count();
+    if open != best.pinned {
         return best.finish(size);
     }
     let mut alternative = None;
     let mut baseline_bytes = size;
     let mut baseline_jumps = count;
-    if may_relocate || !shared.is_empty() {
+    if open == 0 && (may_relocate || !shared.is_empty()) {
         let mut moved = inline.clone();
         for &i in &shared {
             moved[i] = true;
@@ -1555,19 +1603,30 @@ fn render_layout(
             // Keep a tie separate: spending bytes on a shorter source too
             // soon could disqualify a later layout with fewer jumps.
             let mut tie = None;
-            let mut compare = |blocks, style| {
+            let mut compare = |blocks, style, extended: bool| {
                 if winner.1 == 0 {
-                    return;
+                    return false;
+                }
+                // Adding a short-circuit test changes the width available
+                // for other exits. Compare that last retry against the
+                // actual previous result, including any shorter tied layout.
+                if extended && let Some(previous) = tie.take() {
+                    winner = previous;
                 }
                 let limit = winner.0.len();
-                let mut next = write(blocks, style, limit);
+                let mut next = render(blocks, style, limit, extended);
+                let more = next.more_cascades;
+                if next.pinned != open {
+                    return more;
+                }
                 next.schedule();
                 let (_, cost) = next.cost();
                 let allow_tie = matches!(style, Style::Guarded | Style::Brief);
                 if let Some(other) = next.with_limit(cost, true, Some((limit, winner.1, allow_tie)))
                 {
-                    if better(&winner, &other, false)
-                        && (style < Style::Cascade
+                    if (better(&winner, &other, false)
+                        || winner.0.reuses_publication_arm(&other.0, winner.1, other.1))
+                        && (style < Style::Cascade && open == 0
                             || other.0.shape().labels <= winner.0.shape().labels)
                     {
                         winner = other;
@@ -1579,21 +1638,26 @@ fn render_layout(
                         tie = Some(other);
                     }
                 }
+                more
             };
             if let Some(expand) = &guards {
-                compare(expand.clone(), Style::Guarded);
+                compare(expand.clone(), Style::Guarded, false);
             }
-            if cases {
-                compare(selection.clone(), Style::Cases);
+            // In large methods with open native calls, try only the
+            // compact layout before any eligible predicate pairs.
+            if open == 0 || n <= MAX_LOOP {
+                if cases {
+                    compare(selection.clone(), Style::Cases, false);
+                }
+                compare(selection.clone(), Style::Forward, false);
+                compare(selection.clone(), Style::Diamonds, false);
+                if let Some(expand) = guards {
+                    compare(expand, Style::Diamonds, false);
+                }
+                compare(selection.clone(), Style::Cascade, false);
             }
-            compare(selection.clone(), Style::Forward);
-            compare(selection.clone(), Style::Diamonds);
-            if let Some(expand) = guards {
-                compare(expand, Style::Diamonds);
-            }
-            compare(selection.clone(), Style::Cascade);
-            if conditions > 1 || cases {
-                compare(selection, Style::Brief);
+            if (conditions > 1 || cases) && compare(selection.clone(), Style::Brief, false) {
+                compare(selection, Style::Brief, true);
             }
             if let Some(other) = tie {
                 winner = other;
@@ -1601,6 +1665,10 @@ fn render_layout(
         }
         winner.0.render()
     };
+    if open != 0 {
+        // Only the measured retries compare the fully compacted winner.
+        return choose(best, baseline_bytes);
+    }
     // Give preference to low fanout
     // exceptions. The saved label and shared exit usually pay for two
     // throws. A further copy costs roughly three saved indents on short

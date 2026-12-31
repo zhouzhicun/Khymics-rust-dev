@@ -4,22 +4,31 @@ use super::*;
 
 // A dynamic operand could select an overloaded ||. Only accept built-in
 // null patterns or primitive integer comparisons of locals and literals.
-fn predicate(cond: &str) -> bool {
-    let id =
-        |s: &str| s.starts_with("__") && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+fn predicate(cond: &str, extended: bool) -> bool {
+    let id = |s: &str| {
+        if !extended {
+            return s.starts_with("__")
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        }
+        let s = s.strip_prefix('@').unwrap_or(s);
+        s.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
     if let Some(x) = cond
         .strip_suffix(" is null")
         .or_else(|| cond.strip_suffix(" is not null"))
     {
         return id(x);
     }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let operand = |s: &str| {
-        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        if number(s) {
             return true;
         }
         ["(int)", "(uint)", "(long)", "(ulong)"].iter().any(|p| {
             s.strip_prefix(p).is_some_and(|s| {
                 id(s)
+                    || extended && number(s)
                     || s.strip_prefix('(')
                         .and_then(|s| s.strip_suffix(')'))
                         .is_some_and(id)
@@ -77,7 +86,13 @@ impl Writer<'_> {
         let second = c.condition.as_deref()?;
         let d = r.depth;
         let width = d * 4 + cond.len() + second.len() + 14;
-        if width + jump_width(*yes) > 120 || !predicate(cond) || !predicate(second) {
+        if width + jump_width(*yes) > 120 {
+            return None;
+        }
+        if !predicate(cond, self.extended) || !predicate(second, self.extended) {
+            if self.style == Style::Brief && predicate(cond, true) && predicate(second, true) {
+                self.more_cascades = true;
+            }
             return None;
         }
         let guard = Guard {

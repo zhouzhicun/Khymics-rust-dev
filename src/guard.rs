@@ -13,6 +13,9 @@ use crate::{
 pub(crate) struct Guard {
     pub load: usize,
     pub count: usize,
+    // A guard using a nonlocal address, a scheduled field store or a
+    // merged class pointer also eliminates an explicit dispatch block.
+    pub shared: bool,
 }
 
 pub(crate) fn detect(
@@ -45,7 +48,114 @@ fn recognize(
     stack: &crate::stack::Plan,
     helper: impl Fn(u64) -> Option<&'static str>,
 ) -> Option<Guard> {
-    recognize_at(g, facts, stack, helper, 0, |_| true)
+    recognize_at(g, facts, stack, helper, 0, |_| true, None)
+}
+
+// A page can be defined once in a dominating block and reused by many
+// unrelated flags. Keep SSA identity through the call. Index earlier
+// definitions only if the local lookup failed.
+fn page(s: &Step) -> Option<(Id, u64)> {
+    if !matches!(s.ins.mnemonic.as_str(), "adr" | "adrp") {
+        return None;
+    }
+    let [(_, id)] = *s.outputs.as_slice() else {
+        return None;
+    };
+    let va = u64::from_str_radix(s.ins.operands.get(1)?.strip_prefix("#0x")?, 16).ok()?;
+    Some((id, va))
+}
+
+struct Interior<'a> {
+    pages: std::cell::OnceCell<std::collections::HashMap<Id, u64>>,
+    classes: &'a class::Initializers,
+    independent: &'a dyn Fn(&Step) -> bool,
+}
+
+// The slow arm can reload the just-published class from the very same
+// slot. The class analysis must have accounted for every use on both
+// edges, including consumers of the merged value. Do not generalize to
+// arbitrary memory reads, or infer slot identity from rendered names.
+fn private_reload<'a>(
+    g: &Graph,
+    facts: &Facts,
+    classes: &class::Initializers,
+    index: usize,
+    body: &'a [Step],
+) -> Option<&'a [Step]> {
+    let mut regs = g.blocks[index + 2].phis.iter().filter(|p| p.reg != MEM);
+    let phi = regs.next()?;
+    let [prefix @ .., copy, helper, read] = body else {
+        return None;
+    };
+    let (value, base, 0) = class::pointer(read)? else {
+        return None;
+    };
+    if regs.next().is_some()
+        || phi.args.len() != 2
+        || !phi.args.contains(&(Some(index + 1), value))
+        || !phi.args.iter().any(|(p, _)| *p == Some(index))
+        || !classes.consumed.contains(&phi.id)
+        || !classes.consumed.contains(&value)
+        || !classes.retired_phis.contains(&phi.id)
+        || !facts.class_slots.contains_key(&value)
+        || !facts.fixed_slot_addresses.contains(&base)
+        || single_use(g, read) != Some(value)
+        || !matches!(helper.ins.flow, Flow::Call(_))
+        || copy.ins.word & 0xffe0_ffff != 0xaa00_03e0
+        || copy.read(((copy.ins.word >> 16) & 31) as u8) != Some(base)
+        || copy.written(0)? != helper.read(0)?
+    {
+        return None;
+    }
+    // The caller still verifies the entire address chain and helper.
+    Some(&body[..prefix.len() + 2])
+}
+
+// A shared slot address is a relocation, not the value published in
+// the slot. It can disappear only when each use is either a proven
+// publication argument or an independently resolved pointer load.
+// Any other user (including a phi edge) keeps its original definition.
+pub(crate) fn published_addresses(
+    g: &Graph,
+    facts: &Facts,
+    guards: &[(usize, Guard)],
+    consumed: &mut std::collections::HashSet<Id>,
+) {
+    let mut uses = std::collections::HashMap::<Id, u32>::new();
+    for (head, _) in guards {
+        for s in &g.steps[g.blocks[head + 1].ops.clone()] {
+            let src = match s.ins.flow {
+                Flow::Call(_) => s.read(0),
+                Flow::Next if s.ins.word & 0xffe0_ffe0 == 0xaa00_03e0 => {
+                    s.read(((s.ins.word >> 16) & 31) as u8)
+                }
+                _ => continue,
+            };
+            if let Some(id) = src
+                && facts.fixed_slot_addresses.contains(&id)
+                && !facts.derefs.contains_key(&id)
+                && !consumed.contains(&id)
+                && g.uses[id as usize] > 1
+            {
+                *uses.entry(id).or_default() += 1;
+            }
+        }
+    }
+    if uses.is_empty() {
+        return;
+    }
+    for s in &g.steps {
+        if let Some((value, base, 0)) = class::pointer(s)
+            && let Some(n) = uses.get_mut(&base)
+            && facts.derefs.contains_key(&value)
+        {
+            *n += 1;
+        }
+    }
+    consumed.extend(
+        uses.into_iter()
+            .filter_map(|(id, n)| (g.uses[id as usize] == n).then_some(id)),
+    );
 }
 
 // Keep the actual graph for SSA, call effects and metrics. Only project
@@ -56,11 +166,30 @@ pub(crate) fn interior(
     facts: &Facts,
     stack: &crate::stack::Plan,
     plan: &crate::infer::lookup::LookupPlan,
+    analysis: &crate::infer::Analysis,
+    classes: &class::Initializers,
 ) -> Vec<(usize, Guard)> {
     let mut result = Vec::new();
     if facts.slots.is_empty() {
         return result;
     }
+    let proof = Interior {
+        pages: Default::default(),
+        classes,
+        independent: &|s| {
+            // The static storage of a managed class cannot alias a BSS
+            // guard. Retain its store in the head in the original order.
+            matches!(
+                s.ins.mnemonic.as_str(),
+                "str" | "strb" | "strh" | "stur" | "sturb" | "sturh"
+            ) && byte_address(s).is_some()
+                && crate::stack::layout(&s.ins).is_some_and(|(bytes, n)| {
+                    n == 1
+                        && matches!(analysis.access(m,s,0,bytes),
+                        Some(crate::infer::Access::Static(_,f)) if f.is_static && f.width == bytes)
+                })
+        },
+    };
     for i in 1..g.blocks.len().saturating_sub(2) {
         if g.blocks[i].edges.len() != 2
             || plan.redirect.contains_key(&i)
@@ -76,6 +205,7 @@ pub(crate) fn interior(
             |pc| m.helpers.get(&pc).map(|h| h.name),
             i,
             |address| m.native.bss_flag(address),
+            Some(&proof),
         ) {
             result.push((i, guard));
         }
@@ -90,6 +220,7 @@ fn recognize_at(
     helper: impl Fn(u64) -> Option<&'static str>,
     index: usize,
     writable: impl Fn(u64) -> bool,
+    interior: Option<&Interior<'_>>,
 ) -> Option<Guard> {
     let [head, init, join, ..] = g.blocks.get(index..)? else {
         return None;
@@ -100,12 +231,13 @@ fn recognize_at(
         || init.preds != [index]
         || init.edges != [join.start]
         || !init.phis.is_empty()
-        || join.phis.iter().any(|p| {
-            p.reg != MEM
-                && p.args
-                    .iter()
-                    .any(|a| a.0 == Some(index) || a.0 == Some(index + 1))
-        })
+        || index == 0
+            && join.phis.iter().any(|p| {
+                p.reg != MEM
+                    && p.args
+                        .iter()
+                        .any(|a| a.0 == Some(index) || a.0 == Some(index + 1))
+            })
     {
         return None;
     }
@@ -132,7 +264,10 @@ fn recognize_at(
                     .get(&s.ins.pc)
                     .zip(crate::stack::layout(&s.ins))
                     .is_some_and(|(offset, (width, n))| *offset <= -(width * n as i64));
-            s.ins.flow != Flow::Next || s.written(MEM).is_some() && !private
+            s.ins.flow != Flow::Next
+                || s.written(MEM).is_some()
+                    && !private
+                    && !interior.is_some_and(|ctx| (ctx.independent)(s))
         })
     {
         return None;
@@ -140,15 +275,19 @@ fn recognize_at(
     // Equal numerical registers are insufficient across the helper calls.
     // Require the very same SSA page definition and the same byte offset.
     let addr = byte_address(load)?;
-    let page = prefix[..pos].iter().find(|s| {
-        matches!(s.ins.mnemonic.as_str(), "adrp" | "adr")
-            && s.outputs.iter().any(|&(_, id)| id == addr.0)
+    let local = prefix[..pos]
+        .iter()
+        .filter_map(page)
+        .find_map(|(id, va)| (id == addr.0).then_some(va));
+    let va = local.or_else(|| {
+        interior?
+            .pages
+            .get_or_init(|| g.steps.iter().filter_map(page).collect())
+            .get(&addr.0)
+            .copied()
     })?;
-    if index > 0 {
-        let va = u64::from_str_radix(page.ins.operands.get(1)?.strip_prefix("#0x")?, 16).ok()?;
-        if !writable(va.checked_add_signed(addr.1)?) {
-            return None;
-        }
+    if index > 0 && !writable(va.checked_add_signed(addr.1)?) {
+        return None;
     }
     let mut body = g.steps.get(init.ops.clone())?;
     if body.last()?.ins.flow == Flow::Jump(join.start) {
@@ -164,6 +303,11 @@ fn recognize_at(
     {
         return None;
     }
+    let calls = if index > 0 && join.phis.iter().any(|p| p.reg != MEM) {
+        private_reload(g, facts, interior?.classes, index, calls)?
+    } else {
+        calls
+    };
     // Each address-producing instruction is consumed exactly once, by the
     // next link or its proven helper. Never drop dead reads or extra effects.
     let mut pending = None;
@@ -217,6 +361,12 @@ fn recognize_at(
     (count > 0 && pending.is_none()).then_some(Guard {
         load: head.ops.start + pos,
         count,
+        shared: index != 0
+            && (local.is_none()
+                || join.phis.iter().any(|p| p.reg != MEM)
+                || prefix[pos + 1..]
+                    .iter()
+                    .any(|s| s.written(MEM).is_some() && stack.get(&s.ins.pc).is_none())),
     })
 }
 
@@ -250,7 +400,11 @@ mod tests {
             let (g, mut f) = fixture(&words, 0);
             assert_eq!(
                 detected(&g, &f),
-                Some(Guard { load: 1, count: 1 }),
+                Some(Guard {
+                    load: 1,
+                    count: 1,
+                    shared: false
+                }),
                 "{}",
                 g.dump()
             );
@@ -272,7 +426,11 @@ mod tests {
             recognize(&g, &f, &crate::stack::Plan::new(&g, |_| None), |_| Some(
                 "il2cpp_codegen_initialize_runtime_metadata_inline"
             )),
-            Some(Guard { load: 1, count: 2 })
+            Some(Guard {
+                load: 1,
+                count: 2,
+                shared: false
+            })
         );
     }
     #[test]
@@ -328,6 +486,7 @@ mod tests {
                 |_| Some(INIT),
                 2,
                 |_| ok,
+                None,
             )
         };
         assert_eq!(g.blocks.len(), 5, "{}", g.dump());
@@ -335,7 +494,11 @@ mod tests {
         f.fixed_slot_addresses.extend(f.slots.keys());
         assert_eq!(
             detect(&g, &f, true),
-            Some(Guard { load: 3, count: 1 }),
+            Some(Guard {
+                load: 3,
+                count: 1,
+                shared: false
+            }),
             "{}",
             g.dump()
         );
@@ -348,5 +511,96 @@ mod tests {
         let (g, mut f) = fixture(&seq, 1);
         f.fixed_slot_addresses.extend(f.slots.keys());
         assert!(detect(&g, &f, true).is_none());
+    }
+    fn nested(g: &Graph, f: &Facts, c: &class::Initializers, store: bool) -> Option<Guard> {
+        let proof = Interior {
+            pages: Default::default(),
+            classes: c,
+            independent: &|s| store && s.ins.mnemonic == "str",
+        };
+        recognize_at(
+            g,
+            f,
+            &crate::stack::Plan::new(g, |_| None),
+            |_| Some(INIT),
+            2,
+            |va| va == 0x4000 + 0x2a8,
+            Some(&proof),
+        )
+    }
+
+    #[test]
+    fn reused_page_must_be_the_same_ssa_definition() {
+        // x20 is defined before a branch and still live at both uses.
+        let mut words = vec![WORDS[0], 0xb4000041, 0xd65f03c0];
+        words.extend_from_slice(&WORDS[1..]);
+        let run = |seq: &[u32]| {
+            let (g, mut f) = fixture(seq, 0);
+            f.fixed_slot_addresses.extend(f.slots.keys());
+            nested(&g, &f, &Default::default(), false)
+        };
+        assert!(run(&words).unwrap().shared);
+        // Lose proof of the base, change its page, or replace the store base.
+        for (i, bad) in [(0, 0xaa0103f4), (0, 0xb0000014), (10, 0x390aa2a8)] {
+            let mut seq = words.clone();
+            seq[i] = bad;
+            assert!(run(&seq).is_none());
+        }
+    }
+
+    #[test]
+    fn publication_can_only_span_an_independently_proved_store() {
+        let mut seq = vec![0xb4000041, 0xd65f03c0];
+        seq.extend_from_slice(&WORDS);
+        seq[4] = 0xb9000041; // str w1,[x2]
+        let (g, mut f) = fixture(&seq, 0);
+        f.fixed_slot_addresses.extend(f.slots.keys());
+        assert!(nested(&g, &f, &Default::default(), false).is_none());
+        assert!(nested(&g, &f, &Default::default(), true).unwrap().shared);
+        seq[4] = 0x390aa281; // strb w1,[x20, #0x2a8]
+        let (g, mut f) = fixture(&seq, 0);
+        f.fixed_slot_addresses.extend(f.slots.keys());
+        assert!(nested(&g, &f, &Default::default(), true).is_none());
+    }
+
+    #[test]
+    fn publication_reload_needs_a_closed_class_merge_and_private_slot_address() {
+        let seq = [
+            WORDS[0], 0xf9400293, 0xf9400260, // x19 = slot, x0 = *slot
+            0xb4000041, 0xd65f03c0, WORDS[1], 0xaa1e03f5, WORDS[3], 0xaa1303e0, WORDS[6],
+            0xf9400260, // helper(x19); x0 = *slot
+            WORDS[7], WORDS[8], 0xaa1503fe, 0xb940e408, 0xd65f03c0,
+        ];
+        let (mut g, mut f) = fixture(&seq, 1 << 8);
+        let addr = g.steps[1].written(19).unwrap();
+        let fast = g.steps[2].written(0).unwrap();
+        let slow = g.steps[10].written(0).unwrap();
+        let merged = g.blocks[4].phis.iter().find(|p| p.reg == 0).unwrap().id;
+        f.fixed_slot_addresses.insert(addr);
+        f.slots.insert(addr, "class".into());
+        for v in [fast, slow] {
+            f.class_slots.insert(v, 0x7000);
+            f.derefs.insert(v, "class".into());
+        }
+        let mut c = class::Initializers::default();
+        c.consumed.extend([slow, merged]);
+        assert!(nested(&g, &f, &c, false).is_none());
+        c.retired_phis.push(merged);
+        let guard = nested(&g, &f, &c, false).expect("proved slow-arm reload");
+        let guards = [(2, guard)];
+        let mut used = std::collections::HashSet::new();
+        published_addresses(&g, &f, &guards, &mut used);
+        assert!(used.remove(&addr));
+        g.uses[addr as usize] += 1;
+        published_addresses(&g, &f, &guards, &mut used);
+        assert!(!used.contains(&addr));
+        g.uses[slow as usize] += 1;
+        assert!(nested(&g, &f, &c, false).is_none());
+        g.uses[slow as usize] -= 1;
+        f.fixed_slot_addresses.clear();
+        assert!(nested(&g, &f, &c, false).is_none());
+        f.fixed_slot_addresses.insert(addr);
+        g.steps[10].ins.memory.as_mut().unwrap().offset = 8;
+        assert!(nested(&g, &f, &c, false).is_none());
     }
 }
