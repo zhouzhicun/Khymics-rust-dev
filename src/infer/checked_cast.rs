@@ -1,5 +1,6 @@
 //! A checked class cast narrows virtual receivers only on the success edge.
 //! A separate rendering pass replaces private checks with managed casts.
+mod inline;
 mod instance;
 use super::*;
 use crate::graph::MEM;
@@ -41,7 +42,7 @@ fn hierarchy(version: u32, first: &[Step], second: &[Step], mem: Id) -> Option<I
         || compare.ins.word & 0xffe0_fc1f != 0x6b00_001f
         || op_id(compare, 0)? != output(actual)?
         || op_id(compare, 1)? != output(required)?
-        || branch.ins.mnemonic != "b.lo"
+        || !matches!(branch.ins.mnemonic.as_str(),"b.lo"|"b.hs")
         || table.ins.word & 0xffff_fc00 != 0xf940_6400 // typeHierarchy, +200
         || add.ins.word & 0xffe0_fc00 != 0x8b00_0c00 // LSL #3
         || op_id(add, 1)? != output(table)?
@@ -115,7 +116,11 @@ impl Analysis {
         } else {
             let [head] = block.preds[..] else { return None };
             let pre = &g.blocks[head];
-            if pre.edges != [fail, block.start] || ops.len() != 5 || b == 0 {
+            if pre.edges != [fail, block.start]
+                || ops.len() != 5
+                || b == 0
+                || g.steps.get(pre.ops.end.checked_sub(1)?)?.ins.mnemonic != "b.lo"
+            {
                 return None;
             }
             let prior = &g.steps[pre.ops.clone()];
@@ -296,6 +301,9 @@ pub(crate) enum Destination {
     Return,
     Discard,
     Merge(Id),
+    Guard,
+    As(Id),
+    Is(Id),
 }
 
 struct Projection {
@@ -308,12 +316,13 @@ struct Projection {
 
 impl Analysis {
     pub(crate) fn project_casts(
-        &self,
+        &mut self,
         g: &Graph,
         m: &Model<'_>,
         facts: &Facts,
         stack: &stack::Plan,
         plan: &mut lookup::LookupPlan,
+        method: usize,
     ) -> HashMap<usize, Checked> {
         let mut result = HashMap::new();
         if facts.class_slots.is_empty() {
@@ -330,6 +339,7 @@ impl Analysis {
                 .cast_fact(g, m, b, true)
                 .and_then(|cast| self.private_cast(g, m, facts, stack, b, &cast))
                 .or_else(|| self.instance_cast(g, m, facts, b))
+                .or_else(|| self.inline_test(g, m, facts, b, method))
             else {
                 continue;
             };
@@ -349,6 +359,12 @@ impl Analysis {
                 plan.silent.insert(g.blocks[head].ops.end - 1);
             } else {
                 plan.silent.extend(g.blocks[head].ops.clone());
+            }
+            // The null edge and both successful/failed tests supply
+            // exactly one nullable reference. Preserve its managed type
+            // at the join so CBZ compares to null, never boxed zero.
+            if let Destination::As(id) = checked.destination {
+                self.tags[id as usize] = Tag::Value(checked.ty);
             }
             result.insert(step, checked);
         }
@@ -409,18 +425,15 @@ impl Analysis {
         // operations. All register definitions in the check must be private.
         let ops = &g.steps[head.ops.clone()];
         let suffix = if c.exact { 2 } else { 4 };
-        let [page, slot, expected, actual] = ops.get(..ops.len().checked_sub(suffix)?)? else {
-            return None;
-        };
-        let (ptr, base, _) = crate::guard::class::pointer(slot)?;
-        if !matches!(page.ins.mnemonic.as_str(), "adrp" | "adr")
-            || output(page) != Some(base)
-            || !facts.fixed_slot_addresses.contains(&ptr)
-            || crate::guard::class::pointer(expected)? != (c.expected, ptr, 0)
-            || output(actual) != Some(c.class)
-        {
-            return None;
-        }
+        inline::header(
+            self,
+            facts,
+            ops.get(..ops.len().checked_sub(suffix)?)?,
+            c.expected,
+            c.class,
+            c.receiver,
+            c.memory,
+        )?;
         let mut skipped = vec![start, fail];
         if !c.exact {
             skipped.push(b)
@@ -469,6 +482,30 @@ impl Analysis {
                     value,
                     ty: c.ty,
                     destination: Destination::Return,
+                },
+                skip: skipped,
+                success: c.success,
+            });
+        }
+        // Null and checked non-null reach the very same continuation.
+        // Keep the value in its original SSA register, even if it is
+        // reused (e.g. as the next compare-exchange argument).
+        if pre.edges[0] == join.start
+            && join.preds.len() == 2
+            && join.preds.contains(&before)
+            && join.preds.contains(&b)
+            && before != c.success
+            && c.success != 0
+            && !skipped.contains(&before)
+            && reference(m, m.info(self.ty(value)? as u32)?)
+        {
+            return Some(Projection {
+                head: before,
+                step: pre.ops.end - 1,
+                checked: Checked {
+                    value,
+                    ty: c.ty,
+                    destination: Destination::Guard,
                 },
                 skip: skipped,
                 success: c.success,

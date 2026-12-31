@@ -1,0 +1,271 @@
+//! Inline class tests on an already evaluated managed reference. A null
+//! check dominates the header load. A depth guard must protect the exact
+//! hierarchy slot whose comparison selects the result.
+use super::*;
+use crate::guard::class::pointer;
+
+// A fixed TypeInfo slot address can have been hoisted into a callee-saved
+// register. If it was calculated locally, account for the entire prefix.
+// Object and metadata reads may be scheduled in either order.
+pub(super) fn header(
+    a: &Analysis,
+    facts: &Facts,
+    setup: &[Step],
+    expected: Id,
+    class: Id,
+    receiver: Id,
+    memory: Id,
+) -> Option<()> {
+    let [prefix @ .., lhs, rhs] = setup else {
+        return None;
+    };
+    let (object, target) = if output(lhs) == Some(class) {
+        (lhs, rhs)
+    } else {
+        (rhs, lhs)
+    };
+    let (loaded, obj, 0) = pointer(object)? else {
+        return None;
+    };
+    let (ty, ptr, off) = pointer(target)?;
+    if class != loaded
+        || expected != ty
+        || expected == class
+        || a.root(obj) != receiver
+        || !facts.class_slots.contains_key(&expected)
+        || [object, target].iter().any(|s| s.read(MEM) != Some(memory))
+    {
+        return None;
+    }
+    match prefix {
+        [] => Some(()),
+        [page]
+            if matches!(page.ins.mnemonic.as_str(), "adrp" | "adr")
+                && output(page) == Some(ptr) =>
+        {
+            Some(())
+        }
+        [page, slot] => {
+            let (dst, base, _) = pointer(slot)?;
+            (matches!(page.ins.mnemonic.as_str(), "adrp" | "adr")
+                && dst == ptr
+                && base == output(page)?
+                && slot.read(MEM) == Some(memory)
+                && off == 0
+                && facts.fixed_slot_addresses.contains(&ptr))
+            .then_some(())
+        }
+        _ => None,
+    }
+}
+
+// Verify the full definition/use boundary. The single resulting phi is
+// replaced by the assignment at the null check; no other SSA edge changes.
+pub(super) fn private(g: &Graph, skip: &[usize], join: usize, head: usize) -> Option<()> {
+    let mut uses = HashMap::new();
+    for &b in skip {
+        if b == 0 || b == join || b == head || !g.blocks[b].phis.is_empty() {
+            return None;
+        }
+        for op in &g.steps[g.blocks[b].ops.clone()] {
+            for &(_, id) in &op.inputs {
+                *uses.entry(id).or_insert(0) += 1;
+            }
+        }
+    }
+    for p in &g.blocks[join].phis {
+        for &(_, id) in &p.args {
+            *uses.entry(id).or_insert(0) += 1;
+        }
+    }
+    for &b in skip {
+        for op in &g.steps[g.blocks[b].ops.clone()] {
+            if op
+                .outputs
+                .iter()
+                .any(|&(_, id)| g.uses[id as usize] != uses.get(&id).copied().unwrap_or(0))
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn zero_arm(g: &Graph, b: usize, to: u64) -> Option<Id> {
+    let block = &g.blocks[b];
+    if block.edges != [to] {
+        return None;
+    }
+    let op = match &g.steps[block.ops.clone()] {
+        [v] => v,
+        [v, jump] if matches!(jump.ins.flow,Flow::Jump(t) if t==to) => v,
+        _ => return None,
+    };
+    matches!(
+        op.ins.word & 0xffff_ffe0,
+        0xaa1f_03e0 | 0x2a1f_03e0 | 0x5280_0000 | 0xd280_0000
+    )
+    .then(|| output(op))?
+}
+
+impl Analysis {
+    pub(super) fn inline_test(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        facts: &Facts,
+        b: usize,
+        method: usize,
+    ) -> Option<Projection> {
+        let tail = &g.blocks[b];
+        let [to] = tail.edges[..] else { return None };
+        if !(4..=6).contains(&tail.ops.len()) {
+            return None;
+        }
+        let ops = &g.steps[tail.ops.clone()];
+        let [.., cmp, select] = ops else { return None };
+        let boolean = match select.ins.word {
+            w if w & 0xffff_ffe0 == 0x1a9f_17e0 => true, // CSET Wd,EQ
+            w if w & 0xffff_fc00 == 0x9a9f_0000 => false, // CSEL Xd,Xn,XZR,EQ
+            _ => return None,
+        };
+        if cmp.ins.word & 0xffe0_fc1f != 0xeb00_001f {
+            return None;
+        }
+        let expected = op_id(cmp, 1)?;
+        let ty = *facts.classes.get(&expected)?;
+        let info = m.info(ty as u32)?;
+        let d = m.md.types.get(info.definition? as usize)?;
+        if self.class(expected) != Some(ty)
+            || info.by_ref
+            || info.kind != 0x12
+            || d.flags & 0x20 != 0
+            || d.bitfield & 1 != 0
+            || d.generic_container != -1
+            || d.declaring_type != -1
+        {
+            return None;
+        }
+        let mut skip = vec![b];
+        let [prev] = tail.preds[..] else { return None };
+        let (start, class, prefix, fail, mem) =
+            if ops.len() == 5 && ops[1].ins.word & 0xffe0_fc00 == 0x8b00_0c00 {
+                let depth = &g.blocks[prev];
+                let early = &g.steps[depth.ops.clone()];
+                let mem = ops[0].read(MEM)?;
+                let class = hierarchy(m.md.version, early, ops, mem)?;
+                let [a, z] = depth.edges[..] else { return None };
+                let failed = match early.last()?.ins.mnemonic.as_str() {
+                    "b.hs" if a == tail.start => z,
+                    "b.lo" if z == tail.start => a,
+                    _ => return None,
+                };
+                skip.push(prev);
+                (
+                    prev,
+                    class,
+                    &early[..early.len() - 4],
+                    Some(*g.index.get(&failed)?),
+                    mem,
+                )
+            } else {
+                // A class-pointer comparison represents 'is'/'as' only for
+                // a sealed reference type with no generic variance.
+                if d.flags & 0x100 == 0 {
+                    return None;
+                }
+                (
+                    b,
+                    op_id(cmp, 0)?,
+                    &ops[..ops.len() - 2],
+                    None,
+                    ops[0].read(MEM)?,
+                )
+            };
+        let [head] = g.blocks[start].preds[..] else {
+            return None;
+        };
+        let pre = &g.blocks[head];
+        let step = pre.ops.end.checked_sub(1)?;
+        let guard = &g.steps[step];
+        let [null, nonnull] = pre.edges[..] else {
+            return None;
+        };
+        if guard.ins.word >> 24 != 0xb4 || nonnull != g.blocks[start].start || null == nonnull {
+            return None;
+        }
+        let value = op_id(guard, 0)?;
+        let root = self.root(value);
+        if !reference(m, m.info(self.ty(value)? as u32)?)
+            || !boolean && self.root(op_id(select, 1)?) != root
+        {
+            return None;
+        }
+        header(self, facts, prefix, expected, class, root, mem)?;
+        let success = *g.index.get(&to)?;
+        let join = &g.blocks[success];
+        let [phi] = join.phis.as_slice() else {
+            return None;
+        };
+        let arg = |from| phi.args.iter().find(|x| x.0 == Some(from)).map(|x| x.1);
+        if success == 0 || success == head || phi.reg >= 31 || arg(b)? != output(select)? {
+            return None;
+        }
+        if let Some(f) = fail {
+            let zero = &g.blocks[f];
+            let mut preds = vec![start];
+            if null == zero.start {
+                preds.push(head)
+            }
+            if zero.preds.len() != preds.len()
+                || !preds.iter().all(|q| zero.preds.contains(q))
+                || arg(f)? != zero_arm(g, f, to)?
+            {
+                return None;
+            }
+            skip.push(f);
+        }
+        if null == to {
+            if boolean || arg(head)? != value {
+                return None;
+            }
+        } else if Some(*g.index.get(&null)?) != fail {
+            return None;
+        }
+        let count = 1 + usize::from(fail.is_some()) + usize::from(null == to);
+        if join.preds.len() != count || phi.args.len() != count {
+            return None;
+        }
+        if boolean {
+            // Keep Boolean and integer consumers distinct.
+            let result = m.info(m.md.methods[method].return_type as u32)?;
+            let end = g.steps.get(join.ops.end.checked_sub(1)?)?;
+            if result.kind != 2
+                || result.by_ref
+                || g.uses[phi.id as usize] != 1
+                || end.ins.word != 0xd65f03c0
+                || end.read(0) != Some(phi.id)
+            {
+                return None;
+            }
+        }
+        private(g, &skip, success, head)?;
+        let destination = if boolean {
+            Destination::Is(phi.id)
+        } else {
+            Destination::As(phi.id)
+        };
+        Some(Projection {
+            head,
+            step,
+            success,
+            skip,
+            checked: Checked {
+                value,
+                ty,
+                destination,
+            },
+        })
+    }
+}

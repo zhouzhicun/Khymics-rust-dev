@@ -4,6 +4,7 @@
 mod capture;
 mod initializers;
 mod inline;
+mod reference;
 use super::*;
 use crate::metadata::MethodDef;
 use crate::stack::Action;
@@ -431,7 +432,7 @@ impl Writer<'_> {
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| f.name == ".ctor");
-        // Keep an existing unambiguous no-arg overload. Parameterized
+        // Keep an existing unambiguous no-arg overload. Integer
         // reconstruction requires the type to have exactly one constructor.
         let mut empty = ctors.clone().filter(|(_, f)| f.parameters.is_empty());
         let (index, ctor) = if let Some(item) = empty.next() {
@@ -440,6 +441,12 @@ impl Writer<'_> {
             }
             item
         } else {
+            // Preserve a verified no-arg initialization and its explicit
+            // assignment when present. Otherwise test the full body of an
+            // exact reference overload before requiring a single int ctor.
+            if let Some(f) = self.reference_initializer(allocated, ty, owner, addr, s) {
+                return Some(f);
+            }
             let item = ctors.next()?;
             if ctors.next().is_some() {
                 return None;

@@ -1064,7 +1064,7 @@ mod tests {
             a.track(&g);
             let stack = stack::Plan::new(&g, |_| Some(0));
             let mut plan = lookup::LookupPlan::default();
-            let casts = a.project_casts(&g, &m, &facts, &stack, &mut plan);
+            let casts = a.project_casts(&g, &m, &facts, &stack, &mut plan, 0);
             assert_eq!(casts.is_empty(), plan.redirect.is_empty());
             casts.contains_key(&0)
         };
@@ -1139,7 +1139,7 @@ mod tests {
             a.track(&g);
             let stack = stack::Plan::new(&g, |_| Some(0));
             let mut plan = lookup::LookupPlan::default();
-            let casts = a.project_casts(&g, &m, &facts, &stack, &mut plan);
+            let casts = a.project_casts(&g, &m, &facts, &stack, &mut plan, 0);
             if casts.is_empty() {
                 assert!(plan.redirect.is_empty());
                 return false;
@@ -1181,5 +1181,122 @@ mod tests {
         assert!(check(&depth, false, true));
         depth[9] = 0xf940610a;
         assert!(!check(&depth, false, true));
+    }
+
+    fn projection(
+        words: &[u32],
+        sealed: bool,
+        boolean: bool,
+        valid: bool,
+    ) -> Option<CastDestination> {
+        let mut input = input();
+        if boolean {
+            input.elf[0x6ba] = 2;
+        }
+        let mut m = hierarchy(&input);
+        m.md.types[0].declaring_type = -1;
+        m.md.types[0].flags = if sealed { 0x101 } else { 1 };
+        let data = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &data, |_| 0, 1).unwrap();
+        let mut a = Analysis {
+            tags: vec![Tag::Unknown; g.uses.len()],
+            ..Default::default()
+        };
+        a.tags[0] = Tag::Value(2);
+        let mut facts = Facts::default();
+        let id = g.steps[2].written(8)?;
+        a.tags[id as usize] = Tag::Class(0);
+        facts.classes.insert(id, 0);
+        if valid {
+            facts.class_slots.insert(id, 0x1000);
+        }
+        a.track(&g);
+        let stack = stack::Plan::new(&g, |_| Some(0));
+        let mut plan = lookup::LookupPlan::default();
+        let mut casts = a.project_casts(&g, &m, &facts, &stack, &mut plan, 0);
+        let result = casts.remove(&0)?;
+        assert_eq!(plan.redirect.get(&0), Some(&(g.blocks.len() - 1)));
+        if let CastDestination::As(phi) = result.destination {
+            assert_eq!(a.ty(phi), Some(0));
+        }
+        Some(result.destination)
+    }
+
+    #[test]
+    fn sealed_as_requires_pointer_width_fixed_type_and_true_null() {
+        // cbz x0,join; ldr x9,[x0]; ldr x8,[x1]; cmp x9,x8; csel x0,x0,xzr,eq; ret
+        let words = [
+            0xb40000a0, 0xf9400009, 0xf9400028, 0xeb08013f, 0x9a9f0000, 0xd65f03c0,
+        ];
+        let check = |seq: &[u32]| {
+            matches!(
+                projection(seq, true, false, true),
+                Some(CastDestination::As(_))
+            )
+        };
+        assert!(check(&words));
+        assert!(projection(&words, false, false, true).is_none());
+        assert!(projection(&words, true, false, false).is_none());
+        for (i, op) in [
+            (0, 0x340000a0),
+            (0, 0xb50000a0),
+            (1, 0xf9400409),
+            (1, 0xf9400049),
+            (3, 0x6b08013f),
+            (4, 0x9a9f1000),
+            (4, 0x9a9f0040),
+            (4, 0x9a830000),
+        ] {
+            let mut bad = words;
+            bad[i] = op;
+            assert!(!check(&bad), "{i} {op:x}");
+        }
+    }
+
+    #[test]
+    fn hierarchy_merge_checks_both_failure_edges_and_field_identity() {
+        // Null, too shallow and mismatched table entries must all supply null.
+        let words = [
+            0xb40001c0, 0xf9400009, 0xf9400028, 0x3944c12b, 0x3944c10a, 0x6b0a017f, 0x54000062,
+            0xaa1f03e0, 0x14000006, 0xf9406529, 0x8b0a0d29, 0xf85f8129, 0xeb08013f, 0x9a9f0000,
+            0xd65f03c0,
+        ];
+        let check = |seq: &[u32]| {
+            matches!(
+                projection(seq, false, false, true),
+                Some(CastDestination::As(_))
+            )
+        };
+        assert!(check(&words));
+        for (i, op) in [
+            (3, 0x3944bd2b),
+            (4, 0x3944c12a),
+            (6, 0x54000063),
+            (7, 0xaa0103e0),
+            (7, 0xf9000020),
+            (9, 0xf9406129),
+            (10, 0x8b0b0d29),
+            (11, 0xf85f0129),
+            (12, 0xeb01013f),
+            (13, 0x9a9f0020),
+        ] {
+            let mut bad = words;
+            bad[i] = op;
+            assert!(!check(&bad), "{i} {op:x}");
+        }
+        let mut test = words;
+        test[0] = 0xb40000e0;
+        test[7] = 0x2a1f03e0;
+        test[13] = 0x1a9f17e0;
+        assert!(matches!(
+            projection(&test, false, true, true),
+            Some(CastDestination::Is(_))
+        ));
+        assert!(projection(&test, false, false, true).is_none());
+        test[13] = 0x1a9f07e0;
+        assert!(projection(&test, false, true, true).is_none());
     }
 }

@@ -67,25 +67,67 @@ fn managed_bytes(
         return None;
     };
     s.read(site.n as Reg)?;
-    if m.helpers.contains_key(&target) {
-        return None;
+    if let Some(h) = m.helpers.get(&target) {
+        if h.name != "il2cpp_value_box" || site.n != 1 || h.args != 2 || !h.returns {
+            return None;
+        }
+        // Only a fixed metadata load provides the boxed type. The store
+        // width near the call is not evidence of the payload extent.
+        let t = m.info(*facts.classes.get(&s.read(0)?)? as u32)?;
+        if t.by_ref
+            || !crate::layout::closed_element(m, t)
+            || !matches!(t.kind, 2..=13 | 0x18 | 0x19)
+                && !(matches!(t.kind, 0x11 | 0x15)
+                    && m.md.types.get(t.definition? as usize)?.bitfield & 1 != 0)
+        {
+            return None;
+        }
+        let width = crate::layout::width(m, t)?;
+        return matches!(width, 1 | 2 | 4 | 8).then_some(width);
     }
     let id = m.unique(target)?;
     let f = m.md.methods.get(id)?;
     let d = m.md.types.get(f.declaring_type as usize)?;
     let ret = m.info(f.return_type as u32)?;
-    if d.generic_container != -1 || ret.by_ref || !matches!(ret.kind, 1..=14) {
+    if d.generic_container != -1 {
+        // A closed reference VAR borrowed by ref occupies one pointer.
+        // Reuse the receiver, MethodSpec and complete integer ABI checks.
+        return borrow::closed_borrow(g, site, m, a, facts).map(|_| 8);
+    }
+    if ret.by_ref || !matches!(ret.kind, 1..=14) && m.hfa(f.return_type).is_none() {
         return None;
     }
     let instance = usize::from(f.flags & 16 == 0);
     let t = if instance == 1 && site.n == 0 {
-        if f.generic_container != -1 || !f.parameters.is_empty() || m.addresses[id] != Some(target)
+        if f.generic_container != -1
+            || !f.parameters.is_empty() && !crate::specialize::register_call(m, f)
+            || m.addresses[id] != Some(target)
         {
             return None;
         }
         let t = m.info(d.byval_type as u32)?;
         if t.definition != Some(f.declaring_type) {
             return None;
+        }
+        t
+    } else if crate::specialize::register_call(m, f) && m.addresses[id] == Some(target) {
+        // For an ordinary direct call the formal's storage is the
+        // referent, not the size of the X register carrying its address.
+        let ty = m
+            .params(f)
+            .into_iter()
+            .find(|(r, _, _)| usize::from(*r) == site.n)?
+            .2;
+        let mut t = m.info(ty as u32)?;
+        if !t.by_ref {
+            return None;
+        }
+        t.by_ref = false;
+        if crate::infer::reference(m, t) && crate::layout::closed_element(m, t) {
+            return Some(8);
+        }
+        if matches!(t.kind, 2..=13 | 0x18 | 0x19) {
+            return crate::layout::width(m, t);
         }
         t
     } else {

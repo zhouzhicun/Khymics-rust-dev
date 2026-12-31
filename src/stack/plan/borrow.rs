@@ -83,7 +83,7 @@ fn word_parameter(m: &Model<'_>, ty: i32) -> bool {
 // address, even though the substituted reference has no byref flag.
 // Prove the receiver and hidden MethodInfo independently. Restrict
 // the ABI to one X register per input, one out/ref and no stack window.
-fn closed_borrow(
+pub(super) fn closed_borrow(
     g: &Graph,
     site: Site,
     m: &Model<'_>,

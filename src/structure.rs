@@ -163,6 +163,17 @@ impl Region {
     }
 }
 
+// Consider the usual layout first, then compact exits, then moving
+// private blocks. The last candidate tightens remaining short transfers
+// while sharing high-fanout throws. All choices keep the same CFG.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Style {
+    Original,
+    Returns,
+    Relocate,
+    Tight,
+}
+
 struct Writer<'a> {
     graph: &'a View<'a>,
     codes: &'a [Code],
@@ -170,8 +181,7 @@ struct Writer<'a> {
     loop_ends: &'a [usize],
     inline: Vec<bool>,
     cleanup: bool,
-    compact_returns: bool,
-    relocate: bool,
+    style: Style,
     out: String,
     marks: Vec<(usize, usize)>,
     labels: Vec<usize>,
@@ -208,7 +218,7 @@ impl Writer<'_> {
                 return None;
             }
             for &p in &self.graph.blocks[i].preds {
-                if p < head || p >= end && !self.cleanup {
+                if p < head || p >= end && !(self.cleanup || self.style == Style::Tight) {
                     return None;
                 }
                 end = end.max(p + 1);
@@ -245,7 +255,7 @@ impl Writer<'_> {
                 Some(l) if Some(index) == l.after => line(&mut self.out, depth, "break;"),
                 Some(l) if l.after.is_some() && Some(index) == l.through_inline => {
                     line(&mut self.out, depth, "break;");
-                    if !self.cleanup {
+                    if !(self.cleanup || self.style == Style::Tight) {
                         self.breaks.push(index);
                         self.labels[index] += 1;
                     }
@@ -748,7 +758,8 @@ impl Writer<'_> {
                 } else {
                     (*taken, *fall)
                 };
-                if self.relocate && self.move_guard(i, guard, yes, no, r).is_some() {
+                if self.style >= Style::Relocate && self.move_guard(i, guard, yes, no, r).is_some()
+                {
                     i += 1;
                     continue;
                 }
@@ -756,8 +767,8 @@ impl Writer<'_> {
                     && self.inline[t]
                     && let Some(exit) = self.codes[t].exit.as_deref()
                     && (exit == NULL_THROW
-                        || self.compact_returns && exit == "return;"
-                        || self.relocate && exit == RANGE_THROW)
+                        || self.style >= Style::Returns && exit == "return;"
+                        || self.style >= Style::Relocate && exit == RANGE_THROW)
                     && self.codes[t].body.is_empty()
                     && g.blocks[t].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 {
@@ -766,29 +777,43 @@ impl Writer<'_> {
                     i += 1;
                     continue;
                 }
-                guard.emit(&mut self.out, d, None);
                 // A bare local transfer is one statement. Keep braces around
                 // copies, external tails, and moved terminals (possibly many
                 // statements even when their text occupies a single line).
                 let bare = g.index.get(&yes).is_some_and(|&j| {
                     !self.inline[j] && g.blocks[j].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 });
+                guard.emit(&mut self.out, d, None);
+                // Only join a guard to a single jump with no copies. Leave
+                // space for the longest label, indentation and negation.
+                let compact = self.style == Style::Tight
+                    && bare
+                    && d * 4 + cond.len() <= 86
+                    && !cond.contains('\n')
+                    && !cond.contains("//");
+                if compact {
+                    self.out.pop();
+                    self.out.push(' ');
+                }
                 if !bare {
                     line(&mut self.out, d, "{");
                 }
-                self.edge(i, yes, d + 1, None, r.enclosing);
+                self.edge(i, yes, if compact { 0 } else { d + 1 }, None, r.enclosing);
                 if !bare {
                     line(&mut self.out, d, "}");
                 }
                 self.edge(i, no, d, next, r.enclosing);
             } else if let [t] = g.blocks[i].edges.as_slice()
-                && (!self.relocate || self.move_jump(i, *t, r).is_none())
+                && (self.style < Style::Relocate || self.move_jump(i, *t, r).is_none())
             {
                 // A private inlined terminal has no statement at its
                 // original position. An unconditional fallthrough can
                 // skip those holes, but never cross the region boundary.
                 let mut adjacent = i + 1;
-                while adjacent < r.end && self.inline[adjacent] && self.cleanup {
+                while adjacent < r.end
+                    && self.inline[adjacent]
+                    && (self.cleanup || self.style == Style::Tight)
+                {
                     adjacent += 1;
                 }
                 self.edge(i, *t, d, r.next(adjacent), r.enclosing);
@@ -978,7 +1003,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
-    let write = |inline, compact_returns, relocate, capacity| {
+    let write = |inline, style, capacity| {
         let mut writer = Writer {
             graph,
             codes,
@@ -986,8 +1011,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
             loop_ends: &loop_ends,
             inline,
             cleanup,
-            compact_returns,
-            relocate,
+            style,
             out: String::with_capacity(capacity),
             layout: None,
             breaks: Vec::new(),
@@ -1012,7 +1036,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
     let fits = |size: usize, limit: usize, removed: usize| {
         size <= limit || cleanup && size - limit <= removed * NULL_THROW.len()
     };
-    let mut best = write(inline.clone(), false, false, n.saturating_mul(64));
+    let mut best = write(inline.clone(), Style::Original, n.saturating_mul(64));
     let (mut count, mut budget) = best.cost();
     if count == 0 {
         return best.out;
@@ -1022,7 +1046,7 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
         for i in throws {
             subset[i] = true;
         }
-        let guards = write(subset, true, false, best.out.len());
+        let guards = write(subset, Style::Returns, best.out.len());
         let (jumps, bytes) = guards.cost();
         if jumps < count && fits(bytes, budget, count - jumps) {
             best = guards;
@@ -1039,9 +1063,6 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
     // lacks a syntactic terminator. Keep its following statement in
     // place even if the machine-level control flow cannot reach it.
     if count == 0
-        // Without new inlining or motion, a second layout cannot win
-        // the strict jump-count test, even if its text would be shorter.
-        || (!may_relocate && shared.is_empty())
         || codes.iter().any(|c| {
             c.exit
                 .as_deref()
@@ -1050,18 +1071,72 @@ fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: boo
     {
         return best.finish(size);
     }
-    for i in shared {
-        inline[i] = true;
+    let mut baseline_bytes = size;
+    if may_relocate || !shared.is_empty() {
+        let mut moved = inline.clone();
+        for &i in &shared {
+            moved[i] = true;
+        }
+        let mut alt = write(moved, Style::Relocate, budget);
+        alt.schedule();
+        let (jumps, bytes) = alt.cost();
+        // The class exporter prefixes each line with four spaces.
+        // If every remaining jump disappears, spend at most three of
+        // these saved spaces per line on making the guards explicit. Compare
+        // with the scheduled baseline, including its remaining labels.
+        let complete = jumps == 0
+            && best.breaks.is_empty()
+            && bytes.saturating_sub(size) <= 3 * best.lines().saturating_sub(alt.lines());
+        if jumps < count
+            && (fits(bytes, budget, count - jumps) || complete)
+            && alt.lines() <= best.lines()
+        {
+            best = alt;
+            baseline_bytes = bytes;
+        }
     }
-    let mut alt = write(inline, true, true, budget);
+    // Only one additional render. Give preference to low fanout
+    // exceptions. The saved label and shared exit usually pay for two
+    // throws. A further copy costs roughly three saved indents on short
+    // transfers. This heuristic chooses a subset, not the winning layout.
+    let count = best.cost().0 - best.breaks.len();
+    if count == 0 || !may_relocate && shared.is_empty() && !loop_ends.iter().any(|&v| v != 0) {
+        return best.finish(baseline_bytes);
+    }
+    let mut credit = count / 3;
+    shared.sort_unstable_by_key(|&i| (graph.blocks[i].preds.len(), i));
+    for i in shared {
+        let cost = graph.blocks[i].preds.len().saturating_sub(2);
+        if cost > credit {
+            break;
+        }
+        inline[i] = true;
+        credit -= cost;
+    }
+    let mut alt = write(inline, Style::Tight, baseline_bytes);
     alt.schedule();
     let (jumps, bytes) = alt.cost();
-    if jumps < count && fits(bytes, budget, count - jumps) && alt.lines() <= best.lines() {
-        drop(best);
-        return alt.finish(bytes);
+    // Count the actual breaks and emitted labels, not their historical
+    // cost for layout selection. Compare rendered indentation including
+    // guard arms, switch cases and parallel copies in both candidates.
+    if jumps >= count || bytes > baseline_bytes {
+        drop(alt);
+        return best.finish(baseline_bytes);
     }
-    drop(alt);
-    best.finish(size)
+    let old = best.finish(baseline_bytes);
+    if bytes > old.len() || alt.lines() > old.lines().count() {
+        return old;
+    }
+    let indent = |s: &str| {
+        s.lines()
+            .map(|t| t.len() - t.trim_start_matches(' ').len())
+            .max()
+    };
+    if indent(&alt.out) > indent(&old) {
+        return old;
+    }
+    drop(old);
+    alt.finish(bytes)
 }
 
 #[cfg(test)]

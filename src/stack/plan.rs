@@ -1,4 +1,5 @@
 mod borrow;
+mod boxing;
 mod dynamic;
 mod forward;
 mod locals;
@@ -40,6 +41,7 @@ pub(crate) enum Action {
 #[derive(Default)]
 pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
+    pub(crate) boxed_argument: Option<(u64, String)>,
     pub(crate) arguments: HashMap<(u64, usize), String>,
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,
@@ -87,6 +89,15 @@ impl Plan {
         managed: Option<(&Model<'_>, &Analysis)>,
         facts: Option<&crate::usage::Facts>,
     ) -> Self {
+        Self::for_method(g, outgoing, managed, facts, None)
+    }
+    pub(crate) fn for_method(
+        g: &Graph,
+        outgoing: impl Fn(u64) -> Option<u64>,
+        managed: Option<(&Model<'_>, &Analysis)>,
+        facts: Option<&crate::usage::Facts>,
+        id: Option<usize>,
+    ) -> Self {
         let mut plan = Self::default();
         let mut scan = Scan::default();
         walk(g, |block, i, state, e| {
@@ -102,7 +113,7 @@ impl Plan {
                 managed.map(|(m, _)| m),
             );
         });
-        scan.finish(g, &mut plan, managed, facts);
+        scan.finish(g, &mut plan, managed, facts, id);
         plan
     }
 }
@@ -406,6 +417,7 @@ impl Scan {
         plan: &mut Plan,
         managed: Option<(&Model<'_>, &Analysis)>,
         facts: Option<&crate::usage::Facts>,
+        id: Option<usize>,
     ) {
         if self.invalid {
             if let Some((m, _)) = managed {
@@ -414,6 +426,9 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if let (Some(id), Some((m, _)), Some(facts)) = (id, managed, facts) {
+            self.boxed_argument(g, plan, m, id, facts);
+        }
         if !self.slots.is_empty()
             && let Some((m, a)) = managed
         {
@@ -583,14 +598,12 @@ impl Scan {
             // A local can share a 16-byte allocation with LR. When there
             // is no contiguous save area, use a separate byte-range proof.
             // Keep all application slots, even below this boundary.
+            if let Some((m, a)) = managed {
+                self.unwind_saves(g, m, plan, a, facts);
+            }
             let floor = managed
                 .and_then(|(m, _)| self.read_floor(g, m))
-                .unwrap_or_else(|| {
-                    if let Some((m, a)) = managed {
-                        self.unwind_saves(g, m, plan, a, facts);
-                    }
-                    i64::MIN
-                });
+                .unwrap_or(i64::MIN);
             candidates.clear();
             for (&start, slot) in self.slots.range(..floor).rev() {
                 if slot.sites.len() > 1

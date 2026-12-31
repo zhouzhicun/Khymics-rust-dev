@@ -454,7 +454,7 @@ impl<'a> Writer<'a> {
             consumed.extend(join.private.iter().copied());
             values[join.target as usize].clear();
         }
-        let stack = crate::stack::Plan::build_with_facts(
+        let stack = crate::stack::Plan::for_method(
             g,
             |target| {
                 if model.helpers.contains_key(&target) || facts.init.contains(&target) {
@@ -464,6 +464,7 @@ impl<'a> Writer<'a> {
             },
             Some((model, &analysis)),
             Some(&facts),
+            Some(id),
         );
         for &id in &stack.retired_links {
             values[id as usize].clear();
@@ -569,6 +570,7 @@ impl<'a> Writer<'a> {
             &self.facts,
             &self.stack,
             &mut self.lookup,
+            self.id,
         );
         let mut internal =
             crate::guard::interior(self.g, self.model, &self.facts, &self.stack, &self.lookup)
@@ -633,7 +635,19 @@ impl<'a> Writer<'a> {
                     } else {
                         format!("{}.", crate::model::namespace(&d.namespace))
                     };
-                    let expr = format!("(global::{prefix}{})(object)({value})", bare(&d.name));
+                    let name = format!("global::{prefix}{}", bare(&d.name));
+                    if let CastDestination::As(id) | CastDestination::Is(id) = cast.destination {
+                        let dst = &self.values[id as usize];
+                        let op = if matches!(cast.destination, CastDestination::As(_)) {
+                            "as"
+                        } else {
+                            "is"
+                        };
+                        c.body
+                            .push(format!("{dst} = (object)({value}) {op} {name};"));
+                        continue;
+                    }
+                    let expr = format!("({name})(object)({value})");
                     if matches!(cast.destination, CastDestination::Return) {
                         c.exit = Some(format!("return {expr};"));
                     } else {
@@ -1555,7 +1569,7 @@ impl<'a> Writer<'a> {
         }
         if let constructors::Forward::Inline { argument, steps } = forward {
             self.constructor_steps = Some(steps);
-            args.push(argument.to_string());
+            args.push(argument);
         } else if args.len() == 2
             && let Some(group) = self.delegate_group(s, ty, method, &args)
         {
@@ -1607,6 +1621,11 @@ impl<'a> Writer<'a> {
 
     fn helper(&self, s: &Step, addr: u64) -> Option<(String, bool, i32)> {
         let helper = self.model.helpers.get(&addr)?;
+        if let Some((pc, label)) = &self.stack.boxed_argument
+            && *pc == s.ins.pc
+        {
+            return Some((format!("(object){label}"), true, -1));
+        }
         if helper.math.is_some() {
             return None;
         }

@@ -102,7 +102,19 @@ fn check_copies(edges: &[&[usize]], copies: bool) -> String {
         }
     }
     let source = structure(&g, &codes, &values);
-    let rows: Vec<_> = source.lines().map(str::trim).collect();
+    let mut rows = Vec::new();
+    for row in source.lines().map(str::trim) {
+        // The compact layout may put a bare transfer on the guard line.
+        if row.starts_with("if (")
+            && let Some((cond, transfer)) = row.rsplit_once(") ")
+        {
+            assert!(transfer.starts_with("goto ") || matches!(transfer, "continue;" | "break;"));
+            rows.push(&row[..cond.len() + 1]);
+            rows.push(transfer);
+        } else {
+            rows.push(row);
+        }
+    }
     let mut labels = HashMap::new();
     let mut starts = vec![None; edges.len()];
     let mut stack = vec![];
@@ -745,4 +757,35 @@ fn a_loop_break_can_skip_a_cold_throw_but_not_an_executable_exit() {
     let (g, codes, values) = graph(&[&[4, 1], &[3, 2], &[0], &[4], &[]]);
     let s = structure(&g, &codes, &values);
     assert!(s.contains("goto L_4;"), "{s}");
+}
+
+#[test]
+fn short_transfers_allow_only_the_cheaper_shared_exit_to_expand() {
+    // Ten guards and two guards end in different throws. Inlining both
+    // would cost more than the original layout. The cold tail of the
+    // first group remains a label, the smaller group runs at its uses.
+    let mut edges = (0..12)
+        .map(|i| vec![i + 1, if i < 10 { 13 } else { 14 }])
+        .collect::<Vec<_>>();
+    edges.extend([vec![], vec![], vec![]]);
+    let (mut g, mut codes, values) = graph(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    for (j, exception) in [(13, NULL_THROW), (14, RANGE_THROW)] {
+        codes[j].exit = Some(exception.into());
+        codes[j].body.clear();
+    }
+    let text = structure(&g, &codes, &values);
+    assert_eq!(text.matches("goto L_D;").count(), 10, "{text}");
+    assert_eq!(text.matches(NULL_THROW).count(), 1);
+    assert_eq!(text.matches(RANGE_THROW).count(), 2);
+    for i in 0..12 {
+        let target = if i < 10 { "goto L_D;" } else { RANGE_THROW };
+        assert!(
+            text.contains(&format!("B{i};\n    if (!(C{i})) {target}")),
+            "{text}"
+        );
+    }
+    assert!(!text.contains("L_E"));
 }

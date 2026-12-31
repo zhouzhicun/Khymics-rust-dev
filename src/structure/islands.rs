@@ -7,7 +7,7 @@ impl Writer<'_> {
     fn island(&self, owner: usize, pc: u64, region: Region) -> Option<(usize, u64)> {
         let g = self.graph;
         let at = *g.index.get(&pc)?;
-        if !self.relocate
+        if self.style < Style::Relocate
             || at <= owner + 1
             || at >= region.end
             || self.inline[at]
@@ -23,6 +23,9 @@ impl Writer<'_> {
         // Never displace a fallthrough, a loop header, an initialization
         // pair or a table. In particular, a unique predecessor can still
         // have TWO edges to this block.
+        // Moving a private block with a forward successor still emits
+        // the outgoing edge (and any copies) at its unique use. Reserve
+        // this for the candidate checked against the complete layout.
         if b.preds != [owner]
             || g.blocks[owner].edges.iter().filter(|&&a| a == pc).count() != 1
             || b.switch.is_some()
@@ -31,7 +34,9 @@ impl Writer<'_> {
             || code.exit.is_some()
             || code.class_guard
             || code.metadata_guard
-            || g.index.get(&out).is_some_and(|&end| end >= at)
+            || g.index
+                .get(&out)
+                .is_some_and(|&end| end == at || (self.style != Style::Tight && end > at))
         {
             return None;
         }

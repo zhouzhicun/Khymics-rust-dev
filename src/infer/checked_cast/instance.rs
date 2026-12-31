@@ -178,32 +178,7 @@ impl Analysis {
 
         // Count every read, including phi arguments on the two incoming
         // edges. A live clobber or a reused class pointer blocks projection.
-        let mut uses = HashMap::new();
-        for &p in &skip {
-            if p == 0 || p == head || p == success || !g.blocks[p].phis.is_empty() {
-                return None;
-            }
-            for s in &g.steps[g.blocks[p].ops.clone()] {
-                for &(_, id) in &s.inputs {
-                    *uses.entry(id).or_insert(0) += 1;
-                }
-            }
-        }
-        for p in &join.phis {
-            for &(_, id) in &p.args {
-                *uses.entry(id).or_insert(0) += 1;
-            }
-        }
-        for &p in &skip {
-            for s in &g.steps[g.blocks[p].ops.clone()] {
-                if s.outputs
-                    .iter()
-                    .any(|&(_, id)| g.uses[id as usize] != uses.get(&id).copied().unwrap_or(0))
-                {
-                    return None;
-                }
-            }
-        }
+        inline::private(g, &skip, success, head)?;
         Some(Projection {
             head,
             step,

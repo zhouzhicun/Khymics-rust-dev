@@ -783,3 +783,97 @@ fn scalar_fp_saves_may_precede_a_proven_base_but_arithmetic_and_stores_may_not()
         assert!(!source(&m, &[bad, THUNK[0], 0x1400002e], false).contains(" : base()"));
     }
 }
+
+const REFERENCE_CTOR: [u32; 12] = [
+    INT_CTOR[0],
+    INT_CTOR[1],
+    0xaa0103f3,
+    THUNK[0],
+    0xaa0003f4,
+    INT_CTOR[5],
+    0xf8010e93, // str x19,[x20,#16]!
+    0xaa1403e0,
+    0xaa1303e1,
+    INT_CTOR[7],
+    INT_CTOR[8],
+    0x140000b5, // b 0x4400
+];
+const REFERENCE_SITE: [u32; 14] = [
+    0xf81f0ffe, 0xaa0103f3, 0xf9400000, 0x9400001e, THUNK[0], 0xaa0003f4, 0x9400002a, 0xaa1403e0,
+    0xaa1303e1, 0xf8010c13, // str x19,[x0,#16]!
+    0x940000b6, 0xaa1403e0, 0xf84107fe, 0xd65f03c0,
+];
+
+fn with_reference(data: &Inputs) -> Model<'_> {
+    let mut m = with_int(data);
+    m.md.fields[0].type_index = 16;
+    m.md.methods[0].parameters[0].type_index = 16;
+    m.helpers.insert(
+        0x4400,
+        crate::helpers::Helper::new("il2cpp_codegen_write_barrier_dirty", 1, false),
+    );
+    m
+}
+
+#[test]
+fn reference_constructor_needs_the_same_argument_field_and_barrier() {
+    let data = extended(&REFERENCE_CTOR);
+    let m = with_reference(&data);
+    let text = source(&m, &REFERENCE_SITE, true);
+    assert!(
+        text.contains("new Example((Example)(object)arg)")
+            && !text.contains("Native.Constructor")
+            && !text.contains(".Field ="),
+        "{text}"
+    );
+    let mut reordered = REFERENCE_SITE;
+    reordered.swap(7, 8);
+    assert!(source(&m, &reordered, true).contains("new Example((Example)(object)arg)"));
+    for (pos, word) in [
+        (1, 0xaa0203f3),
+        (4, 0xaa0203e1),
+        (7, 0xaa1303e0),
+        (8, 0xaa1403e1),
+        (9, 0xf8018c13),
+        (9, 0xf8010c14),
+        (9, 0xf8010413),
+        (10, 0x940000b5),
+        (11, 0xaa0003f3),
+    ] {
+        let mut site = REFERENCE_SITE;
+        site[pos] = word;
+        let bad = source(&m, &site, true);
+        assert!(bad.contains("Native.Constructor"), "{pos} {bad}");
+    }
+}
+
+#[test]
+fn reference_constructor_checks_complete_template_and_declared_type() {
+    for (pos, word) in [
+        (0, 0xf81f0ffe),
+        (1, 0xa90153f4),
+        (2, 0xaa0203f3),
+        (3, 0xaa1303e1),
+        (4, 0xaa0103f4),
+        (5, 0x9400002a),
+        (6, 0xf8018e93),
+        (7, 0xaa1303e0),
+        (8, 0xaa1403e1),
+        (9, 0xa94153f4),
+        (10, 0xf84107fe),
+        (11, 0x140000b6),
+    ] {
+        let mut body = REFERENCE_CTOR;
+        body[pos] = word;
+        let data = extended(&body);
+        let native = source(&with_reference(&data), &REFERENCE_SITE, true);
+        assert!(native.contains("Native.Constructor"), "{pos} {native}");
+    }
+    let data = extended(&REFERENCE_CTOR);
+    let mut wrong = with_reference(&data);
+    wrong.md.fields[0].type_index = 18;
+    assert!(source(&wrong, &REFERENCE_SITE, true).contains("Native.Constructor"));
+    let mut wrong = with_reference(&data);
+    wrong.helpers.remove(&0x4400);
+    assert!(source(&wrong, &REFERENCE_SITE, true).contains("Native.Constructor"));
+}

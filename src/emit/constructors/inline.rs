@@ -5,9 +5,9 @@ use super::*;
 
 pub(in crate::emit) enum Forward {
     Empty,
-    // First store, optional static call, optional result copy and final store.
-    // Missing indices use usize::MAX, outside every instruction range.
-    Inline { argument: i32, steps: [usize; 4] },
+    // The exact caller steps accounted for by the inlined constructor.
+    // Unused indices are outside every instruction range.
+    Inline { argument: String, steps: [usize; 4] },
 }
 
 struct Initializer {
@@ -89,7 +89,7 @@ fn constructor_body(m: &Model<'_>, id: usize, parent: u64) -> Option<Initializer
 // A public constructor alone does not make a nested type visible.
 // Accept the caller's own nested types, public containers and same-image
 // internal containers. Unknown or protected-only paths stay explicit.
-fn visible(m: &Model<'_>, mut owner: u32, caller: u32) -> Option<()> {
+pub(super) fn visible(m: &Model<'_>, mut owner: u32, caller: u32) -> Option<()> {
     let same_image =
         m.image_of_type.get(owner as usize)? == m.image_of_type.get(caller as usize)?;
     for _ in 0..16 {
@@ -250,7 +250,10 @@ impl Writer<'_> {
                     return None;
                 }
             }
-            return Some(Forward::Inline { argument, steps });
+            return Some(Forward::Inline {
+                argument: argument.to_string(),
+                steps,
+            });
         }
         None
     }
