@@ -6,11 +6,40 @@ mod semantics;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use access::numbered;
 pub use access::{Op, register_bits};
 pub(crate) use semantics::VectorImmediate;
 pub use semantics::{Bitfield, Condition, FieldKind, SimdShift};
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand, ShiftStyle, SizeCode};
+
+// The register file has a fixed set of names. Use the encoded bank and
+// slot directly instead of formatting each register through Display.
+macro_rules! register_banks {
+    ($($n:literal),+) => {
+        pub(crate) static X_NAMES: [&str; 32] = [$(concat!("x", $n)),+];
+        static W_NAMES: [&str; 32] = [$(concat!("w", $n)),+];
+        pub(crate) static V_NAMES: [&str; 32] = [$(concat!("v", $n)),+];
+    };
+}
+register_banks!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31
+);
+
+fn gpr(size: SizeCode, n: u16, stack: bool) -> String {
+    match (size, n, stack) {
+        (SizeCode::X, 31, true) => "sp",
+        (SizeCode::W, 31, true) => "wsp",
+        (SizeCode::X, 31, false) => "xzr",
+        (SizeCode::W, 31, false) => "wzr",
+        (SizeCode::X, 0..31, _) => X_NAMES[n as usize],
+        (SizeCode::W, 0..31, _) => W_NAMES[n as usize],
+        // Leave out-of-range register pairs to the original formatter.
+        _ => return Operand::Register(size, n).to_string(),
+    }
+    .to_owned()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -69,13 +98,13 @@ impl Memory {
                 base
             }
             RegPostIndexReg(base, index) => {
-                memory.index = Some(Register(SizeCode::X, index).to_string());
+                memory.index = Some(gpr(SizeCode::X, index, false));
                 memory.writeback = true;
                 memory.post_index = true;
                 base
             }
             RegRegOffset(base, index, size, style, shift) => {
-                memory.index = Some(Register(size, index).to_string());
+                memory.index = Some(gpr(size, index, false));
                 memory.shift = shift;
                 if style != ShiftStyle::LSL {
                     memory.extend = Some(style.to_string());
@@ -84,7 +113,7 @@ impl Memory {
             }
             _ => return None,
         };
-        memory.base = RegisterOrSP(SizeCode::X, base).to_string();
+        memory.base = gpr(SizeCode::X, base, true);
         Some(memory)
     }
 }
@@ -211,7 +240,7 @@ pub fn decode(word: u32, pc: u64) -> Instruction {
                 } else {
                     style
                 };
-                operands.push(Register(size, index).to_string());
+                operands.push(gpr(size, index, false));
                 if shift != 0
                     || matches!(style, ShiftStyle::LSR | ShiftStyle::ASR | ShiftStyle::ROR)
                 {
@@ -232,8 +261,8 @@ pub fn decode(word: u32, pc: u64) -> Instruction {
                 }
             }
             RegisterPair(size, index) => {
-                operands.push(Register(size, index).to_string());
-                operands.push(Register(size, index + 1).to_string());
+                operands.push(gpr(size, index, false));
+                operands.push(gpr(size, index + 1, false));
             }
             RegPreIndex(..) | RegRegOffset(..) | RegPostIndex(..) | RegPostIndexReg(..) => {
                 let m = Memory::from_operand(operand).expect("memory operand");
@@ -249,8 +278,10 @@ pub fn decode(word: u32, pc: u64) -> Instruction {
             // The decoder's MSR system-register form loses Rt[4]. Take
             // the full five-bit field from the word for this form only.
             Register(SizeCode::X, _) if mnemonic == "msr" => {
-                operands.push(Register(SizeCode::X, (word & 31) as u16).to_string());
+                operands.push(gpr(SizeCode::X, (word & 31) as u16, false));
             }
+            Register(size, index) => operands.push(gpr(size, index, false)),
+            RegisterOrSP(size, index) => operands.push(gpr(size, index, true)),
             _ => operands.push(operand.to_string()),
         }
     }

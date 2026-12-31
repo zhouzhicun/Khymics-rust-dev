@@ -5,7 +5,7 @@ use super::*;
 use crate::graph::Block;
 use crate::infer::{Field, Span};
 
-fn literal(kind: u8, bits: u128) -> Option<String> {
+pub(super) fn literal(kind: u8, bits: u128) -> Option<String> {
     Some(match kind {
         2 if bits <= 1 => (bits != 0).to_string(),
         3 => format!("(char){bits}"),
@@ -129,6 +129,50 @@ impl Writer<'_> {
         Some((name, f.ty))
     }
 
+    // A vector store can initialize an entire embedded record. Emit a
+    // tuple of its public scalar fields without invoking a constructor.
+    // No field may overlap, skip padding or use an open type parameter.
+    fn constant_record(&self, s: &Step, bytes: i64, bits: u128) -> Option<String> {
+        if !matches!(s.ins.mnemonic.as_str(), "str" | "stur") || !matches!(bytes, 8 | 16) {
+            return None;
+        }
+        let (outer, ty) = self.whole_record(s, bytes, true)?;
+        let m = self.model;
+        let fields = crate::layout::fields(m, ty)?;
+        let mut next = 16;
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+        for f in fields.iter().filter(|f| !f.is_static) {
+            let def = m.md.fields.get(f.number)?;
+            let value = m.info(f.ty as u32)?;
+            if f.offset != next
+                || !(1..=8).contains(&f.width)
+                || next + f.width > bytes + 16
+                || value.by_ref
+                || !matches!(value.kind, 2..=13)
+                || m.info(def.type_index as u32)?.attributes & 0x77 != 6
+            {
+                return None;
+            }
+            let name = format!("this.{outer}.{}", ident(&def.name));
+            if names.contains(&name) {
+                return None;
+            }
+            let raw = (bits >> ((next - 16) * 8)) & ((1u128 << (f.width * 8)) - 1);
+            values.push(literal(value.kind, raw)?);
+            names.push(name);
+            next += f.width;
+        }
+        if next != bytes + 16 || names.len() < 2 {
+            return None;
+        }
+        Some(if bits == 0 {
+            format!("this.{outer} = default;")
+        } else {
+            format!("({}) = ({});", names.join(", "), values.join(", "))
+        })
+    }
+
     fn pieces(&self, span: &Span) -> Option<Vec<(String, u8)>> {
         let object = self.values.get(span.root as usize)?;
         if object.is_empty() {
@@ -200,6 +244,15 @@ impl Writer<'_> {
             if !operand.starts_with(['x', 'w']) || bytes > 8 {
                 return None;
             }
+        }
+        if !load
+            && n == 0
+            && span.fields.len() == 1
+            && let Some(bits) = self.constants.stored_bits(s, n)
+            && let Some(stmt) = self.constant_record(s, bytes, bits)
+        {
+            c.body.push(stmt);
+            return Some(());
         }
         let pieces = self.pieces(&span)?;
         if load {

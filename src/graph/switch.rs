@@ -423,21 +423,33 @@ struct Bounds {
 }
 
 fn local_bounds(ins: &[Option<Instruction>], block: std::ops::Range<usize>) -> Option<Bounds> {
-    for i in (block.start.max(block.end.saturating_sub(32))..block.end).rev() {
+    // Start with the value used by BR and work back to the index at
+    // the load. A closer mask can feed an entirely unrelated operation.
+    // recognize still validates each opcode, width and address below.
+    let start = block.start.max(block.end.saturating_sub(31));
+    let word = |i: usize| Some(ins.get(i)?.as_ref()?.word);
+    let add = definition(ins, start, block.end, rn(word(block.end)?))?;
+    let load = definition(ins, start, add, rm(word(add)?))?;
+    let mut checked = rm(word(load)?);
+    let mut before = load;
+    loop {
+        let i = definition(ins, start, before, checked)?;
         let op = ins[i].as_ref()?;
-        if op.flow != Flow::Next {
-            break;
-        }
         if let Some(count) = selector_count(op) {
             return Some(Bounds {
                 count,
-                checked: (op.word & 31) as Reg,
+                checked,
                 first: i + 1,
                 guard: None,
             });
         }
+        checked = copy_source(op.word)?;
+        before = i;
     }
-    None
+}
+
+fn copy_source(word: u32) -> Option<Reg> {
+    (word & 0x7fe0_ffe0 == 0x2a00_03e0 && rm(word) != 31).then(|| rm(word))
 }
 
 fn guarded_bounds(
@@ -555,7 +567,7 @@ pub(super) fn recognize<'a>(
     }
     for (i, slot) in ins.iter().enumerate().take(branch).skip(start) {
         let op = slot.as_ref()?;
-        if i != load && !interleaved(op) {
+        if i != load && !interleaved(op) && selector_count(op).is_none() {
             return None;
         }
     }
@@ -577,10 +589,7 @@ pub(super) fn recognize<'a>(
             zero_extended = true;
             break;
         }
-        if copy & 0x7fe0_ffe0 != 0x2a00_03e0 || rm(copy) == 31 {
-            return None;
-        }
-        source = rm(copy);
+        source = copy_source(copy)?;
         zero_extended |= copy >> 31 == 0;
         before = i;
     }
@@ -758,6 +767,28 @@ mod tests {
         }
         words.swap(3, 5); // a mask after the load does not constrain that memory read
         preserved(&build(&words, &table));
+    }
+
+    #[test]
+    fn unrelated_mask_cannot_change_the_loaded_selector_bound() {
+        let mut words = WORDS;
+        let table = [0, 2, 2, 0];
+        words[..3].copy_from_slice(&[
+            0x12000403, // and w3,w0,#3
+            0x2a0303e1, // mov w1,w3
+            0x1200000c, // and w12,w0,#1 (independent)
+        ]);
+        let g = build(&words, &table);
+        let sw = g.blocks[0].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4020, vec![0, 3]), (0x4028, vec![1, 2])]);
+        assert!(!sw.skip(0) && !sw.skip(2));
+        preserved(&build(&words, &table[..2]));
+        words[1] = 0x2a0403e1; // unrelated MOV into the index
+        preserved(&build(&words, &table));
+        words[1] = 0x12000001; // the index itself now has a 1-bit mask
+        let g = build(&words, &table);
+        let sw = g.blocks[0].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4020, vec![0]), (0x4028, vec![1])]);
     }
 
     #[test]

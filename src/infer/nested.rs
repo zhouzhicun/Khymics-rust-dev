@@ -2,7 +2,7 @@
 //! Never treat the bits of a value in a register as a pointer to its copy.
 use super::*;
 
-pub(super) fn container(fields: &[Field], start: i64, bytes: i64) -> Option<Field> {
+pub(crate) fn container(fields: &[Field], start: i64, bytes: i64) -> Option<Field> {
     enclosing(fields, start, bytes, false)
 }
 fn enclosing(fields: &[Field], start: i64, bytes: i64, statics: bool) -> Option<Field> {

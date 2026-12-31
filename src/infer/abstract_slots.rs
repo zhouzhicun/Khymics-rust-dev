@@ -36,7 +36,20 @@ fn intrinsic(m: &Model<'_>, t: TypeInfo, slot: u32) -> Option<usize> {
     .then_some(mid)
 }
 
-pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize> {
+pub(super) fn declaration(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
+    declaration_for(m, ty, slot, None)
+}
+
+// The current receiver of an open generic class has exactly the caller's
+// type arguments. Restrict this proof to an abstract declaration on that
+// class with reference-only inputs and a reference or void result. A VAR
+// or an unknown value type could change the native calling convention.
+fn declaration_for(
+    m: &Model<'_>,
+    mut ty: i32,
+    slot: u32,
+    receiver_owner: Option<u32>,
+) -> Option<usize> {
     if slot >= u32::from(u16::MAX) {
         return None;
     }
@@ -50,7 +63,6 @@ pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize
         let d = m.md.types.get(class as usize)?;
         if t.kind != 0x12
             || t.by_ref
-            || d.generic_container != -1
             || d.flags & 0x20 != 0
             || d.bitfield & 1 != 0
             || slot >= d.vtable_count
@@ -61,6 +73,20 @@ pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize
             .md
             .vtable_methods
             .get(d.vtable_start.checked_add(slot)? as usize)?;
+        let generic = d.generic_container != -1;
+        if generic {
+            let c = m.md.generic_containers.get(d.generic_container as usize)?;
+            if depth != 0
+                || receiver_owner != Some(class)
+                || d.byval_type != ty
+                || c.is_method
+                || c.owner != class
+                || c.parameter_count == 0
+                || token != 1
+            {
+                return None;
+            }
+        }
         if inherited.is_some_and(|word| word != token) {
             return None;
         }
@@ -78,12 +104,31 @@ pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize
                         .enumerate()
                         .filter(|(_, f)| u32::from(f.slot) == slot);
                 let Some((ordinal, f)) = possible.next() else {
+                    if generic {
+                        return None;
+                    }
                     inherited = Some(token);
                     ty = d.parent_type;
                     continue;
                 };
                 if possible.next().is_some() || f.flags & 0x470 != 0x440 {
                     return None;
+                }
+                // Slot uniqueness does not imply that a C# call using
+                // dynamic arguments selects the same overload.
+                if generic {
+                    let name = crate::model::ident(&f.name);
+                    if m.md.methods[start..end]
+                        .iter()
+                        .enumerate()
+                        .any(|(i, other)| {
+                            i != ordinal
+                                && other.parameters.len() == f.parameters.len()
+                                && crate::model::ident(&other.name) == name
+                        })
+                    {
+                        return None;
+                    }
                 }
                 start + ordinal
             } else if token >> 29 == 3 && (m.md.version == 24 || token & 1 != 0) {
@@ -110,6 +155,16 @@ pub(super) fn declaration(m: &Model<'_>, mut ty: i32, slot: u32) -> Option<usize
                 return None;
             };
         let f = m.md.methods.get(mid)?;
+        if generic {
+            let ret = m.info(f.return_type as u32)?;
+            if !(reference(m, ret) || ret.kind == 1 && !ret.by_ref)
+                || f.parameters
+                    .iter()
+                    .any(|p| !m.info(p.type_index as u32).is_some_and(|t| reference(m, t)))
+            {
+                return None;
+            }
+        }
         return (f.declaring_type == class && indirect::register_call(m, f)).then_some(mid);
     }
     None
@@ -230,7 +285,9 @@ impl Analysis {
             let before = self.calls.len();
             candidates.retain(|&(s, load, slot, rx, prior)| {
                 let Some(ty) = self.ty(rx) else { return true };
-                let Some(mid) = declaration(m, ty, slot) else {
+                let caller = &m.md.methods[method];
+                let owner = (rx == 0 && caller.flags & 16 == 0).then_some(caller.declaring_type);
+                let Some(mid) = declaration_for(m, ty, slot, owner) else {
                     return false;
                 };
                 // A live X0 result contradicts a void managed declaration.
@@ -338,6 +395,73 @@ mod tests {
         f.parameters.clear();
         m.md.vtable_methods = vec![1, 1];
         m
+    }
+
+    #[test]
+    fn generic_abstract_reference_uses_the_original_receiver_only() {
+        let input = input();
+        let mut m = hierarchy(&input);
+        m.md.types[0].generic_container = 0;
+        m.md.generic_containers = vec![crate::metadata::GenericContainer {
+            owner: 0,
+            is_method: false,
+            parameter_start: 0,
+            parameter_count: 1,
+        }];
+        m.md.methods[0].return_type = 2;
+        let test = |m: &Model<'_>| declaration_for(m, 0, 0, Some(0));
+        assert_eq!(test(&m), Some(0));
+        assert_eq!(declaration_for(&m, 0, 0, None), None);
+        assert_eq!(declaration_for(&m, 0, 0, Some(1)), None);
+        assert_eq!(declaration_for(&m, 1, 0, Some(1)), None);
+        m.md.methods[0].return_type = 3; // value signature
+        assert_eq!(test(&m), None);
+        m.md.methods[0].return_type = 2;
+        m.md.vtable_methods[0] = 0x60000001;
+        assert_eq!(test(&m), None);
+        m.md.vtable_methods[0] = 1;
+        m.md.generic_containers[0].is_method = true;
+        assert_eq!(test(&m), None);
+        m.md.generic_containers[0].is_method = false;
+        m.md.methods.push(m.md.methods[0].clone());
+        m.md.types[0].method_count = 2;
+        assert_eq!(test(&m), None);
+        // A different slot can collide at C# overload resolution.
+        m.md.methods[1].slot = 1;
+        m.md.methods[1].flags = 0x46;
+        assert_eq!(test(&m), None);
+        m.md.methods[1].name.push('_');
+        assert_eq!(test(&m), Some(0));
+    }
+
+    #[test]
+    fn delegate_store_requires_a_typed_nonoverlapping_field() {
+        let mut input = input();
+        input.elf[0x8a0..0x8a4].copy_from_slice(&48u32.to_le_bytes());
+        let mut m = hierarchy(&input);
+        m.md.types[0].field_count = 1;
+        m.md.types[0].field_start = 0;
+        m.md.fields[0].type_index = 3;
+        let code = [0xb9003279u32, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &code, |_| 0, 0).unwrap();
+        let mut a = Analysis {
+            tags: vec![Tag::Unknown; g.uses.len()],
+            ..Default::default()
+        };
+        let allowed = |a: &Analysis, off| {
+            a.separate_store(&m, Origin::plain(1).plus(off).unwrap(), &g.steps[0])
+                .is_some()
+        };
+        assert!(!allowed(&a, 40));
+        a.tags[19] = Tag::Value(0);
+        assert!(allowed(&a, 40));
+        assert!(allowed(&a, 52));
+        for off in [41, 48, 51] {
+            assert!(!allowed(&a, off));
+        }
     }
 
     #[test]

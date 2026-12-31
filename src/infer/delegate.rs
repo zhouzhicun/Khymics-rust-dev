@@ -102,8 +102,13 @@ fn arguments(s: &Step, mask: u128) -> Option<[Id; 3]> {
 }
 
 // A local SP-relative spill cannot alias a managed delegate. Require an
-// unbroken memory SSA chain and reject all other intervening writes.
-fn defining_read(prior: &[Step], id: Id, mut mem: Id) -> Option<&Step> {
+// unbroken memory SSA chain and a disjointness proof for other writes.
+fn defining_read(
+    prior: &[Step],
+    id: Id,
+    mut mem: Id,
+    disjoint: impl Fn(&Step) -> bool,
+) -> Option<&Step> {
     for step in prior.iter().rev() {
         if step.outputs.iter().any(|&(_, out)| out == id) {
             return (step.read(MEM) == Some(mem)).then_some(step);
@@ -111,8 +116,9 @@ fn defining_read(prior: &[Step], id: Id, mut mem: Id) -> Option<&Step> {
         if let Some(out) = step.written(MEM) {
             let addr = step.ins.memory.as_ref()?;
             if out != mem
-                || !matches!(step.ins.mnemonic.as_str(), "str" | "stp" | "stur")
-                || addr.base != "sp"
+                || !(addr.base == "sp"
+                    && matches!(step.ins.mnemonic.as_str(), "str" | "stp" | "stur")
+                    || disjoint(step))
                 || addr.index.is_some()
                 || addr.offset < 0
                 || addr.writeback
@@ -150,11 +156,95 @@ impl Analysis {
             .map(|_| root)
     }
 
-    fn delegate_read(&self, m: &Model<'_>, prior: &[Step], id: Id, mem: Id) -> Option<(Id, usize)> {
-        if !self.loads.contains_key(&id) {
+    // Folding the loads into Invoke must not postpone a null fault past
+    // a field write. Each path to the call must pass the non-null edge of
+    // a check of that exact receiver. Stop at a redefinition or a phi.
+    fn checked_receiver(&self, g: &Graph, block: usize, object: Id) -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![block];
+        let mut budget = 128;
+        while let Some(i) = work.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let b = &g.blocks[i];
+            if i == 0
+                || b.preds.is_empty()
+                || b.phis.iter().any(|phi| phi.id == object)
+                || g.steps[b.ops.clone()]
+                    .iter()
+                    .any(|s| s.outputs.iter().any(|&(_, id)| id == object))
+            {
+                return false;
+            }
+            for &pred in &b.preds {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let prev = &g.blocks[pred];
+                let check = &g.steps[prev.ops.end - 1];
+                if let [taken, fall] = prev.edges[..]
+                    && taken != fall
+                    && ((check.ins.mnemonic == "cbz" && fall == b.start)
+                        || (check.ins.mnemonic == "cbnz" && taken == b.start))
+                    && check
+                        .ins
+                        .operands
+                        .first()
+                        .is_some_and(|x| x.starts_with('x'))
+                    && op_id(check, 0).is_some_and(|id| self.root(id) == object)
+                {
+                    continue;
+                }
+                work.push(pred);
+            }
+        }
+        true
+    }
+
+    // A scheduler may sink a field update between loading the delegate
+    // pointers and BLR. Only cross an ordinary, typed object field store.
+    // Two managed object bases are either equal or disjoint, so even
+    // aliases cannot change the eight bytes being consumed at this read.
+    pub(super) fn separate_store(&self, m: &Model<'_>, load: Origin, store: &Step) -> Option<()> {
+        if load.index.is_some()
+            || load.offset < 16
+            || store.ins.op != Op::Store
+            || !matches!(
+                store.ins.mnemonic.as_str(),
+                "str" | "strb" | "strh" | "stur" | "sturb" | "sturh"
+            )
+        {
             return None;
         }
-        let step = defining_read(prior, id, mem)?;
+        let (bytes, 1) = stack::layout(&store.ins)? else {
+            return None;
+        };
+        let Access::Member(obj, field) = self.access(m, store, 0, bytes)? else {
+            return None;
+        };
+        let ty = m.info(self.ty(obj)? as u32)?;
+        (reference(m, ty)
+            && field.offset >= 16
+            && (field.offset.checked_add(bytes)? <= load.offset
+                || load.offset.checked_add(8)? <= field.offset))
+            .then_some(())
+    }
+
+    fn delegate_read(
+        &self,
+        m: &Model<'_>,
+        prior: &[Step],
+        id: Id,
+        mem: Id,
+        site: Option<(&Graph, usize)>,
+    ) -> Option<(Id, usize)> {
+        let load = self.loads.get(&id)?;
+        let step = defining_read(prior, id, mem, |store| {
+            self.separate_store(m, *load, store).is_some()
+                && site.is_some_and(|(g, b)| self.checked_receiver(g, b, load.root))
+        })?;
         let (8, count) = stack::layout(&step.ins)? else {
             return None;
         };
@@ -182,7 +272,7 @@ impl Analysis {
         prior: &[Step],
         s: &Step,
     ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
-        self.delegate_form(m, prior, s, false)
+        self.delegate_form(m, prior, s, false, None)
     }
 
     fn delegate_form(
@@ -191,9 +281,10 @@ impl Analysis {
         prior: &[Step],
         s: &Step,
         buffered: bool,
+        site: Option<(&Graph, usize)>,
     ) -> Option<(usize, MethodDef, Id, [Id; 3])> {
         let mem = s.read(MEM)?;
-        let read = |id| self.delegate_read(m, prior, self.pointer_source(prior, id)?, mem);
+        let read = |id| self.delegate_read(m, prior, self.pointer_source(prior, id)?, mem, site);
         let (rx, target) = read(op_id(s, 0)?)?;
         if m.md.fields.get(target)?.name != "invoke_impl" {
             return None;
@@ -242,49 +333,91 @@ impl Analysis {
         }
         Some((mid, sig, rx, ids))
     }
-    pub(super) fn bind_delegates(&mut self, g: &Graph, m: &Model<'_>) {
+    pub(super) fn bind_delegates(&mut self, g: &Graph, m: &Model<'_>) -> Vec<(usize, usize)> {
+        let mut pending = Vec::new();
         let frames = std::cell::OnceCell::new();
-        for block in &g.blocks {
+        for (index, block) in g.blocks.iter().enumerate() {
             for i in block.ops.clone() {
                 let s = &g.steps[i];
                 let pc = s.ins.pc;
                 if s.ins.flow != Flow::CallIndirect || self.calls.contains_key(&pc) {
                     continue;
                 }
-                let prior = &g.steps[block.ops.start.max(i.saturating_sub(32))..i];
-                let site = self.delegate_at(m, prior, s).or_else(|| {
-                    let site = self.delegate_form(m, prior, s, true)?;
-                    for (i, p) in site.1.parameters.iter().enumerate() {
-                        if reference(m, m.info(p.type_index as u32)?) {
-                            let t = self.ty(s.read(i as u8 + 1)?)?;
-                            if !reference(m, m.info(t as u32)?) {
-                                return None;
+                let start = block.ops.start.max(i.saturating_sub(32));
+                if let Some(origin) = op_id(s, 0).and_then(|id| self.loads.get(&self.root(id)))
+                    && self.ty(origin.root).is_none()
+                    && origin.offset >= 16
+                {
+                    pending.push((index, i));
+                    continue;
+                }
+                let prior = &g.steps[start..i];
+                let site = self
+                    .delegate_form(m, prior, s, false, Some((g, index)))
+                    .or_else(|| {
+                        let site = self.delegate_form(m, prior, s, true, None)?;
+                        for (i, p) in site.1.parameters.iter().enumerate() {
+                            if reference(m, m.info(p.type_index as u32)?) {
+                                let t = self.ty(s.read(i as u8 + 1)?)?;
+                                if !reference(m, m.info(t as u32)?) {
+                                    return None;
+                                }
                             }
                         }
-                    }
-                    let frame = *frames.get_or_init(|| stack::indirect_frames(g)).get(&pc)?;
-                    let buffer = Buffered::prove(
-                        g,
-                        m,
-                        prior,
-                        s,
-                        &g.steps[i + 1..block.ops.end],
-                        frame,
-                        (&m.md.methods[site.0], &site.1),
-                    )?;
-                    self.buffered_delegates.insert(pc, buffer);
-                    Some(site)
-                });
-                if let Some((mid, sig, object, ids)) = site {
-                    self.calls.insert(pc, mid);
-                    self.specialized.insert(pc, (sig, String::new()));
-                    self.delegate_receivers.insert(pc, object);
-                    if ids.iter().all(|&id| g.uses[id as usize] == 1) {
-                        self.delegate_inputs.insert(pc, ids);
-                    }
+                        let frame = *frames.get_or_init(|| stack::indirect_frames(g)).get(&pc)?;
+                        let buffer = Buffered::prove(
+                            g,
+                            m,
+                            prior,
+                            s,
+                            &g.steps[i + 1..block.ops.end],
+                            frame,
+                            (&m.md.methods[site.0], &site.1),
+                        )?;
+                        self.buffered_delegates.insert(pc, buffer);
+                        Some(site)
+                    });
+                if let Some(site) = site {
+                    self.record_delegate(g, pc, site);
                 }
             }
         }
+        pending
+    }
+    fn record_delegate(
+        &mut self,
+        g: &Graph,
+        pc: u64,
+        (mid, sig, object, ids): (usize, MethodDef, Id, [Id; 3]),
+    ) {
+        self.calls.insert(pc, mid);
+        self.specialized.insert(pc, (sig, String::new()));
+        self.delegate_receivers.insert(pc, object);
+        if ids.iter().all(|&id| g.uses[id as usize] == 1) {
+            self.delegate_inputs.insert(pc, ids);
+        }
+    }
+    // A direct or virtual result may have established the delegate type
+    // after the first pass. Revisit just the unresolved, untyped loads.
+    pub(super) fn retry_delegates(
+        &mut self,
+        g: &Graph,
+        m: &Model<'_>,
+        pending: Vec<(usize, usize)>,
+    ) -> bool {
+        let mut changed = false;
+        for (index, i) in pending {
+            let s = &g.steps[i];
+            let start = g.blocks[index].ops.start.max(i.saturating_sub(32));
+            if !self.calls.contains_key(&s.ins.pc)
+                && let Some(site) =
+                    self.delegate_form(m, &g.steps[start..i], s, false, Some((g, index)))
+            {
+                self.record_delegate(g, s.ins.pc, site);
+                changed = true;
+            }
+        }
+        changed
     }
     pub(crate) fn consumed_delegate(&self, g: &Graph) -> HashSet<Id> {
         self.delegate_inputs
@@ -322,6 +455,27 @@ mod tests {
             0,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn moving_a_delegate_read_requires_full_width_dominating_nonnull_edge() {
+        let check = |prefix: u32, branch: u32| {
+            let words = [prefix, branch, 0xd63f0100, 0xd65f03c0];
+            let code = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &code, |_| 0, 0).unwrap();
+            let mut a = Analysis::default();
+            a.track(&g);
+            a.checked_receiver(&g, g.index[&0x1008], 19)
+        };
+        let nop = 0xd503201f;
+        assert!(check(nop, 0xb4000053)); // cbz x19,ret
+        assert!(!check(nop, 0x34000053)); // w19
+        assert!(!check(nop, 0xb5000053)); // null edge
+        assert!(!check(nop, 0xb4000054)); // x20
+        assert!(!check(0xb4000042, 0xb4000053)); // earlier edge bypasses check
     }
 
     #[test]
@@ -363,6 +517,7 @@ mod tests {
             (0xbd00d7e0, true),  // str s0,[sp,#212]
             (0xf9000fe0, true),  // str x0,[sp,#24]
             (0xf9000e60, false), // str x0,[x19,#24]
+            (0xf8213062, false), // ldset x1,x2,[x3]
             (0x94000100, false), // bl unknown
             (0xf80087e0, false), // str x0,[sp],#8
         ] {
@@ -370,7 +525,7 @@ mod tests {
             let target = g.steps[0].written(8).unwrap();
             let mem = g.steps[4].read(MEM).unwrap();
             assert_eq!(
-                defining_read(&g.steps[..4], target, mem).is_some(),
+                defining_read(&g.steps[..4], target, mem, |_| false).is_some(),
                 accepted,
                 "{word:#x}"
             );

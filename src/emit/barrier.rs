@@ -1,6 +1,7 @@
 //! Elide only the card mark already implied by a managed reference
 //! assignment. Keep independent uses of the address and value.
 use super::*;
+mod forward;
 use crate::{graph::Block, infer::Access};
 
 /// Walk only exact byte-address transformations. The inputs are SSA ids, so

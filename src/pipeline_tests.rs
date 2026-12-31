@@ -1108,7 +1108,7 @@ fn cmp_normalizes_w_registers_and_managed_booleans() {
     for (kind, cset, needle) in [
         (9u64, 0x1a9fa7e0, "unchecked((int)(arg)) < 0"),
         (10, 0x1a9f17e0, "unchecked((int)(arg)) == 0"),
-        (2, 0x1a9f07e0, "(arg ? 1 : 0) != 0"),
+        (2, 0x1a9f07e0, "return (arg ? 1 : 0);"),
     ] {
         let mut data = example(&[0x7100003f, cset, 0xd65f03c0]);
         data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
@@ -1596,6 +1596,75 @@ fn predicate_source(ops: &[u32], parameter: i32, result: i32) -> String {
 }
 
 #[test]
+fn boolean_call_packs_cset_but_not_masks_or_integer_formals() {
+    let invoke = |param, result, op| {
+        let mut input = example(&[0x7100003f, op, 0x9400007e, 0xd65f03c0]);
+        input.elf[0x7d0..0x7d8].copy_from_slice(&0x840u64.to_le_bytes());
+        input.elf[0x848..0x850].copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        m.md.methods[0].parameters[0].type_index = param;
+        let mut called = m.md.methods[0].clone();
+        called.name = "Observe".into();
+        called.parameters[0].type_index = result;
+        m.md.methods.push(called);
+        m.addresses.push(Some(0x4300));
+        m.address_map
+            .insert(0x4300, crate::model::AddressMethods::Single(1));
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let eq = invoke(18, 18, 0x1a9f17e1);
+    assert!(eq.contains("Observe(!(arg))"), "{eq}");
+    let ne = invoke(18, 18, 0x1a9f07e1);
+    assert!(ne.contains("Observe(arg)"), "{ne}");
+    let num = invoke(0, 18, 0x1a9f07e1);
+    assert!(num.contains("!= 0") && !num.contains("? 1 : 0"), "{num}");
+    let mask = invoke(0, 18, 0x5a9f03e1);
+    assert!(mask.contains("? -1 : 0"), "{mask}");
+    let raw = invoke(18, 0, 0x1a9f07e1);
+    assert!(raw.contains("? 1 : 0"), "{raw}");
+}
+
+#[test]
+fn boolean_phi_requires_proven_bits_on_every_edge() {
+    let run = |first, second, result| {
+        predicate_source(
+            &[first, 0x34000061, 0x7100043f, second, 0xd65f03c0],
+            0,
+            result,
+        )
+    };
+    let joined = run(0x2a1f03e0, 0x1a9f07e0, 18);
+    assert!(
+        joined.contains(" = false;") && !joined.contains("? 1 : 0"),
+        "{joined}"
+    );
+    for t in [
+        run(0x52800040, 0x1a9f07e0, 18),
+        run(0x2a1f03e0, 0x5a9f03e0, 18),
+        run(0x2a1f03e0, 0x1a9f07e0, 0),
+    ] {
+        assert!(t.contains("? 1 : 0") || t.contains("? -1 : 0"), "{t}");
+    }
+}
+
+#[test]
+fn boolean_tests_preserve_only_supported_comparisons() {
+    let run = |word, cc| predicate_source(&[word, cc, 0xd65f03c0], 18, 18);
+    for word in [0x7100003f, 0x7200003f] {
+        let t = run(word, 0x1a9f07e0);
+        assert!(!t.contains("? 1 : 0") && t.contains("arg"), "{t}");
+    }
+    for (word, cc) in [
+        (0x7100083f, 0x1a9f07e0),
+        (0x7100003f, 0x1a9f27e0),
+        (0x721f003f, 0x1a9f07e0),
+    ] {
+        let t = run(word, cc);
+        assert!(t.contains("? 1 : 0"), "{t}");
+    }
+}
+
+#[test]
 fn zero_comparison_requires_full_width_reference_and_equality() {
     let run = |cmp, set, kind| predicate_source(&[cmp, set, 0xd65f03c0], kind, 18);
     for cmp in [0xf100003f, 0xeb1f003f] {
@@ -1877,4 +1946,83 @@ fn indexed_bool_xor_stays_numeric_for_an_integer_consumer() {
     m.md.methods[0].return_type = 17;
     let text = recover(&m, 0, 128, true).unwrap().source;
     assert!(text.contains("return !("), "{text}");
+}
+
+fn spilled_scalar_call(prefix: &[u32], after: &[u32], kind: u64, count: usize) -> Recovered {
+    let mut code = vec![0xd10083ff, 0x52a7f008]; // sub sp,sp,#32; mov w8,#0x3f800000
+    code.extend(prefix);
+    code.push(0x94000000 | (49 - code.len() as u32)); // bl 0x41c4
+    code.extend(after);
+    code.extend([0x910083ff, 0xd65f03c0]);
+    let mut data = example(&code);
+    data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    data.elf[0x838..0x840].copy_from_slice(&(kind << 16).to_le_bytes());
+    let mut m = Model::load(&data).unwrap();
+    let mut sink = m.md.methods[0].clone();
+    sink.flags |= 0x10;
+    sink.name = "Use".into();
+    sink.parameters[0].type_index = 17;
+    sink.parameters = vec![sink.parameters[0].clone(); count];
+    m.md.methods.push(sink);
+    m.address_map.insert(
+        0x41c4,
+        crate::model::AddressMethods::Single(m.md.methods.len() - 1),
+    );
+    recover(&m, 0, 128, true).unwrap()
+}
+
+#[test]
+fn outbound_stack_argument_uses_the_final_complete_definition() {
+    const STORE: u32 = 0xb90003e8; // str w8,[sp]
+    let emit = |pre: &[u32], post: &[u32]| spilled_scalar_call(pre, post, 12, 9).source;
+    let good = emit(&[STORE], &[]);
+    assert!(
+        good.contains(", 1.0F)") && !good.contains("StackWrite"),
+        "{good}"
+    );
+    let read = emit(&[STORE], &[0xbd4003e1]); // ldr s1,[sp] after BL
+    assert!(
+        read.contains(", 1.0F)") && read.contains("StackWrite") && read.contains("StackRead"),
+        "{read}"
+    );
+    let zero = emit(&[STORE, 0xb90003ff], &[]);
+    assert!(
+        zero.contains(", 0.0F)") && !zero.contains(", 1.0F)"),
+        "{zero}"
+    );
+    for uncertain in [
+        vec![],
+        vec![0xb9000be8],                    // different slot
+        vec![STORE, 0x790007ff],             // overlapping halfword
+        vec![STORE, 0xb9000001],             // possible alias
+        vec![STORE, 0xb8213002],             // atomic modification through a possible alias
+        vec![STORE, 0x94000100],             // intervening call
+        vec![STORE, 0x34000041, 0xd503201f], // not the same block
+        vec![0xf90003e8],                    // wrong store width
+        vec![0x52bff008, STORE],             // infinity
+    ] {
+        let text = emit(&uncertain, &[]);
+        assert!(text.contains("Native.StackArg()"), "{uncertain:x?} {text}");
+    }
+    let pair = spilled_scalar_call(&[STORE, 0xb9000bff], &[], 12, 10).source;
+    assert!(pair.contains(", 1.0F, 0.0F)"), "{pair}");
+    let wide = spilled_scalar_call(&[0xa9007fe8], &[], 11, 10).source; // stp x8,xzr,[sp]
+    assert!(wide.contains(", 1065353216UL, 0UL)"), "{wide}");
+    let integer = spilled_scalar_call(&[STORE], &[], 8, 9).source;
+    assert!(integer.contains(", 1065353216)"), "{integer}");
+}
+
+#[test]
+fn direct_arguments_require_a_boolean_signature_and_canonical_bits() {
+    let call = |kind, word| spilled_scalar_call(&[word], &[], kind, 1).source;
+    for (kind, word, expected) in [
+        (2, 0x52800020, "Use(true)"),
+        (2, 0x52800000, "Use(false)"),
+        (2, 0x52800040, "Use(2)"),
+        (8, 0x52800020, "Use(1)"),
+        (8, 0x52800000, "Use(0)"),
+    ] {
+        let body = call(kind, word);
+        assert!(body.contains(expected), "{body}");
+    }
 }

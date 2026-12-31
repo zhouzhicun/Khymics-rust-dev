@@ -1307,3 +1307,54 @@ fn shared_parent_uses_actual_extent_and_rechecks_argument_kind() {
         }
     }
 }
+
+#[test]
+fn constant_vector_store_checks_each_closed_member_before_writing() {
+    let mut input = ref_layout_fixture();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x6e0..0x6e8].copy_from_slice(&16u64.to_le_bytes());
+    input.elf[0x7ba] = 12; // Marker<float>
+    input.elf[0x7b8] = 6;
+    input.elf[0x798] = 6;
+    let emit = |input: &Inputs, pad: bool| {
+        let mut m = holder(input);
+        let mut field = m.md.fields[0].clone();
+        field.type_index = 3;
+        field.name = "left".into();
+        m.md.fields[0] = field.clone();
+        for name in ["mid", "right"] {
+            field.name = name.into();
+            m.md.fields.insert(1, field.clone());
+        }
+        if pad {
+            m.md.fields[1].type_index = 2;
+        }
+        m.md.types[0].field_count = 4;
+        m.md.types[0].flags = 9;
+        m.md.types[1].field_start = 4;
+        m.md.methods[0].declaring_type = 1;
+        m.md.methods[0].flags = 6;
+        m.md.methods[0].return_type = 3;
+        let bytes = [0x4f03f600u32, 0x3d800400, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(0x2000, &bytes, |_| 0, 0).unwrap();
+        let facts = crate::usage::analyze(&g, &m);
+        let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+    };
+    let src = emit(&input, false);
+    assert!(src.contains("(this.record.left, this.record.right, this.record.mid, this.record.number) = (1.0F, 1.0F, 1.0F, 1.0F)") && !src.contains("Native.str16"),"{src}");
+    assert!(emit(&input, true).contains("Native.str16"));
+    for (index, bits) in [(0x798, 0x26), (0x798, 1), (0x7d8, 0x20)] {
+        let old = input.elf[index];
+        input.elf[index] = bits;
+        let src = emit(&input, false);
+        assert!(
+            src.contains("Native.str16") && !src.contains(".record.left"),
+            "{src}"
+        );
+        input.elf[index] = old;
+    }
+}

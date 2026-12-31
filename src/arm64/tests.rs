@@ -322,3 +322,36 @@ fn modified_immediates_cover_each_byte_selector_and_vector_width() {
         }
     }
 }
+
+#[test]
+fn register_banks_match_decoder_and_keep_zero_distinct_from_sp() {
+    use crate::graph::{SP, V0, name, reg};
+    for size in [SizeCode::X, SizeCode::W] {
+        for n in 0..=32 {
+            let zero = gpr(size, n, false);
+            let stack = gpr(size, n, true);
+            assert_eq!(zero, Operand::Register(size, n).to_string());
+            assert_eq!(stack, Operand::RegisterOrSP(size, n).to_string());
+            assert_eq!(reg(&zero), (n < 31).then_some(n as u8));
+            assert_eq!(reg(&stack), (n <= 31).then_some(n as u8));
+            if n < 31 {
+                assert_eq!(name(n as u8), format!("x{n}"));
+            }
+        }
+    }
+    assert_eq!(reg("  wsp "), Some(SP));
+    assert_eq!(reg("　fp　"), Some(29));
+    for n in 0..32 {
+        for bank in ['b', 'h', 's', 'd', 'q', 'v'] {
+            assert_eq!(reg(&format!("{bank}{n}")), Some(V0 + n));
+        }
+        assert_eq!(reg(&format!("v{n}.4s[0]")), Some(V0 + n));
+        assert_eq!(name(V0 + n), format!("v{n}"));
+    }
+    for s in ["x", "W1", "v32", "w100", "x2x", "s0 ", "x1汉", "汉", "x😀"] {
+        assert_eq!(register_bits(s), None);
+        if s != "s0 " {
+            assert_eq!(reg(s), None);
+        }
+    }
+}

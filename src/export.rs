@@ -455,25 +455,23 @@ impl<'a, 'data> Batch<'a, 'data> {
         };
         let mut permit = None;
         if address.is_some() {
-            let result =
-                model
-                    .body(id, usize::MAX)
-                    .and_then(|(_, bytes)| -> Result<Option<Recovered>> {
-                        row.instructions = bytes.len() / 4;
-                        if row.instructions > self.limit {
-                            return Ok(None);
-                        }
-                        if row.instructions >= LARGE_METHOD {
-                            permit = Some(self.large.lock().unwrap_or_else(|e| e.into_inner()));
-                        }
-                        let recovered =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                emit::recover(model, id, self.limit, false)
-                            }))
-                            .map_err(|_| anyhow::anyhow!("method recovery panicked"))??;
-                        ensure!(!recovered.source.trim().is_empty(), "no source emitted");
-                        Ok(Some(recovered))
-                    });
+            let result = model.body(id, usize::MAX).and_then(
+                |body @ (_, bytes)| -> Result<Option<Recovered>> {
+                    row.instructions = bytes.len() / 4;
+                    if row.instructions > self.limit {
+                        return Ok(None);
+                    }
+                    if row.instructions >= LARGE_METHOD {
+                        permit = Some(self.large.lock().unwrap_or_else(|e| e.into_inner()));
+                    }
+                    let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        emit::recover_body(model, id, self.limit, false, body)
+                    }))
+                    .map_err(|_| anyhow::anyhow!("method recovery panicked"))??;
+                    ensure!(!recovered.source.trim().is_empty(), "no source emitted");
+                    Ok(Some(recovered))
+                },
+            );
             match result {
                 Ok(Some(body)) => {
                     row.instructions = body.instructions;
@@ -522,7 +520,9 @@ impl<'a, 'data> Batch<'a, 'data> {
         )?;
         let row = self.recover(id, |source| {
             for line in source.lines() {
-                writeln!(writer, "    {line}")?;
+                writer.write_all(b"    ")?;
+                writer.write_all(line.as_bytes())?;
+                writer.write_all(b"\n")?;
             }
             Ok(())
         })?;

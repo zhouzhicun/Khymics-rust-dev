@@ -103,23 +103,35 @@ impl Op {
     }
 }
 
-fn register_number(name: &str) -> Option<(u8, u8, &str)> {
-    let (&kind, rest) = name.as_bytes().split_first()?;
-    let digits = rest.iter().take_while(|d| d.is_ascii_digit()).count();
-    if !(1..=2).contains(&digits) {
+// Operand names are already split by the decoder. Most spellings are
+// two or three ASCII bytes, with optional vector layout or lane suffix.
+#[inline]
+pub(crate) fn numbered(name: &str) -> Option<(u8, u8, &str)> {
+    let &[kind, first, ..] = name.as_bytes() else {
+        return None;
+    };
+    let mut n = first.wrapping_sub(b'0');
+    if n >= 10 {
         return None;
     }
-    let id = name[1..=digits].parse::<u8>().ok()?;
-    let suffix = &name[digits + 1..];
-    match kind {
-        b'x' | b'w' if id < 31 && suffix.is_empty() => Some((kind, id, suffix)),
-        b'v' | b'q' | b'd' | b's' | b'h' | b'b'
-            if id < 32 && (suffix.is_empty() || (kind == b'v' && suffix.starts_with('.'))) =>
-        {
-            Some((kind, id + 32, suffix))
-        }
-        _ => None,
+    let mut end = 2;
+    if let Some(&digit) = name.as_bytes().get(2)
+        && digit.is_ascii_digit()
+    {
+        n = n * 10 + (digit - b'0');
+        end = 3;
     }
+    let slot = match kind {
+        b'x' | b'w' if n < 31 => n,
+        b'v' | b'q' | b'd' | b's' | b'h' | b'b' if n < 32 => n + 32,
+        _ => return None,
+    };
+    Some((kind, slot, &name[end..]))
+}
+
+fn register_number(name: &str) -> Option<(u8, u8, &str)> {
+    let (kind, slot, suffix) = numbered(name)?;
+    (suffix.is_empty() || kind == b'v' && suffix.starts_with('.')).then_some((kind, slot, suffix))
 }
 
 pub fn register_bits(name: &str) -> Option<u16> {

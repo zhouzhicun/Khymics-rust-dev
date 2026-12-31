@@ -16,6 +16,7 @@ mod invoker;
 pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
 mod nested;
+pub(crate) use nested::container;
 mod span;
 use crate::layout::{fields, width};
 use crate::{

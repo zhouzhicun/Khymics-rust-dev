@@ -345,7 +345,7 @@ impl Writer<'_> {
         unsigned_slice(field, value, kind)
     }
 
-    fn managed_bool(&self, id: Id) -> bool {
+    pub(super) fn managed_bool(&self, id: Id) -> bool {
         let root = self.analysis.root(id);
         self.managed_bools.contains(&root)
             || self
@@ -354,6 +354,65 @@ impl Writer<'_> {
                 .or_else(|| self.argument_types.get(root as usize).copied().flatten())
                 .and_then(|ty| self.model.info(ty as u32))
                 .is_some_and(|t| !t.by_ref && t.kind == 2)
+    }
+
+    // Keep the physical integer for arbitrary users. A proven Boolean
+    // consumer may reuse its predicate, or test the saved word if assign()
+    // has already materialized it. Never expand a saved expression twice.
+    pub(super) fn assign_bit(&mut self, s: &Step, r: Reg, dst: Id, expr: String, c: &mut Code) {
+        self.assign(s, r, format!("({expr} ? 1 : 0)"), false, c);
+        let value = &self.values[dst as usize];
+        if !value.is_empty() {
+            let predicate = if value == &ident_of(r, dst) {
+                format!("{value} != 0")
+            } else {
+                expr
+            };
+            self.bool_masks.insert(dst, predicate);
+        }
+    }
+
+    // Retype the incoming edge copies of a return-only Boolean phi.
+    // Keep the terminal as a plain local so the structurer can still
+    // share the return. Every changed word must be private to this phi.
+    pub(super) fn boolean_returns(&mut self) {
+        if self.bool_outputs.is_empty() {
+            return;
+        }
+        for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
+            if !self.bool_outputs.contains(&p.id) || p.reg != 0 {
+                continue;
+            }
+            let mut changes = std::collections::HashMap::<Id, (u32, String)>::new();
+            let known = p.args.iter().all(|&(pred, input)| {
+                let word = &self.values[input as usize];
+                if pred.is_none() || word.is_empty() {
+                    return false;
+                }
+                if let Some((count, _)) = changes.get_mut(&input) {
+                    *count += 1;
+                    return true;
+                }
+                let expr = if let Some(predicate) = self.bool_masks.get(&input) {
+                    predicate.clone()
+                } else if let Some(bit @ (0 | 1)) = imm(word) {
+                    (bit == 1).to_string()
+                } else {
+                    return self.managed_bool(input);
+                };
+                changes.insert(input, (1, expr));
+                true
+            });
+            if known
+                && changes
+                    .iter()
+                    .all(|(&id, (count, _))| id > MEM as Id && self.g.uses[id as usize] == *count)
+            {
+                for (id, (_, expr)) in changes {
+                    self.values[id as usize] = expr;
+                }
+            }
+        }
     }
 
     // CSET produces exactly 0 or 1. An AND with one canonical operand
@@ -373,27 +432,11 @@ impl Writer<'_> {
             if self.managed_bool(id) {
                 return Some((value.clone(), true));
             }
-            if self.bool_masks.contains_key(&id) {
-                return Some((format!("{value} != 0"), true));
+            if let Some(expr) = self.bool_masks.get(&id) {
+                return Some((expr.clone(), true));
             }
-            if self.raw_integers.contains(&id) || self.entry_integer(id).is_some() {
-                return Some((format!("({value} & 1) != 0"), false));
-            }
-            let def = self.g.steps[..self.at]
-                .iter()
-                .rev()
-                .take(24)
-                .find(|p| p.written(r) == Some(id))?;
-            if def.ins.mnemonic != "cset" {
-                return None;
-            }
-            // Do not duplicate a predicate that assign() already materialized.
-            let expr = if self.g.uses[id as usize] == 1 && value != &ident_of(r, id) {
-                self.branch(def)
-            } else {
-                format!("{value} != 0")
-            };
-            Some((expr, true))
+            (self.raw_integers.contains(&id) || self.entry_integer(id).is_some())
+                .then(|| (format!("({value} & 1) != 0"), false))
         };
         let (a, ca) = bit(x)?;
         let (b, cb) = bit(y)?;

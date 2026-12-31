@@ -11,7 +11,7 @@ mod runtime;
 mod scalar;
 use crate::{
     arm64::{Flow, Op},
-    graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, name, reg},
+    graph::{FLAGS, Graph, Id, MEM, Reg, Step, V0, bit, label as name, reg},
     model::{Model, bare, ident},
     structure::{Code, projected},
 };
@@ -33,7 +33,19 @@ pub struct Recovered {
 }
 pub fn recover(model: &Model<'_>, id: usize, limit: usize, dump: bool) -> Result<Recovered> {
     ensure!(id < model.addresses.len(), "unknown method index {id}");
-    let (start, bytes) = model.body(id, limit)?;
+    let body = model.body(id, limit)?;
+    recover_body(model, id, limit, dump, body)
+}
+
+// Batch export has already checked the body and acquired the large-method
+// permit. Reuse the exact range rather than decoding its unwind entry twice.
+pub(crate) fn recover_body(
+    model: &Model<'_>,
+    id: usize,
+    limit: usize,
+    dump: bool,
+    (start, bytes): (u64, &[u8]),
+) -> Result<Recovered> {
     let mut graph = Graph::build_with_tables(
         start,
         bytes,
@@ -252,7 +264,10 @@ impl<'a> Writer<'a> {
         mut facts: crate::usage::Facts,
         analysis: crate::infer::Analysis,
     ) -> Self {
-        let mut values = vec![String::new(); g.uses.len()];
+        // Calls define all clobbered registers, so most of these slots
+        // remain empty. Construct empty strings without calling clone.
+        let mut values = Vec::with_capacity(g.uses.len());
+        values.resize_with(g.uses.len(), String::new);
 
         let mut aggregates = std::collections::HashMap::new();
         let mut parts = std::collections::HashMap::new();
@@ -422,6 +437,14 @@ impl<'a> Writer<'a> {
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
+            if index == 0
+                && self.g.steps.len() == 2
+                && let Some(exit) = self.forwarded_store()
+            {
+                c.external.push(exit);
+                codes.push(c);
+                continue;
+            }
             if self.lookup.skip.get(index) == Some(&true)
                 || (index > 0 && codes[index - 1].metadata_guard)
             {
@@ -579,9 +602,9 @@ impl<'a> Writer<'a> {
                     self.step(op, &mut c);
                 }
                 for &(r, id) in &op.outputs {
-                    if self.values[id as usize].is_empty()
-                        && r != MEM
+                    if r != MEM
                         && self.g.uses[id as usize] > 0
+                        && self.values[id as usize].is_empty()
                     {
                         self.values[id as usize] =
                             format!("Native.After(0x{:X}UL, \"{}\")", op.ins.pc, name(r));
@@ -628,6 +651,7 @@ impl<'a> Writer<'a> {
             }
             phis.push_str(";\n");
         }
+        self.boolean_returns();
         self.array_interval(&mut codes);
         let body = projected(self.g, codes, &self.values, &self.lookup);
         let source = format!(
@@ -641,10 +665,16 @@ impl<'a> Writer<'a> {
             body.trim_end()
         );
         // Explicit native inputs and effects are not evidence of exact C# recovery.
-        let unresolved = source.matches("Native.Input(").count()
-            + source.matches("Native.After(").count()
-            + source.matches("Native.StructWord(").count()
-            + source.matches("Native.FromWords<").count();
+        let unresolved = source
+            .match_indices("Native.")
+            .filter(|&(at, prefix)| {
+                let rest = &source[at + prefix.len()..];
+                rest.starts_with("Input(")
+                    || rest.starts_with("After(")
+                    || rest.starts_with("StructWord(")
+                    || rest.starts_with("FromWords<")
+            })
+            .count();
         Ok((source, self.opaque + unresolved, self.calls))
     }
     fn get(&self, s: &Step, r: Reg) -> String {
@@ -931,6 +961,8 @@ impl<'a> Writer<'a> {
                 )
             } else if r < 64 {
                 self.pack(s, r, ty)
+            } else if let Some(text) = self.stack.arguments.get(&(s.ins.pc, args.len())) {
+                text.clone()
             } else {
                 self.opaque += 1;
                 "Native.StackArg()".into()
@@ -999,7 +1031,14 @@ impl<'a> Writer<'a> {
                 });
                 continue;
             }
-            if self.analysis.calls.contains_key(&s.ins.pc)
+            // A direct BL also needs a managed bool, including when a
+            // dynamic receiver defers overload resolution until runtime.
+            let boolean = matches!(val.as_str(), "0" | "1")
+                && self
+                    .model
+                    .info(ty as u32)
+                    .is_some_and(|t| !t.by_ref && t.kind == 2);
+            if (boolean || self.analysis.calls.contains_key(&s.ins.pc))
                 && let Some(arg) = scalar::argument_literal(self.model, ty, &val)
             {
                 args.push(arg);
@@ -1012,7 +1051,7 @@ impl<'a> Writer<'a> {
     }
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
-        let (mut receiver, mut args) = self.arguments(s, id);
+        let (mut receiver, args) = self.arguments(s, id);
         // A static conversion on a closed generic type has no receiver.
         // Bind its input statically so a byref-like result is never boxed
         // at a dynamic operator call site.
@@ -1039,19 +1078,6 @@ impl<'a> Writer<'a> {
         }
         if let Some(ty) = self.elided_receiver(s, id) {
             if m.name == ".ctor" && !args.is_empty() {
-                for (param, arg) in m.parameters.iter().zip(&mut args) {
-                    if self
-                        .model
-                        .info(param.type_index as u32)
-                        .is_some_and(|t| t.kind == 2 && !t.by_ref)
-                    {
-                        match arg.as_str() {
-                            "0" => *arg = "false".into(),
-                            "1" => *arg = "true".into(),
-                            _ => {}
-                        }
-                    }
-                }
                 return format!("new {ty}({})", args.join(", "));
             }
             if s.read(0).and_then(|v| self.analysis.ty(v)).is_none() {
@@ -1698,6 +1724,24 @@ impl<'a> Writer<'a> {
                 use crate::stack::Action;
                 match self.stack.action(ins.pc, n) {
                     Action::Drop => continue,
+                    Action::Argument {
+                        call,
+                        parameter,
+                        kind,
+                        private,
+                    } => {
+                        if let Some(bits) = self.constants.stored_bits(s, n)
+                            && let Some(literal) =
+                                packed::literal(kind, bits & ((1u128 << (8 * bytes)) - 1))
+                        {
+                            self.stack
+                                .arguments
+                                .insert((call, parameter as usize), literal);
+                            if private {
+                                continue;
+                            }
+                        }
+                    }
                     Action::SaveWord(k) => {
                         c.body.push(format!(
                             "__stack{k} = unchecked((uint)({}));",
@@ -2131,8 +2175,7 @@ impl<'a> Writer<'a> {
                 && let Some(dst) = s.written(r)
                 && let Some(expr) = self.boolean_mask(s)
             {
-                self.assign(s, r, format!("({expr} ? 1 : 0)"), false, c);
-                self.bool_masks.insert(dst, expr);
+                self.assign_bit(s, r, dst, expr, c);
                 return;
             }
             // A full register move changes no bits. A scalar field, HFA
@@ -2374,11 +2417,12 @@ impl<'a> Writer<'a> {
                             }
                         )),
                         "cset" if returns_bool() => Some(format!("({})", self.branch(s))),
-                        "cset" | "csetm" => Some(format!(
-                            "({} ? {} : 0)",
-                            self.branch(s),
-                            if op == "cset" { "1" } else { "-1" }
-                        )),
+                        "cset" => {
+                            let dst = s.written(r).expect("CSET destination");
+                            self.assign_bit(s, r, dst, self.branch(s), c);
+                            return;
+                        }
+                        "csetm" => Some(format!("({} ? -1 : 0)", self.branch(s))),
                         "csel" | "fcsel" => Some(format!("({} ? {a} : {b})", self.branch(s))),
                         "csinc" | "csneg" | "csinv" | "cinc" | "cneg" | "cinv" => {
                             let unary = op.starts_with("cs");

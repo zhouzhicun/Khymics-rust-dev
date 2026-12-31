@@ -1,6 +1,7 @@
 mod borrow;
 mod dynamic;
 mod locals;
+mod outgoing;
 #[cfg(test)]
 mod tests_unwind;
 mod unwind;
@@ -20,11 +21,18 @@ pub(crate) enum Action {
     Save(usize),
     SaveWord(usize),
     Load(usize),
+    Argument {
+        call: u64,
+        parameter: u8,
+        kind: u8,
+        private: bool,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
+    pub(crate) arguments: HashMap<(u64, usize), String>,
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,
     locals: usize,
@@ -364,6 +372,11 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if !self.slots.is_empty()
+            && let Some((m, a)) = managed
+        {
+            self.outgoing_scalars(g, plan, m, a);
+        }
         if self.returns == 0
             && g.blocks.len() == 1
             && self.slots.len() == 2

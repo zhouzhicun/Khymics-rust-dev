@@ -363,7 +363,13 @@ impl Writer<'_> {
         if self.parts.is_empty()
             || ins.mnemonic != "stp"
             || ins.memory.as_ref()?.writeback
-            || (0..2).any(|n| self.stack.action(ins.pc, n) != crate::stack::Action::Keep)
+            || (0..2).any(|n| match self.stack.action(ins.pc, n) {
+                crate::stack::Action::Keep => false,
+                // An argument candidate with no constant will retain
+                // the physical write, including its original width.
+                crate::stack::Action::Argument { .. } => self.constants.stored_bits(s, n).is_some(),
+                _ => true,
+            })
         {
             return None;
         }

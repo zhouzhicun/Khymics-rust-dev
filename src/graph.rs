@@ -16,35 +16,43 @@ pub const FLAGS: Reg = 64;
 pub const MEM: Reg = 65;
 const N: usize = 66;
 const NONE: Id = u32::MAX;
+#[inline]
 pub fn reg(text: &str) -> Option<Reg> {
-    let t = text.trim();
+    let bytes = text.as_bytes();
+    let t = if bytes.first().is_some_and(u8::is_ascii_graphic)
+        && bytes.last().is_some_and(u8::is_ascii_graphic)
+    {
+        text
+    } else {
+        text.trim()
+    };
+    if let Some((_, slot, suffix)) = crate::arm64::numbered(t) {
+        return (suffix.is_empty() || suffix.starts_with(['.', '['])).then_some(slot);
+    }
     match t {
-        "sp" | "wsp" => return Some(SP),
-        "nzcv" => return Some(FLAGS),
-        "lr" => return Some(30),
-        "fp" => return Some(29),
-        _ => {}
-    }
-    let (&h, rest) = t.as_bytes().split_first()?;
-    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 || digits > 2 || (digits < rest.len() && !matches!(rest[digits], b'.' | b'[')) {
-        return None;
-    }
-    let k = rest[..digits].iter().fold(0u8, |i, b| i * 10 + b - b'0');
-    match h {
-        b'x' | b'w' if k < 31 => Some(k),
-        b'v' | b'q' | b'd' | b's' | b'h' | b'b' if k < 32 => Some(V0 + k),
+        "sp" | "wsp" => Some(SP),
+        "nzcv" => Some(FLAGS),
+        "lr" => Some(30),
+        "fp" => Some(29),
         _ => None,
     }
 }
-pub fn name(r: Reg) -> String {
+
+pub(crate) fn label(r: Reg) -> &'static str {
     match r {
-        SP => "sp".into(),
-        FLAGS => "nzcv".into(),
-        MEM => "mem".into(),
-        0..31 => format!("x{r}"),
-        _ => format!("v{}", r - V0),
+        SP => "sp",
+        FLAGS => "nzcv",
+        MEM => "mem",
+        0..31 => crate::arm64::X_NAMES[r as usize],
+        _ => crate::arm64::V_NAMES[(r - V0) as usize],
     }
+}
+
+pub fn name(r: Reg) -> String {
+    if r > MEM {
+        return format!("v{}", r - V0);
+    }
+    label(r).to_owned()
 }
 pub fn bit(r: Reg) -> u128 {
     1u128 << r
@@ -130,11 +138,13 @@ fn effects<A: Into<CallEffects>>(
     if m == ".word" {
         return (0, (1 << N) - 1);
     }
-    if m.starts_with("ld") || m.starts_with("st") || ins.memory.is_some() {
+    // Atomic operations such as LDSET are both reads and writes even
+    // though the mnemonic starts with "ld".
+    let store = matches!(ins.op, crate::arm64::Op::Store | crate::arm64::Op::Atomic);
+    if store || ins.op == crate::arm64::Op::Load || ins.memory.is_some() {
         read |= bit(MEM);
     }
-    if m.starts_with("st") || m.starts_with("cas") || m.starts_with("swp") || m.starts_with("ldadd")
-    {
+    if store {
         write |= bit(MEM);
     }
     match ins.flow {
@@ -771,6 +781,18 @@ mod tests {
         assert!(g.blocks[0].phis.is_empty());
     }
 
+    #[test]
+    fn atomic_read_modify_write_advances_memory() {
+        // ldset w1,w2,[x0]; ldr w3,[x0]; ret
+        for opcode in 0..=7 {
+            let g = graph(&[0xb8210002 | (opcode << 12), 0xb9400003, 0xd65f03c0]);
+            let s = &g.steps[0];
+            assert_eq!(s.ins.op, crate::arm64::Op::Atomic);
+            let version = s.written(MEM).unwrap();
+            assert_ne!(s.read(MEM), Some(version));
+            assert_eq!(g.steps[1].read(MEM), Some(version));
+        }
+    }
     #[test]
     fn diamond() {
         let g = graph(&[0x34000061, 0x52800020, 0x14000002, 0x52800040, 0xd65f03c0]);

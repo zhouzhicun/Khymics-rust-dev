@@ -294,6 +294,19 @@ impl Writer<'_> {
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
         let direct = self.common_test(id);
+        // Canonical Boolean inputs are exactly zero or one. Preserve
+        // the full flags for other masks, order comparisons or carry tests.
+        if let Some(cc @ (Eq | Ne)) = direct
+            && matches!(op, "cmp" | "tst")
+            && let [lhs, rhs] = s.ins.operands.as_slice()
+            && ((op == "cmp" && imm(rhs) == Some(0)) || (op == "tst" && imm(rhs) == Some(1)))
+            && let Some(input) = reg(lhs).and_then(|r| s.read(r))
+            && self.managed_bool(input)
+        {
+            let test = if cc == Eq { format!("!({a})") } else { a };
+            self.boolean_flags(s, id, cc, test, c);
+            return;
+        }
         // CMP Xn, #0 tests the address itself. An integer comparison on
         // a dynamic reference can invoke a user-defined operator instead.
         if let Some(cc @ (Eq | Ne)) = direct
