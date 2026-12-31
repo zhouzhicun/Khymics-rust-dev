@@ -11,6 +11,7 @@ mod constructors;
 mod cursors;
 mod elements;
 mod finally;
+mod inline_static;
 mod lane;
 mod list_clear;
 pub(crate) mod native_refs;
@@ -470,7 +471,7 @@ impl<'a> Writer<'a> {
             Some(&facts),
             Some(id),
         );
-        consumed.extend(stack.boxed_loads.into_iter().flatten());
+        consumed.extend(stack.boxed_loads.iter().copied());
         for &id in &stack.retired_links {
             values[id as usize].clear();
         }
@@ -554,14 +555,19 @@ impl<'a> Writer<'a> {
             self.model.md.methods[self.id].declaring_type,
             &mut addresses,
         );
-        let class_init = crate::guard::class::initializers(
+        let inline = inline_static::find(self.g, self.model, &self.facts, &self.consumed);
+        let mut class_init = crate::guard::class::initializers(
             self.g,
             self.model,
             &self.facts,
             &self.analysis,
             self.model.md.methods[self.id].declaring_type,
             addresses,
+            &inline.removed,
         );
+        class_init.heads.extend(inline.heads);
+        class_init.retired_phis.extend(inline.phis);
+        self.consumed.extend(inline.metadata);
         for id in class_init.retired_phis {
             self.values[id as usize].clear();
         }
@@ -619,6 +625,16 @@ impl<'a> Writer<'a> {
             let mut cleared_until = 0;
             for i in b.ops.clone() {
                 if i < cleared_until {
+                    continue;
+                }
+                if !inline.removed.is_empty() && inline.removed.contains(&self.g.steps[i].ins.pc) {
+                    if let Some((out, reg, text)) = inline.calls.get(&i) {
+                        self.at = i;
+                        self.assign(&self.g.steps[*out], *reg, text.clone(), true, &mut c);
+                    }
+                    if class_head && i + 1 == b.ops.end {
+                        c.class_guard = true;
+                    }
                     continue;
                 }
                 if !checked.is_empty()
@@ -1101,9 +1117,7 @@ impl<'a> Writer<'a> {
         {
             let symbol = ident_of(r, id);
             // Keep primitive snapshots unboxed until the actual helper call.
-            if let Some((_, crate::stack::BoxValue::Snapshot(src, ty))) = &self.stack.boxed_argument
-                && *src == id
-            {
+            if let Some(ty) = self.stack.boxed_types.get(&id) {
                 let _ = write!(self.decls, "    {} ", self.model.ty(*ty));
             } else {
                 self.decls.push_str("    dynamic ");
@@ -1650,9 +1664,7 @@ impl<'a> Writer<'a> {
                 -1,
             ));
         }
-        if let Some((pc, label)) = &self.stack.boxed_argument
-            && *pc == s.ins.pc
-        {
+        if let Some(label) = self.stack.boxed_arguments.get(&s.ins.pc) {
             let label = match label {
                 crate::stack::BoxValue::Parameter(name) => name,
                 crate::stack::BoxValue::Snapshot(id, _) => &self.values[*id as usize],
@@ -2174,12 +2186,12 @@ impl<'a> Writer<'a> {
                 } else {
                     delta.to_string()
                 };
-                // A dynamic array assignment can unbox a value and then
-                // box it again, losing object identity. Use the covariant
-                // reference view and keep the RHS statically object too.
+                // Use a statically typed covariant receiver so a dynamic
+                // store cannot unbox and then rebox a reference. A managed
+                // array local already carries an array at runtime.
                 let mut array = value(base)?;
                 if reference {
-                    array = format!("((object[])(object)({array}))");
+                    array = array_check::receiver(&array);
                 }
                 (format!("{array}[{index}]"), element.unwrap_or(-1))
             }
@@ -2440,11 +2452,14 @@ impl<'a> Writer<'a> {
                 && let Some((slot, _)) = self.render_place(access, bytes, true)
             {
                 let value = self.arg(s, n);
-                let object = if value == "0" || value == "null" {
-                    "null".into()
-                } else {
-                    format!("(object)({value})")
-                };
+                let fixed = matches!(
+                    access,
+                    crate::infer::Access::Index {
+                        subscript: None,
+                        ..
+                    }
+                );
+                let object = array_check::stored_object(value, fixed);
                 c.body.push(format!("{slot} = {object};"));
                 continue;
             }

@@ -43,6 +43,15 @@ fn indent(dst: &mut String, depth: usize) {
     }
     dst.push_str(&SPACES[..n]);
 }
+// Widths in UTF-8 bytes, excluding indentation. Only the label
+// includes a newline because a transfer can share a line with a test.
+fn jump_width(pc: u64) -> usize {
+    "goto L_;".len() + (u64::BITS - pc.leading_zeros()).div_ceil(4).max(1) as usize
+}
+fn label_width(pc: u64) -> usize {
+    jump_width(pc) - "goto L_;".len() + "L_:\n".len()
+}
+
 fn line(dst: &mut String, depth: usize, text: &str) {
     dst.reserve(depth * 4 + text.len() + 1);
     indent(dst, depth);
@@ -207,6 +216,9 @@ fn measure_body(code: &Code) -> BodySize {
 #[derive(Clone, Copy)]
 enum Mark {
     Label(usize),
+    // End of a single-line test and start of its sole transfer. A guard
+    // marker never spans a copy, a label, a loop transfer or a stop.
+    Guard { target: usize, jump: usize },
     Body { index: usize, depth: usize },
 }
 struct Writer<'a> {
@@ -882,11 +894,11 @@ impl Writer<'_> {
                 guard.emit(&mut self.out, d, None);
                 // Only join a guard to a single jump with no copies. Leave
                 // space for the longest label, indentation and negation.
-                let compact = self.style == Style::Tight
-                    && bare
+                let short = bare
                     && d * 4 + cond.len() <= 86
                     && !cond.contains('\n')
                     && !cond.contains("//");
+                let compact = self.style == Style::Tight && short;
                 if compact {
                     self.out.pop();
                     self.out.push(' ');
@@ -895,7 +907,26 @@ impl Writer<'_> {
                     line(&mut self.out, d, "{");
                 }
                 if let Some(j) = arm {
+                    let split = self.out.len() - 1;
+                    let labels = self.labels[j];
+                    let breaks = self.breaks.len();
                     self.local_edge(i, j, if compact { 0 } else { d + 1 }, None, r.enclosing);
+                    if short
+                        && self.labels[j] > labels
+                        && self.breaks.len() == breaks
+                        && self.codes[j]
+                            .exit
+                            .as_ref()
+                            .is_none_or(|exit| d * 4 + cond.len() + 10 + exit.len() <= 120)
+                    {
+                        self.marks.push((
+                            split,
+                            Mark::Guard {
+                                target: j,
+                                jump: split + 1 + if compact { 0 } else { (d + 1) * 4 },
+                            },
+                        ));
+                    }
                 } else {
                     self.edge(i, yes, d + 1, None, r.enclosing);
                 }
@@ -927,16 +958,15 @@ impl Writer<'_> {
         let mut bytes =
             self.out.len() + self.extra_bytes - self.layout.as_ref().map_or(0, |p| p.removed_bytes);
         for &i in &self.breaks {
-            let digits = (u64::BITS - self.graph.blocks[i].start.leading_zeros())
-                .div_ceil(4)
-                .max(1) as usize;
-            bytes += 2 + digits; // goto L_<address>; minus break;
+            // Keep the old selection score until the layout wins.
+            // actual_size removes these provisional charges before any
+            // guard can spend real bytes saved by joining two lines.
+            bytes += jump_width(self.graph.blocks[i].start) - "break;".len();
         }
         let mut jumps = 0;
         for (i, &n) in self.labels.iter().enumerate() {
             if n != 0 {
-                let bits = u64::BITS - self.graph.blocks[i].start.leading_zeros();
-                bytes += 4 + bits.div_ceil(4).max(1) as usize; // L_, digits, colon, newline
+                bytes += label_width(self.graph.blocks[i].start);
                 jumps += n;
             }
         }

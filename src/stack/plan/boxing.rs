@@ -61,8 +61,8 @@ impl Scan {
         a: &Analysis,
         id: usize,
         name: &str,
+        (site, start): (Site, i64),
     ) -> Option<(Site, BoxValue)> {
-        let &(site, start) = self.arguments.first()?;
         let (kind, width, view) = primitive(name)?;
         let slot = self.slots.get(&start)?;
         let [store] = slot.sites.as_slice() else {
@@ -108,11 +108,12 @@ impl Scan {
             let (_, name, ty) = m.params(f).into_iter().find(|(p, _, _)| *p == r)?;
             return (name != "this" && exact(ty)).then_some((*store, BoxValue::Parameter(name)));
         }
-        // Read the existing SSA snapshot. Re-reading this.field at the call
-        // could move an exception or observe a subsequent field mutation.
+        // Keep the original typed field read, even across a call or a
+        // mutation. Access resolves the full-width receiver through SSA
+        // copies and recognizes statics independently of its register.
         let r = store.reg(g)?;
         let value = s.read(r)?;
-        if f.flags & 16 != 0 || g.uses[value as usize] != 1 {
+        if g.uses[value as usize] != 1 {
             return None;
         }
         let load = g.steps[g.blocks[site.block].ops.start..store.i]
@@ -120,9 +121,21 @@ impl Scan {
             .rev()
             .take(64)
             .find(|step| step.written(r) == Some(value))?;
+        if let Flow::Call(pc) = load.ins.flow {
+            let callee = m.unique(pc)?;
+            let f = m.md.methods.get(callee)?;
+            if m.helpers.contains_key(&pc)
+                || f.generic_container >= 0
+                || m.typedef(f.declaring_type).generic_container >= 0
+                || m.return_mask(callee) != 1u128 << r
+                || !exact(f.return_type)
+            {
+                return None;
+            }
+            return Some((*store, BoxValue::Snapshot(value, f.return_type)));
+        }
         let mem = load.ins.memory.as_ref()?;
-        if mem.base != "x0"
-            || load.read(0) != Some(0)
+        if !mem.base.starts_with('x')
             || mem.index.is_some()
             || mem.writeback
             || layout(&load.ins) != Some((width, 1))
@@ -130,9 +143,19 @@ impl Scan {
         {
             return None;
         }
-        let crate::infer::Access::Member(0, field) = a.access(m, load, 0, width)? else {
-            return None;
+        let field = match a.access(m, load, 0, width)? {
+            crate::infer::Access::Member(root, field) if !a.spilled_values.contains(&root) => field,
+            crate::infer::Access::Static(_, field) => field,
+            _ => return None,
         };
+        // Do not change the type of an unsigned narrow read from a
+        // signed field. Its register representation is not the field type.
+        if matches!(
+            (kind, load.ins.mnemonic.as_str()),
+            (4, "ldrb" | "ldurb") | (6, "ldrh" | "ldurh")
+        ) {
+            return None;
+        }
         exact(field.ty).then_some((*store, BoxValue::Snapshot(value, field.ty)))
     }
 
@@ -185,13 +208,58 @@ impl Scan {
         id: usize,
         facts: &crate::usage::Facts,
     ) -> Option<()> {
-        let &[(site, start)] = self.arguments.as_slice() else {
-            return None;
-        };
-        if site.n != 1
+        if self.arguments.is_empty()
+            || self.arguments.len() > 64
             || !self.pointer_slots.is_empty()
             || !self.unbounded.is_empty()
             || self.outgoing_end.is_some()
+        {
+            return None;
+        }
+        if let &[(site, start)] = self.arguments.as_slice() {
+            let (class, addr) = self.box_inputs(g, m, site)?;
+            if !facts.default_classes.iter().any(|&(v, ..)| v == class) {
+                return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
+            }
+        }
+        // Prove every escaped pointer a private, fully consumed argument.
+        // No slot may appear twice, even under different SSA names. Commit
+        // only after checking all widths and uses, including shared bases.
+        let mut slots = HashSet::new();
+        let mut pending = Vec::new();
+        let mut bases = HashMap::<Id, u32>::new();
+        for &(site, start) in &self.arguments {
+            if !slots.insert(start) {
+                return None;
+            }
+            let (class, addr) = self.box_inputs(g, m, site)?;
+            let &(_, base, name) = facts.default_classes.iter().find(|&&(v, ..)| v == class)?;
+            let (store, source) = self.primitive_box(g, m, a, id, name, (site, start))?;
+            if let Some(base) = base {
+                *bases.entry(base).or_default() += 1;
+            }
+            pending.push((g.steps[site.i].ins.pc, store, source, class, addr));
+        }
+        for (pc, store, source, class, addr) in pending {
+            plan.actions
+                .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
+            plan.silent.insert(addr);
+            if let BoxValue::Snapshot(value, ty) = source {
+                plan.boxed_types.insert(value, ty);
+            }
+            plan.boxed_arguments.insert(pc, source);
+            plan.boxed_loads.push(class);
+        }
+        plan.boxed_loads.extend(
+            bases
+                .into_iter()
+                .filter_map(|(base, n)| (g.uses[base as usize] == n).then_some(base)),
+        );
+        Some(())
+    }
+
+    fn box_inputs(&self, g: &Graph, m: &Model<'_>, site: Site) -> Option<(Id, Id)> {
+        if site.n != 1
             || !self
                 .pops
                 .iter()
@@ -215,15 +283,19 @@ impl Scan {
         {
             return None;
         }
-        if let Some(&(_, base, name)) = facts.default_classes.iter().find(|&&(v, ..)| v == class) {
-            let (store, source) = self.primitive_box(g, m, a, id, name)?;
-            plan.actions
-                .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
-            plan.silent.insert(addr);
-            plan.boxed_argument = Some((call.ins.pc, source));
-            plan.boxed_loads = [Some(class), base.filter(|&v| g.uses[v as usize] == 1)];
-            return Some(());
-        }
+        Some((class, addr))
+    }
+
+    fn box_parameter(
+        &self,
+        g: &Graph,
+        plan: &mut Plan,
+        m: &Model<'_>,
+        id: usize,
+        facts: &crate::usage::Facts,
+        (site, start, class, addr): (Site, i64, Id, Id),
+    ) -> Option<()> {
+        let call = &g.steps[site.i];
         let &ty = facts.classes.get(&class)?;
         let t = m.info(ty as u32)?;
         if t.by_ref {
@@ -267,7 +339,8 @@ impl Scan {
                 .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
         }
         plan.silent.insert(addr);
-        plan.boxed_argument = Some((call.ins.pc, BoxValue::Parameter(name)));
+        plan.boxed_arguments
+            .insert(call.ins.pc, BoxValue::Parameter(name));
         Some(())
     }
 }
@@ -347,15 +420,79 @@ mod tests {
         };
         let nop = 0xd503201f;
         let p = plan(0, nop, Some(0));
-        assert!(p.boxed_argument.is_some());
+        assert!(p.boxed_arguments.len() == 1);
         assert_eq!(p.action(0x1004, 0), Action::Drop);
         for p in [
             plan(1, nop, Some(0)),
             plan(0, 0xb9400be3, Some(0)),
             plan(0, nop, None),
         ] {
-            assert!(p.boxed_argument.is_none());
+            assert!(p.boxed_arguments.is_empty());
             assert_eq!(p.action(0x1004, 0), Action::Keep);
+        }
+    }
+
+    #[test]
+    fn shared_defaults_and_disjoint_box_slots_require_a_complete_proof() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x688..0x690].copy_from_slice(&0x0008_0000_u64.to_le_bytes());
+        let data = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.generic_container = -1;
+        f.return_type = 0;
+        f.parameters[0].type_index = 0;
+        m.helpers
+            .insert(0x1098, Helper::new("il2cpp_value_box", 2, true));
+        let pair = |address, helper, kind, extra| {
+            let words = [
+                0xd10083ff, 0x2a0003f3, // sub sp,sp,#32; mov w19,w0
+                0xb9000bf3, 0xf9400074, 0xf9402680, 0x910023e1, 0x94000020, 0xb9000ff3, 0xf9402680,
+                address, helper, extra, 0x910083ff, 0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 3, 1).unwrap();
+            let mut facts = Facts::default();
+            for (i, name) in [(4, "Int32"), (8, kind)] {
+                facts.default_classes.push((
+                    g.steps[i].written(0).unwrap(),
+                    g.steps[3].written(20),
+                    name,
+                ));
+            }
+            Plan::for_method(
+                &g,
+                |_| Some(0),
+                Some((&m, &Analysis::default())),
+                Some(&facts),
+                Some(0),
+            )
+        };
+        let next = 0x910033e1;
+        let helper = 0x9400001c;
+        let nop = 0xd503201f;
+        let p = pair(next, helper, "Int32", nop);
+        assert_eq!(p.boxed_arguments.len(), 2);
+        assert_eq!(p.boxed_loads.len(), 3);
+        assert_eq!(p.action(0x1008, 0), Action::Drop);
+        assert_eq!(p.action(0x101c, 0), Action::Drop);
+        assert_eq!(pair(next, helper, "Int32", 0xaa1403e2).boxed_loads.len(), 2);
+        for rejected in [
+            pair(0x910023e1, helper, "Int32", nop), // both calls borrow the first slot
+            pair(next, helper + 1, "Int32", nop),   // unrelated consumer
+            pair(next, helper, "UInt32", nop),      // same size, different boxed type
+            pair(next, helper, "Int32", 0xb9400be3), // other stack reader
+        ] {
+            assert!(rejected.boxed_arguments.is_empty());
+            assert!(rejected.boxed_loads.is_empty());
         }
     }
 
@@ -410,12 +547,12 @@ mod tests {
             (12, "Single", 0xbd000be0),
         ] {
             let p = plan(kind, name, store, nop);
-            assert!(p.boxed_argument.is_some(), "{name}");
+            assert!(p.boxed_arguments.len() == 1, "{name}");
             assert_eq!(p.action(0x1004, 0), Action::Drop);
-            assert!(matches!(p.boxed_loads, [Some(_), Some(_)]));
+            assert_eq!(p.boxed_loads.len(), 2);
         }
         let shared = plan(8, "Int32", word, 0xaa0803e2); // mov x2,x8
-        assert!(matches!(shared.boxed_loads, [Some(_), None]));
+        assert_eq!(shared.boxed_loads.len(), 1);
         for rejected in [
             plan(8, "Int32", word, 0xaa0003e2), // class also used by MOV
             plan(8, "Int32", word, 0xb9400be3), // readback
@@ -429,9 +566,9 @@ mod tests {
             plan(2, "Byte", byte, nop),
             plan(8, "Object", word, nop),
         ] {
-            assert!(rejected.boxed_argument.is_none());
+            assert!(rejected.boxed_arguments.is_empty());
             assert_eq!(rejected.action(0x1004, 0), Action::Keep);
-            assert_eq!(rejected.boxed_loads, [None, None]);
+            assert!(rejected.boxed_loads.is_empty());
         }
     }
 }

@@ -6,6 +6,28 @@ use crate::{graph::Block, guard::class::pointer, helpers::Helper};
 pub(super) const MISMATCH: Helper =
     Helper::new("il2cpp_codegen_get_array_type_mismatch_exception", 0, true);
 
+pub(super) fn receiver(array: &str) -> String {
+    if array.starts_with("__x")
+        && array
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        format!("((object[]){array})")
+    } else {
+        format!("((object[])(object)({array}))")
+    }
+}
+
+pub(super) fn stored_object(value: String, fixed: bool) -> String {
+    match value.as_str() {
+        "0" | "null" => "null".into(),
+        // With a constant index the compiler binds stelem.ref directly.
+        // The ordinary implicit conversion to object preserves the box.
+        _ if fixed => value,
+        _ => format!("(object)({value})"),
+    }
+}
+
 fn check(
     g: &Graph,
     b: &Block,
@@ -149,6 +171,17 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_reference_slot_keeps_the_object_but_dynamic_indices_need_a_cast() {
+        assert_eq!(receiver("__x0_41"), "((object[])__x0_41)");
+        assert_eq!(receiver("__x0_41 + 8"), "((object[])(object)(__x0_41 + 8))");
+        for fixed in [true, false] {
+            assert_eq!(stored_object("0".into(), fixed), "null");
+        }
+        assert_eq!(stored_object("boxed".into(), true), "boxed");
+        assert_eq!(stored_object("boxed".into(), false), "(object)(boxed)");
+    }
 
     const CODE: [u32; 10] = [
         0xf9400268, // ldr x8,[x19]

@@ -1,6 +1,6 @@
 //! Dynamic subframes lose the exact SP delta. Recognize only a fixed X29
-//! record with an independently verified epilogue. Keep every store: another
-//! exit, an escaped address or an outgoing stack window may still read it.
+//! record with an independently verified epilogue. Removing the saves also
+//! needs closed exits and proof of every use of each dynamic frame address.
 use super::*;
 use crate::graph::Step;
 use gimli::{CfaRule, Register, RegisterRule};
@@ -33,7 +33,7 @@ pub(super) fn restores(g: &Graph, m: &Model<'_>, plan: &mut Plan) -> Option<()> 
         });
         Some((*offset, slots))
     })?;
-    apply(g, plan, end, size, slots)
+    apply(g, plan, end, size, slots, Some(m))
 }
 
 // SP must move down by an unsigned multiple of 16, never up. Match the
@@ -127,7 +127,64 @@ fn transfer(s: &Step, plan: &Plan, slots: &[Option<i64>; 12], load: bool) -> Opt
     Some(mask)
 }
 
-fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 12]) -> Option<()> {
+// Each dynamic allocation is below a fixed, nonempty local area below FP.
+// As in the SP-based CFI rule, a well-formed ABI call must preserve its
+// caller's live save area. Check every known outgoing window as well as
+// direct uses of the new addresses: a store of an address, arithmetic,
+// reloading through memory, unknown views and phi merges all veto removal.
+fn private_buffers(
+    g: &Graph,
+    mut uses: HashMap<Id, u32>,
+    fixed: i64,
+    outgoing: impl Fn(u64) -> Option<u64>,
+) -> bool {
+    for step in &g.steps {
+        let ins = &step.ins;
+        if let Flow::Call(target) = ins.flow
+            && outgoing(target).is_some_and(|n| n > fixed as u64)
+        {
+            return false;
+        }
+        for &(r, id) in &step.inputs {
+            let Some(n) = uses.get_mut(&id) else { continue };
+            *n += 1;
+            if ins.word & !0x3e0 == 0x9100001f {
+                continue; // MOV SP,Xn already checked by descends
+            }
+            if ins.word & !0x001f001f == 0xaa0003e0 {
+                let dst = (ins.word & 31) as Reg;
+                if dst >= FP {
+                    return false;
+                }
+                let Some(alias) = step.written(dst) else {
+                    return false;
+                };
+                uses.insert(alias, 0);
+                continue;
+            }
+            if matches!(ins.flow, Flow::Call(_) | Flow::CallIndirect)
+                && r < 8
+                // A pointer-returning helper could hand the address back
+                // for further arithmetic outside this direct def-use walk.
+                && step.written(0).is_some_and(|v|g.uses[v as usize]==0)
+                && ins.operands.first().and_then(|v| reg(v)) != Some(r)
+            {
+                continue;
+            }
+            return false;
+        }
+    }
+    uses.into_iter().all(|(id, n)| n == g.uses[id as usize])
+}
+
+fn apply(
+    g: &Graph,
+    plan: &mut Plan,
+    end: u64,
+    size: i64,
+    slots: [Option<i64>; 12],
+    model: Option<&Model<'_>>,
+) -> Option<()> {
     let entry = g.blocks.first()?;
     if !(32..=96).contains(&size)
         || size % 16 != 0
@@ -175,6 +232,9 @@ fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 1
     let mut bases = HashSet::new();
     let mut drops = Vec::new();
     let mut dynamic = false;
+    let mut buffers = HashMap::new();
+    let mut pops = Vec::new();
+    let mut private = true;
     for b in &g.blocks {
         let last = &g.steps[b.ops.end - 1];
         // No extrapolation beyond a truncated method. Even an exact-end
@@ -188,6 +248,13 @@ fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 1
         if last.ins.pc >= end || last.ins.flow == Flow::JumpIndirect && b.switch.is_none() {
             return None;
         }
+        if b.edges.iter().any(|pc| !g.index.contains_key(pc))
+            || b.edges.is_empty()
+                && last.ins.flow != Flow::Return
+                && !matches!(last.ins.flow,Flow::Call(target) if model.and_then(|m|m.helpers.get(&target)).is_some_and(|h|h.noreturn()))
+        {
+            private = false;
+        }
         let body_end = if last.ins.flow == Flow::Return {
             if last.ins.word != 0xd65f03c0 || b.ops.len() < 4 {
                 return None;
@@ -198,6 +265,14 @@ fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 1
             {
                 return None;
             }
+            let lr = pop.written(30)?;
+            if last.read(30) != Some(lr)
+                || g.uses[lr as usize] != 1
+                || g.uses[pop.written(FP)? as usize] != 0
+            {
+                private = false;
+            }
+            pops.push(b.ops.end - 2);
             let mut restores = 0;
             let mut i = b.ops.end - 2;
             while i > b.ops.start && g.steps[i - 1].ins.word != RESET_SP {
@@ -226,6 +301,7 @@ fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 1
             }
             if s.read(FP).is_some() {
                 if s.ins.memory.is_none() && s.read(FP) == Some(fp) {
+                    private = false;
                     argument(g, &g.steps[i..body_end], fixed, size)?;
                     continue;
                 }
@@ -264,6 +340,7 @@ fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 1
                 if !bases.remove(&id) {
                     return None;
                 }
+                buffers.insert(s.read(reg(s.ins.operands.get(1)?)?)?, 0);
                 dynamic = true;
             }
         }
@@ -271,8 +348,19 @@ fn apply(g: &Graph, plan: &mut Plan, end: u64, size: i64, slots: [Option<i64>; 1
     if !dynamic || !bases.is_empty() || drops.is_empty() {
         return None;
     }
-    // Commit only after all reachable exits, register consumers and
-    // stack-pointer changes have been checked. Never touch FP or LR.
+    // The weaker proof still permits only dead callee-register reloads.
+    if private
+        && private_buffers(g, buffers, fixed, |target| {
+            model.and_then(|m| m.outgoing_stack(target))
+        })
+    {
+        for i in (0..setup).chain(pops) {
+            let s = &g.steps[i];
+            for n in 0..layout(&s.ins)?.1 {
+                plan.actions.insert((s.ins.pc, n), Action::Drop);
+            }
+        }
+    }
     for i in drops {
         let s = &g.steps[i];
         for n in 0..s.outputs.len() {
@@ -311,7 +399,7 @@ mod tests {
         slots[10] = Some(-32);
         slots[11] = Some(-24);
         change(&mut slots);
-        apply(&g, &mut p, PC + bytes.len() as u64, 32, slots);
+        apply(&g, &mut p, PC + bytes.len() as u64, 32, slots, None);
         p
     }
     #[test]
@@ -334,6 +422,42 @@ mod tests {
         assert_eq!(check(&caller, 0, |_| {}).actions.len(), 2);
         caller[9] = 0x910063a3; // add x3,x29,#24: within the saved area
         assert!(check(&caller, 0, |_| {}).actions.is_empty());
+    }
+    #[test]
+    fn retire_only_closed_frames_with_isolated_dynamic_buffers() {
+        let mut body = CODE.to_vec();
+        body.insert(8, 0xaa1303e0); // MOV X0,X19
+        let plan = check(&body, 0, |_| {});
+        assert_eq!(plan.actions.len(), 8);
+        for n in 0..2 {
+            for i in [0, 1, 11, 12] {
+                assert_eq!(plan.action(PC + 4 * i, n), Action::Drop);
+            }
+        }
+        for word in [
+            0x91008260, // ADD X0,X19,#32 can reach FP
+            0xf9401260, // LDR X0,[X19,#32]
+            0xf9000013, // STR X19,[X0]
+            0x2a1303e0, // MOV W0,W19
+            0x910043a0, // ADD X0,X29,#16 into save record
+        ] {
+            body[8] = word;
+            let plan = check(&body, 0, |_| {});
+            assert_eq!(plan.action(PC, 0), Action::Keep, "{word:08x}");
+            assert_eq!(plan.action(PC + 4, 1), Action::Keep);
+        }
+        body[8] = 0xaa1303e0;
+        assert_eq!(check(&body, 1, |_| {}).action(PC, 0), Action::Keep);
+        body[9] = 0xd63f0000; // BLR X0 uses the address as a target
+        assert_eq!(check(&body, 0, |_| {}).action(PC, 0), Action::Keep);
+        let bytes = CODE
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(PC, &bytes, |_| 0xff, 0).unwrap();
+        let buffers = HashMap::from([(g.steps[6].written(19).unwrap(), 0)]);
+        assert!(private_buffers(&g, buffers.clone(), 32, |_| Some(32)));
+        assert!(!private_buffers(&g, buffers, 32, |_| Some(40)));
     }
     #[test]
     fn require_the_full_ssa_and_cfi_evidence() {

@@ -133,12 +133,31 @@ impl Writer<'_> {
         if self.layout.is_none() && self.extra_bytes == 0 && bytes == self.out.len() {
             return self.out;
         }
+        // Compaction can exactly pay for all the live labels. Check
+        // the raw-buffer fast path above, before subtracting its savings.
+        let (bytes, mut expansions) = self.compact_guards(bytes);
         let mut result = String::with_capacity(bytes);
         let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
             for &(pos, mark) in marks {
                 // A label at a removed jump now designates the continuation.
                 debug_assert!(pos <= end);
                 match mark {
+                    Mark::Guard { target, jump } if !expansions.is_empty() => {
+                        result.push_str(&self.out[at..pos]);
+                        result.push(' ');
+                        at = jump;
+                        if let Some(plan) = expansions.get_mut(&target)
+                            && plan.copies != 0
+                        {
+                            plan.copies -= 1;
+                            result.push_str(self.codes[target].exit.as_deref().unwrap());
+                            at += plan.width;
+                        }
+                    }
+                    Mark::Label(index) if expansions.get(&index).is_some_and(|p| p.remove) => {
+                        result.push_str(&self.out[at..pos]);
+                        at = pos + 5 + self.codes[index].exit.as_ref().unwrap().len();
+                    }
                     Mark::Label(index) if self.labels[index] != 0 => {
                         result.push_str(&self.out[at..pos]);
                         let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
@@ -172,5 +191,95 @@ impl Writer<'_> {
         }
         debug_assert_eq!(result.len(), bytes);
         result
+    }
+}
+
+#[derive(Default)]
+struct Terminal {
+    width: usize,
+    guards: usize,
+    copies: usize,
+    remove: bool,
+}
+impl Writer<'_> {
+    // The selected layout determines actual jump sites, label widths,
+    // indentation and fallthrough. Spend only the split-guard bytes
+    // saved in this same layout. No extra traversal of the CFG.
+    fn compact_guards(&self, bytes: usize) -> (usize, HashMap<usize, Terminal>) {
+        let mut plans = HashMap::<usize, Terminal>::new();
+        if self.labels.iter().all(|&n| n < 2) {
+            return (bytes, plans);
+        }
+        let mut credit = 0;
+        for &(pos, mark) in &self.marks {
+            if let Mark::Guard { target, jump } = mark {
+                credit += jump - pos - 1;
+                let code = &self.codes[target];
+                if self.labels[target] >= 2
+                    && code.body.is_empty()
+                    && self.graph.blocks[target].edges.is_empty()
+                    && matches!(
+                        code.exit.as_deref(),
+                        Some(NULL_THROW | RANGE_THROW | ARRAY_THROW)
+                    )
+                {
+                    let p = plans.entry(target).or_default();
+                    p.guards += 1;
+                    p.width = jump_width(self.graph.blocks[target].start);
+                    debug_assert_eq!(self.out.as_bytes()[jump + p.width], b'\n');
+                }
+            }
+        }
+        if plans.is_empty() {
+            return (bytes, plans);
+        }
+        // A terminal at method depth immediately follows a syntactic
+        // stop and has no co-located labels. All of its predecessors
+        // must still be real guarded jumps; never drop a fallthrough.
+        for (m, &(pos, mark)) in self.marks.iter().enumerate() {
+            let Mark::Label(i) = mark else {
+                continue;
+            };
+            if let Some(p) = plans.get_mut(&i) {
+                let len = self.codes[i].exit.as_ref().unwrap().len();
+                p.remove = p.guards == self.labels[i]
+                    && p.guards == self.graph.blocks[i].preds.len()
+                    && m > 0
+                    && self.marks[m - 1].0 < pos
+                    && self.marks.get(m + 1).is_none_or(|a| a.0 > pos)
+                    && self
+                        .stops
+                        .binary_search_by_key(&pos, |s| s.end)
+                        .is_ok_and(|j| {
+                            self.stops.get(j + 1).is_some_and(|stop| {
+                                stop.end == pos + 5 + len && stop.jump.is_none()
+                            })
+                        });
+            }
+        }
+        let mut order = plans.keys().copied().collect::<Vec<_>>();
+        order.sort_unstable_by_key(|i| (!plans[i].remove, plans[i].guards, *i));
+        for i in order {
+            let p = plans.get_mut(&i).unwrap();
+            let len = self.codes[i].exit.as_ref().unwrap().len();
+            let extra = len - p.width;
+            // Reclaim the label and statement only when the final
+            // reference goes away. A retained label needs a real use.
+            let reclaim = len + 5 + label_width(self.graph.blocks[i].start);
+            if p.remove && extra * p.guards <= credit + reclaim {
+                p.copies = p.guards;
+                credit = credit + reclaim - extra * p.copies;
+            } else {
+                p.remove = false;
+                p.copies = (credit / extra).min(p.guards).min(self.labels[i] - 1);
+                credit -= extra * p.copies;
+            }
+        }
+        plans.retain(|_, p| p.copies > 0);
+        if plans.is_empty() {
+            (bytes, plans)
+        } else {
+            (bytes - credit, plans)
+        }
     }
 }

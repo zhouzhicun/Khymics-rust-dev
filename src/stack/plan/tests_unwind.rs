@@ -400,3 +400,26 @@ fn copied_address_has_to_stay_private_on_every_register_and_memory_path() {
         assert_eq!(p.action(PC + 4, 0), Keep, "{}", g.dump());
     }
 }
+
+#[test]
+fn wider_argument_must_fit_completely_below_the_record() {
+    let arg = |r: u32, off: u32| 0x910003e0 | (off << 10) | r;
+    for (off, width, accept) in [
+        (0, Some(32), true),
+        (8, Some(24), true),
+        (8, Some(32), false),
+        (8, None, false),
+        (24, Some(16), false),
+    ] {
+        let (_, p) = with_width(
+            &[arg(0, off), arg(1, 44), CALL],
+            None,
+            |_| {},
+            |s| if s.n == 1 { Some(4) } else { width },
+        );
+        for pc in [PC + 4, PC + 8] {
+            assert_eq!(p.action(pc, 0), if accept { Drop } else { Keep });
+        }
+        assert_eq!(p.action(PC + 12, 0), Keep);
+    }
+}

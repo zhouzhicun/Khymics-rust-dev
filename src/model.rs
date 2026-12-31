@@ -579,10 +579,15 @@ impl<'a> Model<'a> {
         let m = &self.md.methods[id];
         &self.md.images[self.image_of_type[m.declaring_type as usize]].name
     }
+    pub(crate) fn registered_static(&self, spec: u32) -> Option<u64> {
+        self.static_sources
+            .get(&spec)
+            .copied()
+            .filter(|&addr| addr != 0)
+    }
     pub(crate) fn static_source(&self, spec: u32, target: u64) -> Option<u64> {
-        let &registered = self.static_sources.get(&spec)?;
-        (registered != 0
-            && !self.address_map.contains_key(&target)
+        let registered = self.registered_static(spec)?;
+        (!self.address_map.contains_key(&target)
             && !self.specializations.contains_key(&target)
             && !self.helpers.contains_key(&target))
         .then_some(registered)

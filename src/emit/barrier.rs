@@ -782,8 +782,7 @@ mod tests {
             let run = |seq: &[u32], element| transfer(seq, Some(element), tail, false);
             let text = run(&data, 0x1c0000);
             assert!(
-                text.contains("((object[])(object)(arg))[0] = (object)(this);")
-                    && !text.contains(DIRTY.name),
+                text.contains("((object[])(object)(arg))[0] = this;") && !text.contains(DIRTY.name),
                 "{text}"
             );
             let clear = run(&[0xf900103f, data[1]], 0x1c0000);

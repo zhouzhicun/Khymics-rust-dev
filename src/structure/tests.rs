@@ -894,3 +894,84 @@ fn retrying_shared_guards_keeps_moved_side_effects_once() {
         }
     }
 }
+
+#[test]
+fn split_guards_with_zero_net_writer_growth_still_emit_the_live_label() {
+    // 13 * 8 bytes of indentation pay for three 33-byte expansions.
+    // The five remaining bytes exactly match "L_E:\n". A raw length
+    // equality therefore does not mean the output buffer is final.
+    let (g, code, values) = shared_null_exit(13);
+    let body = structure(&g, &code, &values);
+    assert!(body.contains("L_E:\n"), "{body}");
+    assert_eq!(body.matches("goto L_E;").count(), 10);
+    assert_eq!(body.matches(NULL_THROW).count(), 4);
+    assert!(body.contains(&format!("if (!(C0)) {NULL_THROW}")));
+}
+
+fn shared_array_exit(checks: usize, pc: u64) -> (Graph, Vec<Code>, Vec<String>) {
+    let (mut g, mut c, v) = shared_null_exit(checks);
+    let target = checks + 1;
+    g.index.remove(&(target as u64));
+    g.blocks[target].start = pc;
+    g.index.insert(pc, target);
+    for b in &mut g.blocks[..checks] {
+        b.edges[1] = pc;
+    }
+    c[target].exit = Some(ARRAY_THROW.to_owned());
+    (g, c, v)
+}
+
+#[test]
+fn shared_guard_credits_use_the_actual_hex_width_without_growth() {
+    for checks in [2, 13, 75] {
+        for pc in [0xab, 0x1234567, u64::MAX] {
+            let (g, c, v) = shared_array_exit(checks, pc);
+            let text = structure(&g, &c, &v);
+            let mut previous = String::new();
+            for i in 0..checks {
+                writeln!(
+                    previous,
+                    "    B{i};\n    if (!(C{i}))\n        goto L_{pc:X};"
+                )
+                .unwrap();
+            }
+            writeln!(
+                previous,
+                "    B{checks};\n    return;\nL_{pc:X}:\n    {ARRAY_THROW}"
+            )
+            .unwrap();
+            let jumps = text.matches(&format!("goto L_{pc:X};")).count();
+            assert!(
+                text.len() <= previous.len() && text.lines().count() <= previous.lines().count()
+            );
+            assert_eq!(text.contains(&format!("L_{pc:X}:")), jumps != 0);
+            assert_eq!(
+                text.matches(ARRAY_THROW).count(),
+                checks - jumps + usize::from(jumps > 0)
+            );
+            if checks == 2 && pc == u64::MAX {
+                assert_eq!(jumps, 0);
+            }
+            if checks == 75 {
+                assert!(jumps > 0 && jumps < checks);
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_with_fallthrough_or_work_retains_its_real_entry() {
+    let (mut g, mut c, v) = shared_array_exit(13, u64::MAX);
+    g.blocks[13].edges = vec![u64::MAX];
+    g.blocks[14].preds.push(13);
+    c[13].exit = None;
+    let text = structure(&g, &c, &v);
+    assert!(text.ends_with(&format!(
+        "    B13;\nL_FFFFFFFFFFFFFFFF:\n    {ARRAY_THROW}\n"
+    )));
+    c[14].body.push("Observe();".into());
+    let text = structure(&g, &c, &v);
+    assert_eq!(text.matches("Observe();").count(), 1);
+    assert_eq!(text.matches(ARRAY_THROW).count(), 1);
+    assert_eq!(text.matches("goto L_").count(), 13);
+}

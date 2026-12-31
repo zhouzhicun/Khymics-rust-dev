@@ -46,8 +46,9 @@ pub(crate) enum BoxValue {
 #[derive(Default)]
 pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
-    pub(crate) boxed_argument: Option<(u64, BoxValue)>,
-    pub(crate) boxed_loads: [Option<Id>; 2],
+    pub(crate) boxed_arguments: HashMap<u64, BoxValue>,
+    pub(crate) boxed_types: HashMap<Id, i32>,
+    pub(crate) boxed_loads: Vec<Id>,
     pub(crate) arguments: HashMap<(u64, usize), String>,
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,

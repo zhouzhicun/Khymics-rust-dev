@@ -93,7 +93,23 @@ fn managed_bytes(
     let f = m.md.methods.get(id)?;
     let d = m.md.types.get(f.declaring_type as usize)?;
     let ret = m.info(f.return_type as u32)?;
-    if d.generic_container != -1 {
+    if d.generic_container != -1 && f.generic_container == -1 {
+        // A parameterless generic-struct receiver occupies X0 even when
+        // the instance is shared. Use only definition-invariant storage:
+        // references have a fixed width, unresolved inline VARs fail.
+        if site.n == 0
+            && f.flags & 0x2410 == 0
+            && f.parameters.is_empty()
+            && !ret.by_ref
+            && d.bitfield & 3 == 1
+            && d.bitfield & 0xc00 == 0xc00
+            && d.flags & 0x18 == 8
+        {
+            let t = m.info(d.byval_type as u32)?;
+            if !t.by_ref && t.kind == 0x11 && t.definition == Some(f.declaring_type) {
+                return crate::layout::width(m, t).filter(|n| matches!(n, 1 | 2 | 4 | 8));
+            }
+        }
         // A closed reference VAR borrowed by ref occupies one pointer.
         // Reuse the receiver, MethodSpec and complete integer ABI checks.
         return borrow::closed_borrow(g, site, m, a, facts).map(|_| 8);
@@ -175,14 +191,16 @@ fn managed_bytes(
         m.info(idx as u32)?
     };
     if t.by_ref
-        || t.kind != 0x11
+        || !matches!(t.kind, 0x11 | 0x15)
         || !crate::layout::closed_element(m, t)
         || m.md.types.get(t.definition? as usize)?.bitfield & 3 != 1
     {
         return None;
     }
     let n = crate::layout::width(m, t)?;
-    matches!(n, 1 | 2 | 4 | 8).then_some(n)
+    // Wider aggregate referents can live below the ordinary save area.
+    // Their *entire* extent must still miss every unwind slot.
+    (matches!(n, 1 | 2 | 4 | 8) || n > 8 && n <= 512 && n % 4 == 0).then_some(n)
 }
 
 // The AAPCS64 X8 result pointer covers an indirect aggregate on normal
@@ -682,7 +700,7 @@ impl Scan {
                 let n = bytes(site)?;
                 let end = p.checked_add(n)?;
                 if n <= 0
-                    || p % n != 0
+                    || p % n.min(8) != 0
                     || end > 0
                     || offsets
                         .iter()

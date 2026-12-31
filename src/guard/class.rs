@@ -26,6 +26,7 @@ pub(crate) fn initializers(
     analysis: &Analysis,
     caller: u32,
     addresses: HashMap<Id, u32>,
+    folded: &HashSet<u64>,
 ) -> Initializers {
     let known = |pc| {
         m.helpers
@@ -44,18 +45,23 @@ pub(crate) fn initializers(
         m.class_init_offset,
         known,
         |id| analysis.class(id),
-        |step, bytes| match analysis.access(m, step, 0, bytes) {
-            Some(crate::infer::Access::Member(receiver, _)) => analysis
-                .ty(receiver)
-                .and_then(|t| m.info(t as u32))
-                .is_some_and(|t| crate::infer::reference(m, t)),
-            Some(crate::infer::Access::Static(_, _)) => true,
-            Some(crate::infer::Access::Length(_) | crate::infer::Access::Index { .. }) => {
-                step.ins.op == Op::Load
-            }
-            _ => analysis
-                .static_leaf(m, step, 0, bytes, caller, facts)
-                .is_some(),
+        // The recovered invocation is materialized at its first load.
+        // The later, subsumed reads no longer separate the flag and test.
+        |step, bytes| {
+            folded.contains(&step.ins.pc)
+                || match analysis.access(m, step, 0, bytes) {
+                    Some(crate::infer::Access::Member(receiver, _)) => analysis
+                        .ty(receiver)
+                        .and_then(|t| m.info(t as u32))
+                        .is_some_and(|t| crate::infer::reference(m, t)),
+                    Some(crate::infer::Access::Static(_, _)) => true,
+                    Some(crate::infer::Access::Length(_) | crate::infer::Access::Index { .. }) => {
+                        step.ins.op == Op::Load
+                    }
+                    _ => analysis
+                        .static_leaf(m, step, 0, bytes, caller, facts)
+                        .is_some(),
+                }
         },
     );
     plan.wrappers(g, &m.guarded_initializers);
