@@ -10,6 +10,8 @@ use crate::{
 };
 
 pub(crate) enum RecordOp {
+    Construct { method: usize, local: usize },
+    Return(usize),
     Skip,
     Statement(String),
     Read(String),

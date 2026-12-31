@@ -117,7 +117,7 @@ impl Writer<'_> {
                 })
     }
     pub(super) fn embedded_arm(&self, owner: usize, start: usize, end: usize, r: Region) -> bool {
-        if self.style != Style::Diamonds
+        if self.style < Style::Diamonds
             || end != start + 1
             || self.graph.blocks[start].preds != [owner]
         {

@@ -345,6 +345,135 @@ impl Scan {
     }
 }
 
+impl Scan {
+    // A core scalar instance call takes the address of a private copy.
+    // Preserve every definition at its original site, even when another
+    // call separates the last store and the borrow. No subsequent read
+    // or second escape of the same location is allowed.
+    pub(in crate::stack::plan) fn scalar_receiver(
+        &self,
+        g: &Graph,
+        p: &mut Plan,
+        m: &Model<'_>,
+        a: &Analysis,
+        caller: usize,
+    ) -> Option<()> {
+        let &[(site, start)] = self.arguments.as_slice() else {
+            return None;
+        };
+        let call = &g.steps[site.i];
+        let Flow::Call(target) = call.ins.flow else {
+            return None;
+        };
+        if site.n != 0
+            || self.returns == 0
+            || !self.pointer_slots.is_empty()
+            || !self.unbounded.is_empty()
+            || self.outgoing_end.is_some()
+            || self.call_sp? > start
+            || m.helpers.contains_key(&target)
+            || a.specialized.contains_key(&call.ins.pc)
+        {
+            return None;
+        }
+        let width = unwind::argument_bytes(g, m, site)?;
+        let md = m.md.methods.get(m.unique(target)?)?;
+        let d = m.md.types.get(md.declaring_type as usize)?;
+        let (kind, size, view) = primitive(&d.name)?;
+        let ty = d.byval_type;
+        if width != size
+            || width < 4
+            || d.namespace != "System"
+            || m.info(ty as u32)?.kind != kind
+            || md.flags & 0x2417 != 6
+            || md.name.starts_with('.')
+            || md
+                .parameters
+                .iter()
+                .any(|x| m.info(x.type_index as u32).is_none_or(|p| p.by_ref))
+            || start % width != 0
+            || start + width > 0
+        {
+            return None;
+        }
+        let addr = call.read(0)?;
+        if !self.addresses.contains_key(&addr) || g.uses[addr as usize] != 1 {
+            return None;
+        }
+        let slot = self.slots.get(&start)?;
+        if slot.end != start + width || slot.sites.len() > 16 {
+            return None;
+        }
+        let sources = Sources::build(g, m, caller)?;
+        let mut saved = Vec::new();
+        let mut seen = HashSet::new();
+        for (&at, other) in self.slots.iter().rev() {
+            if at == start {
+                continue;
+            }
+            if other.blocked
+                || (at < slot.end && other.end > start)
+                || !seen.insert(self.preserved(g, other)?)
+            {
+                return None;
+            }
+            saved.push((at, other, true));
+        }
+        if !seen.contains(&30) || uninitialized(g, &saved, &self.pops) != 0 {
+            return None;
+        }
+        let mut has_value = false;
+        for &store in &slot.sites {
+            let step = &g.steps[store.i];
+            let mem = step.ins.memory.as_ref()?;
+            if store.i >= site.i
+                || !matches!(step.ins.mnemonic.as_str(), "str" | "stur")
+                || mem.writeback
+                || mem.index.is_some()
+                || mem.base != "sp"
+                || layout(&step.ins) != Some((width, 1))
+            {
+                return None;
+            }
+            let op = &step.ins.operands[0];
+            if matches!(op.as_str(), "wzr" | "xzr") {
+                continue;
+            }
+            if op.as_bytes().first() != Some(&view) {
+                return None;
+            }
+            sources.scalar(m, a, step.read(store.reg(g)?)?, kind, view)?;
+            has_value = true;
+        }
+        let mut observed = Slot {
+            end: slot.end,
+            blocked: false,
+            view,
+            sites: slot.sites.clone(),
+        };
+        observed.sites.push(site);
+        if !has_value || uninitialized(g, &[(start, &observed, false)], &self.pops) != 0 {
+            return None;
+        }
+        for (_, save, _) in saved {
+            for access in &save.sites {
+                p.actions
+                    .insert((g.steps[access.i].ins.pc, access.n), Action::Drop);
+            }
+        }
+        let local = p.locals;
+        p.locals += 1;
+        p.typed.insert(local, ty);
+        p.silent.insert(addr);
+        for store in &slot.sites {
+            p.actions
+                .insert((g.steps[store.i].ins.pc, 0), Action::SaveScalar(local));
+        }
+        p.actions.insert((call.ins.pc, 0), Action::Borrow(local));
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +549,76 @@ mod tests {
         ] {
             assert!(rejected.boxed_arguments.is_empty());
             assert!(rejected.boxed_loads.is_empty());
+        }
+    }
+
+    #[test]
+    fn scalar_receiver_can_cross_a_register_only_call_but_never_a_partial_alias() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x688..0x690].copy_from_slice(&0x0008_0000u64.to_le_bytes());
+        let data = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&data).unwrap();
+        m.md.images[0].name = "mscorlib.dll".into();
+        let d = &mut m.md.types[0];
+        d.byval_type = 0;
+        d.name = "Int32".into();
+        d.namespace = "System".into();
+        d.bitfield = 1;
+        d.generic_container = -1;
+        let f = &mut m.md.methods[0];
+        f.name = "GetHashCode".into();
+        f.flags = 6;
+        f.generic_container = -1;
+        f.return_type = 0;
+        f.parameters[0].type_index = 0;
+        let mut caller = f.clone();
+        caller.flags = 16;
+        f.parameters.clear();
+        let index = m.md.methods.len();
+        m.md.methods.push(caller);
+        m.addresses[0] = Some(0x4100);
+        m.address_map
+            .insert(0x4100, crate::model::AddressMethods::Single(0));
+        let prove = |store, extra, stack| {
+            let bytes = [
+                0xd10083ff, 0xf9000bfe, store, 0x94000040, 0x910033e0, 0x9400003b, extra,
+                0xf9400bfe, 0x910083ff, 0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |pc| u128::from(pc == 0x4100), 1).unwrap();
+            let mut scan = Scan::default();
+            walk(&g, |block, i, state, e| {
+                scan.observe(
+                    &g,
+                    Site { block, i, n: 0 },
+                    state,
+                    e,
+                    &|pc| if pc == 0x4100 { Some(0) } else { stack },
+                    Some(&m),
+                )
+            });
+            scan.mark_overlaps();
+            let mut p = Plan::default();
+            scan.scalar_receiver(&g, &mut p, &m, &Analysis::default(), index);
+            p.action(0x4014, 0)
+        };
+        let store = 0xb9000fe0; // str w0, [sp,#12]
+        let nop = 0xd503201f;
+        assert_eq!(prove(store, nop, Some(0)), Action::Borrow(0));
+        for rejected in [
+            prove(store, nop, None),
+            prove(store, nop, Some(16)),
+            prove(store, 0xb9400fe3, Some(0)), // subsequent read
+            prove(store, 0x79001fe3, Some(0)), // upper half of the same word
+            prove(0x79001be0, nop, Some(0)),   // only two bytes
+        ] {
+            assert_eq!(rejected, Action::Keep);
         }
     }
 }

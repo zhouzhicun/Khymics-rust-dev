@@ -156,6 +156,11 @@ pub(crate) fn recover_member(
         None
     });
     graph.limit_unknown_inputs(model, &unresolved);
+    // A later unknown call initially reads all speculative clobbers.
+    // Prove the exclusive boolean use only after pruning those inputs.
+    if !unresolved.is_empty() {
+        analysis.bind_predicates(&graph, model, &facts);
+    }
     let mut exceptions =
         crate::graph::exception::ExceptionGraph::build(&model.native, start, bytes, frame, &graph);
     let (source, opaque, unresolved_calls) = Writer::new(model, &graph, id, facts, analysis)
@@ -333,6 +338,7 @@ struct Writer<'a> {
     constructed: std::collections::HashSet<Id>,
     constructor_steps: Option<[usize; 4]>,
     decls: String,
+    slot_helper: Option<String>,
     opaque: usize,
     calls: usize,
     comparisons: std::collections::HashMap<Id, condition::Source>,
@@ -460,6 +466,7 @@ impl<'a> Writer<'a> {
         consumed.extend(&analysis.context_reads);
         consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
         consumed.extend(analysis.shared_results.values().map(|b| b.metadata));
+        consumed.extend(analysis.predicates.values().map(|b| b.metadata));
         let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
         consumed.extend(lookup.retired.iter().copied());
         let cursors = cursors::plan(g, model, &analysis, &mut consumed);
@@ -499,6 +506,21 @@ impl<'a> Writer<'a> {
             let ty = ty.strip_prefix("ref ").unwrap_or(ty);
             let _ = writeln!(decls, "    {ty} __stack{n};");
         }
+        // Three uses amortize the ref-return helper declaration.
+        let slot_helper = if analysis.predicates.len() + 2 * analysis.shared_results.len() >= 3 {
+            let sig = model.signature(id);
+            let mut name = String::from("__slot");
+            while sig.contains(&name) {
+                name.push('_');
+            }
+            let _ = writeln!(
+                decls,
+                "    static unsafe ref __T {name}<__T>(nint __p) => ref global::System.Runtime.CompilerServices.Unsafe.AsRef<__T>((void*)__p);"
+            );
+            Some(name)
+        } else {
+            None
+        };
         let repeated = vector_uses(g, &mut consumed);
         Self {
             model,
@@ -530,6 +552,7 @@ impl<'a> Writer<'a> {
             signed_stores: Default::default(),
             borrowed_returns: Default::default(),
             managed_bools: Default::default(),
+            slot_helper,
             enum_results: Default::default(),
             raw_integers: Default::default(),
             field_copies: Default::default(),
@@ -642,6 +665,7 @@ impl<'a> Writer<'a> {
                 other.as_ref().map(|(_, g)| g)
             };
             let class_head = class_init.heads.contains(&index);
+            c.reload_guard = class_head && class_init.reloads.contains(&index);
             let scan = self.lookup.redirect.contains_key(&index);
             let array_test = self.array_test(b);
             let mut cleared_until = 0;
@@ -825,6 +849,25 @@ impl<'a> Writer<'a> {
                 if let Some(action) = self.stack.record.as_ref().and_then(|ops| ops.get(&i)) {
                     use crate::stack::RecordOp;
                     match action {
+                        RecordOp::Construct { method, local } => {
+                            let (method, local) = (*method, *local);
+                            let ty = self.model.ty(self.stack.typed[&local]);
+                            let (_, args) = self.arguments(op, method);
+                            let inputs = args
+                                .iter()
+                                .zip(&self.model.md.methods[method].parameters)
+                                .map(|(v, p)| {
+                                    let t = self.model.ty(p.type_index);
+                                    format!("unchecked(({t})({v}))")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            c.body.push(format!("__stack{local} = new {ty}({inputs});"));
+                        }
+                        RecordOp::Return(k) => {
+                            c.exit = Some(format!("return __stack{k};"));
+                            break;
+                        }
                         RecordOp::Skip => (),
                         RecordOp::Statement(text) => c.body.push(text.clone()),
                         RecordOp::Read(expr) => self.assign(op, 0, expr.clone(), true, &mut c),
@@ -1431,6 +1474,10 @@ impl<'a> Writer<'a> {
                 "Native.StackArg()".into()
             };
             if is_receiver {
+                if let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, 0) {
+                    receiver = format!("__stack{k}");
+                    continue;
+                }
                 if let Some(&ty) = self.analysis.checked_receivers.get(&s.ins.pc)
                     && let Some(class) = self.model.info(ty as u32).and_then(|t| t.definition)
                 {
@@ -1859,20 +1906,42 @@ impl<'a> Writer<'a> {
         (!p.is_empty() && !p.starts_with("Native.After(")).then_some(p)
     }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        let ptr = |r, ty: &str| {
+            let address = self.get(s, r);
+            match &self.slot_helper {
+                Some(name) => format!("{name}<{ty}>((nint)({address}))"),
+                None => format!(
+                    "global::System.Runtime.CompilerServices.Unsafe.AsRef<{ty}>((void*)(nint)({address}))"
+                ),
+            }
+        };
+        if let Some(binding) = self.analysis.predicates.get(&s.ins.pc) {
+            let prop = &self.model.md.properties[binding.property].name;
+            let receiver = ptr(0, &binding.owner);
+            if let Some(out) = s.written(0) {
+                self.managed_bools.insert(out);
+            }
+            let before = c.body.len();
+            self.assign(s, 0, format!("{receiver}.{prop}"), true, c);
+            if self.slot_helper.is_none()
+                && let Some(statement) = c.body.get_mut(before)
+            {
+                *statement = format!("unsafe {{ {statement} }}");
+            }
+            return;
+        }
         if let Some(binding) = self.analysis.shared_results.get(&s.ins.pc) {
             let method = ident(&self.model.md.methods[binding.method].name);
-            let ptr = |r, ty: &str| {
-                format!(
-                    "global::System.Runtime.CompilerServices.Unsafe.AsRef<{ty}>((void*)(nint)({}))",
-                    self.get(s, r)
-                )
-            };
             let receiver = ptr(0, &binding.owner);
             let result = ptr(1, &binding.result);
             // Keep the receiver an lvalue. A throwing invocation must
             // leave the destination alone and preserve receiver mutations.
-            c.body
-                .push(format!("unsafe {{ {result} = {receiver}.{method}(); }}"));
+            let call = format!("{result} = {receiver}.{method}();");
+            c.body.push(if self.slot_helper.is_some() {
+                call
+            } else {
+                format!("unsafe {{ {call} }}")
+            });
             return;
         }
         if let Some(binding) = self.analysis.shared_refs.get(&s.ins.pc) {
@@ -2433,6 +2502,14 @@ impl<'a> Writer<'a> {
                                 continue;
                             }
                         }
+                    }
+                    Action::SaveScalar(k) => {
+                        let ty = self.model.ty(self.stack.typed[&k]);
+                        c.body.push(format!(
+                            "__stack{k} = unchecked(({ty})({}));",
+                            self.arg(s, n)
+                        ));
+                        continue;
                     }
                     Action::BoxInput(ty) => {
                         // Keep the conversion at the spill and box only at

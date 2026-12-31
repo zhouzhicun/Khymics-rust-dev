@@ -27,7 +27,7 @@ fn requires_matching_helper_slot_class_and_branch() {
             Addresses::collect(&g, &f, HashMap::new(), None),
             Some(off),
             |_| helper,
-            |_| Some(1),
+            (|_| Some(1), |_: &Step, _| None),
             |_, _| false,
         );
         assert_eq!(a.heads.contains(&0), expected, "{}", g.dump());
@@ -50,7 +50,7 @@ fn plan(g: &Graph, loads: &[(usize, u8)], uses: HashMap<Id, u32>) -> Initializer
         Addresses::collect(g, &facts, uses, Some(184)),
         Some(224),
         |_| true,
-        |_| Some(7),
+        (|_| Some(7), |_: &Step, _| None),
         |_, _| false,
     )
 }
@@ -219,7 +219,7 @@ fn scheduled_field_access_requires_independent_storage() {
             Addresses::collect(&g, &f, HashMap::new(), None),
             Some(224),
             |_| true,
-            |_| Some(7),
+            (|_| Some(7), |_: &Step, _| None),
             |s, bytes| proven && s.read(19) == Some(19) && bytes == 4,
         );
         assert_eq!(a.heads.contains(&0), ok, "{}", g.dump());
@@ -333,7 +333,15 @@ fn class_identity_can_cross_distinct_registers_only_for_the_same_fixed_slot() {
             HashMap::from([(g.steps[5].written(8).unwrap(), 1)]),
             Some(184),
         );
-        let p = recognize(&g, &f, a, Some(224), |_| true, |_| Some(7), |_, _| false);
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (|_| Some(7), |_: &Step, _| None),
+            |_, _| false,
+        );
         assert_eq!(p.heads.contains(&0), ok);
     }
 }
@@ -380,7 +388,15 @@ fn a_following_mutable_reload_keeps_its_own_guard_and_the_class_merge() {
         f.classes.extend([(first, 7), (second, 7)]);
         f.class_slots.extend([(first, 88), (second, slot)]);
         let a = Addresses::collect(&g, &f, HashMap::new(), Some(184));
-        let p = recognize(&g, &f, a, Some(224), |_| true, |_| Some(7), |_, _| false);
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (|_| Some(7), |_: &Step, _| None),
+            |_, _| false,
+        );
         assert_eq!(p.heads.contains(&0), ok, "{}", g.dump());
         assert_eq!(p.loads.contains(&1), ok);
         assert!(!p.loads.contains(&6));
@@ -445,4 +461,82 @@ fn default_classes_sharing_one_table_require_complete_coverage() {
         assert_eq!(plan.defaults.len(), facts.default_classes.len());
         assert_eq!(plan.consumed.contains(&base), i == 3);
     }
+}
+
+#[test]
+fn guarded_static_reload_needs_same_memory_and_matching_nonnull_path() {
+    let check = |guard: u32, between: u32, read: u32, post: u32, slot: u64, field: usize| {
+        let g = graph(&[
+            0xf9400280, 0xf9405c08, 0xf9401908, guard, // load from static storage
+            between, 0xb940e009, 0x350000c9, 0x94000030, 0xf9400288, 0xf9405d08, read, post,
+            0xaa0803f5, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let class = g.steps[0].written(0).unwrap();
+        let after = g.steps[8].written(8).unwrap();
+        let mut f = Facts::default();
+        f.classes.extend([(class, 7), (after, 7)]);
+        f.class_slots.extend([(class, 88), (after, slot)]);
+        let used = HashMap::from([
+            (g.steps[1].written(8).unwrap(), 1),
+            (g.steps[9].written(8).unwrap(), 1),
+        ]);
+        let a = Addresses::collect(&g, &f, used, Some(184));
+        let typed = |s: &Step, _| {
+            Some(reload::Source::Static(
+                7,
+                if s.ins.pc == 40 { field } else { 1 },
+            ))
+        };
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (|_| Some(7), typed),
+            |_, _| false,
+        );
+        assert_eq!(p.heads.contains(&1), p.loads.contains(&5));
+        assert!(!p.consumed.contains(&g.steps[10].written(8).unwrap()));
+        p.heads.contains(&1)
+    };
+    let cbz = 0xb4000148; // CBZ X8, exit
+    let test = 0xb4000048;
+    let nop = 0xd503201f;
+    let read = 0xf9401908;
+    assert!(check(cbz, nop, read, test, 88, 1));
+    assert!(!check(0xb5000148, nop, read, test, 88, 1));
+    assert!(!check(cbz, nop, read, 0xb5000048, 88, 1));
+    assert!(!check(cbz, 0xf9000128, read, test, 88, 1)); // intervening write
+    assert!(!check(cbz, 0xd5033bbf, read, test, 88, 1)); // DMB ISH
+    assert!(!check(cbz, nop, read + 1024, test, 88, 1));
+    assert!(!check(cbz, nop, read, test, 96, 1));
+    assert!(!check(cbz, nop, read, test, 88, 2));
+}
+
+#[test]
+fn guarded_length_reload_requires_the_same_array_and_width() {
+    let check = |read| {
+        let g = graph(&[
+            0xb9401a88, 0xf94002a0, 0xb940e009, 0x35000069, 0x94000030, read, 0xaa0803f5,
+            0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        f.classes.insert(g.steps[1].written(0).unwrap(), 7);
+        let a = Addresses::collect(&g, &f, HashMap::new(), Some(184));
+        let typed = |_: &Step, _| Some(reload::Source::Length(20));
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (|_| Some(7), typed),
+            |_, _| false,
+        );
+        p.heads.contains(&0)
+    };
+    assert!(check(0xb9401a88));
+    assert!(!check(0xb9401aa8));
+    assert!(!check(0xf9400e88));
 }

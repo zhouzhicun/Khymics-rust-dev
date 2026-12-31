@@ -1317,3 +1317,174 @@ fn switch_edge_to_outer_continuation_stays_explicit() {
     assert_eq!(writer.private_case(1, 4, loop_region), None);
     assert!(writer.out.is_empty());
 }
+
+#[test]
+fn adjacent_null_tests_preserve_order_and_only_the_false_edge_copy() {
+    let (mut g, mut c, v) = graph(&[&[3, 1], &[3, 2], &[], &[]]);
+    c[1].condition = Some("__y is not null".to_owned());
+    c[1].body.clear();
+    g.blocks[1].phis.clear();
+    g.blocks[3].phis.clear();
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let mut w = detached_writer(&view, &c, &v);
+    w.style = Style::Cascade;
+    let r = Region {
+        end: 4,
+        then: None,
+        enclosing: None,
+        depth: 1,
+    };
+    assert_eq!(w.cascade(0, "__x is null", 3, 1, r), Some(2));
+    assert_eq!(w.labels[3], 1);
+    assert_eq!(
+        w.out,
+        "    if ((__x is null) || (__y is not null)) goto L_3;\n    p2 = v1;\n"
+    );
+}
+
+#[test]
+fn cascades_refuse_secondary_entries_dynamic_operators_and_skipped_work() {
+    for shape in 0..9 {
+        let (mut g, mut c, v) = graph(&[&[3, 1], &[3, 2], &[], &[]]);
+        c[1].condition = Some("(uint)(__x) < 3".to_owned());
+        c[1].body.clear();
+        if shape != 0 {
+            g.blocks[1].phis.clear();
+        }
+        if shape != 1 {
+            g.blocks[3].phis.clear();
+        }
+        match shape {
+            2 => g.blocks[1].preds.push(2),
+            3 => c[1].body.push("effect();".into()),
+            4 => c[1].condition = Some("__a != __b".into()),
+            5 => c[1].condition = Some("Next() is null".into()),
+            6 => c[1].class_guard = true,
+            7 => g.blocks[1].edges.swap(0, 1),
+            _ => {}
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Cascade;
+        let r = Region {
+            end: 4,
+            then: None,
+            enclosing: None,
+            depth: 1,
+        };
+        let end = w.cascade(0, "__x is null", 3, 1, r);
+        assert_eq!(end.is_some(), shape == 8);
+        if shape != 8 {
+            assert!(w.out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_cold_arm_may_leave_a_nested_region_only_with_its_original_edges() {
+    for shape in 0..4 {
+        let (mut g, c, v) = graph(&[&[3, 1], &[2], &[], &[2]]);
+        let mut r = Region {
+            end: 2,
+            then: Some(2),
+            enclosing: None,
+            depth: 2,
+        };
+        match shape {
+            1 => g.blocks[3].preds.push(2),
+            2 => {
+                r.enclosing = Some(Loop {
+                    header: 0,
+                    after: Some(2),
+                    through_inline: None,
+                })
+            }
+            3 => g.blocks[3].edges = vec![0],
+            _ => {}
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Cascade;
+        let result = w.move_guard(
+            0,
+            Guard {
+                cond: "flag",
+                reverse: false,
+            },
+            3,
+            1,
+            r,
+        );
+        if shape == 0 {
+            assert_eq!(result, Some(()));
+            assert!(w.inline[3]);
+            assert_eq!(
+                w.out.lines().map(str::trim).collect::<Vec<_>>(),
+                [
+                    "if (flag) {",
+                    "p3 = v0;",
+                    "B3;",
+                    "p2 = v3;",
+                    "goto L_2;",
+                    "}",
+                    "p1 = v0;"
+                ]
+            );
+        } else {
+            assert_eq!(result, None);
+            assert!(w.out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn moved_arm_keeps_newline_without_else_and_copies_with_else() {
+    for keep in [true, false] {
+        let (mut g, c, v) = graph(&[&[3, 1], &[2], &[], &[1]]);
+        if !keep {
+            g.blocks[1].phis.clear();
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &v);
+        w.style = Style::Cascade;
+        let r = Region {
+            end: 2,
+            then: Some(2),
+            enclosing: None,
+            depth: 1,
+        };
+        assert_eq!(
+            w.move_guard(
+                0,
+                Guard {
+                    cond: "flag",
+                    reverse: false
+                },
+                3,
+                1,
+                r
+            ),
+            Some(())
+        );
+        assert!(w.out.ends_with("}\n"));
+        assert_eq!(w.out.contains("else\n"), keep);
+        assert_eq!(w.out.contains("p1 = v0;"), keep);
+        assert_eq!(w.out.contains("p1 = v3;"), keep);
+    }
+}

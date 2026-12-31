@@ -134,6 +134,7 @@ pub struct Model<'a> {
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
     static_sources: HashMap<u32, u64>,
+    pub(crate) property_sources: HashMap<u32, u64>,
     pub(crate) getter_cache: GetterCache,
     pub(crate) static_getters: crate::infer::StaticGetters,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
@@ -411,6 +412,7 @@ impl<'a> Model<'a> {
             }
         }
         let mut static_sources = HashMap::new();
+        let mut property_sources = HashMap::new();
         let mut specializations = HashMap::new();
         let mut layout_ctors = HashMap::<u32, Vec<(u32, u64)>>::new();
         // Keep the receiver layout specific to the selected entry point.
@@ -457,6 +459,24 @@ impl<'a> Model<'a> {
                     && method.parameters.is_empty()
                 {
                     let source = static_sources.entry(spec).or_insert(addr);
+                    if *source != addr {
+                        *source = 0;
+                    }
+                }
+                // A generic struct getter can be compiled separately for
+                // each value layout. Its representative entry alone cannot
+                // establish the concrete instance's field displacements.
+                if method.flags & 0xc57 == 0x806
+                    && method.generic_container == -1
+                    && method.parameters.is_empty()
+                    && md
+                        .types
+                        .get(method.declaring_type as usize)
+                        .is_some_and(|d| {
+                            d.generic_container >= 0 && d.bitfield & 3 == 1 && d.property_count != 0
+                        })
+                {
+                    let source = property_sources.entry(spec).or_insert(addr);
                     if *source != addr {
                         *source = 0;
                     }
@@ -541,6 +561,7 @@ impl<'a> Model<'a> {
             reference_owners,
             specializations,
             static_sources,
+            property_sources,
             getter_cache: GetterCache::default(),
             static_getters: crate::infer::StaticGetters::default(),
             helpers,

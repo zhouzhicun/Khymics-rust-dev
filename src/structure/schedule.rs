@@ -249,6 +249,16 @@ impl Writer<'_> {
         if !self.track_guards || self.labels.iter().all(|&n| n < 2) {
             return (bytes, plans);
         }
+        // After collapsing a class test with a reload, its missing
+        // fast-edge assignment and branch no longer contribute to the
+        // layout savings. Allow one throw for each of the two eliminated edges of
+        // a reload diamond in the baseline. Retries use the actual limit.
+        let limit = if limit == 0 {
+            let reloads = self.codes.iter().filter(|c| c.reload_guard).count();
+            bytes + reloads * 2 * NULL_THROW.len()
+        } else {
+            limit
+        };
         let mut credit = limit.saturating_sub(bytes);
         for &(pos, mark) in &self.marks {
             if let Mark::Guard { target, padding } = mark {

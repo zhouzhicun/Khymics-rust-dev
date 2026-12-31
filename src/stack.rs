@@ -335,11 +335,14 @@ pub(crate) fn result_frames(g: &Graph) -> HashMap<u64, [i64; 3]> {
 /// address and the incoming SP. Offset agreement is required on all paths.
 /// The caller still has to prove the full width of its byref argument.
 pub(crate) fn byref_capacity(g: &Graph) -> HashMap<u64, i64> {
+    argument_capacity(g, 1)
+}
+pub(crate) fn argument_capacity(g: &Graph, reg: usize) -> HashMap<u64, i64> {
     let mut result = HashMap::new();
     walk(g, |_, i, state, _| {
         let step = &g.steps[i];
         if matches!(step.ins.flow, crate::arm64::Flow::Call(_))
-            && let (Some(sp), Some(p)) = (state.offsets[SP as usize], state.offsets[1])
+            && let (Some(sp), Some(p)) = (state.offsets[SP as usize], state.offsets[reg])
             && sp <= p
             && p < 0
             && let Some(capacity) = p.checked_neg()

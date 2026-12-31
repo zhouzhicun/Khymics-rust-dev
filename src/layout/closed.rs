@@ -195,6 +195,42 @@ pub(crate) fn shared_buffers(m: &Model<'_>, mid: usize, spec: u32) -> Option<[Bu
     {
         return None;
     }
+    let (owner, args) = receiver_storage(m, mid, spec)?;
+    let mut walker = Walker::new(m);
+    walker.bound_auto_size = true;
+    let Resolved::Type(result) = walker.substitute(d, &args, f.return_type, 0)? else {
+        return None;
+    };
+    let t = m.info(result as u32)?;
+    if t.by_ref || !closed_element(m, t) {
+        return None;
+    }
+    let out = scalar(m, t).or_else(|| walker.measure(t, None))?;
+    Some([
+        owner,
+        Buffer {
+            ty: m.ty(result),
+            size: out.bytes,
+            align: out.align,
+        },
+    ])
+}
+
+/// Resolve the exact class-only context even when the selected method
+/// does not itself use a shared return buffer.
+pub(crate) fn receiver_storage(m: &Model<'_>, mid: usize, spec: u32) -> Option<(Buffer, Vec<i32>)> {
+    let f = m.md.methods.get(mid)?;
+    let d = m.md.types.get(f.declaring_type as usize)?;
+    let c = m.md.generic_containers.get(d.generic_container as usize)?;
+    if c.owner != f.declaring_type
+        || c.is_method
+        || d.bitfield & 3 != 1
+        || d.flags & 0x30 != 0
+        || f.generic_container != -1
+        || m.native.method_spec(spec)? as usize != mid
+    {
+        return None;
+    }
     let ptrs = m.native.owner_arguments(spec, c.parameter_count)?;
     let ids = m.type_ids.get_or_init(|| m.native.type_indices());
     let args = ptrs
@@ -241,24 +277,12 @@ pub(crate) fn shared_buffers(m: &Model<'_>, mid: usize, spec: u32) -> Option<[Bu
         let name = format!("{}<{names}>", crate::model::bare(&d.name));
         (name, walker.measure_with(t, Some(&args), None)?)
     };
-    let Resolved::Type(result) = walker.substitute(d, &args, f.return_type, 0)? else {
-        return None;
-    };
-    let t = m.info(result as u32)?;
-    if t.by_ref || !closed_element(m, t) {
-        return None;
-    }
-    let out = scalar(m, t).or_else(|| walker.measure(t, None))?;
-    Some([
+    Some((
         Buffer {
             ty: owner,
             size: area.bytes,
             align: area.align,
         },
-        Buffer {
-            ty: m.ty(result),
-            size: out.bytes,
-            align: out.align,
-        },
-    ])
+        args,
+    ))
 }

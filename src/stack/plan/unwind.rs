@@ -6,7 +6,7 @@ use gimli::{CfaRule, Register, RegisterRule};
 // A compiler can put an address-taken 4- or 8-byte local in the upper
 // half of an aligned save unit. Bound *every* use of its address by the
 // callee's ABI, never by a nearby store. Keep the actual local and call.
-fn argument_bytes(g: &Graph, m: &Model<'_>, site: Site) -> Option<i64> {
+pub(super) fn argument_bytes(g: &Graph, m: &Model<'_>, site: Site) -> Option<i64> {
     use crate::helpers::libm::Operation;
     let call = &g.steps[site.i];
     let Flow::Call(target) = call.ins.flow else {

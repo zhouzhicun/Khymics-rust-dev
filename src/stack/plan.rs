@@ -1,5 +1,6 @@
 mod borrow;
 mod boxing;
+mod constructor;
 mod dynamic;
 mod forward;
 mod locals;
@@ -27,6 +28,7 @@ pub(crate) enum Action {
     Save(usize),
     SaveWord(usize),
     BoxInput(&'static str),
+    SaveScalar(usize),
     Load(usize),
     Result {
         local: usize,
@@ -437,6 +439,16 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if let (Some((m, a)), Some(id)) = (managed, id)
+            && self.constructed_return(g, plan, m, a, id).is_some()
+        {
+            return;
+        }
+        if let (Some((m, a)), Some(id)) = (managed, id)
+            && self.scalar_receiver(g, plan, m, a, id).is_some()
+        {
+            return;
+        }
         if let (Some(id), Some((m, a)), Some(facts)) = (id, managed, facts)
             && self.boxed_argument(g, plan, m, a, id, facts).is_none()
             && !facts.default_classes.is_empty()

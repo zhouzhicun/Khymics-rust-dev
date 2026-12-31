@@ -9,7 +9,7 @@ impl Writer<'_> {
         let pc = g.blocks[at].start;
         if self.style < Style::Relocate
             || at <= owner + 1
-            || at >= region.end
+            || at >= region.end && (self.style < Style::Cascade || region.enclosing.is_some())
             || self.inline[at]
             || self.labels[at] != 0
         {
@@ -26,7 +26,12 @@ impl Writer<'_> {
         // Moving a private block with a forward successor still emits
         // the outgoing edge (and any copies) at its unique use. Reserve
         // this for the candidate checked against the complete layout.
-        if b.preds != [owner]
+        if at >= region.end
+            && !g
+                .index
+                .get(&out)
+                .is_some_and(|&end| end > owner && !self.inline[end])
+            || b.preds != [owner]
             || g.blocks[owner].edges.iter().filter(|&&a| a == pc).count() != 1
             || b.switch.is_some()
             || code.switch.is_some()
@@ -63,7 +68,12 @@ impl Writer<'_> {
         }
         let d = r.depth;
         guard.emit(&mut self.out, d, None);
-        line(&mut self.out, d, "{");
+        if self.style == Style::Cascade {
+            self.out.pop();
+            self.out.push_str(" {\n");
+        } else {
+            line(&mut self.out, d, "{");
+        }
         copies(&mut self.out, d + 1, owner, at, g, self.values);
         self.write_block(at, d + 1);
         self.edge(at, out, d + 1, next, r.enclosing);

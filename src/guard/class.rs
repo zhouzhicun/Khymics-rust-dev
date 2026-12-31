@@ -9,11 +9,13 @@ use crate::{
     usage::Facts,
 };
 use std::collections::{HashMap, HashSet};
+mod reload;
 
 #[derive(Default)]
 pub(crate) struct Initializers {
     pub(crate) loads: HashSet<usize>,
     pub(crate) heads: HashSet<usize>,
+    pub(crate) reloads: HashSet<usize>,
     pub(crate) consumed: HashSet<Id>,
     pub(crate) retired_phis: Vec<Id>,
     pub(crate) defaults: HashMap<usize, &'static str>,
@@ -44,7 +46,10 @@ pub(crate) fn initializers(
         ),
         m.class_init_offset,
         known,
-        |id| analysis.class(id),
+        (
+            |id| analysis.class(id),
+            |s: &Step, bytes| reload::source(analysis, m, s, bytes),
+        ),
         // The recovered invocation is materialized at its first load.
         // The later, subsumed reads no longer separate the flag and test.
         |step, bytes| {
@@ -512,7 +517,10 @@ fn recognize(
     mut a: Addresses,
     offset: Option<i64>,
     init: impl Fn(u64) -> bool,
-    class: impl Fn(Id) -> Option<i32>,
+    (class, read): (
+        impl Fn(Id) -> Option<i32>,
+        impl Fn(&Step, i64) -> Option<reload::Source>,
+    ),
     field: impl Fn(&Step, i64) -> bool,
 ) -> Initializers {
     let mut proof = Initializers::default();
@@ -539,10 +547,10 @@ fn recognize(
             continue;
         };
         if head.edges != [join.start, arm.start]
-            || arm.edges != [join.start]
+            || arm.edges.last() != Some(&join.start)
             || arm.preds != [i]
             || !arm.phis.is_empty()
-            || !(1..=4).contains(&arm.ops.len())
+            || !(1..=6).contains(&arm.ops.len())
             || head.ops.is_empty()
             || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(join.start)
         {
@@ -589,90 +597,103 @@ fn recognize(
         {
             continue;
         }
-        let mut regs = join.phis.iter().filter(|p| p.reg != MEM);
-        match (regs.next(), reload) {
-            (None, []) if cycle.is_none() => {}
-            (Some(phi), [read, ..])
-                if regs.next().is_none() && join.preds.len() == 2 && phi.args.len() == 2 =>
-            {
-                let Some((after, _, _)) = pointer(read) else {
-                    continue;
-                };
-                let arm_arg = |pred| phi.args.iter().find(|(p, _)| *p == Some(pred)).map(|p| p.1);
-                let (Some(fast), Some(slow)) = (arm_arg(i), arm_arg(i + 1)) else {
-                    continue;
-                };
-                if a.classes.get(&after) != Some(&slot) || g.uses[after as usize] != 1 {
-                    continue;
-                }
-                // A second guard may have a user load on the slow path.
-                // Prove its flag and helper both read this merge, but do
-                // not consume either operation or force its branch.
-                let observed_by_guard = || {
-                    (i + 2..g.blocks.len().saturating_sub(1)).take(8).any(|j| {
-                        let arm = &g.blocks[j + 1];
-                        if arm.preds != [j] || arm.ops.is_empty() || g.blocks[j].ops.is_empty() {
-                            return false;
+        if cycle.is_none() && !reload.is_empty() && a.reload(g, i, slot, ops, &read).is_some() {
+            // Retain the helper, its reads, any null check and the slow
+            // incoming value. Only the flag branch becomes redundant.
+            proof.reloads.insert(i);
+        } else {
+            if arm.edges != [join.start] {
+                continue;
+            }
+            let mut regs = join.phis.iter().filter(|p| p.reg != MEM);
+            match (regs.next(), reload) {
+                (None, []) if cycle.is_none() => {}
+                (Some(phi), [read, ..])
+                    if regs.next().is_none() && join.preds.len() == 2 && phi.args.len() == 2 =>
+                {
+                    let Some((after, _, _)) = pointer(read) else {
+                        continue;
+                    };
+                    let arm_arg =
+                        |pred| phi.args.iter().find(|(p, _)| *p == Some(pred)).map(|p| p.1);
+                    let (Some(fast), Some(slow)) = (arm_arg(i), arm_arg(i + 1)) else {
+                        continue;
+                    };
+                    if a.classes.get(&after) != Some(&slot) || g.uses[after as usize] != 1 {
+                        continue;
+                    }
+                    // A second guard may have a user load on the slow path.
+                    // Prove its flag and helper both read this merge, but do
+                    // not consume either operation or force its branch.
+                    let observed_by_guard = || {
+                        (i + 2..g.blocks.len().saturating_sub(1)).take(8).any(|j| {
+                            let arm = &g.blocks[j + 1];
+                            if arm.preds != [j] || arm.ops.is_empty() || g.blocks[j].ops.is_empty()
+                            {
+                                return false;
+                            }
+                            let helper = &g.steps[arm.ops.start];
+                            helper.read(0) == Some(phi.id)
+                                && matches!(helper.ins.flow, Flow::Call(pc) if init(pc))
+                                && flag(g, j, offset, facts, &field).is_some_and(
+                                    |(load, id, cond)| {
+                                        !proof.loads.contains(&load)
+                                            && id == phi.id
+                                            && g.uses[cond as usize] == 1
+                                    },
+                                )
+                        })
+                    };
+                    match reload {
+                        [_] if cycle.is_some() && fast == klass && slow == after => {
+                            // Only the back edge and proven storage reads use the merge.
+                            // The header phi will account for its incoming uses
+                            // when the reverse walk reaches the predecessor.
+                            a.classes.insert(klass, slot);
+                            a.cover(klass, 1);
+                            a.cover(after, 1);
+                            proof.retired_phis.push(phi.id);
                         }
-                        let helper = &g.steps[arm.ops.start];
-                        helper.read(0) == Some(phi.id)
-                            && matches!(helper.ins.flow, Flow::Call(pc) if init(pc))
-                            && flag(g, j, offset, facts, &field).is_some_and(|(load, id, cond)| {
-                                !proof.loads.contains(&load)
-                                    && id == phi.id
-                                    && g.uses[cond as usize] == 1
-                            })
-                    })
-                };
-                match reload {
-                    [_] if cycle.is_some() && fast == klass && slow == after => {
-                        // Only the back edge and proven storage reads use the merge.
-                        // The header phi will account for its incoming uses
-                        // when the reverse walk reaches the predecessor.
-                        a.classes.insert(klass, slot);
-                        a.cover(klass, 1);
-                        a.cover(after, 1);
-                        proof.retired_phis.push(phi.id);
-                    }
-                    [_] if fast == klass
-                        && slow == after
-                        && a.classes.get(&phi.id) == Some(&slot)
-                        && a.retired(g, phi.id) =>
-                    {
-                        // Both incoming edges were covered when visiting the join.
-                    }
-                    [_] if fast == klass
-                        && slow == after
-                        && matches!(slot.location, Location::Fixed(_))
-                        && a.classes.get(&phi.id) == Some(&slot)
-                        && a.covered.get(&phi.id).copied().unwrap_or_default() + 2
-                            == g.uses[phi.id as usize]
-                        && observed_by_guard() =>
-                    {
-                        // Keep the second guard and all mutable field reads,
-                        // including a possible reload after a reentrant call.
-                        // The first slow edge reloads this same canonical class.
-                        a.cover(klass, 1);
-                    }
-                    [_, last]
-                        if a.retired(g, phi.id)
-                            && a.storage.get(&fast) == Some(&klass)
-                            && a.storage.get(&slow) == Some(&after)
-                            && pointer(last).is_some_and(|(id, _, _)| id == slow)
-                            && g.uses[slow as usize] == 1 =>
-                    {
-                        proof.retired_phis.push(phi.id);
-                        a.cover(after, 1);
-                        a.cover(fast, 1);
-                        a.cover(slow, 1);
-                        if a.retired(g, fast) {
+                        [_] if fast == klass
+                            && slow == after
+                            && a.classes.get(&phi.id) == Some(&slot)
+                            && a.retired(g, phi.id) =>
+                        {
+                            // Both incoming edges were covered when visiting the join.
+                        }
+                        [_] if fast == klass
+                            && slow == after
+                            && matches!(slot.location, Location::Fixed(_))
+                            && a.classes.get(&phi.id) == Some(&slot)
+                            && a.covered.get(&phi.id).copied().unwrap_or_default() + 2
+                                == g.uses[phi.id as usize]
+                            && observed_by_guard() =>
+                        {
+                            // Keep the second guard and all mutable field reads,
+                            // including a possible reload after a reentrant call.
+                            // The first slow edge reloads this same canonical class.
                             a.cover(klass, 1);
                         }
+                        [_, last]
+                            if a.retired(g, phi.id)
+                                && a.storage.get(&fast) == Some(&klass)
+                                && a.storage.get(&slow) == Some(&after)
+                                && pointer(last).is_some_and(|(id, _, _)| id == slow)
+                                && g.uses[slow as usize] == 1 =>
+                        {
+                            proof.retired_phis.push(phi.id);
+                            a.cover(after, 1);
+                            a.cover(fast, 1);
+                            a.cover(slow, 1);
+                            if a.retired(g, fast) {
+                                a.cover(klass, 1);
+                            }
+                        }
+                        _ => continue,
                     }
-                    _ => continue,
                 }
+                _ => continue,
             }
-            _ => continue,
         }
         // The class argument is consumed once per helper. Count the
         // flag address only once, after the last use of the loaded word.

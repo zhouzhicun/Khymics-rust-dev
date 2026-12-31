@@ -2,7 +2,9 @@
 //! Require the exact registered body plus a fixed, local MethodSpec operand.
 //! For shared byref calls, the receiver and the final byref both refer to the current unboxed value.
 use super::*;
+mod property;
 mod results;
+pub(crate) use property::Predicate;
 pub(crate) use results::ResultCall;
 
 pub(crate) struct Borrows {

@@ -11,7 +11,7 @@ use crate::{
 mod auto;
 pub(crate) use auto::{indirect_prefix, input_width, reference_record};
 mod closed;
-pub(crate) use closed::{Buffer, ContextClass, context_type, shared_buffers};
+pub(crate) use closed::{Buffer, ContextClass, context_type, receiver_storage, shared_buffers};
 mod invariant;
 use closed::Resolved;
 pub(crate) use invariant::{generic_reference_field, shared_fields, shared_reference_pair};
