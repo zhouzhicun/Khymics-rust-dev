@@ -1,5 +1,6 @@
 //! Inlined public accessors of private, readonly, flat floating-point values.
 //! A compatible signature alone does not authorize a private field read.
+mod outlined;
 use super::*;
 use crate::guard::class::pointer;
 use std::sync::OnceLock;
@@ -184,6 +185,10 @@ fn body(
     {
         return None;
     }
+    Some((klass, result(values, more, ptr, bits, lanes)?))
+}
+
+fn result(values: &Step, more: &[Step], ptr: Id, bits: u8, lanes: u8) -> Option<i64> {
     let mem = values.ins.memory.as_ref()?;
     let r = if bits == 32 { "s" } else { "d" };
     if values.ins.mnemonic != "ldp"
@@ -202,7 +207,7 @@ fn body(
         (3 | 4, [tail]) if tail_read(tail, ptr, mem.offset, i64::from(bits / 8), lanes, true) => {}
         _ => return None,
     }
-    Some((klass, mem.offset))
+    Some(mem.offset)
 }
 
 // A second instruction must complete the same aggregate with no gap,
@@ -361,6 +366,17 @@ impl Analysis {
         {
             return None;
         }
+        Self::static_projection(m, ty, slot, a.offset, bytes, caller)
+    }
+
+    fn static_projection(
+        m: &Model<'_>,
+        ty: i32,
+        slot: u64,
+        offset: i64,
+        bytes: i64,
+        caller: u32,
+    ) -> Option<(u32, usize, [Field; 4], u8)> {
         let owner = m.info(ty as u32)?.definition?;
         let d = m.md.types.get(owner as usize)?;
         if owner == caller
@@ -373,13 +389,13 @@ impl Analysis {
             return None;
         }
         let fs = fields(m, ty)?;
-        let f = super::nested::enclosing(fs, a.offset, bytes * 2, true)?;
+        let f = super::nested::enclosing(fs, offset, bytes * 2, true)?;
         let (bits, lanes) = m.hfa(f.ty)?;
         if !(2..=4).contains(&lanes)
             || bits != (bytes * 8) as u8
-            || f.offset != a.offset
+            || f.offset != offset
             || f.width != i64::from(lanes) * bytes
-            || super::nested::enclosing(fs, a.offset, f.width, true)?.number != f.number
+            || super::nested::enclosing(fs, offset, f.width, true)?.number != f.number
         {
             return None;
         }
@@ -407,7 +423,7 @@ impl Analysis {
         {
             *p = leaf(16 + bytes * i as i64)?;
         }
-        let prop = m.static_getters.lookup(m, owner, slot, a.offset)?;
+        let prop = m.static_getters.lookup(m, owner, slot, offset)?;
         Some((owner, prop, parts, lanes))
     }
 }

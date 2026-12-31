@@ -423,3 +423,74 @@ fn wider_argument_must_fit_completely_below_the_record() {
         assert_eq!(p.action(PC + 12, 0), Keep);
     }
 }
+
+#[test]
+fn indexed_reads_keep_their_load_and_block_overlapping_unwind_words() {
+    // With SP at -64, read one word below SP, at SP, and at LR.
+    for (base, index, load, action) in [
+        (0x910003e9, 0x92800008, 0xf8687934, Drop), // X8 = -1, LSL #3
+        (0x910023e9, 0x12800008, 0xf868d934, Drop), // W8 = -1, SXTW #3
+        (0x9100a3e9, 0x12800008, 0xf868d934, Keep), // exact LR alias
+        (0x910003e9, 0x52800088, 0xf8687934, Keep), // +4 words
+        (0x910003e9, 0x52800328, 0xf8686934, Keep), // byte +25 straddles LR
+    ] {
+        let (g, p) = check(&[base, index, load, CALL], None, |_| {});
+        assert_eq!(p.action(PC + 4, 0), action, "{}", g.dump());
+        assert_eq!(p.action(PC + 24, 0), Keep);
+        assert!(!p.silent(g.steps[4].written(9).unwrap()));
+    }
+}
+
+#[test]
+fn only_an_exact_index_can_bound_a_read() {
+    for index in [0xaa0003e8, 0x12800008, 0x92800008] {
+        // MOV X8,X0 is unknown. MOVN W8 does not sign-extend into X8.
+        let words = [0xd10103ffu32, 0x910003e9, index, 0xf8687934, 0xd65f03c0];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(PC, &bytes, |_| 0xff, 0).unwrap();
+        walk(&g, |block, i, s, _| {
+            if i == 3 {
+                let off = Scan::indexed_read(&g, Site { block, i, n: 0 }, s);
+                assert_eq!(off, (index == 0x92800008).then_some(-72));
+            }
+        });
+    }
+}
+
+#[test]
+fn lone_lr_and_payload_share_a_push_but_not_a_lifetime() {
+    let check = |push: u32, alias: u32, outgoing: Option<u64>, width: Option<i64>, row: i64| {
+        let words = [push, alias, CALL, 0xf84107fe, 0xd65f03c0];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(PC, &bytes, |_| 0xff, 0).unwrap();
+        let mut scan = Scan::default();
+        walk(&g, |block, i, s, e| {
+            scan.observe(&g, Site { block, i, n: 0 }, s, e, &|_| outgoing, None)
+        });
+        let mut plan = Plan::default();
+        let mut offsets = [None; 20];
+        offsets[11] = Some(row);
+        assert!(!scan.invalid);
+        scan.mark_overlaps();
+        scan.saved_area(&g, &mut plan, &offsets, None, |_| None, |_| width);
+        assert_eq!(plan.action(PC, 1), Keep);
+        assert_eq!(plan.action(PC + 8, 0), Keep);
+        assert_eq!(plan.action(PC, 0), plan.action(PC + 12, 0));
+        plan.action(PC, 0)
+    };
+    let push = 0xa9bf0ffe; // STP X30,X3,[SP,#-16]!
+    let payload = 0x910023e0;
+    assert_eq!(check(push, payload, Some(0), Some(8), -16), Drop);
+    assert_eq!(check(push, 0x910003e0, Some(0), Some(8), -16), Keep);
+    assert_eq!(check(push, payload, None, Some(8), -16), Keep);
+    assert_eq!(check(push, payload, Some(8), Some(8), -16), Keep);
+    assert_eq!(check(push, payload, Some(0), None, -16), Keep);
+    assert_eq!(check(push, payload, Some(0), Some(16), -16), Keep);
+    assert_eq!(check(push, payload, Some(0), Some(8), -8), Keep);
+}

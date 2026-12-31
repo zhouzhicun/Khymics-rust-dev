@@ -4,6 +4,49 @@ use super::*;
 use crate::helpers::{Helper, memory::*};
 
 impl Writer<'_> {
+    // A loaded Il2CppType* is the handle at the ABI boundary. Only the
+    // core conversion yields the System.Type object denoted by typeof(T).
+    pub(super) fn is_type_token(&self, s: &Step, id: usize, arg: &str) -> bool {
+        let m = self.model;
+        let method = &m.md.methods[id];
+        let [formal] = method.parameters.as_slice() else {
+            return false;
+        };
+        let Some(source) = s.read(0).map(|v| self.analysis.root(v)) else {
+            return false;
+        };
+        if !self.facts.type_handles.contains(&source)
+            || self.facts.derefs.get(&source).map(String::as_str) != Some(arg)
+            || method.flags & 16 == 0
+            || method.generic_container != -1
+            || !matches!(m.image(id), "mscorlib.dll" | "System.Private.CoreLib.dll")
+        {
+            return false;
+        }
+        let owner = &m.md.types[method.declaring_type as usize];
+        let (Some(handle), Some(ret)) = (
+            m.info(formal.type_index as u32),
+            m.info(method.return_type as u32),
+        ) else {
+            return false;
+        };
+        owner.namespace == "System"
+            && owner.name == "Type"
+            && !ret.by_ref
+            && ret.kind == 0x12
+            && ret.definition == Some(method.declaring_type)
+            && !handle.by_ref
+            && handle.kind == 0x11
+            && handle.definition.is_some_and(|index| {
+                let i = index as usize;
+                m.image_of_type.get(i) == m.image_of_type.get(method.declaring_type as usize)
+                    && m.md
+                        .types
+                        .get(i)
+                        .is_some_and(|t| t.name == "RuntimeTypeHandle" && t.namespace == "System")
+            })
+    }
+
     // An inline metadata publication is implicit in a managed allocation
     // or the current method's exception context. Preserve its position in
     // the listing. Never move a resolver across a memory effect or consume

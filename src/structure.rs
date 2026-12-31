@@ -3,6 +3,7 @@
 mod cascade;
 pub(crate) mod cleanup;
 mod diamonds;
+mod edges;
 mod islands;
 mod schedule;
 use crate::graph::{Block, Graph};
@@ -105,63 +106,13 @@ fn statements(dst: &mut String, depth: usize, code: &Code) {
     }
 }
 
-fn copies(
-    dst: &mut String,
-    depth: usize,
-    from: usize,
-    index: usize,
-    g: &View<'_>,
-    values: &Labels,
-) {
-    // Write the common one-copy edge in place. Keep simultaneous
-    // assignments paired in phi order, including per-edge overrides.
-    let mut pairs = g.blocks[index].phis.iter().filter_map(|phi| {
-        if phi.reg == crate::graph::MEM {
-            return None;
-        }
-        let (_, arg) = phi.args.iter().find(|(p, _)| *p == Some(from))?;
-        let left = &values[phi.id as usize];
-        let right = g
-            .edge_values
-            .get(&(g.blocks[from].start, phi.id))
-            .unwrap_or_else(|| &values[*arg as usize]);
-        (!left.is_empty() && left != right).then_some((left, right))
-    });
-    let Some((left, right)) = pairs.next() else {
-        return;
-    };
-    indent(dst, depth);
-    if let Some((second, value)) = pairs.next() {
-        dst.push('(');
-        dst.push_str(left);
-        dst.push_str(", ");
-        dst.push_str(second);
-        let mut rhs = String::with_capacity(right.len() + value.len() + 2);
-        rhs.push_str(right);
-        rhs.push_str(", ");
-        rhs.push_str(value);
-        for (l, r) in pairs {
-            dst.push_str(", ");
-            dst.push_str(l);
-            rhs.push_str(", ");
-            rhs.push_str(r);
-        }
-        dst.push_str(") = (");
-        dst.push_str(&rhs);
-        dst.push_str(");\n");
-    } else {
-        dst.push_str(left);
-        dst.push_str(" = ");
-        dst.push_str(right);
-        dst.push_str(";\n");
-    }
-}
-
 // Bound both nesting and lookahead. In particular, a series of forward jumps
 // cannot turn a large method into quadratic searches or a deep call stack.
 const MAX_DEPTH: usize = 4;
 const MAX_ARM: usize = 12;
 const MAX_LOOP: usize = 256;
+const MAX_RETRY_BLOCKS: usize = 4096;
+const DEFER_BLOCKS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Loop {
@@ -253,6 +204,7 @@ struct Writer<'a> {
     graph: &'a View<'a>,
     codes: &'a [Code],
     values: &'a Labels,
+    edges: Option<&'a edges::Plan>,
     loop_ends: &'a [usize],
     inline: Vec<bool>,
     cleanup: bool,
@@ -379,7 +331,13 @@ impl Writer<'_> {
     ) {
         if let Some(index) = next
             .filter(|&i| self.graph.blocks[i].start == to)
-            .or_else(|| self.graph.index.get(&to).copied())
+            .or_else(|| {
+                if self.graph.blocks[from].edges.first() == Some(&to) {
+                    self.first_target(from)
+                } else {
+                    self.graph.index.get(&to).copied()
+                }
+            })
         {
             self.local_edge(from, index, depth, next, enclosing);
         } else {
@@ -401,7 +359,7 @@ impl Writer<'_> {
         next: Option<usize>,
         enclosing: Option<Loop>,
     ) -> bool {
-        copies(&mut self.out, depth, from, index, self.graph, self.values);
+        self.copies(depth, from, index);
         if self.inline[index] {
             self.write_block(index, depth);
             self.exit(depth, self.codes[index].exit.as_deref());
@@ -460,7 +418,7 @@ impl Writer<'_> {
         } else {
             line(&mut self.out, d, "{");
         }
-        copies(&mut self.out, d + 1, owner, start, self.graph, self.values);
+        self.copies(d + 1, owner, start);
         self.region(
             start,
             Region {
@@ -525,8 +483,8 @@ impl Writer<'_> {
         let d = r.depth;
         // A branch over a second private arm to a common successor.
         // The second arm cannot have an entrance from inside the first.
-        if let [pc] = g.blocks[t - 1].edges.as_slice()
-            && let Some(&join) = g.index.get(pc)
+        if g.blocks[t - 1].edges.len() == 1
+            && let Some(join) = self.first_target(t - 1)
             && join > t
             && join <= r.end
             && join - t <= span
@@ -565,7 +523,7 @@ impl Writer<'_> {
         // A direct path to the join may have its own copies. Keep the
         // original positive condition for this single (tuple) assignment.
         // If the private arm always exits, emit those copies after the guard.
-        let has_phis = !g.blocks[t].phis.is_empty();
+        let has_phis = g.blocks[t].phis.iter().any(|p| p.reg != crate::graph::MEM);
         let reaches_join = has_phis && g.blocks[a..t].iter().any(|b| b.edges.contains(&taken));
         let arm = Region { then: Some(t), ..r };
         if reaches_join {
@@ -576,7 +534,7 @@ impl Writer<'_> {
             }
             .emit(&mut self.out, d, None);
             let body = self.out.len();
-            copies(&mut self.out, d + 1, i, t, g, self.values);
+            self.copies(d + 1, i, t);
             if self.out.len() != body {
                 if self.style == Style::Brief {
                     self.join_copy(body, d + 1);
@@ -594,7 +552,7 @@ impl Writer<'_> {
         .emit(&mut self.out, d, None);
         self.arm(i, a, t, arm);
         if has_phis && !reaches_join {
-            copies(&mut self.out, d, i, t, g, self.values);
+            self.copies(d, i, t);
         }
         Some(t)
     }
@@ -797,7 +755,7 @@ impl Writer<'_> {
         }
         self.write_block(a, depth);
         if compact && r.next(i + 1) == Some(end) {
-            copies(&mut self.out, depth, a, end, g, self.values);
+            self.copies(depth, a, end);
             line(&mut self.out, depth, "break;");
         } else {
             self.edge(a, target, depth, None, None);
@@ -973,7 +931,7 @@ impl Writer<'_> {
                         && let Some(&start) = g.index.get(pc)
                         && let Some(&end) = ends.get(&start)
                     {
-                        copies(&mut self.out, body_depth, i, start, g, self.values);
+                        self.copies(body_depth, i, start);
                         self.region(
                             start,
                             Region {
@@ -1061,7 +1019,7 @@ impl Writer<'_> {
             {
                 // Reuse this lookup for region discovery, motion, compact
                 // guards and edge copies. A reversed guard uses the other arm.
-                let target = g.index.get(taken).copied();
+                let target = self.first_target(i);
                 if let Some(t) = target
                     && let Some(end) = self.branch(i, cond, t, *fall, r)
                 {
@@ -1177,7 +1135,7 @@ impl Writer<'_> {
                 }
                 self.edge(i, no, d, next, r.enclosing);
             } else if let [t] = g.blocks[i].edges.as_slice()
-                && (self.style < Style::Relocate || self.move_jump(i, *t, r).is_none())
+                && (self.style < Style::Relocate || self.move_jump(i, r).is_none())
             {
                 // A private inlined terminal has no statement at its
                 // original position. An unconditional fallthrough can
@@ -1313,7 +1271,13 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
 fn render_region(graph: &View<'_>, codes: &[Code], values: &Labels, cleanup: bool) -> String {
     // Small regions often need just one layout. Avoid a second table
     // and an extra copy into the final buffer in this common case.
-    render_layout(graph, codes, values, cleanup, graph.blocks.len() >= 64)
+    render_layout(
+        graph,
+        codes,
+        values,
+        cleanup,
+        graph.blocks.len() >= DEFER_BLOCKS,
+    )
 }
 
 fn plain_return(exit: &str) -> bool {
@@ -1427,6 +1391,10 @@ fn render_layout(
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
+    // Repeated layouts use the same branch targets and the same
+    // parallel assignment for each original incoming edge. Avoid
+    // retaining extra text on graphs too large for the retry search.
+    let edges = (defer && n <= MAX_RETRY_BLOCKS).then(|| edges::Plan::new(graph, values));
     let sizes = if defer {
         codes.iter().map(measure_body).collect::<Vec<_>>()
     } else {
@@ -1442,6 +1410,7 @@ fn render_layout(
             codes,
             values,
             loop_ends: &loop_ends,
+            edges: edges.as_ref(),
             inline,
             cleanup,
             style,
@@ -1573,7 +1542,7 @@ fn render_layout(
     // Never explore more layouts in a huge graph. Only the private
     // switch and guard candidates need snapshots of the unmoved blocks.
     let cases = baseline_jumps > 1
-        && n <= 4096
+        && n <= MAX_RETRY_BLOCKS
         && graph
             .blocks
             .iter()
@@ -1585,8 +1554,9 @@ fn render_layout(
         }
         any
     });
-    let retry = (baseline_jumps > 1 && n <= 4096 && (may_relocate || track_guards || cases))
-        .then(|| inline.clone());
+    let retry =
+        (baseline_jumps > 1 && n <= MAX_RETRY_BLOCKS && (may_relocate || track_guards || cases))
+            .then(|| inline.clone());
     // Compare the actual final texts after all guard and label savings.
     // Jump counts come from live edges, never from strings or comments.
     let choose = |writer: Writer<'_>, bytes: usize| {

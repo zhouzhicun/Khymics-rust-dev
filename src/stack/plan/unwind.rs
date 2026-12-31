@@ -764,24 +764,50 @@ impl Scan {
         }
         // The lifetime pass consumes descending addresses.
         saves.sort_unstable_by_key(|&(start, _, _)| std::cmp::Reverse(start));
-        // A lone LR or D-register spill may leave the high half of a
-        // 16-byte allocation for an application slot. Never retire the gap.
-        let mut boundary = 0;
-        for &(start, slot, _) in &saves {
-            if slot.end != boundary
-                && !((Some(start) == offsets[11] || slot.view == b'd')
-                    && start % 16 == 0
-                    && slot.end + 8 == boundary
-                    && slot
-                        .sites
-                        .iter()
-                        .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1))))
+        // In a one-unit frame STP may save LR alongside an application
+        // argument. Require an exact push and pop, no outgoing stack
+        // window and bounded uses of the upper word (checked above).
+        // Only the LR lane belongs to the unwind record.
+        if let [(-16, slot, _)] = saves.as_slice() {
+            let [save, restore] = slot.sites.as_slice() else {
+                return None;
+            };
+            let push = &g.steps[save.i].ins;
+            let pop = &g.steps[restore.i].ins;
+            if g.blocks.len() != 1
+                || self.call_sp != Some(-16)
+                || save.i != 0
+                || save.n != 0
+                || push.word & !0x7c00 != 0xa9bf03fe
+                || pop.word != 0xf84107fe
+                || !self.unbounded.is_empty()
+                || self.outgoing_end.is_some()
+                || self.arguments.is_empty()
+                || self.arguments.iter().any(|&(_, a)| !(-8..0).contains(&a))
+                || !self.pointer_slots.is_empty()
             {
                 return None;
             }
-            boundary = start;
+        } else {
+            // A lone LR or D-register spill may leave the high half of a
+            // 16-byte allocation for an application slot. Never retire the gap.
+            let mut boundary = 0;
+            for &(start, slot, _) in &saves {
+                if slot.end != boundary
+                    && !((Some(start) == offsets[11] || slot.view == b'd')
+                        && start % 16 == 0
+                        && slot.end + 8 == boundary
+                        && slot
+                            .sites
+                            .iter()
+                            .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1))))
+                {
+                    return None;
+                }
+                boundary = start;
+            }
         }
-        if saves.len() < 2 || uninitialized(g, &saves, &self.pops) != 0 {
+        if uninitialized(g, &saves, &self.pops) != 0 {
             return None;
         }
         for (_, slot, _) in saves {

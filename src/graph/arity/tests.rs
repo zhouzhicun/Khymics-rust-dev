@@ -119,3 +119,28 @@ fn context_queries_stop_only_when_the_requested_register_is_dead_on_all_paths() 
     assert_eq!(check(&branch), Some(bit(3)));
     assert_eq!(check(&[0xf9000003, 0xaa1f03e3, CALL]), Some(bit(3)));
 }
+
+#[test]
+fn overwrite_only_simd_reads_sources_before_killing_the_destination() {
+    for op in [0x0e20d400, 0x0ea0d400, 0x2e20dc00, 0x2e20fc00] {
+        for shape in [0, 0x40000000, 0x40400000] {
+            let f = leaf(&[op | shape | (5 << 16) | (2 << 5) | 3, RET]).unwrap();
+            assert_eq!(f.reads, bit(V0 + 2) | bit(V0 + 5));
+            assert_eq!(f.preserved & bit(V0 + 3), 0);
+        }
+        assert!(vector_accesses(op | 0x00400000).is_none());
+    }
+    let f = leaf(&[
+        0x2e22dc21, // fmul v1.2s,v1.2s,v2.2s
+        0x5e0c0423, // mov s3,v1.s[1]
+        0x0e040464, // dup v4.2s,v3.s[0]
+        0x2e24fc81, // fdiv v1.2s,v4.2s,v4.2s
+        RET,
+    ])
+    .unwrap();
+    assert_eq!(f.reads, bit(V0 + 1) | bit(V0 + 2));
+    assert_eq!(f.preserved & (bit(V0 + 1) | bit(V0 + 3) | bit(V0 + 4)), 0);
+    for w in [0x4e041c00, 0x0e080400, 0x0e000400, 0x4e20cc00, 0x4f829021] {
+        assert!(vector_accesses(w).is_none());
+    }
+}

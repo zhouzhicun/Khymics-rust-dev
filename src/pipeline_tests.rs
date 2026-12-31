@@ -2368,3 +2368,78 @@ fn d_stack_word_projects_both_inputs_of_indexed_scalar_product() {
         "{text}"
     );
 }
+
+#[test]
+fn variable_bit_mask_keeps_the_shift_register_width() {
+    // mov w8,#1; lsl x0,x8,x1. Count 52 must not wrap to 20.
+    for (word, wide) in [(0x9ac12100, true), (0x1ac12100, false)] {
+        let mut input = example(&[0x52800028, word, 0xd65f03c0]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        let result = if wide { 0x0a0000u64 } else { 0x080000u64 };
+        input.elf[0x838..0x840].copy_from_slice(&result.to_le_bytes());
+        let mut m = Model::load(&input).unwrap();
+        m.md.methods[0].return_type = 17;
+        let src = recover(&m, 0, 128, false).unwrap().source;
+        assert_eq!(src.contains("1L <<"), wide, "{src}");
+        assert!(
+            src.contains(if wide {
+                "1L << unchecked((int)(arg))"
+            } else {
+                "1 << arg"
+            }),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn runtime_type_token_requires_the_exact_core_signature_and_a_loaded_handle() {
+    let mut input = example(&[0xf9400008, 0xaa0803e0, 0x9400007e, 0xd65f03c0]);
+    input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    input.elf[0x830..0x838].copy_from_slice(&1u64.to_le_bytes());
+    input.elf[0x838..0x840].copy_from_slice(&0x110000u64.to_le_bytes());
+    // Add a second v31 definition and register its two native tables.
+    input.metadata = crate::metadata::tests::fixture_with_value_type();
+    for offset in [0x550, 0x560] {
+        input.elf[offset..offset + 8].copy_from_slice(&2u64.to_le_bytes());
+    }
+    let mut m = Model::load(&input).unwrap();
+    for (t, name) in m.md.types.iter_mut().zip(["Type", "RuntimeTypeHandle"]) {
+        t.namespace = "System".into();
+        t.name = name.into();
+    }
+    let mut called = m.md.methods[0].clone();
+    called.name = "GetTypeFromHandle".into();
+    called.flags |= 16;
+    called.return_type = 16;
+    called.parameters[0].type_index = 17;
+    called.generic_container = -1;
+    m.md.methods.push(called);
+    m.addresses.push(Some(0x4300));
+    m.address_map
+        .insert(0x4300, crate::model::AddressMethods::Single(1));
+    for (image, param, load, ok) in [
+        ("mscorlib.dll", 17, true, true),
+        ("Game.dll", 17, true, false),
+        ("mscorlib.dll", 16, true, false),
+        ("mscorlib.dll", 17, false, false),
+    ] {
+        m.md.images[0].name = image.into();
+        m.md.methods[1].parameters[0].type_index = param;
+        let g = crate::graph::Graph::build(0x4100, &input.elf[0x100..0x110], |_| 1, 1).unwrap();
+        let mut facts = crate::usage::Facts::default();
+        let id = g.steps[0].written(8).unwrap();
+        if load {
+            facts.derefs.insert(id, "typeof(int)".into());
+            facts.type_handles.insert(id);
+        } else {
+            facts.slots.insert(id, "typeof(int)".into());
+        }
+        let analysis = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        let src = crate::emit::render(&m, &g, 0, facts, analysis).unwrap().0;
+        assert_eq!(!src.contains("GetTypeFromHandle("), ok, "{src}");
+        if ok {
+            assert!(src.contains("typeof(int)"), "{src}");
+        }
+    }
+}

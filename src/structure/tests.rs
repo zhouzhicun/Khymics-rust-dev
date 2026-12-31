@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 #[test]
 fn deep_edge_copies_keep_cycles_and_per_edge_values() {
-    let (mut g, _, _) = graph(&[&[1], &[]]);
+    let (mut g, c, _) = graph(&[&[1], &[]]);
     let values = ["a", "b", "c", "d", "mem"].map(str::to_owned).to_vec();
     g.blocks[1].phis = [1, 2, 3, 3, 0]
         .into_iter()
@@ -21,8 +21,9 @@ fn deep_edge_copies_keep_cycles_and_per_edge_values() {
         blocks: &g.blocks,
         index: &g.index,
     };
-    let mut dst = String::new();
-    copies(&mut dst, 10, 0, 1, &view, &values);
+    let mut w = detached_writer(&view, &c, &values);
+    w.copies(10, 0, 1);
+    let mut dst = w.out;
     line(&mut dst, 9, "break;");
     assert_eq!(
         dst,
@@ -102,14 +103,17 @@ fn check_copies(edges: &[&[usize]], copies: bool) -> String {
         }
     }
     let source = structure(&g, &codes, &values);
-    // Exercise deferred emission on every generated graph too, with
-    // and without edge copies, even below the normal size threshold.
+    // Compare eager and planned layouts on every generated graph,
+    // with and without edge copies, regardless of the size threshold.
     let view = View {
         blocks: &g.blocks,
         index: &g.index,
         edge_values: &EdgeValues::new(),
     };
-    assert_eq!(source, render_layout(&view, &codes, &values, false, true));
+    assert_eq!(
+        source,
+        render_layout(&view, &codes, &values, false, g.blocks.len() < DEFER_BLOCKS)
+    );
     let mut rows = Vec::new();
     for row in source.lines().map(str::trim) {
         // Split only the explicit brace arrangements used by compact
@@ -1151,6 +1155,7 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         codes,
         values,
         loop_ends: &[0; 16],
+        edges: None,
         inline: vec![false; n],
         cleanup: false,
         style: Style::Diamonds,
@@ -1770,4 +1775,61 @@ fn adjacent_primitive_cast_guards_can_short_circuit_in_a_separate_retry() {
             assert!(w.out.is_empty());
         }
     }
+}
+
+#[test]
+fn edge_plan_handles_entry_backedges_wide_reordered_phis_and_missing_local_targets() {
+    let mut incoming: Vec<&[usize]> = vec![&[0]; 20];
+    incoming[0] = &[300];
+    let (mut g, c, values) = graph(&incoming);
+    let entry = &mut g.blocks[0];
+    entry.phis[0].args.insert(0, (None, 0));
+    let mut second = entry.phis[0].clone();
+    second.id = 1;
+    second.reg = 1;
+    second.args[1..].reverse();
+    entry.phis.push(second);
+    // Neither argument list matches this projected predecessor order.
+    entry.preds.rotate_left(4);
+    let overrides = EdgeValues::from([
+        ((7, 0), "custom".to_owned()),
+        ((8, 0), "p0".to_owned()),
+        ((8, 1), "p1".to_owned()),
+    ]);
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &overrides,
+    };
+    let plan = edges::Plan::new(&view, &values);
+    let mut planned = detached_writer(&view, &c, &values);
+    planned.edges = Some(&plan);
+    assert_eq!(planned.first_target(0), None);
+    for from in (1..incoming.len()).rev() {
+        assert_eq!(planned.first_target(from), Some(0));
+        for depth in [0, 1, 5] {
+            planned.out.clear();
+            planned.copies(depth, from, 0);
+            let expected = if from == 8 {
+                String::new()
+            } else {
+                let a = if from == 7 {
+                    "custom".to_owned()
+                } else {
+                    format!("v{from}")
+                };
+                format!("{}(p0, p1) = ({a}, v{from});\n", " ".repeat(4 * depth))
+            };
+            assert_eq!(planned.out, expected);
+        }
+    }
+}
+
+#[test]
+fn planned_wide_join_preserves_each_conditional_edge() {
+    let mut branches: Vec<Vec<usize>> = (0..31).map(|i| vec![32, i + 1]).collect();
+    branches.push(vec![32]);
+    branches.push(vec![]);
+    let edges = branches.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    check(&edges);
 }

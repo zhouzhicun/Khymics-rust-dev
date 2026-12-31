@@ -82,6 +82,8 @@ pub(crate) struct Facts {
     // A slot address fetched via a fixed, read-only relocation. The
     // metadata *in* the slot remains mutable and is never implied here.
     pub fixed_slot_addresses: HashSet<Id>,
+    // Dereferenced Il2CppType* tokens only. Slot addresses and class pointers differ.
+    pub type_handles: HashSet<Id>,
     // String publication is keyed by the slot VA, never by text equality.
     pub literal_slots: HashMap<Id, u64>,
     pub selected_strings: HashSet<Id>,
@@ -461,6 +463,9 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                     if addr.fixed || addr.via_relro {
                         f.class_slots.insert(dst, va);
                     }
+                }
+                2 if addr.fixed || addr.via_relro => {
+                    f.type_handles.insert(dst);
                 }
                 3 => {
                     f.methods.insert(dst, idx as usize);

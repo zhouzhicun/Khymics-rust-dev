@@ -436,6 +436,14 @@ bin=./target/release/khymics
 - [标量装箱](src/stack/plan/boxing/expressions.rs)核对同一栈槽的所有写入、地址传递和调用的栈参数占用。成对加载按目标寄存器确定字段，浮点常量需要只读区证据。无法证明来源时保留相关槽的原生操作。
 - [控制流布局](src/structure.rs)对不返回的原生调用检查生成的 C# 在调用后还能到达哪条语句。只有所有此类出口都能保留后继时才比较额外布局。对共享出口的相邻条件保留短路求值顺序。折叠跨块初始化后，只有字节数、行数、标签和跳转同时减少时，才允许其他语句使用被消除分支原有的那一层缩进。
 
+### 类型句柄、静态属性与控制流布局复用
+
+- [类初始化](src/guard/class.rs)核对快速分支和慢调用持有的同一类指针。无返回值的初始化可以在慢路径用一次完整的 64 位复制传入 X0。保留其他使用者仍需要的指针和表地址。允许跨过已解析的托管数组元素访问，保持读写和异常相对顺序。
+- [类型句柄](src/emit/runtime.rs)只有在原始参数来自已解引用的类型令牌，且目标是核心库的 System.Type.GetTypeFromHandle(RuntimeTypeHandle) 时，才直接输出 typeof(T)。[变长左移](src/emit.rs)为 64 位寄存器中的小整数常量指定 long 宽度，防止 C# 把移位量按 32 取模。
+- [静态属性](src/infer/static_value/outlined.rs)对照已注册的访问器、独立函数体和静态字段来源，恢复同构浮点聚合的返回寄存器。[参数分析](src/graph/arity.rs)区分 SIMD 的完整覆盖、读写同一寄存器和不确定依赖。
+- [栈保存区](src/stack/plan/unwind.rs)在有展开记录时按索引的扩展方式、步长与实际访问宽度检查重叠。保留带索引的读取和相邻应用数据。
+- [布局候选](src/structure/edges.rs)复用当前控制流图的边目标和按前驱区分的并行赋值。布局确定后再应用缩进。前驱顺序变化时重新按编号匹配，跳转表仍按实际目标查询。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

@@ -143,7 +143,7 @@ fn guarded_adapters_preserve_both_class_and_context_results() {
     ] {
         let words = vec![load, test, 0x94000030, join, 0xaa1303fe, 0xd65f03c0];
         let p = guard_wrapper(words.clone(), |_| {});
-        assert_eq!(p.guarded.get(&2), Some(&0x200), "{load:x}");
+        assert_eq!(p.guarded.get(&2).map(|p| p.0), Some(0x200), "{load:x}");
         assert!(p.heads.contains(&0) && p.loads.contains(&0));
         assert!(p.retired_phis.is_empty());
         for (i, xor) in [
@@ -201,6 +201,9 @@ fn scheduled_field_access_requires_independent_storage() {
     for (op, proven, ok) in [
         (0xb9005e7f, true, true), // str wzr,[x19,#92]
         (0xb9005e7f, false, false),
+        (0xbc2a7a60, true, true), // str s0,[x19,x10,lsl #2]
+        (0xbc2a7a60, false, false),
+        (0xb8287bff, false, false), // sp with an arbitrary index
         (0xb90007ff, false, true),  // str wzr,[sp,#4]
         (0xb8004e7f, true, false),  // base writeback
         (0x94000080, true, false),  // call
@@ -432,7 +435,7 @@ fn default_class_covers_only_private_reads_and_confirmed_initializers() {
         facts.default_classes.push((class, Some(base), "Boolean"));
         let mut plan = Initializers::default();
         plan.wrappers(&g, &HashMap::from([((0xd4, 0xb940e000), 0x200)]));
-        assert_eq!(plan.guarded.get(&5), Some(&0x200));
+        assert_eq!(plan.guarded.get(&5), Some(&(0x200, class)));
         plan.defaults(&g, &facts, &HashMap::from([(0x200, helper)]));
         assert_eq!(
             plan.defaults.get(&5).copied(),
@@ -562,4 +565,39 @@ fn constant_reload_requires_a_published_literal_and_the_original_slot() {
     f.literal_slots.insert(0, 0x5000);
     f.derefs.insert(id, "\"other\"".into());
     assert_eq!(reload::literal(&g, &f, s), None);
+}
+
+#[test]
+fn guarded_default_tracks_the_pointer_copied_into_the_call_register() {
+    use crate::helpers::Helper;
+    let init = Helper::new("il2cpp_codegen_runtime_class_init_guarded", 1, false);
+    for (copy, extra, fold, typed) in [
+        (0xaa0803e0, 0xd503201f, true, true),
+        (0xaa0803e0, 0xaa0803f4, true, false), // the class is also saved
+        (0xaa0703e0, 0xd503201f, false, false), // another argument
+        (0x2a0803e0, 0xd503201f, false, false), // truncated
+        (0xaa0807e0, 0xd503201f, false, false), // shifted
+        (0xaa0803e1, 0xd503201f, false, false), // wrong destination
+    ] {
+        let g = graph(&[
+            0xf9400293, 0xf9401668, extra, 0xb940e109, 0x35000069, copy, 0x94000030, 0xaa1503fe,
+            0xd65f03c0,
+        ]);
+        let base = g.steps[0].written(19).unwrap();
+        let class = g.steps[1].written(8).unwrap();
+        let mut facts = Facts::default();
+        facts.default_classes.push((class, Some(base), "Boolean"));
+        let mut plan = Initializers::default();
+        plan.wrappers(&g, &HashMap::from([((0xd8, 0xb940e000), 0x200)]));
+        assert_eq!(plan.heads.contains(&0), fold, "{copy:x} {}", g.dump());
+        assert_eq!(plan.guarded.contains_key(&6), fold);
+        assert_eq!(plan.expanded_arms.contains(&0), fold);
+        plan.defaults(&g, &facts, &HashMap::from([(0x200, init)]));
+        assert_eq!(plan.defaults.get(&6).copied(), typed.then_some("Boolean"));
+        assert_eq!(plan.consumed.contains(&base), typed);
+        assert_eq!(plan.consumed.contains(&class), typed);
+        if typed {
+            assert!(plan.consumed.contains(&g.steps[5].written(0).unwrap()));
+        }
+    }
 }

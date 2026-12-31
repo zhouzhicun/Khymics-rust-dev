@@ -185,6 +185,7 @@ struct Scan {
     addresses: HashMap<Id, Id>,
     live: HashSet<Id>,
     invalid: bool,
+    indexed: bool,
     unbounded: Vec<usize>,
     arguments: Vec<(Site, i64)>,
     highest_escape: Option<i64>,
@@ -237,6 +238,42 @@ fn direct_result(m: &Model<'_>, target: u64) -> bool {
 }
 
 impl Scan {
+    // Resolve an indexed read only for the unwind-slot overlap check. Its
+    // original addressing expression, including reads below the current
+    // SP, must remain in the lifted program. No forwarding or promotion.
+    fn indexed_read(g: &Graph, site: Site, state: &State) -> Option<i64> {
+        let step = &g.steps[site.i];
+        let ins = &step.ins;
+        let mem = ins.memory.as_ref()?;
+        if mem.writeback || mem.post_index || !ins.mnemonic.starts_with("ld") {
+            return None;
+        }
+        let (width, 1) = layout(ins)? else {
+            return None;
+        };
+        let start = state.get(&mem.base)?;
+        let r = reg(mem.index.as_deref()?)?;
+        let id = step.read(r)?;
+        let def = g.steps[..site.i]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|op| op.written(r) == Some(id))?;
+        if !matches!(def.ins.mnemonic.as_str(), "movz" | "movn") {
+            return None;
+        }
+        let mut values = crate::fold::Constants::default();
+        // An unshifted MOVZ records bits without requesting a new
+        // textual expression. Query the recorded value, not the formatter.
+        values.fold(def, r);
+        let index = u64::try_from(values.bits(id)?).ok()?;
+        let (addr, _) = mem.address(start as u64, index);
+        let addr = addr as i64;
+        // Keep the range within a small signed displacement. Do not use
+        // unsigned wraparound or distant addresses as isolation evidence.
+        (addr.abs_diff(start) <= 65536 && addr.checked_add(width)? <= 0).then_some(addr)
+    }
+
     fn observe(
         &mut self,
         g: &Graph,
@@ -354,6 +391,17 @@ impl Scan {
             }
         }
         if let Some(mem) = &ins.memory {
+            if !self.invalid
+                && base.is_some_and(derived)
+                && e.address.is_none()
+                && !mem.index.as_deref().and_then(reg).is_some_and(derived)
+                && let Some(start) = Self::indexed_read(g, site, state)
+            {
+                self.indexed = true;
+                self.access(g, site, start);
+                self.slots.get_mut(&start).unwrap().blocked = true;
+                return;
+            }
             self.invalid |= base.is_some_and(derived) && e.address.is_none()
                 || mem.index.as_deref().and_then(reg).is_some_and(derived)
                 || e.address.is_some_and(|a| a < 0) && e.local.is_none();
@@ -447,6 +495,14 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if self.indexed {
+            if self.returns > 0
+                && let Some((m, a)) = managed
+            {
+                self.unwind_saves(g, m, plan, a, facts);
+            }
+            return;
+        }
         if let (Some((m, a)), Some(id), Some(facts)) = (managed, id, facts)
             && !facts.fixed_specs.is_empty()
             && self.closed_constructor(g, plan, m, a, id, facts).is_some()

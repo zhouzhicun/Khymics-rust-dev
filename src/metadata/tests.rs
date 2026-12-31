@@ -50,6 +50,14 @@ fn name_cache_never_accepts_a_utf8_continuation_or_invalid_alias() {
 // One image, one type, one field, one method, one parameter. The member
 // indices include all-ones sentinels at each possible encoded width.
 pub(crate) fn fixture(version: u32, ty_width: usize) -> Vec<u8> {
+    fixture_rows(version, ty_width, false)
+}
+
+pub(crate) fn fixture_with_value_type() -> Vec<u8> {
+    fixture_rows(31, 4, true)
+}
+
+fn fixture_rows(version: u32, ty_width: usize, extra_value: bool) -> Vec<u8> {
     let compact = version >= 38;
     let index = if compact { 1 } else { 4 };
     let stride = if compact { 12 } else { 8 };
@@ -117,11 +125,21 @@ pub(crate) fn fixture(version: u32, ty_width: usize) -> Vec<u8> {
     }
     put(ty, 0, 4);
     put(ty, 0x02000001, 4);
+    if extra_value {
+        // The extra v31 type has no members and its own byval type index.
+        let mut value = ty.clone();
+        value[8..12].copy_from_slice(&17u32.to_le_bytes());
+        let end = value.len();
+        value[end - 24..end - 8].fill(0);
+        value[end - 8..end - 4].copy_from_slice(&1u32.to_le_bytes());
+        value[end - 4..].copy_from_slice(&0x02000002u32.to_le_bytes());
+        ty.extend(value);
+    }
     let image = &mut sections[20];
     put(image, 1, 4);
     put(image, 0, 4);
     put(image, 0, index);
-    put(image, 1, 4);
+    put(image, 1 + u32::from(extra_value), 4);
     put(image, u32::MAX, index);
     put(image, 0, 4);
     for n in [u32::MAX, 1, 0, 0] {

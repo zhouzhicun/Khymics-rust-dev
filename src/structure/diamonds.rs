@@ -7,7 +7,7 @@ impl Writer<'_> {
     fn straight(&self, i: usize) -> Option<usize> {
         let b = &self.graph.blocks[i];
         let c = &self.codes[i];
-        let [out] = b.edges.as_slice() else {
+        let [_] = b.edges.as_slice() else {
             return None;
         };
         if self.inline[i]
@@ -21,7 +21,7 @@ impl Writer<'_> {
         {
             return None;
         }
-        self.graph.index.get(out).copied()
+        self.first_target(i)
     }
     pub(super) fn separated_diamond(
         &mut self,
@@ -132,22 +132,8 @@ impl Writer<'_> {
             return false;
         }
         let body = self.out.len();
-        copies(
-            &mut self.out,
-            r.depth + 1,
-            owner,
-            start,
-            self.graph,
-            self.values,
-        );
-        copies(
-            &mut self.out,
-            r.depth + 1,
-            start,
-            join,
-            self.graph,
-            self.values,
-        );
+        self.copies(r.depth + 1, owner, start);
+        self.copies(r.depth + 1, start, join);
         if self.join_copy(body, r.depth + 1) {
             true
         } else {
@@ -252,7 +238,7 @@ impl Writer<'_> {
         }
         .emit(&mut self.out, r.depth, None);
         self.arm(i, t, t + 1, r);
-        copies(&mut self.out, r.depth, i, a, g, self.values);
+        self.copies(r.depth, i, a);
         self.write_block(a, r.depth);
         self.edge(a, g.blocks[a].edges[0], r.depth, None, None);
         Some(t + 1)

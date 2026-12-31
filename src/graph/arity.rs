@@ -30,13 +30,40 @@ impl Summary {
     }
 }
 
+// AdvSIMD: only instructions that overwrite the architectural destination.
+// An element source still reads its whole incoming register for this proof.
+// Never treat INS, indexed arithmetic or a fused accumulator as a full kill.
+fn vector_accesses(w: u32) -> Option<(u128, u128)> {
+    let lane = |r: u32| bit(V0 + (r & 31) as Reg);
+    let dst = lane(w);
+    let lhs = lane(w >> 5);
+    // FP three-same: FADD, FSUB, FMUL, FDIV. Q=0 / sz=1 is reserved.
+    if matches!(
+        w & 0xbfa0_fc00,
+        0x0e20_d400 | 0x0ea0_d400 | 0x2e20_dc00 | 0x2e20_fc00
+    ) && w & 0x4040_0000 != 0x0040_0000
+    {
+        return Some((lhs | lane(w >> 16), dst));
+    }
+    // DUP (element), including its scalar MOV alias. The least significant
+    // set bit in imm5 is the element-size selector. Require S or D.
+    let size = ((w >> 16) & 31).trailing_zeros();
+    match (w & 0xffe0_fc00, size) {
+        (0x0e00_0400, 2) | (0x4e00_0400 | 0x5e00_0400, 2 | 3) => Some((lhs, dst)),
+        _ => None,
+    }
+}
+
 fn accesses(ins: &Instruction) -> Option<(u128, u128)> {
+    if ins.op == Op::Vector {
+        return vector_accesses(ins.word);
+    }
     // MRS Xt, TPIDR_EL0 has no incoming integer or vector operand.
     if ins.word & !31 == 0xd53b_d040 {
         return Some((0, bit((ins.word & 31) as u8)));
     }
     match ins.op {
-        Op::Opaque | Op::Atomic | Op::Vector | Op::VectorShift | Op::Trap => return None,
+        Op::Opaque | Op::Atomic | Op::VectorShift | Op::Trap => return None,
         Op::Load | Op::Store
             if !matches!(
                 ins.mnemonic.as_str(),

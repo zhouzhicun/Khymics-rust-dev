@@ -225,6 +225,7 @@ pub(crate) struct Analysis {
     pub(crate) has_registered_static: bool,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub(crate) aggregate_operators: HashMap<u64, (i32, &'static str)>,
+    pub(crate) static_accessors: HashMap<u64, usize>,
     pub(crate) field_getters: HashMap<u64, (String, usize)>,
     pub(crate) predicates: HashMap<u64, shared_refs::Predicate>,
     pub(crate) shared_results: HashMap<u64, shared_refs::ResultCall>,
@@ -1176,6 +1177,7 @@ impl Analysis {
         a.bind_reference_copies(g, m, facts);
         a.bind_context_methods(g, m, facts);
         a.bind_invokers(g, m, method);
+        a.bind_static_accessors(g, m, method);
         a.track_static_joins(g, facts);
         a
     }

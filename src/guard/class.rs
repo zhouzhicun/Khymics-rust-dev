@@ -15,11 +15,12 @@ mod reload;
 pub(crate) struct Initializers {
     pub(crate) loads: HashSet<usize>,
     pub(crate) heads: HashSet<usize>,
-    pub(crate) reloads: HashSet<usize>,
+    pub(crate) expanded_arms: HashSet<usize>,
     pub(crate) consumed: HashSet<Id>,
     pub(crate) retired_phis: Vec<Id>,
     pub(crate) defaults: HashMap<usize, &'static str>,
-    pub(crate) guarded: HashMap<usize, u64>,
+    // Call step -> (validated wrapper address, original SSA pointer).
+    pub(crate) guarded: HashMap<usize, (u64, Id)>,
 }
 pub(crate) fn initializers(
     g: &Graph,
@@ -64,6 +65,14 @@ pub(crate) fn initializers(
             // A paired read is safe only when the *whole* access was proved.
             if step.ins.mnemonic == "ldp" {
                 return analysis.static_reads.contains_key(&step.ins.pc);
+            }
+            // A register index can address an arbitrary byte. Only a
+            // verified managed array element is disjoint from class state.
+            if step.ins.memory.as_ref().is_some_and(|m| m.index.is_some()) {
+                return matches!(
+                    analysis.access(m, step, 0, bytes),
+                    Some(crate::infer::Access::Index { .. })
+                );
             }
             folded.contains(&step.ins.pc)
                 || analysis.static_reads.contains_key(&step.ins.pc)
@@ -117,11 +126,12 @@ impl Initializers {
             let Some(arg) = s.read(0) else {
                 continue;
             };
-            let Some((_, _, uses)) = pending.get_mut(&arg) else {
+            let guarded = self.guarded.get(&i);
+            let &(entry, source) = guarded.unwrap_or(&(t, arg));
+            let Some((_, _, uses)) = pending.get_mut(&source) else {
                 continue;
             };
-            let guarded = self.guarded.get(&i);
-            let Some(h) = helpers.get(guarded.unwrap_or(&t)) else {
+            let Some(h) = helpers.get(&entry) else {
                 continue;
             };
             if h.args != 1
@@ -134,15 +144,18 @@ impl Initializers {
                 continue;
             }
             *uses += 1 + u32::from(guarded.is_some());
-            calls.push((i, arg));
+            calls.push((i, source, arg));
         }
         let mut bases = HashMap::<Id, u32>::new();
-        for (i, id) in calls {
+        for (i, id, arg) in calls {
             let (base, ty, uses) = pending[&id];
             if g.uses[id as usize] != uses {
                 continue;
             }
             self.defaults.insert(i, ty);
+            if arg != id {
+                self.consumed.insert(arg);
+            }
             if self.consumed.insert(id)
                 && let Some(src) = base
             {
@@ -168,7 +181,7 @@ impl Initializers {
             let [head, arm, join] = window else {
                 unreachable!()
             };
-            if arm.ops.len() != 1
+            if !(1..=2).contains(&arm.ops.len())
                 || head.ops.len() < 2
                 || self.heads.contains(&i)
                 || head.edges != [join.start, arm.start]
@@ -179,7 +192,8 @@ impl Initializers {
             {
                 continue;
             }
-            let call = &g.steps[arm.ops.start];
+            let site = arm.ops.end - 1;
+            let call = &g.steps[site];
             let Flow::Call(slow) = call.ins.flow else {
                 continue;
             };
@@ -191,13 +205,21 @@ impl Initializers {
                 continue;
             };
             let reg = (w & 31) as u8;
-            let Some(arg) = call.read(0) else { continue };
+
             let returns = match w & 0xffc00000 {
                 0x39400000 if test.ins.word & 0xfff80000 == 0x37000000 => true,
                 0xf9400000 if test.ins.word >> 24 == 0xb5 => true,
                 0xb9400000 if test.ins.word >> 24 == 0x35 => false,
                 _ => continue,
             };
+            // A void cctor wrapper does not rely on the fast edge's X0.
+            // Returning wrappers still require their original argument in X0.
+            let arg = match &g.steps[arm.ops.clone()] {
+                [call] => call.read(0),
+                [copy, call] if !returns => copied_argument(g, copy, call),
+                _ => None,
+            };
+            let Some(arg) = arg else { continue };
             if test.ins.flow != Flow::Conditional(join.start)
                 || reg == 31
                 || test.ins.word & 31 != u32::from(reg)
@@ -240,9 +262,27 @@ impl Initializers {
             }
             self.heads.insert(i);
             self.loads.insert(index);
-            self.guarded.insert(arm.ops.start, entry);
+            self.guarded.insert(site, (entry, arg));
+            // The layout budget also loses the two edges of a copy arm.
+            if site != arm.ops.start {
+                self.expanded_arms.insert(i);
+            }
         }
     }
+}
+
+// ORR X0, XZR, Xm (MOV X0, Xm). Do not look through a W move, shift,
+// alternate destination or a copy that survives into another use.
+fn copied_argument(g: &Graph, copy: &Step, call: &Step) -> Option<Id> {
+    let word = copy.ins.word;
+    if word & !0x1f0000 != 0xaa0003e0 {
+        return None;
+    }
+    let id = copy.written(0)?;
+    if g.uses[id as usize] != 1 || call.read(0) != Some(id) {
+        return None;
+    }
+    copy.read(((word >> 16) & 31) as u8)
 }
 
 // Equality of a displayed type name is insufficient. In particular the
@@ -418,8 +458,7 @@ fn scheduled(s: &Step, field: &impl Fn(&Step, i64) -> bool) -> bool {
     };
     !mem.writeback
         && !mem.post_index
-        && mem.index.is_none()
-        && ((mem.base == "sp" && mem.offset >= 0) || field(s, bytes))
+        && ((mem.base == "sp" && mem.index.is_none() && mem.offset >= 0) || field(s, bytes))
 }
 
 // Clang can hoist the completed-state read across ordinary calculations
@@ -579,13 +618,7 @@ fn recognize(
         if let [copy, rest @ ..] = ops
             && copy.ins.mnemonic == "mov"
         {
-            // ORR X0, XZR, Xm (MOV X0, Xm), no shift or narrowing.
-            if copy.ins.word & !0x1f0000 != 0xaa0003e0
-                || copy.read(((copy.ins.word >> 16) & 31) as u8) != Some(klass)
-                || !copy.written(0).is_some_and(|id| {
-                    g.uses[id as usize] == 1 && rest.first().and_then(|s| s.read(0)) == Some(id)
-                })
-            {
+            if rest.first().and_then(|call| copied_argument(g, copy, call)) != Some(klass) {
                 continue;
             }
             ops = rest;
@@ -608,7 +641,7 @@ fn recognize(
         if cycle.is_none() && !reload.is_empty() && a.reload(g, i, slot, ops, &read).is_some() {
             // Retain the helper, its reads, any null check and the slow
             // incoming value. Only the flag branch becomes redundant.
-            proof.reloads.insert(i);
+            proof.expanded_arms.insert(i);
         } else {
             if arm.edges != [join.start] {
                 continue;

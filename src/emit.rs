@@ -684,7 +684,7 @@ impl<'a> Writer<'a> {
                 other.as_ref().map(|(_, g)| g)
             };
             let class_head = class_init.heads.contains(&index);
-            c.reload_guard = class_head && class_init.reloads.contains(&index);
+            c.reload_guard = class_head && class_init.expanded_arms.contains(&index);
             let scan = self.lookup.redirect.contains_key(&index);
             let array_test = self.array_test(b);
             let mut cleared_until = 0;
@@ -960,7 +960,7 @@ impl<'a> Writer<'a> {
                     self.test_element(op, array, &mut c);
                 } else if let Some(ty) = class_init.defaults.get(&i) {
                     c.body.push(format!("System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(global::System.{ty}).TypeHandle);"));
-                } else if let Some(&entry) = class_init.guarded.get(&i) {
+                } else if let Some(&(entry, _)) = class_init.guarded.get(&i) {
                     self.call(op, Some(entry), &mut c);
                 } else if !matches!(op.ins.flow, Flow::Call(_))
                     || !(barriers.contains(&i) || self.paired_barrier(b, i, &mut c))
@@ -1628,7 +1628,17 @@ impl<'a> Writer<'a> {
     }
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
+        if let Some(&property) = self.analysis.static_accessors.get(&s.ins.pc) {
+            let name = &self.model.md.properties[property].name;
+            return format!("{}.{name}", self.model.ty(m.return_type));
+        }
         let (mut receiver, args) = self.arguments(s, id);
+        if m.name == "GetTypeFromHandle"
+            && let [arg] = args.as_slice()
+            && self.is_type_token(s, id, arg)
+        {
+            return arg.clone();
+        }
         if s.ins.flow == Flow::JumpIndirect
             && self
                 .analysis
@@ -2205,12 +2215,26 @@ impl<'a> Writer<'a> {
             if mask == 3 {
                 self.pair_result(s, m.return_type, text, c);
             } else if let Some((_, count)) = self.model.hfa(m.return_type) {
-                let result = format!("__result_{:X}", s.ins.pc);
                 if (0..count).any(|n| {
                     s.written(V0 + n)
                         .is_some_and(|v| self.g.uses[v as usize] != 0)
                 }) {
-                    let _ = writeln!(self.decls, "    dynamic {result};");
+                    // A proven static getter has a concrete owner and a
+                    // closed HFA result. Evaluate it once even with split uses.
+                    let (local_type, result) = if let Some(group) = s.written(V0)
+                        && self.analysis.static_accessors.contains_key(&s.ins.pc)
+                    {
+                        (
+                            std::borrow::Cow::Owned(self.model.ty(m.return_type)),
+                            format!("__prop{group}"),
+                        )
+                    } else {
+                        (
+                            std::borrow::Cow::Borrowed("dynamic"),
+                            format!("__result_{:X}", s.ins.pc),
+                        )
+                    };
+                    let _ = writeln!(self.decls, "    {local_type} {result};");
                     c.body.push(format!("{result} = {text};"));
                     if let Some(group) = s.written(V0) {
                         self.aggregates
@@ -3470,6 +3494,14 @@ impl<'a> Writer<'a> {
                         // C# masks the shift by the left operand width.
                         // At these distances only the low 32 input bits survive.
                         format!("(unchecked((ulong)(uint)({a})) << {b})")
+                    } else if op == "lsl"
+                        && dest.starts_with('x')
+                        && ins.operands.get(2).and_then(|v| reg(v)).is_some()
+                        && let Some(value @ 0..=0xffff_ffff) = imm(&a)
+                    {
+                        // A W constant consumed by LSLV X still needs a
+                        // 64-bit left operand. C# masks an int count by 31.
+                        format!("({value}L << unchecked((int)({b})))")
                     } else if op == "orr"
                         && dest.starts_with('x')
                         && let Some(n) = ins
