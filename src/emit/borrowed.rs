@@ -67,12 +67,68 @@ impl Writer<'_> {
             }
         })
     }
-    pub(super) fn borrowed_select(&self, s: &Step, left: &str, right: &str) -> Option<String> {
-        if self.stack.reference_loads.is_empty() {
+    // A private CSEL feeding a field through a two-input join can
+    // select the same reference as the bypass or the zero register.
+    // Demand the exact type at both the input and the only consumer.
+    fn stored_reference_arm(&self, s: &Step) -> Option<usize> {
+        let [dst, a, b, _] = s.ins.operands.as_slice() else {
+            return None;
+        };
+        if !dst.starts_with('x') || s.ins.mnemonic != "csel" {
             return None;
         }
-        let arm = null_arm(s, self.borrowed_outputs(), |id| {
-            self.stack.reference_loads.contains(&self.analysis.root(id))
+        let (which, other) = match (a.as_str(), b.as_str()) {
+            ("xzr", other) => (1, other),
+            (other, "xzr") => (2, other),
+            _ => return None,
+        };
+        let r = reg(dst)?;
+        let selected = s.written(r)?;
+        let value = s.read(reg(other)?)?;
+        if self.g.uses[selected as usize] != 1 || !other.starts_with('x') {
+            return None;
+        }
+        let ty = self.analysis.ty(value)?;
+        if !crate::infer::reference(self.model, self.model.info(ty as u32)?) {
+            return None;
+        }
+        let join = &self.g.blocks[*self.g.index.get(&(s.ins.pc + 4))?];
+        let phi = join.phis.iter().find(|p| p.reg == r)?;
+        let [(_, x), (_, y)] = *phi.args.as_slice() else {
+            return None;
+        };
+        if !((x == value && y == selected) || (y == value && x == selected))
+            || self.g.uses[phi.id as usize] != 1
+        {
+            return None;
+        }
+        let store = self.g.steps.get(join.ops.start)?;
+        if store.ins.op != Op::Store
+            || store.ins.operands.first()? != dst
+            || store.read(r) != Some(phi.id)
+            || crate::stack::layout(&store.ins)? != (8, 1)
+        {
+            return None;
+        }
+        let target = self
+            .model
+            .info(self.managed_access(store, 0, 8)?.1 as u32)?;
+        let source = self.model.info(ty as u32)?;
+        (!target.by_ref
+            && !source.by_ref
+            && target.kind == source.kind
+            && target.data == source.data)
+            .then_some(which)
+    }
+
+    pub(super) fn borrowed_select(&self, s: &Step, left: &str, right: &str) -> Option<String> {
+        let arm = self.stored_reference_arm(s).or_else(|| {
+            if self.stack.reference_loads.is_empty() {
+                return None;
+            }
+            null_arm(s, self.borrowed_outputs(), |id| {
+                self.stack.reference_loads.contains(&self.analysis.root(id))
+            })
         })?;
         let (a, b) = if arm == 1 {
             ("null", right)

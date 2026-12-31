@@ -1,6 +1,7 @@
 //! Propagate types on SSA identities before rendering. A disagreement at
 //! a join kills the fact. No inference depends on emitted variable names.
 mod abstract_slots;
+mod aggregate_operator;
 mod checked_cast;
 pub(crate) use checked_cast::Destination as CastDestination;
 mod context;
@@ -223,6 +224,7 @@ pub(crate) struct Analysis {
     // values, on the other hand, must still be checked at the match site.
     pub(crate) has_registered_static: bool,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
+    pub(crate) aggregate_operators: HashMap<u64, (i32, &'static str)>,
     pub(crate) field_getters: HashMap<u64, (String, usize)>,
     pub(crate) predicates: HashMap<u64, shared_refs::Predicate>,
     pub(crate) shared_results: HashMap<u64, shared_refs::ResultCall>,
@@ -308,6 +310,20 @@ impl Analysis {
         }
         Some(a)
     }
+    // An array store and its card mark can compute the element address
+    // independently, adding the header before or after the scaled index.
+    // Require the very same SSA root, index, extension and byte offset.
+    pub(crate) fn indexed_element_address(&self, store: &Step, slot: Id) -> bool {
+        let Some(a) = self.memory(store, 0, 8) else {
+            return false;
+        };
+        let b = self.origin(slot);
+        matches!(a.index, Some((_, 3, _)))
+            && a.index == b.index
+            && a.root == b.root
+            && a.offset == b.offset
+    }
+
     fn track(&mut self, g: &Graph) {
         // A large field can exceed the immediate displacement of LDRB
         // or STRB. Remember only MOVZ definitions actually used as indices.

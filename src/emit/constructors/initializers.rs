@@ -180,13 +180,14 @@ impl Writer<'_> {
                     value.to_owned()
                 } else {
                     let element = ty.strip_suffix("[]")?;
+                    let (base, ranks) = crate::emit::arrays::allocation_parts(element);
                     let count = value
-                        .strip_prefix(&format!("new {element}[(uint)("))?
+                        .strip_suffix(ranks)?
+                        .strip_prefix(&format!("new {base}[(uint)("))?
                         .strip_suffix(")]")?
                         .parse::<u32>()
                         .ok()?;
-                    let base = element.trim_end_matches("[]");
-                    format!("new {base}[{count}]{}", &element[base.len()..])
+                    format!("new {base}[{count}]{ranks}")
                 }
             } else {
                 constant(info.kind, value)?

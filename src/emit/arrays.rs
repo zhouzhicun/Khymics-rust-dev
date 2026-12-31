@@ -3,6 +3,29 @@
 //! array or move initialization across observable code.
 use super::*;
 
+// In an array creation expression the sized dimension comes before
+// all trailing array ranks. Brackets inside a generic argument stay put.
+pub(super) fn allocation_parts(element: &str) -> (&str, &str) {
+    let mut n = element.len();
+    while let Some(prefix) = element[..n].strip_suffix(']') {
+        let Some((base, commas)) = prefix.rsplit_once('[') else {
+            break;
+        };
+        if !commas.bytes().all(|c| c == b',') {
+            break;
+        }
+        n = base.len();
+    }
+    element.split_at(n)
+}
+
+#[test]
+fn array_rank_follows_sized_dimension() {
+    assert_eq!(allocation_parts("float[]"), ("float", "[]"));
+    assert_eq!(allocation_parts("T<int[]>[,][]"), ("T<int[]>", "[,][]"));
+    assert_eq!(allocation_parts("T<int[]>"), ("T<int[]>", ""));
+}
+
 fn runtime(m: &Model<'_>, id: usize) -> Option<()> {
     let f = m.md.methods.get(id)?;
     let owner = m.md.types.get(f.declaring_type as usize)?;

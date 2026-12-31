@@ -19,7 +19,7 @@ pub(super) struct Layout {
     pub(super) removed_lines: usize,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     pub(super) fn jump(&mut self, depth: usize, target: usize) {
         self.labels[target] += 1;
         let start = self.out.len();
@@ -137,10 +137,10 @@ impl Writer<'_> {
     }
 
     pub(super) fn finish(self, bytes: usize) -> String {
-        self.measured(bytes, false).0
+        self.measured(bytes, false).0.render()
     }
 
-    pub(super) fn measured(self, bytes: usize, count: bool) -> (String, usize) {
+    pub(super) fn measured(self, bytes: usize, count: bool) -> (Candidate<'a>, usize) {
         self.with_limit(bytes, count, None)
             .expect("unbounded layout")
     }
@@ -150,15 +150,15 @@ impl Writer<'_> {
         bytes: usize,
         count: bool,
         bounds: Option<(usize, usize, bool)>,
-    ) -> Option<(String, usize)> {
+    ) -> Option<(Candidate<'a>, usize)> {
         let limit = bounds.map_or(0, |b| b.0);
         let bytes = self.actual_size(bytes);
         if self.layout.is_none() && self.extra_bytes == 0 && bytes == self.out.len() {
-            return Some((self.out, 0));
+            return Some((Candidate::new(self, bytes, HashMap::new()), 0));
         }
         // Compaction can exactly pay for all the live labels. Check
         // the raw-buffer fast path above, before subtracting its savings.
-        let (bytes, mut expansions) = self.compact_guards(bytes, limit);
+        let (bytes, expansions) = self.compact_guards(bytes, limit);
         let jumps = if count || bounds.is_some() {
             self.labels.iter().sum::<usize>() - expansions.values().map(|p| p.copies).sum::<usize>()
         } else {
@@ -172,6 +172,91 @@ impl Writer<'_> {
         }) {
             return None;
         }
+        Some((Candidate::new(self, bytes, expansions), jumps))
+    }
+}
+
+// Keep a compact control skeleton until the winning candidate is known.
+// The guard expansion plan stays immutable during all comparisons.
+pub(super) struct Candidate<'a> {
+    w: Writer<'a>,
+    bytes: usize,
+    expansions: HashMap<usize, Terminal>,
+    shape: std::cell::OnceCell<Shape>,
+}
+impl LayoutScore for Candidate<'_> {
+    fn len(&self) -> usize {
+        self.bytes
+    }
+    fn shape(&self) -> Shape {
+        *self.shape.get_or_init(|| self.measure())
+    }
+}
+impl<'a> Candidate<'a> {
+    fn new(w: Writer<'a>, bytes: usize, expansions: HashMap<usize, Terminal>) -> Self {
+        Self {
+            w,
+            bytes,
+            expansions,
+            shape: Default::default(),
+        }
+    }
+    fn measure(&self) -> Shape {
+        let w = &self.w;
+        if self.bytes == 0 {
+            return Shape::default();
+        }
+        let mut shape = Shape {
+            depth: w.deepest,
+            lines: w.extra_lines,
+            labels: w.embedded_labels,
+        };
+        // Guard fusion deletes just the second line, which might have
+        // been the deepest one. The offsets are in pre-schedule order.
+        if !self.expansions.is_empty() && w.style < Style::Guarded {
+            let mut skip = w.marks.iter().filter_map(|&(pos, mark)| match mark {
+                Mark::Guard { padding: 1.., .. } => Some(pos + 1),
+                _ => None,
+            });
+            let mut at = 0;
+            let mut next = skip.next();
+            for line in w.out.split_terminator('\n') {
+                if Some(at) == next {
+                    next = skip.next();
+                } else {
+                    shape.add(line);
+                }
+                at += line.len() + 1;
+            }
+        } else {
+            for line in w.out.split_terminator('\n') {
+                shape.add(line);
+            }
+        }
+        // Other removed lines are method-level transfers or throws.
+        // The remaining guard is at least as deep as either.
+        let removed = self.expansions.values().filter(|p| p.remove).count();
+        let labels = w.labels.iter().filter(|&&n| n > 0).count() - removed;
+        shape.labels += labels;
+        shape.lines += labels;
+        shape.lines -= removed + w.layout.as_ref().map_or(0, |layout| layout.removed_lines);
+        shape
+    }
+    pub(super) fn render(self) -> String {
+        #[cfg(test)]
+        let expected = self.shape();
+        let Self {
+            w,
+            bytes,
+            mut expansions,
+            ..
+        } = self;
+        if w.layout.is_none() && w.extra_bytes == 0 && w.out.len() == bytes && expansions.is_empty()
+        {
+            #[cfg(test)]
+            assert_eq!(expected, Shape::text(&w.out));
+            return w.out;
+        }
         let mut result = String::with_capacity(bytes);
         let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
             for &(pos, mark) in marks {
@@ -179,34 +264,34 @@ impl Writer<'_> {
                 debug_assert!(pos <= end);
                 match mark {
                     Mark::Guard { target, padding } if !expansions.is_empty() => {
-                        result.push_str(&self.out[at..pos]);
+                        result.push_str(&w.out[at..pos]);
                         result.push(' ');
                         at = pos + 1 + usize::from(padding);
-                        if self.labels[target] >= 2
+                        if w.labels[target] >= 2
                             && let Some(plan) = expansions.get_mut(&target)
                             && plan.copies != 0
                         {
                             plan.copies -= 1;
-                            result.push_str(self.codes[target].exit.as_deref().unwrap());
+                            result.push_str(w.codes[target].exit.as_deref().unwrap());
                             at += plan.width;
                         }
                     }
                     Mark::Label(index)
-                        if self.labels[index] >= 2
+                        if w.labels[index] >= 2
                             && expansions.get(&index).is_some_and(|p| p.remove) =>
                     {
-                        result.push_str(&self.out[at..pos]);
-                        at = pos + 5 + self.codes[index].exit.as_ref().unwrap().len();
+                        result.push_str(&w.out[at..pos]);
+                        at = pos + 5 + w.codes[index].exit.as_ref().unwrap().len();
                     }
-                    Mark::Label(index) if self.labels[index] != 0 => {
-                        result.push_str(&self.out[at..pos]);
-                        let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
+                    Mark::Label(index) if w.labels[index] != 0 => {
+                        result.push_str(&w.out[at..pos]);
+                        let _ = writeln!(result, "L_{:X}:", w.graph.blocks[index].start);
                         at = pos;
                     }
                     Mark::Body { index, depth } => {
-                        debug_assert!(pos < end && self.out.as_bytes()[pos] == b'\n');
-                        result.push_str(&self.out[at..pos]);
-                        for s in &self.codes[index].body {
+                        debug_assert!(pos < end && w.out.as_bytes()[pos] == b'\n');
+                        result.push_str(&w.out[at..pos]);
+                        for s in &w.codes[index].body {
                             line(&mut result, usize::from(depth), s);
                         }
                         at = pos + 1;
@@ -214,23 +299,21 @@ impl Writer<'_> {
                     _ => {}
                 }
             }
-            result.push_str(&self.out[at..end]);
+            result.push_str(&w.out[at..end]);
         };
-        if let Some(plan) = self.layout {
-            for (i, end) in plan
-                .order
-                .into_iter()
-                .chain([(self.stops.len(), self.out.len())])
-            {
-                let start = if i == 0 { 0 } else { self.stops[i - 1].end };
-                let limit = plan.first.get(i + 1).copied().unwrap_or(self.marks.len());
-                append(start, end, &self.marks[plan.first[i]..limit]);
+        if let Some(plan) = w.layout {
+            for (i, end) in plan.order.into_iter().chain([(w.stops.len(), w.out.len())]) {
+                let start = if i == 0 { 0 } else { w.stops[i - 1].end };
+                let limit = plan.first.get(i + 1).copied().unwrap_or(w.marks.len());
+                append(start, end, &w.marks[plan.first[i]..limit]);
             }
         } else {
-            append(0, self.out.len(), &self.marks);
+            append(0, w.out.len(), &w.marks);
         }
         debug_assert_eq!(result.len(), bytes);
-        Some((result, jumps))
+        #[cfg(test)]
+        assert_eq!(expected, Shape::text(&result));
+        result
     }
 }
 
@@ -256,8 +339,13 @@ impl Writer<'_> {
         // layout savings. Allow one throw for each of the two eliminated edges of
         // a reload diamond in the baseline. Retries use the actual limit.
         let limit = if limit == 0 {
-            let reloads = self.codes.iter().filter(|c| c.reload_guard).count();
-            bytes + reloads * 2 * NULL_THROW.len()
+            // Count only the fixed part of a removed indexed card mark,
+            // never the inferred address length, indentation or label.
+            let mark = "Native.il2cpp_codegen_write_barrier_dirty();".len();
+            self.codes.iter().fold(bytes, |n, c| {
+                n + usize::from(c.reload_guard) * 2 * NULL_THROW.len()
+                    + usize::from(c.indexed_marks) * mark
+            })
         } else {
             limit
         };

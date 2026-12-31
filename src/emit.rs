@@ -119,8 +119,12 @@ pub(crate) fn recover_member(
     let mut analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
     analysis.direct_pairs(&mut graph, model, id, &facts);
     analysis.bind_shared_results(&graph, model, &facts);
+    analysis.bind_aggregate_operators(&mut graph, model, &facts);
     let incoming = model.param_mask(&model.md.methods[id]);
     let unresolved = graph.refine_arguments(incoming, |s| {
+        if analysis.aggregate_operators.contains_key(&s.ins.pc) {
+            return Some((bit(0) | bit(1) | bit(8), 0));
+        }
         if analysis.shared_results.contains_key(&s.ins.pc) {
             // X0 is the unboxed receiver, X1 the destination. The fixed
             // MethodInfo in X2 is already part of the binding.
@@ -510,6 +514,7 @@ impl<'a> Writer<'a> {
         // Three uses amortize the ref-return helper declaration.
         let slot_helper = if analysis.predicates.len()
             + analysis.field_getters.len()
+            + 3 * analysis.aggregate_operators.len()
             + 2 * analysis.shared_results.len()
             >= 3
         {
@@ -613,7 +618,7 @@ impl<'a> Writer<'a> {
             &self.analysis,
             self.model.md.methods[self.id].declaring_type,
             addresses,
-            &inline.removed,
+            (&inline.removed, guard.is_some()),
         );
         class_init.heads.extend(inline.heads);
         class_init.retired_phis.extend(inline.phis);
@@ -854,6 +859,32 @@ impl<'a> Writer<'a> {
                 if let Some(action) = self.stack.record.as_ref().and_then(|ops| ops.get(&i)) {
                     use crate::stack::RecordOp;
                     match action {
+                        RecordOp::Closed { local, inputs } => {
+                            let ty = self.model.ty(self.stack.typed[local]);
+                            let args = inputs
+                                .iter()
+                                .enumerate()
+                                .map(|(k, &(id, formal))| {
+                                    let t = self.model.ty(formal);
+                                    let r = if self.stack.scalar_input == Some(id) {
+                                        V0
+                                    } else {
+                                        1 + k as Reg
+                                    };
+                                    let v = self.values[id as usize].as_str();
+                                    if v.is_empty() {
+                                        return format!("Native.Input(\"{}\")", name(r));
+                                    }
+                                    if t == "bool" {
+                                        format!("global::System.Convert.ToBoolean({v})")
+                                    } else {
+                                        format!("unchecked(({t})({v}))")
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            c.body.push(format!("__stack{local} = new {ty}({args});"));
+                        }
                         RecordOp::Construct { method, local } => {
                             let (method, local) = (*method, *local);
                             let ty = self.model.ty(self.stack.typed[&local]);
@@ -921,7 +952,7 @@ impl<'a> Writer<'a> {
                 } else if let Some(&entry) = class_init.guarded.get(&i) {
                     self.call(op, Some(entry), &mut c);
                 } else if !matches!(op.ins.flow, Flow::Call(_))
-                    || !(barriers.contains(&i) || self.paired_barrier(b, i))
+                    || !(barriers.contains(&i) || self.paired_barrier(b, i, &mut c))
                 {
                     self.step(op, &mut c);
                 }
@@ -941,7 +972,7 @@ impl<'a> Writer<'a> {
                     let tail = if matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
                         && ((initialized && base == Some(last))
                             || barriers.contains(&last)
-                            || self.paired_barrier(b, last))
+                            || self.paired_barrier(b, last, &mut c))
                     {
                         "return;".to_owned()
                     } else {
@@ -1161,7 +1192,9 @@ impl<'a> Writer<'a> {
         if self.consumed.contains(&id) {
             return;
         }
-        if self.g.uses[i] == 0 {
+        // A closed scalar constructor can consume V0 even when its open
+        // VAR signature counted only X1 (the hidden MethodInfo).
+        if self.g.uses[i] == 0 && self.stack.scalar_input != Some(id) {
             if effect {
                 c.body.push(format!("_ = {expr};"))
             }
@@ -1800,7 +1833,8 @@ impl<'a> Writer<'a> {
                 } else {
                     args[1].clone()
                 };
-                return Some((format!("new {element}[{length}]"), true, t));
+                let (base, ranks) = arrays::allocation_parts(element);
+                return Some((format!("new {base}[{length}]{ranks}"), true, t));
             }
             if helper.name == "il2cpp_object_new" {
                 // Allocation does not run a constructor.
@@ -1923,6 +1957,12 @@ impl<'a> Writer<'a> {
                 ),
             }
         };
+        if let Some(&(ty, op)) = self.analysis.aggregate_operators.get(&s.ins.pc) {
+            let name = self.model.ty(ty);
+            let (a, b, out) = (ptr(0, &name), ptr(1, &name), ptr(8, &name));
+            c.body.push(format!("{out} = {a} {op} {b};"));
+            return;
+        }
         if let Some((ty, prop)) = self.analysis.field_getters.get(&s.ins.pc) {
             let prop = &self.model.md.properties[*prop].name;
             let receiver = ptr(0, ty);

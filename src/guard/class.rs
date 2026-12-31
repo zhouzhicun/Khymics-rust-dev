@@ -28,7 +28,7 @@ pub(crate) fn initializers(
     analysis: &Analysis,
     caller: u32,
     addresses: HashMap<Id, u32>,
-    folded: &HashSet<u64>,
+    (folded, has_entry_guard): (&HashSet<u64>, bool),
 ) -> Initializers {
     let known = |pc| {
         m.helpers
@@ -48,7 +48,15 @@ pub(crate) fn initializers(
         known,
         (
             |id| analysis.class(id),
-            |s: &Step, bytes| reload::source(analysis, m, s, bytes),
+            |s: &Step, bytes| {
+                reload::source(analysis, m, s, bytes).or_else(|| {
+                    if has_entry_guard && bytes == 8 {
+                        reload::literal(g, facts, s)
+                    } else {
+                        None
+                    }
+                })
+            },
         ),
         // The recovered invocation is materialized at its first load.
         // The later, subsumed reads no longer separate the flag and test.

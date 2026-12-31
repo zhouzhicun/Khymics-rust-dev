@@ -1160,6 +1160,7 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         sizes: &[],
         extra_bytes: 0,
         extra_lines: 0,
+        embedded_labels: 0,
         deepest: 0,
         labels: vec![0; n],
         stops: vec![],
@@ -1580,7 +1581,7 @@ fn a_tuple_copy_is_still_a_single_parallel_assignment() {
 
 #[test]
 fn transfer_tie_requires_a_strict_saving_without_extra_labels() {
-    let old = (
+    let old: (String, usize) = (
         "    if (flag)\n        goto L_DEAD;\nL_DEAD:\n    return;\n".into(),
         1,
     );
@@ -1634,4 +1635,35 @@ fn a_switch_transfer_stays_separate_when_the_case_owns_an_assignment() {
         assert_eq!(arm.starts_with(" goto L_4;\n"), !copies);
         assert_eq!(arm.contains("p4 = v1;"), copies);
     }
+}
+
+#[test]
+fn lazy_measurement_counts_multiline_bodies_and_internal_labels() {
+    let (mut g, mut codes, values) = graph(&[&[1], &[]]);
+    g.blocks[1].phis.clear();
+    codes[0].body = vec!["work();\nL_7:\n             x();".into()];
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &EdgeValues::new(),
+    };
+    let sizes = codes.iter().map(measure_body).collect::<Vec<_>>();
+    let mut writer = detached_writer(&view, &codes, &values);
+    writer.sizes = &sizes;
+    writer.region(
+        0,
+        Region {
+            end: 2,
+            depth: 1,
+            then: None,
+            enclosing: None,
+        },
+    );
+    let bytes = writer.cost().1;
+    let (plan, _) = writer.measured(bytes, true);
+    let shape = plan.shape();
+    assert_eq!(shape.labels, 1);
+    assert_eq!(shape.depth, 13);
+    assert_eq!(shape, plan.shape());
+    assert_eq!(shape, Shape::text(&plan.render()));
 }

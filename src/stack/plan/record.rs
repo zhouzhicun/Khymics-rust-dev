@@ -10,7 +10,14 @@ use crate::{
 };
 
 pub(crate) enum RecordOp {
-    Construct { method: usize, local: usize },
+    Closed {
+        local: usize,
+        inputs: Vec<(Id, i32)>,
+    },
+    Construct {
+        method: usize,
+        local: usize,
+    },
     Return(usize),
     Skip,
     Statement(String),

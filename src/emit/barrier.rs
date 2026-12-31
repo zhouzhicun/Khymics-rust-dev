@@ -124,7 +124,7 @@ impl Writer<'_> {
                 .operands
                 .get(n)
                 .and_then(|v| reg(v))
-                .is_some_and(|r| (19..=30).contains(&r))
+                .is_some_and(|r| matches!(r, 19..=30 | 40..=47))
                 && self.stack.action(s.ins.pc, n) == crate::stack::Action::Drop
         })
     }
@@ -253,7 +253,7 @@ impl Writer<'_> {
                     covered.insert(storage, 1);
                     covered.insert(arg, 1);
                     folded.insert(i);
-                } else if let Some(store) = self.paired_store(b, i, slot, tail)
+                } else if let Some((store, _)) = self.paired_store(b, i, slot, tail)
                     && matches!(
                         self.analysis.access(self.model, store, 0, 8),
                         Some(Access::Static(..))
@@ -267,9 +267,19 @@ impl Writer<'_> {
         folded
     }
 
-    pub(super) fn paired_barrier(&self, block: &Block, index: usize) -> bool {
-        self.dirty(block, index)
-            .is_some_and(|(slot, tail)| self.paired_store(block, index, slot, tail).is_some())
+    pub(super) fn paired_barrier(&self, block: &Block, index: usize, c: &mut Code) -> bool {
+        let Some((slot, tail)) = self.dirty(block, index) else {
+            return false;
+        };
+        let Some((_, scaled)) = self.paired_store(block, index, slot, tail) else {
+            return false;
+        };
+        if scaled {
+            // The pointer expression itself may be large. Only count
+            // the fixed helper text, once per elided array card mark.
+            c.indexed_marks = c.indexed_marks.saturating_add(1);
+        }
+        true
     }
 
     // A primitive write to another field of this receiver neither
@@ -298,7 +308,13 @@ impl Writer<'_> {
         Some(field.offset..field.offset.checked_add(bytes)?)
     }
 
-    fn paired_store(&self, block: &Block, index: usize, slot: Id, tail: bool) -> Option<&Step> {
+    fn paired_store(
+        &self,
+        block: &Block,
+        index: usize,
+        slot: Id,
+        tail: bool,
+    ) -> Option<(&Step, bool)> {
         let call = &self.g.steps[index];
         // Keep the stores in their original order. Do not cross reads,
         // calls, other references, or a break in the memory SSA chain.
@@ -311,7 +327,11 @@ impl Writer<'_> {
             if matches!(
                 s.ins.mnemonic.as_str(),
                 "mov" | "movz" | "movn" | "movk" | "add" | "sub" | "nop"
-            ) || tail && self.private_restore(s)
+            ) || (s.ins.op == Op::Copy
+                && s.ins.mnemonic == "fmov"
+                && s.read(MEM).is_none()
+                && s.written(MEM).is_none())
+                || tail && self.private_restore(s)
             {
                 continue;
             }
@@ -365,7 +385,7 @@ impl Writer<'_> {
                 && indexed_slot(store, add)
                 && self.reference_array_store(store, 0)
                 && self.managed_access(store, 0, 8).is_some())
-            .then_some(store);
+            .then_some((store, false));
         }
         if (mem.post_index && !mem.writeback)
             || reg(&store.ins.operands[0]) == Some(r)
@@ -383,7 +403,7 @@ impl Writer<'_> {
         // must still prove identity with the actual address passed in x0.
         let (_, ty) = self.managed_access(store, 0, 8)?;
         let reference = match self.analysis.access(self.model, store, 0, 8) {
-            Some(Access::Member(..) | Access::Static(..)) => {
+            Some(Access::Member(..) | Access::Nested(..) | Access::Static(..)) => {
                 self.model.info(ty as u32).is_some_and(|t| {
                     crate::infer::reference(self.model, t)
                         || self.analysis.shared_variable(self.model, t)
@@ -395,10 +415,13 @@ impl Writer<'_> {
         if !reference {
             return None;
         }
-        same_slot(&self.g.steps[..index], (base, offset), (slot, 0), |id| {
+        if same_slot(&self.g.steps[..index], (base, offset), (slot, 0), |id| {
             self.analysis.root(id)
-        })
-        .then_some(store)
+        }) {
+            return Some((store, false));
+        }
+        (self.analysis.indexed_element_address(store, slot) && self.reference_array_store(store, 0))
+            .then_some((store, true))
     }
 }
 
@@ -746,6 +769,53 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_private_d_register_restore_and_register_copy_are_not_safepoints() {
+        const SAVE_D8: u32 = 0xfc1f0fe8;
+        const POP_D8: u32 = 0xfc4107e8;
+        const MOVE_S8: u32 = 0x1e204008;
+        for ops in [&[STORE, ADD, MOVE_S8][..], &[SAVE_D8, STORE, ADD, POP_D8]] {
+            let code = transfer(ops, None, true, false);
+            assert!(
+                code.contains("this.Field = arg;") && !code.contains(DIRTY.name),
+                "{code}"
+            );
+        }
+        for ops in [
+            &[STORE, ADD, POP_D8][..],
+            &[SAVE_D8, STORE, ADD, 0xfc4107e9],
+            &[STORE, ADD, 0x9e660000],
+        ] {
+            let code = transfer(ops, None, true, false);
+            assert!(code.contains(DIRTY.name), "{code}");
+        }
+    }
+
+    #[test]
+    fn scaled_array_writes_allow_header_offset_on_either_side_of_add() {
+        // x9 = x1 + header, x8 = x1 + 8 * x2, store through x8 + 32.
+        let run = |head, addr| {
+            transfer(
+                &[head, 0x8b020c28, 0xf9001100, addr],
+                Some(0x1c0000),
+                true,
+                false,
+            )
+        };
+        let good = run(0x91008029, 0x8b020d20);
+        assert!(!good.contains(DIRTY.name), "{good}");
+        for (head, addr) in [
+            (0x9100a029, 0x8b020d20), // different displacement
+            (0x91008069, 0x8b020d20), // different array
+            (0x91008029, 0x8b030d20), // different index
+            (0x91008029, 0x8b020920), // different scale
+            (0x91008029, 0x8b22cd20), // sxtw instead of x2
+        ] {
+            let code = run(head, addr);
+            assert!(code.contains(DIRTY.name), "{code}");
+        }
+    }
+
     #[test]
     fn dirty_tail_requires_void_and_same_slot_through_proven_restores() {
         const PRE: u32 = 0xf8010c01;

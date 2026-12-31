@@ -8,6 +8,7 @@ use crate::infer::Access;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
     Length(Id),
+    Literal(u64),
     Static(i32, usize),
 }
 
@@ -19,6 +20,29 @@ pub(super) fn source(a: &Analysis, m: &Model<'_>, s: &Step, bytes: i64) -> Optio
         }
         _ => None,
     }
+}
+
+// The entry guard dominates both reads. Identity comes from the
+// published metadata slot, not from equality of the rendered strings.
+pub(super) fn literal(g: &Graph, f: &Facts, s: &Step) -> Option<Source> {
+    let (value, base, 0) = pointer(s)? else {
+        return None;
+    };
+    let va = *f.literal_slots.get(&base)?;
+    if !f.fixed_slot_addresses.contains(&base)
+        || f.derefs.get(&value)? != f.slots.get(&base)?
+        || !f.slots[&base].starts_with('"')
+    {
+        return None;
+    }
+    let init = g.blocks.get(1)?;
+    g.steps[init.ops.clone()]
+        .iter()
+        .any(|step| {
+            matches!(step.ins.flow, Flow::Call(_))
+                && step.read(0).and_then(|id| f.literal_slots.get(&id)) == Some(&va)
+        })
+        .then_some(Source::Literal(va))
 }
 
 fn load(s: &Step) -> Option<(Id, Id, i64)> {
@@ -42,7 +66,7 @@ fn load(s: &Step) -> Option<(Id, Id, i64)> {
 
 // Bound discovery to the unique incoming chain. The equality of the SSA
 // memory version is necessary but does not by itself exclude a fence.
-fn earlier(g: &Graph, mut block: usize, fast: Id, requires_nonzero: bool) -> Option<&Step> {
+fn earlier(g: &Graph, mut block: usize, mut fast: Id, requires_nonzero: bool) -> Option<&Step> {
     let mut nonzero = !requires_nonzero;
     let mut budget = 64usize;
     loop {
@@ -51,6 +75,12 @@ fn earlier(g: &Graph, mut block: usize, fast: Id, requires_nonzero: bool) -> Opt
             budget = budget.checked_sub(1)?;
             let s = &g.steps[i];
             if s.outputs.iter().any(|&(_, id)| id == fast) {
+                // Clang can put a copy of the original value into
+                // the phi register just before the branch.
+                if !requires_nonzero && s.ins.word & 0xffe0_ffe0 == 0xaa00_03e0 {
+                    fast = s.read(((s.ins.word >> 16) & 31) as u8)?;
+                    continue;
+                }
                 return nonzero.then_some(s);
             }
             if !matches!(
@@ -150,7 +180,7 @@ impl Addresses {
             return None;
         }
         match (key, prefix) {
-            (Source::Length(_), []) if !check && prior == base => Some(()),
+            (Source::Length(_) | Source::Literal(_), []) if !check && prior == base => Some(()),
             (Source::Static(..), [meta, storage]) => {
                 let (class, _, _) = pointer(meta)?;
                 let (area, parent, off) = pointer(storage)?;

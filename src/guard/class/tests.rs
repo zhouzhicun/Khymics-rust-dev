@@ -540,3 +540,26 @@ fn guarded_length_reload_requires_the_same_array_and_width() {
     assert!(!check(0xb9401aa8));
     assert!(!check(0xf9400e88));
 }
+
+#[test]
+fn constant_reload_requires_a_published_literal_and_the_original_slot() {
+    let g = graph(&[0x35000048, 0x94000030, 0xf9400288, 0xd65f03c0]);
+    let s = &g.steps[2];
+    let id = s.written(8).unwrap();
+    let mut f = Facts::default();
+    f.literal_slots.insert(0, 0x5000);
+    f.literal_slots.insert(20, 0x5000);
+    f.slots.insert(20, "\"word\"".into());
+    f.derefs.insert(id, "\"word\"".into());
+    assert_eq!(reload::literal(&g, &f, s), None);
+    f.fixed_slot_addresses.insert(20);
+    assert_eq!(
+        reload::literal(&g, &f, s),
+        Some(reload::Source::Literal(0x5000))
+    );
+    f.literal_slots.insert(0, 0x5008);
+    assert_eq!(reload::literal(&g, &f, s), None);
+    f.literal_slots.insert(0, 0x5000);
+    f.derefs.insert(id, "\"other\"".into());
+    assert_eq!(reload::literal(&g, &f, s), None);
+}

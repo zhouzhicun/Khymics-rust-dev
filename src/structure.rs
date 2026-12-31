@@ -28,6 +28,7 @@ pub(crate) struct Code {
     pub metadata_guard: bool,
     pub class_guard: bool,
     pub reload_guard: bool,
+    pub indexed_marks: u8,
     pub body: Vec<String>,
     pub switch: Option<String>,
     pub switch_default: Option<String>,
@@ -201,6 +202,7 @@ struct BodySize {
     lines: usize,
     leading: usize,
     continued: usize,
+    labels: usize,
 }
 
 fn indent_width(line: &str) -> usize {
@@ -216,6 +218,7 @@ fn measure_body(code: &Code) -> BodySize {
         if line.as_bytes().contains(&b'\n') {
             for part in line.split('\n').skip(1) {
                 size.lines += 1;
+                size.labels += usize::from(is_label(part));
                 size.continued = size.continued.max(indent_width(part));
             }
         }
@@ -247,6 +250,7 @@ struct Writer<'a> {
     sizes: &'a [BodySize],
     extra_bytes: usize,
     extra_lines: usize,
+    embedded_labels: usize,
     deepest: usize,
     labels: Vec<usize>,
     stops: Vec<schedule::Stop>,
@@ -271,6 +275,7 @@ impl Writer<'_> {
         let size = &self.sizes[i];
         self.extra_bytes += size.bytes + 4 * depth * code.body.len() - 1;
         self.extra_lines += size.lines - 1;
+        self.embedded_labels += size.labels;
         self.deepest = self
             .deepest
             .max(size.leading + 4 * depth)
@@ -1409,6 +1414,7 @@ fn render_layout(
             sizes: &sizes,
             extra_bytes: 0,
             extra_lines: 0,
+            embedded_labels: 0,
             deepest: 0,
         };
         writer.region(
@@ -1562,7 +1568,7 @@ fn render_layout(
                 {
                     if better(&winner, &other, false)
                         && (style < Style::Cascade
-                            || label_count(&other.0) <= label_count(&winner.0))
+                            || other.0.shape().labels <= winner.0.shape().labels)
                     {
                         winner = other;
                         tie = None;
@@ -1593,7 +1599,7 @@ fn render_layout(
                 winner = other;
             }
         }
-        winner.0
+        winner.0.render()
     };
     // Give preference to low fanout
     // exceptions. The saved label and shared exit usually pay for two
@@ -1665,34 +1671,63 @@ fn render_layout(
     choose(alt, bytes)
 }
 
-// Only unindented labels are emitted by this writer. Require the new
-// alternative to remove jumps without adding more branch destinations.
-fn label_count(text: &str) -> usize {
-    text.lines()
-        .filter(|s| s.starts_with("L_") && s.ends_with(':'))
-        .count()
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    lines: usize,
+    depth: usize,
+    labels: usize,
+}
+fn is_label(s: &str) -> bool {
+    s.starts_with("L_") && s.strip_suffix('\r').unwrap_or(s).ends_with(':')
+}
+impl Shape {
+    fn add(&mut self, line: &str) {
+        self.lines += 1;
+        self.depth = self.depth.max(indent_width(line));
+        self.labels += usize::from(is_label(line));
+    }
+    #[cfg(test)]
+    fn text(text: &str) -> Self {
+        let mut result = Self::default();
+        for line in text.lines() {
+            result.add(line);
+        }
+        result
+    }
+}
+trait LayoutScore {
+    fn len(&self) -> usize;
+    fn shape(&self) -> Shape;
+}
+#[cfg(test)]
+impl LayoutScore for String {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn shape(&self) -> Shape {
+        Shape::text(self)
+    }
 }
 // Tied jump counts should buy both fewer lines and fewer bytes.
-fn shorter((current, jumps): &(String, usize), (other, left): &(String, usize)) -> bool {
-    let depth = |s: &str| s.lines().map(indent_width).max().unwrap_or(0);
-    jumps == left
-        && other.len() < current.len()
-        && other.lines().count() < current.lines().count()
-        && depth(other) <= depth(current)
-        && label_count(other) <= label_count(current)
+fn shorter<T: LayoutScore>((current, jumps): &(T, usize), (other, left): &(T, usize)) -> bool {
+    if jumps != left || other.len() >= current.len() {
+        return false;
+    }
+    let (a, b) = (current.shape(), other.shape());
+    b.lines < a.lines && b.depth <= a.depth && b.labels <= a.labels
 }
-fn better(
-    (current, jumps): &(String, usize),
-    (other, left): &(String, usize),
+fn better<T: LayoutScore>(
+    (current, jumps): &(T, usize),
+    (other, left): &(T, usize),
     strict: bool,
 ) -> bool {
-    let depth = |s: &str| s.lines().map(indent_width).max().unwrap_or(0);
-    left < jumps
-        && other.len() <= current.len()
-        && other.lines().count() + usize::from(strict) <= current.lines().count()
-        && depth(other) + usize::from(strict) <= depth(current)
+    if left >= jumps || other.len() > current.len() {
+        return false;
+    }
+    let (a, b) = (current.shape(), other.shape());
+    b.lines + usize::from(strict) <= a.lines && b.depth + usize::from(strict) <= a.depth
 }
-fn choose_compact(a: (String, usize), b: (String, usize)) -> (String, usize) {
+fn choose_compact<T: LayoutScore>(a: (T, usize), b: (T, usize)) -> (T, usize) {
     if better(&a, &b, true) { b } else { a }
 }
 

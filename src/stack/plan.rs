@@ -1,5 +1,6 @@
 mod borrow;
 mod boxing;
+mod closed;
 mod constructor;
 mod dynamic;
 mod forward;
@@ -57,6 +58,7 @@ pub(crate) enum BoxValue {
 #[derive(Default)]
 pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
+    pub(crate) scalar_input: Option<Id>,
     pub(crate) record: Option<HashMap<usize, RecordOp>>,
     pub(crate) boxed_arguments: HashMap<u64, BoxValue>,
     pub(crate) boxed_types: HashMap<Id, i32>,
@@ -445,6 +447,12 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
+        if let (Some((m, a)), Some(id), Some(facts)) = (managed, id, facts)
+            && !facts.fixed_specs.is_empty()
+            && self.closed_constructor(g, plan, m, a, id, facts).is_some()
+        {
+            return;
+        }
         if let Some((m, _)) = managed {
             self.math_outputs(g, plan, m);
         }
