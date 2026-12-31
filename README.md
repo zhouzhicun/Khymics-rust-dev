@@ -460,6 +460,13 @@ bin=./target/release/khymics
 - [SSA 构造](src/graph.rs)在所有输入均已确定时，直接保留由冲突产生的合流值。有未确定的前驱时仍用工作队列求解，重定向输入的同时统计使用次数。两个分支都清除无用合流值。
 - [类型缓存](src/model.rs)按需为已访问的类型分配缓存页，保持原有索引边界。多个工作线程可以共享同一页，元素仍按类型分别初始化。
 
+### 精确类型、泛型返回区和嵌套引用
+
+- [精确类型判断](src/emit/exact.rs)沿用 C# 版 `RuntimeHelperCallFolding.ExactTypes` 的判等语义。对象头的类指针和固定类型槽都需要独立证明。先把接收者转成 object，再比较 GetType() 与 typeof，保留派生类、空引用和隐藏同名方法的行为。只在所有前驱都有证据时合并空值。
+- [共享泛型返回区](src/infer/shared_refs/results.rs)借鉴 zword 的 `result_addresses.rs` 和 xdec 的 `resolve_call.cpp`，结合 MethodSpec、参数掩码和被调体确认结果地址。若结果区与接收者尾部重叠，需要证明结果先写到独立的栈缓冲区，所有正常返回路径都只在最后复制一次。分析有长度上限，不递归分析下一层调用。
+- [记录复制](src/emit/packed/copy.rs)保留原位置的栈读取和字段赋值。借鉴 xdec 的 `stack_prop.cpp` 和 zword 的 `condense_loads.rs`，用内存版本和地址追踪限制合并范围。仅在[布局](src/layout.rs)证明整个值中只有一个托管引用，且[写屏障](src/emit/barrier.rs)指向该引用时，才由托管赋值承担这次屏障。缺失偏移、显式重叠、未解析的嵌套字段和中间内存操作都会阻止合并。
+- [异常处理](src/emit/catch/whole.rs)分别核对正常路径和冷异常路径。要求委托调用和空接收者抛出共用同一处理器。对虚调用核对接收者、虚表槽和 MethodInfo。只有保存的布尔参数在异常路径上仍然有效时，才能作为 catch 的返回值。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

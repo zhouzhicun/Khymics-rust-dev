@@ -663,5 +663,70 @@ fn measured_abi(
     (general || too_many_lanes).then_some((bytes as u8, count))
 }
 
+/// Byte offset of a value's only managed reference, relative to unboxed
+/// storage. Some(None) proves a reference-free record. Missing information
+/// and multiple references cannot justify folding a single card mark.
+pub(crate) fn reference_offset(m: &Model<'_>, ty: i32, bytes: i64) -> Option<Option<i64>> {
+    fn walk(m: &Model<'_>, ty: i32, bytes: i64, depth: u8) -> Option<Option<i64>> {
+        let t = m.info(ty as u32)?;
+        let id = t.definition?;
+        let d = m.md.types.get(id as usize)?;
+        if depth > 3
+            || t.by_ref
+            || d.bitfield & 3 != 1
+            || !closed_element(m, t)
+            || !matches!(t.kind, 0x11 | 0x15)
+            || t.kind == 0x11 && registered_size(m, id) != Some(bytes)
+        {
+            return None;
+        }
+        let mut members = Vec::new();
+        if Walker::new(m).measure(t, Some(&mut members))?.bytes != bytes
+            || t.kind == 0x15 && d.flags & 0x18 != 8 && !auto::confirmed(m, t, &members, bytes)
+        {
+            return None;
+        }
+        // Measurement can determine the width of an anonymous member
+        // without resolving its type. Every instance member must be known.
+        // For non-generic values require registration even for auto layout.
+        let mut fields = members.iter();
+        let mut slot = None;
+        for i in 0..d.field_count {
+            let number = d.field_start.checked_add(i)? as usize;
+            if m.info(m.md.fields.get(number)?.type_index as u32)?
+                .attributes
+                & 0x50
+                != 0
+            {
+                continue;
+            }
+            let f = fields.next()?;
+            let info = m.info(f.ty as u32)?;
+            if f.number != number
+                || info.by_ref
+                || t.kind == 0x11 && i64::from(m.native.field_offset(id, i)?) != f.offset
+            {
+                return None;
+            }
+            let base = f.offset.checked_sub(HEADER)?;
+            let address = if reference(m, info) && f.width == 8 {
+                base
+            } else if matches!(info.kind, 2..=13) || crate::infer::enum_storage(m, f.ty).is_some() {
+                continue;
+            } else {
+                let Some(delta) = walk(m, f.ty, f.width, depth + 1)? else {
+                    continue;
+                };
+                base.checked_add(delta)?
+            };
+            if slot.replace(address).is_some() {
+                return None;
+            }
+        }
+        fields.next().is_none().then_some(slot)
+    }
+    walk(m, ty, bytes, 0)
+}
+
 #[cfg(test)]
 mod tests;

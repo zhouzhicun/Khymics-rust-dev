@@ -135,7 +135,10 @@ impl Writer<'_> {
             c.body.push(format!("{name} = ({});", from.join(", ")));
             self.field_copies.insert(
                 (store.ins.pc, lane),
-                format!("({}) = {name};", to.join(", ")),
+                FieldCopy {
+                    text: format!("({}) = {name};", to.join(", ")),
+                    record: None,
+                },
             );
             return Some(());
         }
@@ -253,7 +256,10 @@ impl Writer<'_> {
                     let name = record_name(self.model, ty)?;
                     self.field_copies.insert(
                         (store.ins.pc, 0),
-                        format!("this.{field} = {};", ident_of(r, id)),
+                        FieldCopy {
+                            text: format!("this.{field} = {};", ident_of(r, id)),
+                            record: Some(ty),
+                        },
                     );
                     format!("Native.StackRead16<{name}>({offset})")
                 }

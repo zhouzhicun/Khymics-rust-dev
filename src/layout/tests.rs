@@ -1842,3 +1842,82 @@ fn saved_word_carries_only_an_untruncated_enum() {
         assert!(!high.contains("(long)(__x0_"), "{high}");
     }
 }
+
+#[test]
+fn copied_record_barrier_requires_the_exact_embedded_reference() {
+    const DIRTY: &str = "il2cpp_codegen_write_barrier_dirty";
+    let emit = |kind: u8, add: u32, intervening: &[u32], store: u32| {
+        let mut input = ref_layout_fixture();
+        input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+        input.elf[0x6e0..0x6e8].copy_from_slice(&16u64.to_le_bytes());
+        input.elf[0x7ba] = kind;
+        let mut m = holder(&input);
+        m.md.types[0].name = "Marker`1".into();
+        let method = &mut m.md.methods[0];
+        method.declaring_type = 1;
+        method.flags = 6;
+        method.return_type = 2;
+        let mut words = vec![
+            0xaa1e03f3, // mov x19,lr
+            0xd10043ff, // sub sp,sp,#16
+            0x3dc003e0, // ldr q0,[sp]
+            store, add,
+        ];
+        words.extend_from_slice(intervening);
+        let target = 0x2400 + words.len() as u64 * 4;
+        m.helpers
+            .insert(target, crate::helpers::Helper::new(DIRTY, 1, false));
+        words.extend([0x94000100, 0x52800000, 0x910043ff, 0xaa1303fe, 0xd65f03c0]);
+        let data = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = crate::graph::Graph::build(0x2000, &data, |a| m.call_mask(a), 1).unwrap();
+        let facts = crate::usage::analyze(&g, &m);
+        let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+        crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+    };
+    const STORE: u32 = 0x3d800400; // str q0,[x0,#16]
+    const SLOT: u32 = 0x91006000; // add x0,x0,#24
+    let text = emit(0x1c, SLOT, &[0xaa1f03e1], STORE);
+    assert!(
+        text.contains("this.record = ") && text.matches("Native.StackRead16<").count() == 1,
+        "{text}"
+    );
+    assert!(!text.contains(DIRTY), "{text}");
+    for text in [
+        emit(0x1c, 0x91004000, &[], STORE), // start of the field, not its reference
+        emit(0x1c, 0x91006020, &[], STORE), // different base
+        emit(0x0a, SLOT, &[], STORE),       // Int64 has the same size
+        emit(0x1c, SLOT, &[0xb900001f], STORE), // clobber the reference
+        emit(0x1c, SLOT, &[0x94000200], STORE), // unknown call
+        emit(0x1c, SLOT, &[], 0xfd000800),  // str d0,[x0,#16]
+    ] {
+        assert!(text.contains(DIRTY), "{text}");
+    }
+}
+
+#[test]
+fn embedded_auto_layout_needs_exact_registered_offsets_and_one_reference() {
+    let run = |a: u32, b: u32, second: i32, size: u32, flags: u32| {
+        let mut data = fixture();
+        data.elf[0x7ba] = 0x1c; // object
+        data.elf[0x6e0..0x6e4].copy_from_slice(&size.to_le_bytes());
+        data.elf[0x6f0..0x6f4].copy_from_slice(&a.to_le_bytes());
+        data.elf[0x6f4..0x6f8].copy_from_slice(&b.to_le_bytes());
+        let mut m = model(&data, &[3, second]);
+        m.md.types[0].generic_container = -1;
+        m.md.types[0].flags = flags;
+        reference_offset(&m, 0, 16)
+    };
+    assert_eq!(run(16, 24, 2, 32, 0), Some(Some(0)));
+    for result in [
+        run(16, 0, 2, 32, 0),   // missing field
+        run(16, 20, 2, 32, 0),  // overlapping fields
+        run(16, 24, 3, 32, 0),  // two references
+        run(16, 24, 2, 24, 0),  // truncated registration
+        run(16, 24, 2, 32, 16), // explicit layout
+    ] {
+        assert_eq!(result, None);
+    }
+}

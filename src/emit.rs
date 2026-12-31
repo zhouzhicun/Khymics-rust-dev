@@ -10,6 +10,7 @@ mod condition;
 mod constructors;
 mod cursors;
 mod elements;
+mod exact;
 mod finally;
 mod inline_static;
 mod lane;
@@ -361,7 +362,8 @@ struct Writer<'a> {
     managed_bools: std::collections::HashSet<Id>,
     enum_results: std::collections::HashMap<Id, u8>,
     raw_integers: std::collections::HashSet<Id>,
-    field_copies: std::collections::HashMap<(u64, usize), String>,
+    field_copies: std::collections::HashMap<(u64, usize), packed::FieldCopy>,
+    last_record_store: Option<(u64, i32)>,
     scaled_fields: std::collections::HashMap<(u64, usize), String>,
     wide_results: std::collections::HashSet<Id>,
     arithmetic_types: std::collections::HashMap<Id, u8>,
@@ -568,6 +570,7 @@ impl<'a> Writer<'a> {
             enum_results: Default::default(),
             raw_integers: Default::default(),
             field_copies: Default::default(),
+            last_record_store: None,
             scaled_fields: Default::default(),
             wide_results: Default::default(),
             arithmetic_types: Default::default(),
@@ -653,6 +656,7 @@ impl<'a> Writer<'a> {
             self.values[id as usize].clear();
         }
         self.consumed.extend(class_init.consumed);
+        let mut exact_nulls = crate::structure::EdgeValues::new();
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
             let mut c = Code::default();
@@ -798,6 +802,16 @@ impl<'a> Writer<'a> {
                 }
                 self.at = i;
                 let op = &self.g.steps[i];
+                if op.ins.op == Op::Load
+                    && !scan
+                    && !class_head
+                    && current.is_none()
+                    && b.switch.is_none()
+                    && self.exact_test(index, &mut c, &mut exact_nulls).is_some()
+                {
+                    cleared_until = i + 4;
+                    continue;
+                }
                 if let Some(e) = &self.analysis.enumeration {
                     if e.hidden.contains(&i) {
                         continue;
@@ -1022,6 +1036,7 @@ impl<'a> Writer<'a> {
         }
         let mut edge_values = self.boolean_returns();
         self.signed_copies(&mut edge_values);
+        edge_values.extend(exact_nulls);
         self.borrowed_nulls(&mut edge_values);
         self.enumeration_nulls(&mut edge_values);
         for join in &self.analysis.delegate_joins {
@@ -2777,6 +2792,17 @@ impl<'a> Writer<'a> {
                 );
                 let object = array_check::stored_object(value, fixed);
                 c.body.push(format!("{slot} = {object};"));
+                continue;
+            }
+            // Only the actual emission of a proven whole-field assignment
+            // can account for a following reference barrier. A queued copy
+            // can still be superseded by another lowering at the store.
+            if !load
+                && !self.field_copies.is_empty()
+                && let Some(copy) = self.field_copies.remove(&(s.ins.pc, n))
+            {
+                c.body.push(copy.text);
+                self.last_record_store = copy.record.map(|ty| (s.ins.pc, ty));
                 continue;
             }
             let field = self

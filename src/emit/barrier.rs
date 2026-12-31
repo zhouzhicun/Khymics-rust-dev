@@ -436,6 +436,29 @@ impl Writer<'_> {
             scalars.push(range);
             reaching = Some(s.read(MEM)?);
         };
+        // An entire value type may have been copied from the stack in
+        // one vector register. Its sole reference can lie inside a nested
+        // field. Match the actual unboxed byte address, not the field name.
+        if !tail
+            && scalars.is_empty()
+            && let Some((pc, ty)) = self.last_record_store
+            && store.ins.pc == pc
+        {
+            let mem = store.ins.memory.as_ref()?;
+            let r = reg(&mem.base).filter(|&r| r < crate::graph::SP)?;
+            let delta = crate::layout::reference_offset(self.model, ty, 16)??;
+            if self.analysis.receiver_offset(store)?.checked_add(delta)? % 8 != 0 {
+                return None;
+            }
+            let offset = mem.offset.checked_add(delta)?;
+            return same_slot(
+                &self.g.steps[..index],
+                (store.read(r)?, offset),
+                (slot, 0),
+                |id| self.analysis.root(id),
+            )
+            .then_some((store, false));
+        }
         if !scalars.is_empty() {
             let start = self.analysis.receiver_offset(store)?;
             let end = start.checked_add(8)?;

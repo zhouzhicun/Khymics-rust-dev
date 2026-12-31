@@ -1299,4 +1299,90 @@ mod tests {
         test[13] = 0x1a9f07e0;
         assert!(projection(&test, false, true, true).is_none());
     }
+
+    #[test]
+    fn exact_class_tests_require_private_equal_pointers_and_managed_identity() {
+        let data = input();
+        let mut m = hierarchy(&data);
+        m.md.types[0].declaring_type = -1;
+        m.md.types[0].flags = 1;
+        // ldr x9,[x0]; ldr x8,[x1]; cmp x9,x8; cset w0,ne; ret
+        let seq = [0xf9400009, 0xf9400028, 0xeb08013f, 0x1a9f07e0, 0xd65f03c0];
+        let check = |words: [u32; 5], receiver, slot, extra| {
+            let code = words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x1000, &code, |_| 0, 1).unwrap();
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.tags[0] = Tag::Value(receiver);
+            let mut f = Facts::default();
+            let id = g.steps[1].written(8).unwrap();
+            a.tags[id as usize] = Tag::Class(0);
+            f.classes.insert(id, 0);
+            if slot {
+                f.class_slots.insert(id, 0x1000);
+            }
+            if let Some(i) = extra {
+                g.uses[i as usize] += 1;
+            }
+            a.exact_test(&g, &m, &f, &g.steps[..4])
+        };
+        assert_eq!(check(seq, 2, true, None), Some((0, 0)));
+        assert!(check(seq, 3, true, None).is_none());
+        assert!(check(seq, 2, false, None).is_none());
+        for extra in [66, 67, 68] {
+            assert!(check(seq, 2, true, Some(extra)).is_none());
+        }
+        for (i, w) in [
+            (0, 0xf9400409),
+            (0, 0xb9400009),
+            (1, 0xb9400028),
+            (2, 0x6b08013f),
+            (2, 0xeb08053f),
+            (2, 0xeb07013f),
+            (3, 0x1a9f27e0),
+            (3, 0x9a9f0040),
+        ] {
+            let mut bad = seq;
+            bad[i] = w;
+            assert!(check(bad, 2, true, None).is_none(), "{i} {w:x}");
+        }
+        for (i, w) in [
+            (2, 0xeb09011f),
+            (3, 0x1a9f17e0),
+            (3, 0x54000040),
+            (3, 0x54000041),
+            (3, 0x9a9f0000),
+        ] {
+            let mut good = seq;
+            good[i] = w;
+            assert_eq!(check(good, 2, true, None), Some((0, 0)), "{i} {w:x}");
+        }
+    }
+
+    #[test]
+    fn exact_merge_requires_consensus_before_retyping_zero_edges() {
+        let mut a = Analysis {
+            tags: vec![Tag::Unknown; 8],
+            ..Default::default()
+        };
+        a.tags[3] = Tag::Value(0);
+        let mut phi = crate::graph::Phi {
+            reg: 0,
+            id: 5,
+            args: vec![(Some(1), 1), (Some(2), 2), (Some(3), 3)],
+        };
+        assert!(!a.exact_merge(&phi, 1, 0, |_, _| false));
+        assert!(!a.exact_merge(&phi, 1, 4, |_, id| id == 2));
+        assert_eq!(a.ty(5), None);
+        phi.args[1].0 = None;
+        assert!(!a.exact_merge(&phi, 1, 0, |_, id| id == 2));
+        phi.args[1].0 = Some(2);
+        assert!(a.exact_merge(&phi, 1, 0, |_, id| id == 2));
+        assert_eq!(a.ty(5), Some(0));
+    }
 }

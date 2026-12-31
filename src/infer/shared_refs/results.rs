@@ -10,11 +10,183 @@ pub(crate) struct ResultCall {
     pub metadata: Id,
 }
 
-fn valid_frame([sp, a, b]: [i64; 3], [x, y]: &[Buffer; 2]) -> bool {
+fn valid_frame([sp, a, b]: [i64; 3], [x, y]: &[Buffer; 2], delayed: impl FnOnce() -> bool) -> bool {
     let fits = |p: i64, t: &Buffer| {
         t.size > 0 && t.align > 0 && p % t.align == 0 && p >= sp && p <= -t.size
     };
-    fits(a, x) && fits(b, y) && (a + x.size <= b || b + y.size <= a)
+    fits(a, x)
+        && fits(b, y)
+        && (a + x.size <= b || b + y.size <= a || (a < b && b + y.size <= a + x.size && delayed()))
+}
+
+// A fully shared callee can keep X1 private until a final memcpy from
+// its own stack. In that case the assignment already emitted by the
+// caller has the required sequencing even for reused receiver storage.
+fn delayed_copy(g: &Graph, helper: impl Fn(u64) -> Option<&'static str>) -> bool {
+    // Entry X1 -> callee-saved Xn -> X0 -> imported copy. Reject
+    // truncation, escaping uses, and phis with differing incoming values.
+    let user = |id: Id| {
+        if g.uses[id as usize] != 1 {
+            return None;
+        }
+        g.steps
+            .iter()
+            .find(|s| s.inputs.iter().any(|&(_, v)| id == v))
+    };
+    let Some(save) = user(1) else { return false };
+    let saved = save.ins.word & 31;
+    if !(19..=28).contains(&saved) || save.ins.word != 0xaa0103e0 | saved {
+        return false;
+    }
+    let Some(dst) = save.written(saved as u8).and_then(user) else {
+        return false;
+    };
+    if dst.ins.word != 0xaa0003e0 | saved << 16 {
+        return false;
+    }
+    let Some(copy) = dst.written(0).and_then(user) else {
+        return false;
+    };
+    let Flow::Call(addr) = copy.ins.flow else {
+        return false;
+    };
+    if !matches!(helper(addr), Some("memcpy" | "memmove")) || dst.written(0) != copy.read(0) {
+        return false;
+    }
+    let definition = |id| {
+        g.steps
+            .iter()
+            .find(|s| s.outputs.iter().any(|&(_, v)| id == v))
+    };
+    let Some(source) = copy.read(1).and_then(definition) else {
+        return false;
+    };
+    let reg = (source.ins.word >> 16) & 31;
+    if source.ins.word != 0xaa0003e1 | reg << 16 {
+        return false;
+    }
+    let Some(base) = source.read(reg as u8).and_then(definition) else {
+        return false;
+    };
+    // The source must be the dynamic stack allocation for the very
+    // same byte count. Track SSA operands rather than register numbers.
+    // sub tmp,old_sp,rounded; mov sp,tmp
+    let op = base.ins.word;
+    if op & 0xffe0_fc1f != 0xcb00_0000 | reg
+        || !g.steps.iter().any(|s| {
+            s.ins.pc == base.ins.pc + 4
+                && s.ins.word == 0x9100001f | reg << 5
+                && s.read(reg as u8) == source.read(reg as u8)
+        })
+    {
+        return false;
+    }
+    // The zero-extended 32-bit byte count plus 15 fits in 33 bits.
+    // Both 33-bit and 64-bit AND masks implement round_up(count, 16).
+    let input = |s: &Step, shift: u32| s.read(((s.ins.word >> shift) & 31) as u8);
+    let Some(old_sp) = input(base, 5).and_then(definition) else {
+        return false;
+    };
+    let Some(aligned) = input(base, 16).and_then(definition) else {
+        return false;
+    };
+    if old_sp.ins.word & !31 != 0x910003e0
+        || !matches!(aligned.ins.word & !1023, 0x927c7000 | 0x927cec00)
+    {
+        return false;
+    }
+    let Some(padded) = input(aligned, 5).and_then(definition) else {
+        return false;
+    };
+    let Some(len) = copy.read(2).and_then(definition) else {
+        return false;
+    };
+    if padded.ins.word & !1023 != 0x91003c00
+        || len.ins.word & 0xffe0ffff != 0xaa0003e2
+        || input(padded, 5) != input(len, 16)
+        || !input(len, 16)
+            .and_then(definition)
+            .is_some_and(|d| d.ins.word & 0xffc00000 == 0xb9400000)
+    {
+        return false;
+    }
+    // Require one commit on every returning path. After it, allow only
+    // stack/frame restoration and the stack protector, never user code.
+    let mut seen = vec![None; g.blocks.len()];
+    let mut pending = vec![(0, false)];
+    let mut returned = false;
+    while let Some((idx, mut done)) = pending.pop() {
+        if let Some(prev) = seen[idx] {
+            if prev != done {
+                return false;
+            }
+            continue;
+        }
+        seen[idx] = Some(done);
+        let b = &g.blocks[idx];
+        for s in &g.steps[b.ops.clone()] {
+            if (s.ins.op == Op::Opaque && s.ins.word & !31 != 0xd53bd040)
+                || s.ins.flow == Flow::JumpIndirect
+            {
+                return false;
+            }
+            if done {
+                match s.ins.flow {
+                    Flow::Return => returned = true,
+                    Flow::Call(pc)
+                        if helper(pc) == Some("__stack_chk_fail")
+                            && s.ins.pc == g.steps[b.ops.end - 1].ins.pc
+                            && b.edges.is_empty() => {}
+                    Flow::Conditional(_) if s.ins.mnemonic == "b.ne" => (),
+                    Flow::Next
+                        if s.ins.op == Op::Load
+                            && s.ins.memory.as_ref().is_some_and(|mem| {
+                                (matches!(mem.base.as_str(), "x29" | "sp")
+                                    || crate::graph::reg(&mem.base)
+                                        .and_then(|r| s.read(r))
+                                        .and_then(definition)
+                                        .is_some_and(|d| d.ins.word & !31 == 0xd53bd040))
+                                    && mem.index.is_none()
+                            })
+                            || s.ins.mnemonic == "cmp"
+                            || s.ins.word == 0x910003bf => {}
+                    _ => return false,
+                }
+            } else if s.ins.pc == copy.ins.pc {
+                done = true;
+            } else if s.ins.flow == Flow::Return {
+                return false;
+            }
+        }
+        for edge in &b.edges {
+            let Some(&next) = g.index.get(edge) else {
+                return false;
+            };
+            pending.push((next, done));
+        }
+    }
+    returned
+}
+
+// matching_copy has already bounded the whole function to 2048 bytes.
+// Use known call masks only. This pass never follows further callees.
+fn final_copy(m: &Model<'_>, target: u64) -> Option<bool> {
+    let end = m.native.function_frame(target)?.end;
+    let bytes = m.native.bytes_at(target, (end - target) as usize)?;
+    let g = Graph::build_with_islands(
+        target,
+        bytes,
+        |pc| m.call_mask(pc),
+        0,
+        |pc| {
+            m.helpers
+                .get(&pc)
+                .is_some_and(|h| h.name == "__stack_chk_fail")
+        },
+        |_| None,
+    )
+    .ok()?;
+    Some(delayed_copy(&g, |pc| m.helpers.get(&pc).map(|h| h.name)))
 }
 
 impl Analysis {
@@ -32,6 +204,7 @@ impl Analysis {
         }
         let frames = std::cell::OnceCell::new();
         let mut bodies = HashMap::new();
+        let mut delayed = HashMap::new();
         let mut layouts = HashMap::new();
         for block in &g.blocks {
             let steps = &g.steps[block.ops.clone()];
@@ -79,7 +252,13 @@ impl Analysis {
                 if frames
                     .get_or_init(|| stack::result_frames(g))
                     .get(&pc)
-                    .is_some_and(|&frame| valid_frame(frame, buffers))
+                    .is_some_and(|&frame| {
+                        valid_frame(frame, buffers, || {
+                            *delayed
+                                .entry(target)
+                                .or_insert_with(|| final_copy(m, target) == Some(true))
+                        })
+                    })
                 {
                     self.shared_results.insert(
                         pc,
@@ -104,14 +283,70 @@ mod tests {
         metadata::{FieldDef, GenericContainer, GenericParameter},
     };
     #[test]
-    fn typed_buffers_must_be_disjoint_aligned_and_fully_local() {
+    fn only_a_final_copy_can_commit_a_reused_result() {
+        // Save X1. Allocate a 16-byte aligned buffer using an unsigned size, then copy back.
+        let ok = [
+            0xaa0103f3u32,
+            0xb940fd54,
+            0x910003ea,
+            0x91003e8b,
+            0x927c716b,
+            0xcb0b0155,
+            0x910002bf,
+            0xaa1503e1,
+            0xaa1303e0,
+            0xaa1403e2,
+            0x94000100,
+            0xd65f03c0,
+        ];
+        let check = |w: &[u32], name: &'static str| {
+            let bytes = w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0xff, 0).unwrap();
+            delayed_copy(&g, |_| Some(name))
+        };
+        assert!(check(&ok, "memcpy"));
+        assert!(!check(&ok, "memset"));
+        for (i, word) in [
+            (2, 0xaa0a03ea), // origin is not SP
+            (9, 0xaa1203e2), // different copy length
+            (3, 0x91003a8b), // insufficient rounding
+            (0, 0x2a0103f3), // truncated destination
+            (7, 0xaa1303e1), // the result escapes as the copy source
+            (7, 0xaa0403e1), // source does not originate on the stack
+            (8, 0xaa1203e0), // a different destination
+            (9, 0xaa1303e2), // extra argument uses the destination
+        ] {
+            let mut bad = ok;
+            bad[i] = word;
+            assert!(!check(&bad, "memcpy"), "{word:x}");
+        }
+        for before in [0xf900027f, 0xb4000160] {
+            // Publish through the saved pointer early, or jump over the copy.
+            let mut bad = ok.to_vec();
+            bad.insert(1, before);
+            assert!(!check(&bad, "memcpy"), "{before:x}");
+        }
+        for after in [0xf900001f, 0x97fffff0, 0x17fffffd] {
+            let mut bad = ok.to_vec();
+            bad.insert(11, after);
+            assert!(!check(&bad, "memcpy"), "{after:x}");
+        }
+    }
+
+    #[test]
+    fn reused_storage_requires_a_delayed_write_and_both_buffers_in_frame() {
         let area = |size| Buffer {
             ty: String::new(),
             size,
             align: 8,
         };
-        let proof = |sp, p, q| valid_frame([sp, p, q], &[area(24), area(8)]);
+        let proof = |sp, p, q| valid_frame([sp, p, q], &[area(24), area(8)], || false);
         assert!(proof(-32, -32, -8));
+        let delayed = |a, b| valid_frame([-48, a, b], &[area(24), area(8)], || true);
+        assert!(delayed(-32, -16));
+        assert!(!delayed(-32, -32));
+        assert!(!delayed(-32, -12));
+        assert!(!delayed(-16, -8));
         assert!(proof(-32, -24, -32));
         assert!(!proof(-32, -32, -16));
         assert!(!proof(-32, -16, -32));

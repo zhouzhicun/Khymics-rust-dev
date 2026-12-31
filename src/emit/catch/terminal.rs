@@ -9,7 +9,8 @@ use super::{
 use crate::{
     arm64::{Flow, Op},
     emit::Writer,
-    graph::{Graph, SP, exception::ExceptionGraph},
+    graph::{Graph, SP, Step, exception::ExceptionGraph},
+    infer::Analysis,
     structure::Code,
 };
 
@@ -66,19 +67,76 @@ fn frame_prefix(g: &Graph, len: usize) -> Option<Exit> {
     })
 }
 
+// A delegate binding proves the invoke_impl, method and method_code
+// loads. The guarded path must read only this receiver, never an extra
+// argument or a field from a second object.
+fn guarded_invoke(ops: &[Step], rx: u32, invoke: u64, cold: u64) -> bool {
+    let [test, setup @ .., call] = ops else {
+        return false;
+    };
+    let r = (test.ins.word & 31) as u8;
+    if test.ins.word >> 24 != 0xb4
+        || test.ins.flow != Flow::Conditional(cold)
+        || test.read(r) != Some(rx)
+        || call.ins.pc != invoke
+        || call.ins.flow != Flow::CallIndirect
+    {
+        return false;
+    }
+    let mut loads = 0;
+    for s in setup {
+        let w = s.ins.word;
+        if w & 0xffc0_0000 == 0xf940_0000 && s.read(((w >> 5) & 31) as u8) == Some(rx) {
+            loads += 1;
+        } else if w & 0x7fe0_ffe0 != 0x2a00_03e0 {
+            return false;
+        }
+    }
+    loads == 3
+}
+
+// Dispatch through this: read the class pointer and the two adjacent
+// virtual entry words. Scratch registers cannot alias arguments. The
+// normal continuation may replace the return with a boolean constant.
+fn virtual_slot(ops: &[Step], invoke: u64) -> Option<(i64, u32)> {
+    let [class, target, info, call, rest @ ..] = ops else {
+        return None;
+    };
+    let reg = class.ins.word & 31;
+    let ptr = target.ins.word & 31;
+    let hidden = info.ins.word & 31;
+    let slot = target.ins.word >> 10 & 4095;
+    if !(8..=17).contains(&reg)
+        || !(8..=17).contains(&ptr)
+        || reg == ptr
+        || !(1..=7).contains(&hidden)
+        || class.ins.word != 0xf9400000 | reg
+        || target.ins.word != 0xf9400000 | slot << 10 | reg << 5 | ptr
+        || slot == 4095
+        || info.ins.word != 0xf9400000 | (slot + 1) << 10 | reg << 5 | hidden
+        || call.ins.word != 0xd63f0000 | ptr << 5
+        || call.ins.pc != invoke
+        || rest.len() > 1
+        || rest
+            .first()
+            .is_some_and(|s| !matches!(s.ins.word, 0x52800020 | 0x52800000 | 0x2a1f03e0))
+    {
+        return None;
+    }
+    Some((i64::from(slot) * 8, hidden))
+}
+
 impl Writer<'_> {
-    // Only the publication diamond may precede the protected body. No
-    // managed operation in it may be hidden inside the resulting try.
+    // An indirect call can be protected with just its receiver guard
+    // or vtable lookup. For larger regions, require a proven metadata
+    // publication diamond with no managed operation before the try.
     pub(in crate::emit) fn published_catch(
         &self,
         bytes: &[u8],
         eh: &ExceptionGraph,
         codes: &[Code],
     ) -> Option<Clause> {
-        let [head, init, ..] = codes else { return None };
-        if !head.metadata_guard || head.body.len() != 1 || !init.body.is_empty() {
-            return None;
-        }
+        let d = eh.shared_dispatch()?;
         let method = &self.model.md.methods[self.id];
         if self.model.info(method.return_type as u32)?.by_ref
             || method.name.starts_with('.')
@@ -102,6 +160,44 @@ impl Writer<'_> {
             }
         }
         let exit = frame_prefix(g, len)?;
+        let n = exit.restore.len();
+        let ops = g.steps.get(n..len - n - 1)?;
+        if let [invoke] = eh.edges()
+            && len == g.steps.len()
+            && method.flags & 16 == 0
+            && let Some((offset, hidden)) = virtual_slot(ops, invoke.call)
+        {
+            let ty = self.model.typedef(method.declaring_type).byval_type;
+            let mid = Analysis::virtual_at_offset(self.model, ty, offset)?;
+            let callee = self.model.md.methods.get(mid)?;
+            if self.analysis.calls.get(&invoke.call) != Some(&mid)
+                || callee.flags & 16 != 0
+                || self.model.param_mask(callee) != (1u128 << hidden) - 1
+                || method
+                    .parameters
+                    .iter()
+                    .map(|p| p.type_index)
+                    .ne(callee.parameters.iter().map(|p| p.type_index))
+            {
+                return None;
+            }
+            return finish(self.model, self.id, g, bytes, eh, &d, exit);
+        }
+        if let [invoke, cold] = eh.edges()
+            && let Some(&rx) = self.analysis.delegate_receivers.get(&invoke.call)
+        {
+            let [throw] = &g.steps[len..] else {
+                return None;
+            };
+            if throw.ins.pc != cold.call || !guarded_invoke(ops, rx, invoke.call, cold.call) {
+                return None;
+            }
+            return finish(self.model, self.id, g, bytes, eh, &d, exit);
+        }
+        let [head, init, ..] = codes else { return None };
+        if !head.metadata_guard || head.body.len() != 1 || !init.body.is_empty() {
+            return None;
+        }
         let mut calls = eh.edges().iter();
         for (i, b) in g.blocks.iter().enumerate() {
             for step in &g.steps[b.ops.clone()] {
@@ -139,7 +235,6 @@ impl Writer<'_> {
         if calls.next().is_some() {
             return None;
         }
-        let d = eh.shared_dispatch()?;
         finish(self.model, self.id, g, bytes, eh, &d, exit)
     }
 
@@ -332,5 +427,76 @@ fn exception_only_gap_must_be_skipped_by_a_branch_to_the_epilogue() {
             .collect::<Vec<_>>();
         let g = Graph::build(0x1000, &data, |_| 0, 1).unwrap();
         assert_eq!(terminal_frame(&g).is_some(), ok, "{}", g.dump());
+    }
+}
+#[test]
+fn protected_delegate_includes_exact_receiver_and_cold_throw() {
+    for (index, word, valid) in [
+        (0, 0xb4000100, true),
+        (0, 0x34000100, false),
+        (0, 0xb5000100, false),
+        (0, 0xb4000101, false),
+        (0, 0xb40000e0, false),
+        (1, 0xf9401421, false),
+        (3, 0xf9002008, false),
+        (4, 0x94001000, false),
+        (5, 0x94001000, false),
+    ] {
+        let mut ops = [
+            0xb4000100,
+            0xf9401401,
+            0xf9400c09,
+            0xf9402008,
+            0xaa0803e0,
+            0xd63f0120,
+            0xd503201f,
+            0xd65f03c0,
+            0x94001000,
+            0xd65f03c0u32,
+        ];
+        ops[index] = word;
+        let bytes = ops
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+        assert_eq!(
+            guarded_invoke(&g.steps[..6], 0, 0x1014, 0x1020),
+            valid,
+            "{index} {word:x}"
+        );
+    }
+}
+#[test]
+fn virtual_dispatch_requires_matching_class_slot_and_hidden_method() {
+    for (index, word, valid) in [
+        (0, 0xf9400008, true),
+        (0, 0xf9400028, false),
+        (0, 0xf9400408, false),
+        (1, 0xf9413d29, false),
+        (2, 0xf9414502, false),
+        (2, 0xf9414100, false),
+        (3, 0xd63f0100, false),
+        (4, 0x94001000, false),
+    ] {
+        let mut ops = [
+            0xf9400008,
+            0xf9413d09,
+            0xf9414102,
+            0xd63f0120,
+            0x52800020,
+            0xd65f03c0u32,
+        ];
+        ops[index] = word;
+        let bytes = ops
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+        assert_eq!(
+            virtual_slot(&g.steps[..5], 0x100c),
+            valid.then_some((0x278, 2))
+        );
+        assert_eq!(virtual_slot(&g.steps[..5], 0x1008), None);
     }
 }

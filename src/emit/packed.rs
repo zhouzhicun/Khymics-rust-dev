@@ -5,6 +5,10 @@ mod copy;
 mod float_words;
 mod selected;
 mod transfer;
+pub(super) struct FieldCopy {
+    pub text: String,
+    pub record: Option<i32>,
+}
 use super::*;
 use crate::graph::Block;
 use crate::infer::{Field, Span};
@@ -245,13 +249,6 @@ impl Writer<'_> {
     pub(super) fn packed(&mut self, s: &Step, n: usize, bytes: i64, c: &mut Code) -> Option<()> {
         let operand = s.ins.operands.get(n)?;
         let load = s.ins.op == Op::Load;
-        if !load
-            && !self.field_copies.is_empty()
-            && let Some(statement) = self.field_copies.remove(&(s.ins.pc, n))
-        {
-            c.body.push(statement);
-            return Some(());
-        }
         let span = self.analysis.span(self.model, s, n, bytes)?;
         if matches!(
             (operand.as_bytes().first(), bytes),

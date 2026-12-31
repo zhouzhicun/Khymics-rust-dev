@@ -120,6 +120,51 @@ pub(super) fn recover(
     finish(model, id, g, bytes, eh, d, exit)
 }
 
+// A catch can enter the final AND W0, Wn, #1 using a default saved
+// before the first branch. A copy after the last call changes only the
+// normal result. Any earlier overwrite may reach an exceptional edge.
+fn saved_bool(g: &Graph, join: u64, last: u64, available: u32) -> Option<u8> {
+    // A later continuation cannot re-enter a protected call after
+    // installing the ordinary result in the same register.
+    if last >= join
+        || g.steps
+            .iter()
+            .any(|s| matches!(s.ins.flow,Flow::Jump(t)|Flow::Conditional(t) if t <= s.ins.pc))
+    {
+        return None;
+    }
+    let and = g.steps.iter().find(|s| s.ins.pc == join)?.ins.word;
+    let saved = (and >> 5 & 31) as u8;
+    if and & !0x3e0 != 0x12000000 || !(19..=28).contains(&saved) || available & (1 << saved) == 0 {
+        return None;
+    }
+    let mut source = None;
+    for s in &g.steps {
+        if s.ins.pc == last {
+            return match s.ins.flow {
+                Flow::Call(_) | Flow::CallIndirect => source,
+                _ => None,
+            };
+        }
+        if source.is_none() && s.ins.flow != Flow::Next {
+            return None;
+        }
+        if s.written(saved).is_some() {
+            let w = s.ins.word;
+            let reg = (w >> 16 & 31) as u8;
+            if source.is_some()
+                || w & 0x7fe0_ffe0 != 0x2a00_03e0
+                || reg >= 8
+                || s.read(reg) != Some(u32::from(reg))
+            {
+                return None;
+            }
+            source = Some(reg);
+        }
+    }
+    None
+}
+
 pub(super) fn finish(
     model: &Model<'_>,
     id: usize,
@@ -214,6 +259,30 @@ pub(super) fn finish(
             ret.kind,
             reference(model, ret),
         )?));
+    }
+    // A message builder could clobber additional saved registers. Only
+    // allow the proven direct reporter, with no message computation.
+    if ret.kind == 2
+        && let Some((class, method, None)) = &effect
+        && let Some(target) = destination(p, code.word(p)?, false)
+        && target.checked_add(4) == Some(exit.join)
+    {
+        let available = exit.mask & !d.writes & !(1 << a.saved);
+        let r = saved_bool(g, target, edges.last()?.call, available)?;
+        let result =
+            model
+                .params(&model.md.methods[id])
+                .into_iter()
+                .find_map(|(reg, name, ty)| {
+                    let t = model.info(ty as u32)?;
+                    (r == reg && t.kind == 2 && !t.by_ref).then_some(name)
+                })?;
+        return Some(Clause::Report {
+            class: class.clone(),
+            method: method.clone(),
+            result,
+            prefix: None,
+        });
     }
     let result = if ret.kind == 1 {
         String::new()
@@ -427,6 +496,41 @@ fn report_tail_needs_every_restore_and_exactly_one_hidden_clear() {
         assert_eq!(
             restored(0, &[a, b], true, |pc| ops.get(pc as usize / 4).copied()) == Some(12),
             ok
+        );
+    }
+}
+
+#[test]
+fn boolean_fallback_requires_stable_incoming_value_at_every_unwind() {
+    const CALL: u32 = 0x94001000;
+    for (index, word, mask, last, expected) in [
+        (1, 0x2a0303f3, 1 << 19, 0x1010, Some(3)),
+        (1, 0xaa0203f3, 1 << 19, 0x1010, Some(2)),
+        (0, 0x2a0003e3, 1 << 19, 0x1010, None),
+        (1, 0x2a0303f3, 0, 0x1010, None),
+        (1, 0x2a0803f3, 1 << 19, 0x1010, None),
+        (0, 0xb4000040, 1 << 19, 0x1010, None),
+        (3, 0x2a0003f3, 1 << 19, 0x1010, None),
+        (3, 0x2a0003f3, 1 << 19, 0x1008, Some(3)),
+        (6, 0x12000660, 1 << 19, 0x1010, None),
+        (6, 0x12000261, 1 << 19, 0x1010, None),
+        (6, 0x12000260, 1 << 19, 0x101c, None),
+        (5, 0x35ffffa0, 1 << 19, 0x1010, None),
+        (4, 0xd503201f, 1 << 19, 0x1010, None),
+    ] {
+        let mut ops = [
+            0xd503201f, 0x2a0303f3, CALL, 0xd503201f, CALL, 0x2a0003f3, 0x12000260, RET,
+        ];
+        ops[index] = word;
+        let bytes = ops
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 1).unwrap();
+        assert_eq!(
+            saved_bool(&g, 0x1018, last, mask),
+            expected,
+            "{index} {word:x}"
         );
     }
 }

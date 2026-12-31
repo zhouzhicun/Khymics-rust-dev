@@ -148,39 +148,6 @@ fn transfer(ops: &[Step], shape: Shape, size: i64) -> Option<(i64, Option<(Id, i
     (cursor == size).then_some((src.max(dst), barrier))
 }
 
-// A normal store needs no card mark. A reference-containing store
-// is accepted only with exactly one matching, independently proved mark.
-fn reference_slot(m: &Model<'_>, ty: i32, depth: u8) -> Option<Option<i64>> {
-    if depth > 3 {
-        return None;
-    }
-    let mut slot = None;
-    for f in fields(m, ty)?.iter().filter(|f| !f.is_static) {
-        let t = m.info(f.ty as u32)?;
-        let base = f.offset.checked_sub(16)?;
-        if t.by_ref || base < 0 {
-            return None;
-        }
-        if matches!(t.kind, 2..=13) || crate::infer::enum_storage(m, f.ty).is_some() {
-            continue;
-        }
-        let address = if crate::infer::reference(m, t) && f.width == 8 {
-            base
-        } else if complete_value(m, t, f.width) {
-            let Some(offset) = reference_slot(m, f.ty, depth + 1)? else {
-                continue;
-            };
-            base.checked_add(offset)?
-        } else {
-            return None;
-        };
-        if slot.replace(address).is_some() {
-            return None;
-        }
-    }
-    Some(slot)
-}
-
 enum Leaf {
     Exact(i32),
     Float,
@@ -406,7 +373,7 @@ impl Writer<'_> {
         )?;
         let mut c = Code::default();
         let slot = if arg.is_some() {
-            reference_slot(m, ty, 0)?
+            crate::layout::reference_offset(m, ty, sz)?
         } else {
             None
         };

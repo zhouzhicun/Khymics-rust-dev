@@ -269,3 +269,84 @@ impl Analysis {
         })
     }
 }
+
+// Equal class pointers prove exact runtime type, including for unsealed
+// classes. Keep both original control-flow edges; a null receiver must still
+// throw at the header read. Never treat this test as assignability.
+impl Analysis {
+    pub(crate) fn exact_test(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        facts: &Facts,
+        ops: &[Step],
+    ) -> Option<(Id, i32)> {
+        use crate::graph::FLAGS;
+        let [left, right, cmp, use_flags] = ops else {
+            return None;
+        };
+        if cmp.ins.word & 0xffe0_fc1f != 0xeb00_001f {
+            return None;
+        }
+        let (first, base, offset) = pointer(left)?;
+        let (last, other, shift) = pointer(right)?;
+        let (actual, obj, off, expected) = if facts.class_slots.contains_key(&last) {
+            (first, base, offset, last)
+        } else if facts.class_slots.contains_key(&first) {
+            (last, other, shift, first)
+        } else {
+            return None;
+        };
+        let a = op_id(cmp, 0)?;
+        let b = op_id(cmp, 1)?;
+        let flags = cmp.written(FLAGS)?;
+        if off != 0
+            || !((a == actual && b == expected) || (a == expected && b == actual))
+            || use_flags.read(FLAGS) != Some(flags)
+            || [actual, expected, flags]
+                .iter()
+                .any(|&id| g.uses[id as usize] != 1)
+            || left.read(MEM)? != right.read(MEM)?
+            || !reference(m, m.info(self.ty(obj)? as u32)?)
+        {
+            return None;
+        }
+        match use_flags.ins.word {
+            w if w & 0xff00_001e == 0x5400_0000 => (), // B.EQ/NE
+            w if w & 0xffff_efe0 == 0x1a9f_07e0 => (), // CSET Wd,EQ/NE
+            w if w & 0xffff_fc00 == 0x9a9f_0000 && op_id(use_flags, 1)? == obj => (),
+            _ => return None,
+        }
+        let ty = *facts.classes.get(&expected)?;
+        let info = m.info(ty as u32)?;
+        let d = m.md.types.get(info.definition? as usize)?;
+        (self.class(expected) == Some(ty)
+            && info.kind == 0x12
+            && !info.by_ref
+            && d.flags & 0x20 == 0
+            && d.bitfield & 1 == 0
+            && d.generic_container == -1)
+            .then_some((obj, ty))
+    }
+
+    // Do not narrow a merge with an unrelated, untyped incoming value.
+    pub(crate) fn exact_merge(
+        &mut self,
+        phi: &crate::graph::Phi,
+        select: Id,
+        ty: i32,
+        zero: impl Fn(usize, Id) -> bool,
+    ) -> bool {
+        if !phi.args.iter().all(|&(from, v)| {
+            from.is_some_and(|p| v == select || self.ty(v) == Some(ty) || zero(p, v))
+        }) {
+            return false;
+        }
+        match self.tags[phi.id as usize] {
+            Tag::Unknown => self.tags[phi.id as usize] = Tag::Value(ty),
+            Tag::Value(t) if t == ty => {}
+            _ => return false,
+        }
+        true
+    }
+}
