@@ -6,6 +6,9 @@ use super::*;
 // Do not allow a general C# expression here. In particular an identifier
 // or cast could capture a parameter, a temporary or another instance.
 fn constant(kind: u8, value: &str) -> Option<String> {
+    if crate::named::is_named(kind, value) {
+        return Some(value.to_owned());
+    }
     // Keep the exact payload (including non-canonical NaNs). Only admit
     // the emitter's fixed bit conversion on an unsigned hex literal.
     if kind == 13
@@ -49,7 +52,9 @@ fn constant(kind: u8, value: &str) -> Option<String> {
             };
             let limit = 1i128 << (bits - u32::from(!unsigned));
             let lower = if unsigned { 0 } else { -limit };
-            (lower..limit).contains(&n).then(|| n.to_string())
+            (lower..limit).contains(&n).then(|| {
+                crate::named::integer(kind, n as i64).map_or_else(|| n.to_string(), String::from)
+            })
         }
         12 if value
             .strip_suffix(['f', 'F'])?
@@ -120,7 +125,9 @@ fn literal_argument(ty: &str, value: &str) -> Option<u32> {
         .strip_prefix(ty)?
         .strip_prefix('(')?
         .strip_suffix(')')?;
-    let n = if let Some(hex) = arg.strip_prefix("0x") {
+    let n = if arg == "int.MaxValue" {
+        i32::MAX as u32
+    } else if let Some(hex) = arg.strip_prefix("0x") {
         if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
@@ -438,8 +445,18 @@ mod tests {
 
     #[test]
     fn initializer_constants_are_width_checked_and_cannot_capture_locals() {
+        assert_eq!(
+            constant(12, "float.MinValue").as_deref(),
+            Some("float.MinValue")
+        );
+        assert_eq!(
+            constant(13, "double.Epsilon").as_deref(),
+            Some("double.Epsilon")
+        );
+        assert_eq!(constant(13, "float.MaxValue"), None);
+        assert_eq!(constant(12, "float.MinValue + a"), None);
         assert_eq!(constant(8, "0xffffffff").as_deref(), Some("-1"));
-        assert_eq!(constant(9, "0xffffffff").as_deref(), Some("4294967295"));
+        assert_eq!(constant(9, "0xffffffff").as_deref(), Some("uint.MaxValue"));
         assert_eq!(constant(14, "\"en\"").as_deref(), Some("\"en\""));
         for (kind, value) in [
             (8, "0x100000000"),

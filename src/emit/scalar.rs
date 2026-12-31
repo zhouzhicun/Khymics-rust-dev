@@ -202,6 +202,24 @@ fn narrow_arguments_use_the_formal_width_and_keep_the_original_expression() {
     }
 }
 
+// Direct targets have the original parameter type. Avoid guessing
+// a short name, open type argument, nested class or byref representation.
+pub(super) fn null_argument(model: &Model<'_>, ty: i32) -> Option<String> {
+    let t = model.info(ty as u32)?;
+    if t.by_ref {
+        return None;
+    }
+    match t.kind {
+        0x0e => Some("string".into()),
+        0x1c => Some("object".into()),
+        0x12 => {
+            let d = model.md.types.get(t.definition? as usize)?;
+            (d.bitfield & 1 == 0).then(|| super::exact::public_type(d))?
+        }
+        _ => None,
+    }
+}
+
 // A register literal has no intrinsic managed type. Use the proven
 // parameter signature only at this specific call, never at its definition.
 pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Option<String> {

@@ -116,7 +116,7 @@ impl Writer<'_> {
         let owner = callback.declaring_type;
         let base = if callback.flags & 16 != 0 {
             // A closed static delegate would bind its first argument.
-            if receiver != "0" {
+            if !matches!(receiver.as_str(), "0" | "(object)null") {
                 return None;
             }
             bare(&m.typedef(owner).name)

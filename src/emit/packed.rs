@@ -14,6 +14,12 @@ use crate::graph::Block;
 use crate::infer::{Field, Span};
 
 pub(super) fn literal(kind: u8, bits: u128) -> Option<String> {
+    if matches!(kind, 3..=11)
+        && let Ok(bits) = u64::try_from(bits)
+        && let Some(name) = crate::named::exact(kind, bits)
+    {
+        return Some(name.into());
+    }
     Some(match kind {
         2 if bits <= 1 => (bits != 0).to_string(),
         3 => format!("(char){bits}"),
@@ -24,20 +30,8 @@ pub(super) fn literal(kind: u8, bits: u128) -> Option<String> {
         9 => format!("{bits}U"),
         10 => format!("{}L", bits as i64),
         11 => format!("{bits}UL"),
-        12 => {
-            let v = f32::from_bits(bits as u32);
-            if !v.is_finite() {
-                return None;
-            }
-            format!("{v:?}F")
-        }
-        13 => {
-            let v = f64::from_bits(bits as u64);
-            if !v.is_finite() {
-                return None;
-            }
-            format!("{v:?}D")
-        }
+        12 => return crate::fold::Constants::float_literal(bits, 4),
+        13 => return crate::fold::Constants::float_literal(bits, 8),
         _ => return None,
     })
 }
@@ -400,7 +394,7 @@ mod tests {
     fn enum_pieces_keep_the_declared_type_and_exact_backing_width() {
         for (kind, expected) in [
             (8u64, Some("unchecked((Mode)(-1))")),
-            (9, Some("unchecked((Mode)(4294967295U))")),
+            (9, Some("unchecked((Mode)(uint.MaxValue))")),
             (12, None), // a float is not an enum backing type
             (6, None),  // field and registration say four bytes
         ] {

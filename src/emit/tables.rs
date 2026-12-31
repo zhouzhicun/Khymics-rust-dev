@@ -123,6 +123,12 @@ impl Writer<'_> {
         let ty = self.model.md.methods[self.id].return_type;
         let (unsigned, is_enum) = word_type(self.model, ty)?;
         let render = |raw: u32| {
+            if !is_enum
+                && let Some(name) =
+                    crate::named::exact(if unsigned { 9 } else { 8 }, u64::from(raw))
+            {
+                return name.to_owned();
+            }
             let number = if unsigned {
                 format!("{raw}U")
             } else {

@@ -16,6 +16,14 @@ fn property(method: &MethodDef<'_>, index: usize, props: &[PropertyDef]) -> Opti
     if method.flags & 0x817 != 0x806 || method.generic_container != -1 {
         return None;
     }
+    property_row(method, index, props)
+}
+
+fn property_row(
+    method: &MethodDef<'_>,
+    index: usize,
+    props: &[PropertyDef],
+) -> Option<(bool, String)> {
     let (set, name) = if let Some(name) = method.name.strip_prefix("get_") {
         (false, name)
     } else {
@@ -30,6 +38,22 @@ fn property(method: &MethodDef<'_>, index: usize, props: &[PropertyDef]) -> Opti
         return None;
     }
     Some((set, ident(name)))
+}
+
+// Only a bound, nonvirtual direct call can be expressed this way.
+// The setter/getter token, arity and signature must all describe the
+// same non-indexed property. Never infer a property from its name alone.
+fn direct_property(
+    m: &MethodDef<'_>,
+    index: usize,
+    props: &[PropertyDef],
+    returns_void: bool,
+) -> Option<(bool, String)> {
+    if m.flags & 0x847 != 0x806 || m.generic_container != -1 {
+        return None;
+    }
+    let (set, name) = property_row(m, index, props)?;
+    (set == returns_void && m.parameters.len() == usize::from(set)).then_some((set, name))
 }
 
 // Keep writable HFA fields separate. An otherwise inaccessible lane
@@ -379,6 +403,76 @@ impl Writer<'_> {
 }
 
 impl Writer<'_> {
+    fn direct_accessor(
+        &self,
+        s: &Step,
+        id: usize,
+        receiver: &str,
+        args: &[String],
+    ) -> Option<String> {
+        let (Flow::Call(target) | Flow::Jump(target)) = s.ins.flow else {
+            return None;
+        };
+        let model = self.model;
+        let m = &model.md.methods[id];
+        if m.flags & 0x800 == 0
+            || m.parameters.len() != args.len()
+            || model.unique(target) != Some(id)
+        {
+            return None;
+        }
+        let d = model.md.types.get(m.declaring_type as usize)?;
+        let index = id.checked_sub(d.method_start as usize)?;
+        let ret = model.info(m.return_type as u32)?;
+        if index >= d.method_count as usize || d.flags & 0x20 != 0 || ret.by_ref {
+            return None;
+        }
+        let (set, name) = direct_property(m, index, properties(model, d)?, ret.kind == 1)?;
+        let image = model
+            .md
+            .images
+            .get(*model.image_of_type.get(m.declaring_type as usize)?)?;
+        if crate::model::user_image(&image.name) {
+            return None;
+        }
+        let owner = exact::public_type(d)?;
+        let target = if m.flags & 16 != 0 {
+            owner
+        } else {
+            // A value-type receiver may be an interior address. An
+            // object cast would box a copy and lose mutations.
+            let info = model.info(d.byval_type as u32)?;
+            if info.kind != 0x12
+                || info.by_ref
+                || info.definition != Some(m.declaring_type)
+                || receiver.is_empty()
+                || receiver == "0"
+            {
+                return None;
+            }
+            if receiver == "this" {
+                format!("(({owner})this)")
+            } else {
+                format!("(({owner})(object)({receiver}))")
+            }
+        };
+        if set {
+            let value = model.info(m.parameters.first()?.type_index as u32)?;
+            if value.by_ref || value.kind == 1 {
+                return None;
+            }
+            Some(format!("{target}.{name} = {}", args[0]))
+        } else {
+            let discard = if matches!(s.ins.flow, Flow::Jump(_)) && model.return_mask(self.id) == 0
+            {
+                "_ = "
+            } else {
+                ""
+            };
+            Some(format!("{discard}{target}.{name}"))
+        }
+    }
+
     pub(super) fn accessor(
         &self,
         s: &Step,
@@ -397,7 +491,7 @@ impl Writer<'_> {
             && s.ins.flow != Flow::CallIndirect
             && !self.analysis.specialized.contains_key(&s.ins.pc)
         {
-            return None;
+            return self.direct_accessor(s, id, receiver, args);
         }
         if !self.analysis.current_tails.is_empty()
             && s.read(0).is_some_and(|id| self.analysis.root(id) == 0)
@@ -706,6 +800,28 @@ mod tests {
             assert!(property(&method, 7, &props).is_none());
         }
         method.flags = 0x806;
+        method.flags = 0x816;
+        method.name = "get_Value".into();
+        assert_eq!(
+            direct_property(&method, 2, &props, false),
+            Some((false, "Value".into()))
+        );
+        assert!(direct_property(&method, 2, &props, true).is_none());
+        assert!(direct_property(&method, 3, &props, false).is_none());
+        method.flags = 0x846; // replacing a direct call by virtual dispatch is unsafe
+        assert!(direct_property(&method, 2, &props, false).is_none());
+        method.flags = 0x806;
+        method.parameters.push(crate::metadata::Parameter {
+            name: "value".into(),
+            type_index: 8,
+            token: 0,
+        });
+        assert!(direct_property(&method, 2, &props, false).is_none());
+        method.name = "set_Value".into();
+        assert_eq!(
+            direct_property(&method, 7, &props, true),
+            Some((true, "Value".into()))
+        );
         method.name = "set_Another".into();
         assert!(property(&method, 7, &props).is_none());
     }

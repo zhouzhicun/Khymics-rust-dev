@@ -125,3 +125,159 @@ fn base_arguments_are_in_scope_and_arity_checked() {
         assert_eq!(suffix(&m, 1), "");
     }
 }
+
+fn dispatch(input: &Inputs) -> Model<'_> {
+    let mut m = setup(input);
+    let method = &mut m.md.methods[0];
+    method.flags = 0x1c4;
+    method.slot = 0;
+    method.generic_container = -1;
+    method.return_type = 3;
+    method.parameters[0].type_index = 3;
+    let mut child = method.clone();
+    child.declaring_type = 1;
+    child.flags = 0xc4;
+    m.md.methods.push(child);
+    m.addresses = vec![Some(0x1500), Some(0x1600)];
+    m.image_of_type = vec![0, 0];
+    for (i, d) in m.md.types.iter_mut().enumerate() {
+        d.method_start = i as u32;
+        d.method_count = 1;
+        d.vtable_start = i as u32;
+        d.vtable_count = 1;
+    }
+    m.md.vtable_methods = vec![0x6000_0001, 0x6000_0003];
+    m
+}
+
+#[test]
+fn class_dispatch_uses_real_slots_and_signatures() {
+    let input = image(0x810);
+    let mut m = dispatch(&input);
+    assert!(m.signature(0).starts_with("protected virtual int Do("));
+    assert!(m.signature(1).starts_with("protected override int Do("));
+    m.md.methods[1].flags |= 0x20;
+    assert!(
+        m.signature(1)
+            .starts_with("protected sealed override int Do(")
+    );
+    m.md.methods[0].flags |= 0x20;
+    assert_eq!(m.dispatch_modifier(0), None); // final newslot, e.g. interface implementation
+    assert_eq!(m.dispatch_modifier(1), None);
+    m.md.methods[0].flags = 0x1c4;
+    m.md.methods[1].flags = 0xc4;
+    m.md.vtable_methods[1] = 0x6000_0001;
+    assert_eq!(m.dispatch_modifier(1), None);
+    m.md.vtable_methods[1] = 0x6000_0003;
+    m.md.methods[0].parameters[0].type_index = 16;
+    assert_eq!(m.dispatch_modifier(1), None);
+    m.md.methods[0].parameters[0].type_index = 3;
+    m.md.types[0].declaring_type = 1;
+    assert_eq!(m.dispatch_modifier(1), None); // the exporter omits this parent
+    m.md.types[0].declaring_type = -1;
+    m.md.types[0].flags |= 0x100;
+    assert_eq!(m.dispatch_modifier(0), None);
+    assert_eq!(m.dispatch_modifier(1), None);
+}
+
+#[test]
+fn abstract_and_interface_declarations_are_not_missing_implementations() {
+    let input = image(0x810);
+    let mut m = dispatch(&input);
+    m.md.types[0].flags |= 0x80;
+    m.md.methods[0].flags |= 0x400;
+    m.md.vtable_methods[0] = 1;
+    m.addresses[0] = None;
+    assert!(m.is_abstract_declaration(0));
+    assert_eq!(m.dispatch_modifier(0), Some("abstract "));
+    assert_eq!(m.dispatch_modifier(1), Some("override "));
+    m.md.types[1].flags |= 0x80;
+    m.md.methods[1].flags |= 0x400;
+    m.md.vtable_methods[1] = 1;
+    m.addresses[1] = None;
+    assert_eq!(m.dispatch_modifier(1), Some("abstract override "));
+    m.md.types[0].flags |= 0x20;
+    m.md.methods[0].flags = 0x5c6;
+    m.md.types[0].vtable_count = 0;
+    assert_eq!(m.dispatch_modifier(0), Some(""));
+    assert_eq!(m.dispatch_modifier(1), None);
+    m.md.methods[0].flags |= 0x10;
+    assert!(!m.is_abstract_declaration(0));
+    m.md.methods[0].flags = 0x1c6;
+    assert!(!m.is_abstract_declaration(0));
+}
+
+#[test]
+fn direct_base_calls_require_the_nearest_unique_concrete_implementation() {
+    use crate::model::AddressMethods;
+    let mut input = image(0x810);
+    // An additional non-generic type between Parent and Child.
+    for (at, word) in [
+        (0x550, 3),
+        (0x560, 3),
+        (0x7d0, 0x840u64),
+        (0x840, 2),
+        (0x848, 0x120000),
+    ] {
+        input.elf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut m = dispatch(&input);
+    m.address_map.insert(0x1500, AddressMethods::Single(0));
+    assert!(!m.direct_base(1, 0, 0x1500)); // dynamic arguments would not compile
+    for f in &mut m.md.methods {
+        f.parameters.clear();
+    }
+    assert!(m.direct_base(1, 0, 0x1500));
+    assert!(!m.direct_base(1, 0, 0x1504));
+    assert!(!m.direct_base(1, 1, 0x1600));
+    m.address_map
+        .insert(0x1500, AddressMethods::Shared(vec![0, 1]));
+    assert!(!m.direct_base(1, 0, 0x1500));
+    m.address_map.insert(0x1500, AddressMethods::Single(0));
+    let mut middle = m.md.types[1].clone();
+    middle.name = "Middle".into();
+    middle.byval_type = 18;
+    middle.method_start = 2;
+    middle.method_count = 0;
+    middle.vtable_start = 2;
+    m.md.types.push(middle);
+    m.image_of_type.push(0);
+    m.md.types[1].parent_type = 18;
+    m.md.vtable_methods.push(0x6000_0001);
+    assert!(m.direct_base(1, 0, 0x1500)); // no intervening declaration
+    let mut hidden = m.md.methods[1].clone();
+    hidden.declaring_type = 2;
+    hidden.flags = 0x84;
+    hidden.slot = u16::MAX;
+    m.md.methods.push(hidden);
+    m.md.types[2].method_count = 1;
+    m.addresses.push(Some(0x1700));
+    m.address_map.insert(0x1700, AddressMethods::Single(2));
+    assert!(!m.direct_base(1, 0, 0x1500));
+    assert_eq!(m.dispatch_modifier(1), None);
+    m.md.methods[2].flags = 0xc4;
+    m.md.methods[2].slot = 0;
+    m.md.vtable_methods[2] = 0x6000_0005;
+    assert!(!m.direct_base(1, 0, 0x1500));
+    assert!(m.direct_base(1, 2, 0x1700));
+    m.md.types[2].parent_type = 18; // cycle
+    assert_eq!(m.dispatch_modifier(1), None);
+}
+
+#[test]
+fn avoid_unavailable_and_external_accessor_overrides() {
+    let input = image(0x810);
+    let mut m = dispatch(&input);
+    m.addresses[0] = None;
+    assert_eq!(m.dispatch_modifier(1), None);
+    m.addresses[0] = Some(0x1500);
+    m.md.methods[0].flags = 0x1c5;
+    assert_eq!(m.dispatch_modifier(1), None); // protected internal within assembly
+    let mut other = m.md.images[0].clone();
+    other.name = "UnityEngine.Example.dll".into();
+    m.md.images.push(other);
+    m.image_of_type[0] = 1;
+    assert_eq!(m.dispatch_modifier(1), Some("override "));
+    m.md.methods[0].flags |= 0x800;
+    assert_eq!(m.dispatch_modifier(1), None);
+}

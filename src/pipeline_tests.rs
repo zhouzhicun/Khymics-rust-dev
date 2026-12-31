@@ -899,7 +899,7 @@ fn readonly_literals_split_using_exact_bytes_and_definition() {
     let text = packed_literal(&code, 12, lanes, false);
     assert!(
         text.contains(
-            "(this.Field, this.Right, this.Next, this.Last) = (-0.0F, 1.25F, -2.0F, 1e-45F);"
+            "(this.Field, this.Right, this.Next, this.Last) = (-0.0F, 1.25F, -2.0F, float.Epsilon);"
         ),
         "{text}"
     );
@@ -3004,4 +3004,28 @@ fn repeated_virtual_dispatch_accounts_for_the_entire_class_pointer() {
         escaped.contains("Native.ldr8(this)") && !escaped.contains("is null"),
         "{escaped}"
     );
+}
+
+#[test]
+fn direct_calls_type_zero_only_at_proven_reference_parameters() {
+    for (formal, public, value, expected) in [
+        (16, true, 0, "Do((global::Sample.Handler)null)"),
+        (16, true, 1, "Do(1)"),
+        (16, false, 0, "Do(0)"),
+        (17, true, 0, "Do(0)"),
+    ] {
+        // mov w1, #value ; bl Do ; ret. The return is still an integer.
+        let input = example(&[0x52800001 | (value << 5), 0x9400002f, 0xd65f03c0]);
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.flags = u32::from(public);
+        d.declaring_type = -1;
+        d.generic_container = -1;
+        d.namespace = "Sample".into();
+        d.name = "Handler".into();
+        m.md.methods[0].parameters[0].type_index = formal;
+        let b = recover(&m, 0, 128, true).unwrap();
+        assert!(b.source.contains(expected), "{}", b.source);
+        assert_eq!(b.unresolved_calls, 0);
+    }
 }

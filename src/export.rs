@@ -557,7 +557,9 @@ impl<'a, 'data> Batch<'a, 'data> {
             }
             Ok(())
         })?;
-        if !matches!(row.status, Status::Emitted | Status::Partial) {
+        if row.status == Status::Missing && model.is_abstract_declaration(id) {
+            writeln!(writer, "    {};", model.signature(id))?;
+        } else if !matches!(row.status, Status::Emitted | Status::Partial) {
             // A metadata signature is not an implementation. In particular, no
             // address can be expected for many interface and generic methods.
             writeln!(
@@ -607,7 +609,12 @@ impl<'a, 'data> Batch<'a, 'data> {
         }
         writeln!(
             out,
-            "{access} {kind} {}{}{}\n{{",
+            "{access} {}{kind} {}{}{}\n{{",
+            match (kind, ty.flags & 0x180) {
+                ("class", 0x80) => "abstract ",
+                ("class", 0x100) => "sealed ",
+                _ => "",
+            },
             bare(&ty.name),
             model.generic(ty.generic_container),
             bases::suffix(model, tid)

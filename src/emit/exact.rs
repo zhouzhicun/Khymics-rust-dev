@@ -1,4 +1,23 @@
 use super::*;
+use crate::metadata::TypeDef;
+
+pub(super) fn public_type(d: &TypeDef) -> Option<String> {
+    if d.flags & 7 != 1
+        || d.declaring_type != -1
+        || d.generic_container != -1
+        || d.name.is_empty()
+        || ident(&d.name) != d.name
+    {
+        return None;
+    }
+    if d.namespace.is_empty() {
+        Some(format!("global::{}", d.name))
+    } else if crate::model::namespace(&d.namespace) == d.namespace {
+        Some(format!("global::{}.{}", d.namespace, d.name))
+    } else {
+        None
+    }
+}
 
 impl Writer<'_> {
     // A nested class can only be named if all enclosing types are known.

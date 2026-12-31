@@ -189,7 +189,9 @@ impl Writer<'_> {
                     } else if let Some(bits) = self.constants.bits(id)
                         && let Some(v) = packed::signed_word(word, bits)
                     {
-                        edges.insert((self.g.blocks[pred].start, p.id), v.to_string());
+                        let literal = crate::named::integer(8, i64::from(v))
+                            .map_or_else(|| v.to_string(), String::from);
+                        edges.insert((self.g.blocks[pred].start, p.id), literal);
                     }
                 }
             }

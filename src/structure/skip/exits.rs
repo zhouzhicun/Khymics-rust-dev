@@ -62,7 +62,10 @@ fn literal_return(w: &Writer<'_>, index: usize) -> Option<Target> {
         .strip_suffix(";\n")?;
     let exact = match kind {
         2 => matches!(value, "false" | "true"),
-        8 => value.parse::<i32>().is_ok_and(|n| n.to_string() == value),
+        8 => {
+            crate::named::is_named(kind, value)
+                || value.parse::<i32>().is_ok_and(|n| n.to_string() == value)
+        }
         0x0e | 0x12 | 0x1c | 0x1d => value == "null",
         _ => false,
     };

@@ -577,22 +577,30 @@ mod tests {
             let n = crate::native::Native::parse(&b, &[]).unwrap();
             let literal = float_literal(literal_bits(&n, 0x2000, "s0").unwrap(), "s0").unwrap();
             assert_eq!(
-                literal
-                    .strip_suffix('F')
-                    .unwrap()
-                    .parse::<f32>()
-                    .unwrap()
-                    .to_bits(),
+                match literal.as_str() {
+                    "float.MaxValue" => f32::MAX.to_bits(),
+                    "float.Epsilon" => 1,
+                    _ => literal
+                        .strip_suffix('F')
+                        .unwrap()
+                        .parse::<f32>()
+                        .unwrap()
+                        .to_bits(),
+                },
                 s.to_bits()
             );
             let literal = float_literal(literal_bits(&n, 0x2008, "d1").unwrap(), "d1").unwrap();
             assert_eq!(
-                literal
-                    .strip_suffix('D')
-                    .unwrap()
-                    .parse::<f64>()
-                    .unwrap()
-                    .to_bits(),
+                match literal.as_str() {
+                    "double.MaxValue" => f64::MAX.to_bits(),
+                    "double.Epsilon" => 1,
+                    _ => literal
+                        .strip_suffix('D')
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap()
+                        .to_bits(),
+                },
                 d.to_bits()
             );
         }

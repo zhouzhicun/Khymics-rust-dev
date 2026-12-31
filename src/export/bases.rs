@@ -3,6 +3,8 @@
 use super::{Model, bare, ident, namespace};
 use crate::native::TypeInfo;
 
+mod dispatch;
+
 pub(super) fn suffix(m: &Model<'_>, child: usize) -> String {
     let d = &m.md.types[child];
     if d.bitfield & 2 != 0 {

@@ -14,6 +14,8 @@ mod cursors;
 mod elements;
 mod exact;
 mod exits;
+mod field_return;
+mod field_store;
 mod finally;
 mod inline_static;
 mod lane;
@@ -1016,6 +1018,17 @@ impl<'a> Writer<'a> {
                     break;
                 }
                 if op.ins.op == Op::Load
+                    && i + 2 == b.ops.end
+                    && b.edges.is_empty()
+                    && exception
+                        .as_ref()
+                        .is_none_or(|(_, eh)| eh.edges().is_empty())
+                    && let Some(exit) = self.field_return(op, &self.g.steps[i + 1])
+                {
+                    c.exit = Some(exit);
+                    break;
+                }
+                if op.ins.op == Op::Load
                     && let Some(ret) = self.aggregate_return(b, i)
                 {
                     c.exit = Some(ret);
@@ -1488,6 +1501,15 @@ impl<'a> Writer<'a> {
                 _ => {}
             }
         }
+        // Conversion is local to the managed argument/return. Other uses
+        // of the same register may still be addresses, flags or bit masks.
+        if first < 8
+            && let Some(word) = imm(&value)
+            && let Some(t) = self.model.info(ty as u32).filter(|t| !t.by_ref)
+            && let Some(name) = crate::named::integer(t.kind, word)
+        {
+            return name.to_owned();
+        }
         // A zero-extending load can still feed a signed short through a
         // W register. Overload resolution cannot recover its managed type
         // from a dynamic argument. Narrow only at the bound call site.
@@ -1698,6 +1720,18 @@ impl<'a> Writer<'a> {
                 });
                 continue;
             }
+            // Numeric zero is not a null reference to the dynamic binder.
+            // A typed null also retains the overload selected by IL2CPP.
+            if r < 8
+                && val == "0"
+                && parameter.is_some_and(|p| p.type_index == ty)
+                && let Flow::Call(target) | Flow::Jump(target) = s.ins.flow
+                && self.model.unique(target) == Some(id)
+                && let Some(name) = scalar::null_argument(self.model, ty)
+            {
+                args.push(format!("({name})null"));
+                continue;
+            }
             // A zero word can be an absent optional value, not a
             // conversion from numeric zero. Reuse the ABI proof for
             // small closed records. Enum constants need their declared
@@ -1803,6 +1837,15 @@ impl<'a> Writer<'a> {
                 .specialized
                 .get(&s.ins.pc)
                 .map_or("", |v| v.1.as_str());
+            if receiver == "this"
+                && args.is_empty()
+                && suffix.is_empty()
+                && let Flow::Call(addr) | Flow::Jump(addr) = s.ins.flow
+                && s.read(0).is_some_and(|id| self.analysis.root(id) == 0)
+                && self.model.direct_base(self.id, id, addr)
+            {
+                receiver = "base".into();
+            }
             format!("{receiver}.{}{suffix}({})", ident(&m.name), args.join(", "))
         }
     }
@@ -2463,6 +2506,12 @@ impl<'a> Writer<'a> {
     }
     fn managed_access(&self, s: &Step, n: usize, bytes: i64) -> Option<(String, i32)> {
         if let Some(access) = self.analysis.access(self.model, s, n, bytes) {
+            if s.ins.op == Op::Store
+                && let crate::infer::Access::Nested(root, outer, leaf) = access
+                && let Some(place) = self.nested_store(root, outer, leaf)
+            {
+                return Some(place);
+            }
             if let crate::infer::Access::Member(root, f) = access
                 && self.analysis.spilled_values.contains(&root)
             {
@@ -3055,6 +3104,14 @@ impl<'a> Writer<'a> {
                         c.body.push(format!("{text} = {exact};"));
                         continue;
                     }
+                    if let Some(kind) = info.map(|i| i.kind)
+                        && matches!(kind, 3..=11)
+                        && let Some(word) = imm(&val)
+                        && let Some(name) = crate::named::integer(kind, word)
+                    {
+                        c.body.push(format!("{text} = {name};"));
+                        continue;
+                    }
                     // C# gives a high-bit hex literal type uint. Preserve
                     // the bits of an exact W store to a signed int field.
                     if bytes == 4
@@ -3080,6 +3137,12 @@ impl<'a> Writer<'a> {
                         && !val.is_empty()
                     {
                         self.signed_stores.insert(id);
+                    }
+                    if info.is_some_and(|i| i.kind == 0x11)
+                        && let Some(expr) = self.enum_literal(s, n, ty, bytes, &val)
+                    {
+                        c.body.push(format!("{text} = {expr};"));
+                        continue;
                     }
                     let literal = match (val.as_str(), info) {
                         ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",

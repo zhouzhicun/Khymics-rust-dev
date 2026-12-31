@@ -88,12 +88,36 @@ impl Constants {
     }
     fn moved_literal(&self, id: Id, width: u8) -> Option<String> {
         let bits = *self.0.get(&id)?;
-        let (number, ty) = match width {
-            32 => (f64::from(f32::from_bits(bits as u32)), "float"),
-            64 => (f64::from_bits(bits as u64), "double"),
+        Self::format_float(bits, width, true)
+    }
+    pub(crate) fn float_literal(bits: u128, bytes: i64) -> Option<String> {
+        Self::format_float(
+            bits,
+            match bytes {
+                4 => 32,
+                8 => 64,
+                _ => return None,
+            },
+            false,
+        )
+    }
+    fn format_float(bits: u128, width: u8, moved: bool) -> Option<String> {
+        let (kind, raw) = match width {
+            32 => (12, u64::from(bits as u32)),
+            64 => (13, bits as u64),
             _ => return None,
         };
-        if number.is_nan() {
+        if let Some(name) = crate::named::exact(kind, raw) {
+            return Some(name.to_owned());
+        }
+        // Preserve the existing finite-only evidence required for table
+        // and packed-memory recovery. FMOV can also prove infinities.
+        let (number, ty) = if width == 32 {
+            (f64::from(f32::from_bits(raw as u32)), "float")
+        } else {
+            (f64::from_bits(raw), "double")
+        };
+        if number.is_nan() || !moved && !number.is_finite() {
             return None;
         }
         if number.is_infinite() {
@@ -105,23 +129,10 @@ impl Constants {
             return Some(format!("{ty}.{sign}Infinity"));
         }
         Some(if width == 32 {
-            format!("{:?}f", number as f32)
+            format!("{:?}{}", number as f32, if moved { 'f' } else { 'F' })
         } else {
-            format!("{number:?}d")
+            format!("{number:?}{}", if moved { 'd' } else { 'D' })
         })
-    }
-    pub(crate) fn float_literal(bits: u128, bytes: i64) -> Option<String> {
-        match bytes {
-            4 => {
-                let v = f32::from_bits(bits as u32);
-                v.is_finite().then(|| format!("{v:?}F"))
-            }
-            8 => {
-                let v = f64::from_bits(bits as u64);
-                v.is_finite().then(|| format!("{v:?}D"))
-            }
-            _ => None,
-        }
     }
     fn evaluate(&self, step: &Step, dst: Reg) -> Option<u128> {
         let ins = &step.ins;
@@ -331,4 +342,40 @@ fn movi_splat_passes_a_scalar_in_the_low_bits_only() {
     let id = s.written(V0).unwrap();
     assert_eq!(c.scalar_float(id, 32).as_deref(), Some("32.0F"));
     assert_ne!(c.scalar_float(id, 64).as_deref(), Some("32.0D"));
+}
+
+#[test]
+fn managed_constants_match_both_register_and_memory_views() {
+    let mut c = Constants::default();
+    for (width, bits, name) in [
+        (32, 0xff7fffff, "float.MinValue"),
+        (32, 0x7f7fffff, "float.MaxValue"),
+        (32, 1, "float.Epsilon"),
+        (32, 0x80000001, "(-float.Epsilon)"),
+        (64, 0xffefffffffffffff, "double.MinValue"),
+        (64, 0x7fefffffffffffff, "double.MaxValue"),
+        (64, 1, "double.Epsilon"),
+        (64, 0x8000000000000001, "(-double.Epsilon)"),
+        (32, 0x40490fdb, "global::System.MathF.PI"),
+        (64, 0x400921fb54442d18, "global::System.Math.PI"),
+    ] {
+        c.literal(1, bits);
+        assert_eq!(c.crossed_literal(1, width).as_deref(), Some(name));
+        assert_eq!(c.scalar_float(1, width).as_deref(), Some(name));
+        assert_ne!(c.scalar_float(1, 96 - width).as_deref(), Some(name));
+    }
+    for bits in [0x7f7ffffe, 2, 0x40490fda, 0x34000000, 0x80000000] {
+        let value = Constants::float_literal(bits, 4).unwrap();
+        assert_eq!(
+            value
+                .strip_suffix('F')
+                .unwrap()
+                .parse::<f32>()
+                .unwrap()
+                .to_bits(),
+            bits as u32
+        );
+    }
+    c.literal(1, 0xffc01234);
+    assert!(c.crossed_literal(1, 32).unwrap().contains("0xffc01234U"));
 }

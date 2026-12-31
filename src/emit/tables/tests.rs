@@ -47,7 +47,7 @@ fn unsigned_limit_and_immutable_rows_must_agree() {
     let text = sample(&LOAD, 8, &bytes, false);
     assert!(
         text.contains("0U => 4,")
-            && text.contains("1U => -2147483648,")
+            && text.contains("1U => int.MinValue,")
             && text.contains("_ => -1")
             && !text.contains("Native."),
         "{text}"

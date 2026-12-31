@@ -1347,7 +1347,11 @@ impl<'a> Model<'a> {
             format!(
                 "{} {}",
                 access(m.flags),
-                if m.flags & 16 != 0 { "static " } else { "" }
+                if m.flags & 16 != 0 {
+                    "static "
+                } else {
+                    self.dispatch_modifier(id).unwrap_or("")
+                }
             )
         };
         let fun = if matches!(m.name.as_ref(), ".ctor" | ".cctor") {

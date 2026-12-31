@@ -97,6 +97,7 @@ fn constant(w: u32, kind: u8, is_ref: bool) -> Option<String> {
     match kind {
         2 if value == 0 || value == 1 => Some((value == 1).to_string()),
         8 => Some(value.to_string()),
+        9 if value == -1 => Some("uint.MaxValue".into()),
         9 => Some(format!("{}u", value as u32)),
         _ => None,
     }
@@ -551,7 +552,7 @@ mod tests {
         assert_eq!(constant(0x12800000, 8, false).as_deref(), Some("-1"));
         assert_eq!(
             constant(0x12800000, 9, false).as_deref(),
-            Some("4294967295u")
+            Some("uint.MaxValue")
         );
         assert_eq!(constant(0x52800020, 2, false).as_deref(), Some("true"));
         assert_eq!(constant(0xaa1f03e0, 0x12, true).as_deref(), Some("null"));

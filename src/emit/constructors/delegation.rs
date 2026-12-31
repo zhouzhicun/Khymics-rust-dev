@@ -28,6 +28,7 @@ fn immediate(m: &Model<'_>, idx: i32, w: u32) -> Option<String> {
     match kind {
         2 if matches!(value, 0 | 1) => Some((value == 1).to_string()),
         8 => Some(value.to_string()),
+        9 if value == -1 => Some("uint.MaxValue".into()),
         9 => Some(format!("{}U", value as u32)),
         14 | 0x12 | 0x1c | 0x1d if value == 0 => Some(format!("({})null", m.ty(idx))),
         _ => None,
