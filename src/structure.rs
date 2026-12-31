@@ -180,6 +180,7 @@ enum Style {
     Original,
     Returns,
     Relocate,
+    CompactArms,
     Tight,
 }
 
@@ -380,7 +381,15 @@ impl Writer<'_> {
 
     fn arm(&mut self, owner: usize, start: usize, end: usize, region: Region) {
         let d = region.depth;
-        line(&mut self.out, d, "{");
+        // arm() always immediately follows its own guard or else.
+        // Join their opening brace without touching user statements.
+        if self.style == Style::CompactArms {
+            let newline = self.out.pop();
+            debug_assert_eq!(newline, Some('\n'));
+            self.out.push_str(" {\n");
+        } else {
+            line(&mut self.out, d, "{");
+        }
         copies(&mut self.out, d + 1, owner, start, self.graph, self.values);
         self.region(
             start,
@@ -1282,6 +1291,7 @@ fn render_layout(
     {
         return best.finish(size);
     }
+    let mut alternative = None;
     let mut baseline_bytes = size;
     let mut baseline_jumps = count;
     if may_relocate || !shared.is_empty() {
@@ -1299,7 +1309,29 @@ fn render_layout(
         if jumps < count {
             let fits_budget = fits(bytes, budget, count - jumps);
             let complete = jumps == 0 && best.breaks.is_empty();
-            if fits_budget || complete {
+            if !fits_budget
+                && !complete
+                && n <= MAX_LOOP
+                && !shared.is_empty()
+                && bytes > size
+                && bytes - size <= 3 * best.lines().saturating_sub(alt.lines())
+            {
+                // A high fanout throw may only just miss the budget,
+                // keeping several nested tests for its shared label.
+                // Retry this bounded case with compact branch braces.
+                // Rebuild the initial selection, as motion mutates it.
+                drop(alt);
+                let mut moved = inline.clone();
+                for &i in &shared {
+                    moved[i] = true;
+                }
+                let mut compact = write(moved, Style::CompactArms, budget);
+                compact.schedule();
+                let (_, limit) = compact.cost();
+                if limit <= size {
+                    alternative = Some(compact.measured(limit, true));
+                }
+            } else if fits_budget || complete {
                 let before = best.lines();
                 let after = alt.lines();
                 if after <= before
@@ -1312,13 +1344,21 @@ fn render_layout(
             }
         }
     }
+    // Compare the actual final texts after all guard and label savings.
+    // Jump counts come from live edges, never from strings or comments.
+    let choose = |writer: Writer<'_>, bytes: usize| {
+        let Some(other) = alternative else {
+            return writer.finish(bytes);
+        };
+        choose_compact(writer.measured(bytes, true), other)
+    };
     // Give preference to low fanout
     // exceptions. The saved label and shared exit usually pay for two
     // throws. A further copy costs roughly three saved indents on short
     // transfers. This heuristic chooses a subset, not the winning layout.
     let count = baseline_jumps - best.breaks.len();
     if count == 0 || !may_relocate && shared.is_empty() && !loop_ends.iter().any(|&v| v != 0) {
-        return best.finish(baseline_bytes);
+        return choose(best, baseline_bytes);
     }
     let mut credit = count / 3;
     shared.sort_unstable_by_key(|&i| (graph.blocks[i].preds.len(), i));
@@ -1349,7 +1389,7 @@ fn render_layout(
     // guard arms, switch cases and parallel copies in both candidates.
     if jumps >= count || bytes > baseline_bytes {
         drop(alt);
-        return best.finish(baseline_bytes);
+        return choose(best, baseline_bytes);
     }
     let actual = best.actual_size(baseline_bytes);
     // A label starts at column zero. Scheduling removes only outer
@@ -1358,7 +1398,7 @@ fn render_layout(
     // There is no need to materialize the incumbent just to compare it.
     if bytes > actual || alt.lines() > best.lines() || alt.indentation() > best.indentation() {
         drop(alt);
-        return best.finish(actual);
+        return choose(best, actual);
     }
     drop(best);
     // Once short transfers and cheap guards have paid for themselves,
@@ -1376,10 +1416,23 @@ fn render_layout(
             && more.lines() <= alt.lines()
             && more.indentation() <= alt.indentation()
         {
-            return more.finish(size);
+            return choose(more, size);
         }
     }
-    alt.finish(bytes)
+    choose(alt, bytes)
+}
+
+fn choose_compact((current, jumps): (String, usize), (other, left): (String, usize)) -> String {
+    let depth = |s: &str| s.lines().map(indent_width).max().unwrap_or(0);
+    if left < jumps
+        && other.len() <= current.len()
+        && other.lines().count() < current.lines().count()
+        && depth(&other) < depth(&current)
+    {
+        other
+    } else {
+        current
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 mod plan;
 mod reloads;
 mod returned;
-pub(crate) use plan::{Action, BoxValue, Plan};
+pub(crate) use plan::{Action, BoxValue, Plan, RecordOp};
 pub(crate) use reloads::reference_spills;
 pub(crate) use returned::returned_references;
 

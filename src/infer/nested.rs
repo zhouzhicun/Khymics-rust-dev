@@ -5,7 +5,7 @@ use super::*;
 pub(crate) fn container(fields: &[Field], start: i64, bytes: i64) -> Option<Field> {
     enclosing(fields, start, bytes, false)
 }
-fn enclosing(fields: &[Field], start: i64, bytes: i64, statics: bool) -> Option<Field> {
+pub(super) fn enclosing(fields: &[Field], start: i64, bytes: i64, statics: bool) -> Option<Field> {
     let end = start.checked_add(bytes)?;
     let mut owner = None;
     for &f in fields {

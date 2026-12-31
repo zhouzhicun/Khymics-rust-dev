@@ -4,7 +4,9 @@ mod dynamic;
 mod forward;
 mod locals;
 mod outgoing;
+mod record;
 mod results;
+pub(crate) use record::RecordOp;
 #[cfg(test)]
 mod tests_unwind;
 mod unwind;
@@ -46,6 +48,7 @@ pub(crate) enum BoxValue {
 #[derive(Default)]
 pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
+    pub(crate) record: Option<HashMap<usize, RecordOp>>,
     pub(crate) boxed_arguments: HashMap<u64, BoxValue>,
     pub(crate) boxed_types: HashMap<Id, i32>,
     pub(crate) boxed_loads: Vec<Id>,
@@ -693,6 +696,12 @@ impl Scan {
                     plan.locals += 1;
                 }
             }
+        }
+        if let (Some((m, _)), Some(facts), Some(id)) = (managed, facts, id)
+            && !facts.fixed_specs.is_empty()
+            && self.arguments.len() >= 3
+        {
+            self.borrowed_record(g, plan, m, facts, id);
         }
     }
 

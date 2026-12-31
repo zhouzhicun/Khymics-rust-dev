@@ -28,13 +28,18 @@ impl Wrapper<'_> {
     // Resolve the actual Class* from a read-only relocation to a writable
     // TypeInfo usage slot. The display name "Exception" is ambiguous.
     fn system_exception(&self, pc: u64) -> Option<()> {
-        let n = &self.model.native;
         let adrp = self.code.word(pc)?;
         let ldr = self.code.word(pc + 4)?;
         if adrp & 0x9f00_001f != 0x9000_0000 || ldr & 0xffc0_03ff != 0xf940_0000 {
             return None;
         }
         let slot = page(pc, adrp)?.checked_add(u64::from(ldr >> 10 & 4095) * 8)?;
+        self.exception_slot(slot)?;
+        self.call(pc + 8, "il2cpp_codegen_initialize_runtime_metadata_inline")
+    }
+
+    fn exception_slot(&self, slot: u64) -> Option<()> {
+        let n = &self.model.native;
         let va = n.pointer(slot)?;
         if !n.fixed_pointer(slot) || !n.writable_slot(va) {
             return None;
@@ -61,7 +66,7 @@ impl Wrapper<'_> {
         {
             return None;
         }
-        self.call(pc + 8, "il2cpp_codegen_initialize_runtime_metadata_inline")
+        Some(())
     }
 
     // Reject a failed managed type test only if the exact same object
@@ -92,6 +97,17 @@ impl Wrapper<'_> {
     /// Prove the two rejection paths and return the point immediately
     /// after end_catch on a successful System.Exception test.
     pub(crate) fn system_catch(&self, d: &Dispatch, actions: &[ExceptionAction]) -> Option<u64> {
+        self.managed_catch(d, actions, |_| None)
+    }
+
+    /// Some landing pads reuse an exception metadata slot from the
+    /// normal path. The caller proves its address at every throw site.
+    pub(crate) fn managed_catch(
+        &self,
+        d: &Dispatch,
+        actions: &[ExceptionAction],
+        held: impl FnOnce(u32) -> Option<u64>,
+    ) -> Option<u64> {
         let n = &self.model.native;
         let [
             ExceptionAction::Catch {
@@ -118,23 +134,35 @@ impl Wrapper<'_> {
             return None;
         }
         self.call(p + 4, "__cxa_begin_catch")?;
-        self.system_exception(p + 12)?;
-        let object = w(6)? & 31;
+        let init = if w(3)? & 0xffe0ffff == 0xaa0003e0 {
+            let reg = w(3)? >> 16 & 31;
+            if !(19..=28).contains(&reg) || reg == saved || d.writes & (1 << reg) != 0 {
+                return None;
+            }
+            self.exception_slot(held(reg)?)?;
+            self.call(p + 16, "il2cpp_codegen_initialize_runtime_metadata_inline")?;
+            p + 16
+        } else {
+            self.system_exception(p + 12)?;
+            p + 20
+        };
+        let load = self.code.word(init + 4)?;
+        let object = load & 31;
         if !(1..=17).contains(&object)
-            || w(6)? != 0xf9400000 | (saved << 5) | object
-            || w(7)? != 0xf9400001 | (object << 5)
+            || load != 0xf9400000 | (saved << 5) | object
+            || self.code.word(init + 8)? != 0xf9400001 | (object << 5)
         {
             return None;
         }
-        self.call(p + 32, "il2cpp_class_is_assignable_from")?;
-        let test = w(9)?;
+        self.call(init + 12, "il2cpp_class_is_assignable_from")?;
+        let test = self.code.word(init + 16)?;
         if test & 0xfff8_001f != 0x3600_0000 {
             return None;
         } // TBZ W0,#0
-        let reject = (p + 36).checked_add_signed(i64::from(((test << 13) as i32) >> 16))?;
+        let reject = (init + 16).checked_add_signed(i64::from(((test << 13) as i32) >> 16))?;
         self.rethrows(reject, saved, *info)?;
-        self.call(p + 40, "__cxa_end_catch")?;
-        for pc in [p + 4, p + 40, reject + 4, d.unmatched + 4] {
+        self.call(init + 20, "__cxa_end_catch")?;
+        for pc in [p + 4, init + 20, reject + 4, d.unmatched + 4] {
             if self.site(pc)?.landing_pad.is_some() {
                 return None;
             }
@@ -143,9 +171,13 @@ impl Wrapper<'_> {
         // Both the test and throw can unwind through a cleanup for this
         // catch. It must end the catch and resume the *new* exception.
         let cleanup = d.unmatched.checked_sub(8)?;
-        for pc in [p + 20, p + 32, reject + 28] {
+        for pc in [init, init + 12, reject + 28] {
             let s = self.site(pc)?;
-            if s.landing_pad != Some(cleanup) || !s.cleanup_only() {
+            let pad = s.landing_pad?;
+            if !s.cleanup_only()
+                || (pad != cleanup
+                    && destination(pad, self.code.word(pad)?, false) != Some(cleanup))
+            {
                 return None;
             }
         }
@@ -167,6 +199,6 @@ impl Wrapper<'_> {
         self.call(terminate.landing_pad?, "cxa_terminate_caught")?;
         let tail = d.unmatched + 4;
         let resume = destination(tail, self.code.word(tail)?, true)?;
-        unwind_resume(n, &self.model.helpers, resume).then_some(p + 44)
+        unwind_resume(n, &self.model.helpers, resume).then_some(init + 24)
     }
 }

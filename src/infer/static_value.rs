@@ -1,0 +1,416 @@
+//! Inlined public accessors of private, readonly, flat floating-point values.
+//! A compatible signature alone does not authorize a private field read.
+use super::*;
+use crate::guard::class::pointer;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy)]
+struct Getter {
+    property: usize,
+    slot: u64,
+    offset: i64,
+}
+
+// Build the property index only on demand. Never run inference or the
+// emitter on another method while looking up one of its accessors.
+#[derive(Default)]
+pub(crate) struct StaticGetters(OnceLock<HashMap<u32, OnceLock<Vec<Getter>>>>);
+
+impl StaticGetters {
+    fn lookup(&self, m: &Model<'_>, owner: u32, slot: u64, offset: i64) -> Option<usize> {
+        let index = self.0.get_or_init(|| {
+            m.md.types
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    d.property_count != 0
+                        && d.bitfield & 3 == 1
+                        && d.flags & 0x10003f == 0x100009
+                        && d.generic_container == -1
+                })
+                .map(|(i, _)| (i as u32, OnceLock::new()))
+                .collect()
+        });
+        let entries = index.get(&owner)?.get_or_init(|| {
+            let d = m.typedef(owner);
+            if d.property_count > 256 || m.hfa_members(d.byval_type).is_none() {
+                return Vec::new();
+            }
+            let start = d.property_start as usize;
+            (start..start + d.property_count as usize)
+                .filter_map(|p| getter(m, owner, p))
+                .collect()
+        });
+        let mut matches = entries
+            .iter()
+            .filter(|e| e.slot == slot && e.offset == offset);
+        let property = matches.next()?.property;
+        matches.next().is_none().then_some(property)
+    }
+}
+
+fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
+    let d = m.typedef(owner);
+    let p = m.md.properties.get(property)?;
+    if p.get < 0
+        || p.get as u32 >= d.method_count
+        || p.set >= 0
+        || p.name.is_empty()
+        || crate::model::ident(&p.name) != p.name
+    {
+        return None;
+    }
+    let id = d.method_start.checked_add(p.get as u32)? as usize;
+    let f = m.md.methods.get(id)?;
+    if f.declaring_type != owner
+        || f.flags & 0xc57 != 0x816
+        || f.generic_container != -1
+        || !f.parameters.is_empty()
+        || f.name.strip_prefix("get_") != Some(&p.name)
+    {
+        return None;
+    }
+    let result = m.info(f.return_type as u32)?;
+    if result.kind != 0x11 || result.definition != Some(owner) || result.by_ref {
+        return None;
+    }
+    let data = m.body_with_frame(id, 24).ok()?;
+    let frame = data.frame.ok()?;
+    let (start, bytes) = (data.start, data.bytes);
+    if m.unique(start) != Some(id)
+        || frame.start != start
+        || frame.end != start + bytes.len() as u64
+        || frame.has_lsda()
+    {
+        return None;
+    }
+    let (bits, lanes) = m.hfa(f.return_type)?;
+    if !(2..=4).contains(&lanes) || !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let g = Graph::build(start, bytes, |_| 1, ((1 << lanes) - 1) << 32).ok()?;
+    if g.steps.len() * 4 != bytes.len()
+        || g.steps
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.ins.pc != start + 4 * i as u64)
+    {
+        return None;
+    }
+    let facts = crate::usage::analyze(&g, m);
+    if crate::guard::detect(&g, m, &facts, &crate::stack::Plan::default())?.count != 1 {
+        return None;
+    }
+    let (klass, offset) = body(&g, statics_offset(m.md.version)?, bits, lanes, |addr| {
+        m.native.bss_flag(addr)
+    })?;
+    if facts.classes.get(&klass) != Some(&d.byval_type) {
+        return None;
+    }
+    let slot = *facts.class_slots.get(&klass)?;
+    Some(Getter {
+        property,
+        slot,
+        offset,
+    })
+}
+
+// Account for every instruction, including callee-saved registers and
+// both paths of the single metadata publication. The call must initialize
+// the very slot that is later dereferenced, not another slot of the same type.
+fn body(
+    g: &Graph,
+    storage: i64,
+    bits: u8,
+    lanes: u8,
+    bss: impl Fn(u64) -> bool,
+) -> Option<(Id, i64)> {
+    let [entry, init, join] = g.blocks.as_slice() else {
+        return None;
+    };
+    let [push, save, page, base, test, slot, _] = &g.steps[entry.ops.clone()] else {
+        return None;
+    };
+    let [again, arg, call, one, store] = &g.steps[init.ops.clone()] else {
+        return None;
+    };
+    let [class, restore, area, values, more @ .., pop, ret] = &g.steps[join.ops.clone()] else {
+        return None;
+    };
+    let a = (save.ins.word & 31) as u8;
+    let b = ((save.ins.word >> 10) & 31) as u8;
+    if push.ins.word != 0xf81e0ffe
+        || pop.ins.word != 0xf84207fe
+        || ret.ins.word != 0xd65f03c0
+        || save.ins.word & !0x7c1f != 0xa90103e0
+        || restore.ins.word != save.ins.word | 0x400000
+        || !(19..=28).contains(&a)
+        || !(19..=28).contains(&b)
+        || a == b
+    {
+        return None;
+    }
+    let page_addr = |s: &Step| {
+        if s.ins.mnemonic != "adrp" {
+            return None;
+        }
+        u64::from_str_radix(s.ins.operands.get(1)?.strip_prefix("#0x")?, 16).ok()
+    };
+    let flag = page_addr(page)?.checked_add_signed(test.ins.memory.as_ref()?.offset)?;
+    let (cached, from, disp) = pointer(slot)?;
+    let (actual, source, delta) = pointer(arg)?;
+    let (klass, using, zero) = pointer(class)?;
+    let (ptr, receiver, off) = pointer(area)?;
+    let scratch = |s: &Step| (s.ins.word & 31) < 18;
+    if !bss(flag)
+        || !matches!(call.ins.flow, Flow::Call(_))
+        || !scratch(one)
+        || store.ins.mnemonic != "strb"
+        || test.read(b) != page.written(b)
+        || !scratch(test)
+        || !scratch(class)
+        || !scratch(area)
+        || page.written(b).is_none()
+        || base.written(a) != Some(from)
+        || page_addr(base)? != page_addr(again)?
+        || again.written(0) != Some(source)
+        || arg.written(0) != Some(actual)
+        || slot.written(a) != Some(cached)
+        || disp != delta
+        || using != cached
+        || zero != 0
+        || receiver != klass
+        || off != storage
+    {
+        return None;
+    }
+    let mem = values.ins.memory.as_ref()?;
+    let r = if bits == 32 { "s" } else { "d" };
+    if values.ins.mnemonic != "ldp"
+        || mem.writeback
+        || mem.post_index
+        || mem.index.is_some()
+        || mem.offset < 0
+        || values.read(reg(&mem.base)?) != Some(ptr)
+        || values.ins.operands[0] != format!("{r}0")
+        || values.ins.operands[1] != format!("{r}1")
+    {
+        return None;
+    }
+    match (lanes, more) {
+        (2, []) => {}
+        (3 | 4, [tail]) if tail_read(tail, ptr, mem.offset, i64::from(bits / 8), lanes, true) => {}
+        _ => return None,
+    }
+    Some((klass, mem.offset))
+}
+
+// A second instruction must complete the same aggregate with no gap,
+// duplicate, intervening instruction, control-flow entry or base update.
+fn tail_read(s: &Step, base: Id, offset: i64, bytes: i64, lanes: u8, abi: bool) -> bool {
+    let Some(mem) = &s.ins.memory else {
+        return false;
+    };
+    let Some(r) = reg(&mem.base) else {
+        return false;
+    };
+    if mem.index.is_some()
+        || mem.writeback
+        || mem.post_index
+        || s.read(r) != Some(base)
+        || offset.checked_add(bytes * 2) != Some(mem.offset)
+    {
+        return false;
+    }
+    let n = match (lanes, s.ins.mnemonic.as_str()) {
+        (3, "ldr" | "ldur") => 1,
+        (4, "ldp") => 2,
+        _ => return false,
+    };
+    let Some(dst) = s.ins.operands.get(..n) else {
+        return false;
+    };
+    let letter = if bytes == 4 { 's' } else { 'd' };
+    (n == 1 || dst[0] != dst[1])
+        && dst.iter().enumerate().all(|(i, v)| {
+            v.starts_with(letter) && reg(v).is_some_and(|r| !abi || r == 34 + i as u8)
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Read {
+    pub owner: u32,
+    pub property: usize,
+    pub pc: u64,
+    pub group: Id,
+    pub first: Field,
+    pub second: Option<Field>,
+}
+// LDP S/D, signed offset, no writeback.
+pub(super) fn float_pair(word: u32) -> bool {
+    word & 0xbfc0_0000 == 0x2d40_0000
+}
+
+impl Analysis {
+    pub(crate) fn track_static_values(
+        &mut self,
+        g: &Graph,
+        m: &Model<'_>,
+        method: usize,
+        facts: &Facts,
+        compatible: impl Fn(Id, u8) -> bool,
+    ) {
+        if !self.has_float_pair || facts.class_slots.is_empty() {
+            return;
+        }
+        for b in &g.blocks {
+            for i in b.ops.clone() {
+                let s = &g.steps[i];
+                if !float_pair(s.ins.word) || self.static_reads.contains_key(&s.ins.pc) {
+                    continue;
+                }
+                let Some((bytes, 2)) = crate::stack::layout(&s.ins) else {
+                    continue;
+                };
+                let Some((owner, property, parts, lanes)) =
+                    self.static_pair(m, s, bytes, m.md.methods[method].declaring_type, facts)
+                else {
+                    continue;
+                };
+                // Scalar loads clear the high bits of their vector register.
+                // Projections preserve a value, not other views of those bits.
+                let valid = |step: &Step, count: usize| {
+                    step.ins.operands[..count].iter().all(|v| {
+                        reg(v)
+                            .and_then(|r| step.written(r))
+                            .is_some_and(|id| compatible(id, (bytes * 8) as u8))
+                    })
+                };
+                if !valid(s, 2) {
+                    continue;
+                }
+                let pc = s.ins.pc;
+                let Some(group) = reg(&s.ins.operands[0]).and_then(|r| s.written(r)) else {
+                    continue;
+                };
+                let first = Read {
+                    group,
+                    owner,
+                    property,
+                    pc,
+                    first: parts[0],
+                    second: Some(parts[1]),
+                };
+                if lanes != 2 {
+                    if i + 1 >= b.ops.end {
+                        continue;
+                    }
+                    let Some(mem) = &s.ins.memory else { continue };
+                    let Some(base) = reg(&mem.base).and_then(|r| s.read(r)) else {
+                        continue;
+                    };
+                    let tail = &g.steps[i + 1];
+                    if !tail_read(tail, base, mem.offset, bytes, lanes, false)
+                        || !valid(tail, usize::from(lanes - 2))
+                        || s.read(crate::graph::MEM) != tail.read(crate::graph::MEM)
+                    {
+                        continue;
+                    }
+                    self.static_reads.insert(
+                        tail.ins.pc,
+                        Read {
+                            first: parts[2],
+                            second: (lanes == 4).then_some(parts[3]),
+                            ..first
+                        },
+                    );
+                }
+                self.static_reads.insert(pc, first);
+            }
+        }
+    }
+
+    fn static_pair(
+        &self,
+        m: &Model<'_>,
+        s: &Step,
+        bytes: i64,
+        caller: u32,
+        facts: &Facts,
+    ) -> Option<(u32, usize, [Field; 4], u8)> {
+        if s.ins.mnemonic != "ldp" || !matches!(bytes, 4 | 8) {
+            return None;
+        }
+        let r = if bytes == 4 { 's' } else { 'd' };
+        let args = s.ins.operands.get(..2)?;
+        if args[0] == args[1] || !args.iter().all(|v| v.starts_with(r) && reg(v).is_some()) {
+            return None;
+        }
+        let a = self.memory(s, 0, bytes)?;
+        let Tag::Statics(ty) = self.tags[a.root as usize] else {
+            return None;
+        };
+        let source = self.loads.get(&a.root)?;
+        let slot = *facts.class_slots.get(&source.root)?;
+        if source.offset != statics_offset(m.md.version)?
+            || source.index.is_some()
+            || facts.classes.get(&source.root) != Some(&ty)
+            || a.index.is_some()
+            || a.offset < 0
+            || s.ins.memory.as_ref()?.writeback
+        {
+            return None;
+        }
+        let owner = m.info(ty as u32)?.definition?;
+        let d = m.md.types.get(owner as usize)?;
+        if owner == caller
+            || d.declaring_type >= 0
+            || d.generic_container != -1
+            || d.byval_type != ty
+            || d.flags & 0x10003f != 0x100009
+            || d.bitfield & 3 != 1
+        {
+            return None;
+        }
+        let fs = fields(m, ty)?;
+        let f = super::nested::enclosing(fs, a.offset, bytes * 2, true)?;
+        let (bits, lanes) = m.hfa(f.ty)?;
+        if !(2..=4).contains(&lanes)
+            || bits != (bytes * 8) as u8
+            || f.offset != a.offset
+            || f.width != i64::from(lanes) * bytes
+            || super::nested::enclosing(fs, a.offset, f.width, true)?.number != f.number
+        {
+            return None;
+        }
+        let t = m.info(f.ty as u32)?;
+        if t.attributes & 0x77 != 0x31 || t.kind != 0x11 || t.by_ref || t.definition != Some(owner)
+        {
+            return None;
+        }
+        let leaf = |at| {
+            let field = super::container(fs, at, bytes)?;
+            let t = m.info(field.ty as u32)?;
+            (field.offset == at
+                && field.width == bytes
+                && t.attributes & 7 == 6
+                && !t.by_ref
+                && matches!((t.kind, bytes), (12, 4) | (13, 8)))
+            .then_some(field)
+        };
+        let mut parts = [leaf(16)?; 4];
+        for (i, p) in parts
+            .iter_mut()
+            .take(usize::from(lanes))
+            .enumerate()
+            .skip(1)
+        {
+            *p = leaf(16 + bytes * i as i64)?;
+        }
+        let prop = m.static_getters.lookup(m, owner, slot, a.offset)?;
+        Some((owner, prop, parts, lanes))
+    }
+}
+
+#[cfg(test)]
+mod tests;

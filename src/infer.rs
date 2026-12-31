@@ -20,6 +20,8 @@ mod nested;
 mod offsets;
 pub(crate) use nested::container;
 mod shared_refs;
+mod static_value;
+pub(crate) use static_value::StaticGetters;
 mod span;
 use crate::layout::{fields, width};
 use crate::{
@@ -200,6 +202,8 @@ pub(crate) struct Analysis {
     reference_spills: HashMap<Id, Id>,
     pub(crate) spilled_values: std::collections::HashSet<Id>,
     shared_fields: Vec<Field>,
+    has_float_pair: bool,
+    pub(crate) static_reads: HashMap<u64, static_value::Read>,
     static_joins: HashMap<Id, i32>,
     copies: HashMap<Id, Id>,
     addresses: HashMap<Id, Origin>,
@@ -308,6 +312,7 @@ impl Analysis {
         for s in &g.steps {
             let ops = &s.ins.operands;
             let word = s.ins.word;
+            self.has_float_pair |= static_value::float_pair(word);
             if word & 0x7f80_0000 == 0x5280_0000 && s.ins.mnemonic == "movz" {
                 let rd = (word & 31) as u8;
                 if rd < 31
@@ -751,10 +756,11 @@ impl Analysis {
                         .iter()
                         .take(count)
                         .any(|r| reg(r) == Some(base)))
-                && (0..count).all(|j| {
-                    matches!(self.access(m, s, j, bytes), Some(Access::Static(..)))
-                        || self.static_leaf(m, s, j, bytes, caller, facts).is_some()
-                })
+                && (self.static_reads.contains_key(&s.ins.pc)
+                    || (0..count).all(|j| {
+                        matches!(self.access(m, s, j, bytes), Some(Access::Static(..)))
+                            || self.static_leaf(m, s, j, bytes, caller, facts).is_some()
+                    }))
             {
                 if mem.writeback {
                     // The access uses the pre-update address. The updated
@@ -1147,6 +1153,7 @@ impl Analysis {
             a.solve(g, m, method, facts);
         }
         a.bind_calls(g, m, facts, method);
+        a.bind_reference_copies(g, m, facts);
         a.bind_context_methods(g, m, facts);
         a.bind_invokers(g, m, method);
         a.track_static_joins(g, facts);

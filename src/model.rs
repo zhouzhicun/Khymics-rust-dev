@@ -134,6 +134,7 @@ pub struct Model<'a> {
     specializations: HashMap<u64, usize>,
     static_sources: HashMap<u32, u64>,
     pub(crate) getter_cache: GetterCache,
+    pub(crate) static_getters: crate::infer::StaticGetters,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
     pub disable_jump_tables: bool,
@@ -540,6 +541,7 @@ impl<'a> Model<'a> {
             specializations,
             static_sources,
             getter_cache: GetterCache::default(),
+            static_getters: crate::infer::StaticGetters::default(),
             helpers,
             keep_fallthrough: false,
             disable_jump_tables: false,
@@ -626,10 +628,12 @@ impl<'a> Model<'a> {
     }
     pub(crate) fn static_source(&self, spec: u32, target: u64) -> Option<u64> {
         let registered = self.registered_static(spec)?;
-        (!self.address_map.contains_key(&target)
+        self.unregistered(target).then_some(registered)
+    }
+    pub(crate) fn unregistered(&self, target: u64) -> bool {
+        !self.address_map.contains_key(&target)
             && !self.specializations.contains_key(&target)
-            && !self.helpers.contains_key(&target))
-        .then_some(registered)
+            && !self.helpers.contains_key(&target)
     }
     pub fn unique(&self, addr: u64) -> Option<usize> {
         match (

@@ -363,8 +363,18 @@ impl<'a> Writer<'a> {
         g: &'a Graph,
         id: usize,
         mut facts: crate::usage::Facts,
-        analysis: crate::infer::Analysis,
+        mut analysis: crate::infer::Analysis,
     ) -> Self {
+        // Argument refinement must precede the scalar use census. Share it
+        // with MOVI, vector spills and other demands on the same SSA graph.
+        let scalar_views = std::cell::OnceCell::new();
+        analysis.track_static_values(g, model, id, &facts, |value, bits| {
+            g.uses[value as usize] == 0
+                || scalar_views
+                    .get_or_init(|| scalar::scalar_views(g, model, id))
+                    .get(&value)
+                    == Some(&bits)
+        });
         let mut values = values::Values::new(&g.uses);
         let mut aggregates = std::collections::HashMap::new();
         let mut parts = std::collections::HashMap::new();
@@ -506,7 +516,7 @@ impl<'a> Writer<'a> {
             raw_d_words: Default::default(),
             float_pairs: Default::default(),
             vector_defs: Default::default(),
-            scalar_views: Default::default(),
+            scalar_views,
             mixed_fmoves: Default::default(),
             bool_outputs,
             signed_stores: Default::default(),
@@ -804,6 +814,15 @@ impl<'a> Writer<'a> {
                     c.exit = Some(ret);
                     break;
                 }
+                if let Some(action) = self.stack.record.as_ref().and_then(|ops| ops.get(&i)) {
+                    use crate::stack::RecordOp;
+                    match action {
+                        RecordOp::Skip => (),
+                        RecordOp::Statement(text) => c.body.push(text.clone()),
+                        RecordOp::Read(expr) => self.assign(op, 0, expr.clone(), true, &mut c),
+                    }
+                    continue;
+                }
                 if op.ins.op == Op::Store
                     && i + 1 < b.ops.end
                     && self.g.steps[i + 1].ins.op == Op::Store
@@ -939,6 +958,8 @@ impl<'a> Writer<'a> {
                         &edge_values,
                     );
                     body = Some(catch::wrap(&plain, &result));
+                    Some(Handler::Catch)
+                } else if self.local_catch(bytes, eh, &mut codes).is_some() {
                     Some(Handler::Catch)
                 } else {
                     body = self.finally_body(bytes, eh, &codes, &edge_values);
@@ -2254,6 +2275,40 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if load
+            && !self.analysis.static_reads.is_empty()
+            && let Some(&read) = self.analysis.static_reads.get(&ins.pc)
+        {
+            let local = format!("__static{}", read.group);
+            if read.pc == ins.pc {
+                let d = self.model.typedef(read.owner);
+                let mut ty = String::from("global::");
+                if !d.namespace.is_empty() {
+                    ty.push_str(&crate::model::namespace(&d.namespace));
+                    ty.push('.');
+                }
+                ty.push_str(&ident(&d.name));
+                self.aggregates
+                    .insert(read.group, (d.byval_type, local.clone()));
+                let _ = writeln!(self.decls, "    {ty} {local};");
+                c.body.push(format!(
+                    "{local} = {ty}.{};",
+                    self.model.md.properties[read.property].name
+                ));
+            }
+            for (i, f) in std::iter::once(read.first).chain(read.second).enumerate() {
+                let text = format!("{local}.{}", self.model.md.fields[f.number].name);
+                let r = reg(&ins.operands[i]).unwrap();
+                let index = if read.pc == ins.pc { i } else { 2 + i };
+                if let Some(id) = s.written(r) {
+                    self.parts.insert(id, (read.group, index as u8));
+                }
+                // Only the snapshot reads static storage. Its scalar
+                // projections are pure and can use normal SSA forwarding.
+                self.assign(s, r, text, false, c);
+            }
+            return true;
+        }
         if load
             && !self.facts.indexed_data.is_empty()
             && mem.index.is_some()

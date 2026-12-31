@@ -978,8 +978,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bound_argument_literals_respect_references_integers_and_byrefs() {
+    fn scalar_example() -> Inputs {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         let mut put = |p: usize, v: u64| elf[p..p + 8].copy_from_slice(&v.to_le_bytes());
@@ -997,10 +996,42 @@ mod tests {
         put(0x760, 0x840);
         put(0x848, 0x8011_0000);
         put(0x6e0, 20);
-        let pair = Inputs {
+        Inputs {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
+        }
+    }
+
+    #[test]
+    fn scalar_projections_require_the_same_width_at_every_use() {
+        let pair = scalar_example();
+        let m = Model::load(&pair).unwrap();
+        // LDP s0,s1,[x10,#8] followed by arithmetic on s0/s1, d0/d1 or
+        // a scalar copy. No return operands contribute to the demand.
+        let view = |ops: &[u32]| {
+            let data: Vec<_> = [0x2d410540u32]
+                .into_iter()
+                .chain(ops.iter().copied())
+                .chain([0xd65f03c0])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let g = Graph::build(0x1000, &data, |_| 0, 0).unwrap();
+            let views = scalar_views(&g, &m, 0);
+            let first = g.steps[0].written(V0).unwrap();
+            views.get(&first).copied()
         };
+        let single = 0x1e212802; // fadd s2,s0,s1
+        let double = 0x1e612802; // fadd d2,d0,d1
+        assert_eq!(view(&[single]), Some(32));
+        assert_eq!(view(&[double]), Some(64));
+        assert_eq!(view(&[single, double]), None);
+        assert_eq!(view(&[0x1e204003, 0x1e612862]), None); // fmov s3,s0 then use d3
+        assert_eq!(view(&[single, 0x3d800140]), None); // str q0,[x10]
+    }
+
+    #[test]
+    fn bound_argument_literals_respect_references_integers_and_byrefs() {
+        let pair = scalar_example();
         let mut m = Model::load(&pair).unwrap();
         m.md.types[0].name = "Wrapper".to_owned();
         m.md.types[0].bitfield = 1;

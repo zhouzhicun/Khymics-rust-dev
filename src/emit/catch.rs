@@ -1,5 +1,6 @@
-//! Complete-method catches with a shared, side-effect-free return tail.
+//! Local protected calls (local) and complete-method catches with a shared, side-effect-free return tail.
 //! Exception values and the normal result of a call never share SSA ids.
+mod local;
 use crate::{
     arm64::Flow,
     graph::{

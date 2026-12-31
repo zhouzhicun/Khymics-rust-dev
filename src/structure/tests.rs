@@ -1029,3 +1029,61 @@ fn ordinary_split_guard_still_contributes_to_shared_throw_budget() {
     assert_eq!(actual.matches("B8;").count(), 1);
     assert!(actual.contains(&format!("if (!(C0)) {ARRAY_THROW}")));
 }
+
+#[test]
+fn compact_branches_cannot_spend_a_missing_line_or_hide_a_real_jump() {
+    let original = "    if (a)\n    {\n        goto L_A;\n    }\n";
+    let choose = |candidate: &str, remaining| {
+        choose_compact((original.to_owned(), 1), (candidate.to_owned(), remaining))
+    };
+    let shorter = "    if (a) { Hit(); }\n";
+    assert_eq!(choose(shorter, 0), shorter);
+    assert_eq!(choose(shorter, 1), original);
+    assert_eq!(choose("        Hit();\n", 0), original);
+    assert_eq!(choose("    a;\n    b;\n    c;\n    d;\n", 0), original);
+    assert_eq!(choose(&"a".repeat(original.len() + 1), 0), original);
+    // Labels and jumps in a string literal are not control-flow events.
+    let literal = "    Hit(\"goto L_A;\");\n";
+    assert_eq!(choose(literal, 0), literal);
+}
+
+#[test]
+fn compact_retry_retains_diamond_calls_once() {
+    // A diamond and a shared exception block. Extra tail statements
+    // put the flattened layout just over the ordinary byte limit.
+    let guards = 16;
+    let tail_lines = 6;
+    let n = guards + 8;
+    let mut edges: Vec<Vec<usize>> = (0..guards).map(|i| vec![n, i + 1]).collect();
+    edges.extend([
+        vec![n - 5, n - 7],
+        vec![n - 5, n - 6],
+        vec![n - 4],
+        vec![n - 4],
+        vec![n, n - 3],
+        vec![n, n - 2],
+        vec![n, n - 1],
+        vec![],
+        vec![],
+    ]);
+    let (mut g, mut c, v) = graph(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    c[n].body.clear();
+    c[n].exit = Some(NULL_THROW.to_owned());
+    for i in 0..tail_lines {
+        c[n - 1].body.push(format!("T{i}();"));
+    }
+    let body = structure(&g, &c, &v);
+    assert!(body.contains(") {\n"));
+    for (i, code) in c.iter().take(n).enumerate() {
+        assert_eq!(body.matches(&format!("B{i};")).count(), 1);
+        if code.condition.is_some() {
+            assert_eq!(body.matches(&format!("C{i})")).count(), 1);
+        }
+    }
+    for i in 0..tail_lines {
+        assert_eq!(body.matches(&format!("T{i}();")).count(), 1);
+    }
+}

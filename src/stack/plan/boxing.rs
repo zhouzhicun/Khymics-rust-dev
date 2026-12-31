@@ -5,7 +5,7 @@ use crate::graph::V0;
 
 // Only move through full scalar copies of exactly the transferred width.
 // Distinct lanes must reach the stores in byte order, not instruction order.
-fn origin(g: &Graph, site: Site, view: u8) -> Option<Reg> {
+pub(super) fn origin(g: &Graph, site: Site, view: u8) -> Option<Reg> {
     let mut r = site.reg(g)?;
     let mut v = g.steps[site.i].read(r)?;
     for step in g.steps[..site.i].iter().rev().take(64) {

@@ -48,7 +48,16 @@ pub(crate) fn initializers(
         // The recovered invocation is materialized at its first load.
         // The later, subsumed reads no longer separate the flag and test.
         |step, bytes| {
+            // A paired read is safe only when the *whole* access was proved.
+            if step.ins.mnemonic == "ldp" {
+                return analysis.static_reads.contains_key(&step.ins.pc);
+            }
             folded.contains(&step.ins.pc)
+                || analysis.static_reads.contains_key(&step.ins.pc)
+                || pointer(step).is_some_and(|(_, base, off)| {
+                    Some(off) == crate::infer::statics_offset(m.md.version)
+                        && facts.class_slots.contains_key(&base)
+                })
                 || match analysis.access(m, step, 0, bytes) {
                     Some(crate::infer::Access::Member(receiver, _)) => analysis
                         .ty(receiver)
@@ -368,6 +377,9 @@ impl Addresses {
 // managed instance, a separate static field area, or the current stack
 // frame cannot update it. Leave those instructions in the original head.
 fn scheduled(s: &Step, field: &impl Fn(&Step, i64) -> bool) -> bool {
+    if s.ins.mnemonic == "ldp" {
+        return crate::stack::layout(&s.ins).is_some_and(|(bytes, n)| n == 2 && field(s, bytes));
+    }
     if !matches!(
         s.ins.mnemonic.as_str(),
         "str"

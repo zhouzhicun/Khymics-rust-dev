@@ -136,14 +136,23 @@ impl Writer<'_> {
         bytes
     }
 
-    pub(super) fn finish(mut self, bytes: usize) -> String {
+    pub(super) fn finish(self, bytes: usize) -> String {
+        self.measured(bytes, false).0
+    }
+
+    pub(super) fn measured(mut self, bytes: usize, count: bool) -> (String, usize) {
         let bytes = self.actual_size(bytes);
         if self.layout.is_none() && self.extra_bytes == 0 && bytes == self.out.len() {
-            return self.out;
+            return (self.out, 0);
         }
         // Compaction can exactly pay for all the live labels. Check
         // the raw-buffer fast path above, before subtracting its savings.
         let (bytes, mut expansions) = self.compact_guards(bytes);
+        let jumps = if count {
+            self.labels.iter().sum::<usize>() - expansions.values().map(|p| p.copies).sum::<usize>()
+        } else {
+            0
+        };
         let mut result = String::with_capacity(bytes);
         let mut append = |mut at: usize, end: usize, marks: &[(usize, Mark)]| {
             for &(pos, mark) in marks {
@@ -202,7 +211,7 @@ impl Writer<'_> {
             append(0, self.out.len(), &self.marks);
         }
         debug_assert_eq!(result.len(), bytes);
-        result
+        (result, jumps)
     }
 }
 
