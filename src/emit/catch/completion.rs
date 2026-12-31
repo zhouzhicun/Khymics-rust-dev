@@ -15,7 +15,14 @@ use crate::{
     structure::{Code, EdgeValues, cleanup},
 };
 
+#[derive(Clone, Copy)]
+struct Clear {
+    offset: i64,
+    barrier: u64,
+}
+
 struct Completion {
+    clear: Option<Clear>,
     carrier: u32,
     offset: i64,
     value: i32,
@@ -38,6 +45,7 @@ impl Completion {
             return None;
         }
         Some(Self {
+            clear: None,
             carrier,
             offset,
             value: !((value >> 5 & 65535) as i32),
@@ -149,6 +157,7 @@ fn method(m: &Model<'_>, target: u64, owner: u32, exception: bool) -> Option<Str
 }
 
 struct Actions {
+    clear: Option<String>,
     state: String,
     success: String,
     failure: String,
@@ -237,7 +246,23 @@ fn actions(
     let err = method(m, failure, owner, true)?;
     let p = &m.md.methods[m.unique(failure)?].parameters[0];
     wrapper.system_exception(p.type_index as u32)?;
+    let clear = if let Some(c) = slot.clear {
+        let (name, info) = field(c.offset)?;
+        let builder_end = slot
+            .offset
+            .checked_add(crate::layout::width(m, receiver)?)?;
+        if !crate::infer::reference(m, info)
+            || c.offset < builder_end
+            || crate::layout::width(m, info)? != 8
+        {
+            return None;
+        }
+        Some(format!("this.{name} = null;"))
+    } else {
+        None
+    };
     Some(Actions {
+        clear,
         state: format!("this.{state} = {};", slot.value),
         success: format!("this.{member}.{ok}();"),
         failure: format!("this.{member}.{err}(__caught);"),
@@ -247,7 +272,8 @@ fn actions(
 
 // The successful completion can jump over any number of suspension
 // paths. Find it by its edge to the proven restore, never by proximity.
-// The state write consumes the same carrier as the exceptional path.
+// The store index marks the writeback that consumes the receiver;
+// either the state store or the optional reference clear.
 struct Normal {
     block: usize,
     store: usize,
@@ -323,6 +349,12 @@ fn checked_region(
     let car = slot.carrier as u8;
     if mask & (1 << car) == 0 {
         return None;
+    }
+    if slot.clear.is_some() {
+        let copy = &g.steps[normal.call.checked_sub(2)?];
+        if mask & (1 << ((copy.ins.word >> 16) & 31)) == 0 {
+            return None;
+        }
     }
     let mut held = None;
     let mut edges = eh.edges().iter();
@@ -413,15 +445,32 @@ impl Writer<'_> {
         // Some builders require a runtime class-initialization guard on
         // both exits. The accepted path and the normal path must identify
         // the same concrete class and the same embedded receiver.
-        let (guard, delta) = if word(4)? & 0x9f00_001f == 0x9000_0000 {
-            let ty = w.initialized_type(pc + 16)?;
-            super::whole::initializer(&w, pc + 16, ty, pc + 52)?;
-            (Some(ty), 6)
+        let clear = if word(3)? & 0xffe0_ffff == 0xaa00_03e0 {
+            Some(guarded::clear(&w, pc + 12)?)
         } else {
-            (None, 0)
+            None
         };
-        let common = [word(2)?, word(3)?, word(4 + delta)?];
-        let slot = Completion::parse(common)?;
+        let extra = if clear.is_some() { 4 } else { 0 };
+        let (guard, delta) = if word(4 + extra)? & 0x9f00_001f == 0x9000_0000 {
+            let start = pc + 16 + extra * 4;
+            let ty = w.initialized_type(start)?;
+            super::whole::initializer(&w, start, ty, start + 36)?;
+            (Some(ty), 6 + extra)
+        } else if clear.is_none() {
+            (None, 0)
+        } else {
+            return None;
+        };
+        let common = [
+            word(2)?,
+            word(3 + u64::from(clear.is_some()))?,
+            word(4 + delta)?,
+        ];
+        let mut slot = Completion::parse(common)?;
+        slot.clear = clear;
+        if clear.is_some() && word(3)? != common[2] {
+            return None;
+        }
         if d.writes & (1 << slot.carrier) != 0
             || slot.carrier == a.saved
             || word(5 + delta)? != 0xaa0003e1 | (a.saved << 16)
@@ -440,7 +489,11 @@ impl Writer<'_> {
             return None;
         }
         let normal = if guard.is_some() {
-            guarded::normal(g, ep, common, self.model.class_init_offset?)?
+            let n = guarded::normal(g, ep, common, self.model.class_init_offset?, clear)?;
+            if clear.is_some() && w.site(g.steps[n.store + 3].ins.pc)?.landing_pad.is_some() {
+                return None;
+            }
+            n
         } else {
             normal(g, ep, common)?
         };
@@ -481,9 +534,13 @@ impl Writer<'_> {
             &kept,
         )?;
         let setup = |indent: &str| {
-            initializer
-                .as_ref()
-                .map_or_else(String::new, |s| format!("{s}\n{indent}"))
+            let mut out = String::new();
+            for stmt in actions.clear.iter().chain(&initializer) {
+                out.push_str(stmt);
+                out.push('\n');
+                out.push_str(indent);
+            }
+            out
         };
         let init = setup("        ");
         let Actions {
@@ -690,6 +747,7 @@ mod tests {
             let stack = crate::stack::Plan::new(&g, |_| None);
             checked_region(&g, &stack, &eh, &slot, &normal, ep)?;
             let a = Actions {
+                clear: None,
                 state: "this.state = -2;".into(),
                 success: "this.slot.Ok();".into(),
                 failure: "this.slot.Fail(__caught);".into(),
@@ -754,6 +812,7 @@ mod tests {
     #[test]
     fn shared_block_requires_the_exact_emitted_suffix() {
         let a = Actions {
+            clear: None,
             state: "this.state = -2;".into(),
             success: "this.slot.Ok();".into(),
             failure: "this.slot.Fail(__caught);".into(),

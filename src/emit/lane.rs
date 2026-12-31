@@ -105,6 +105,10 @@ mod tests {
             Graph::build(0x4000, &bytes, |_| 0, ret).unwrap()
         }
         // ldr q1,[x0]; fmul v0.2s,v1.2s,v2.2s; fadd v4.2s,v0.2s,v3.2s
+        let stack = crate::stack::Plan::default();
+        let vector_uses = |g: &Graph, dead: &mut std::collections::HashSet<_>| {
+            vector_uses(g, &stack, &mut Default::default(), dead)
+        };
         let mut dead = std::collections::HashSet::new();
         let words = [0x3dc00001, 0x2e22dc20, 0x0e23d404, 0xd65f03c0];
         let g = graph(&words, 0);
@@ -138,5 +142,63 @@ mod tests {
         let product = repeated.steps[0].written(V0).unwrap();
         assert_eq!(repeated.uses[product as usize], 1);
         assert!(uses.contains(&product) && dead.is_empty());
+    }
+
+    #[test]
+    fn private_stack_argument_records_scalar_producer_before_copy() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put = |p: usize, x: u64| elf[p..p + 8].copy_from_slice(&x.to_le_bytes());
+        put(0x688, 0x000c_0000);
+        put(0x698, 0x0008_0000);
+        put(0x690, 0);
+        let input = crate::input::Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&input).unwrap();
+        let mut sink = m.md.methods[0].clone();
+        sink.flags |= 0x10;
+        sink.name = "Use".into();
+        sink.parameters[0].type_index = 0;
+        sink.parameters = vec![sink.parameters[0].clone(); 9];
+        m.md.methods[0].flags |= 0x10;
+        m.md.methods[0].parameters[0].type_index = 0;
+        m.md.methods.push(sink);
+        m.address_map.insert(
+            0x2400,
+            crate::model::AddressMethods::Single(m.md.methods.len() - 1),
+        );
+        let run = |op: u32, extra: u32| {
+            let words = [
+                0xd10083ffu32,
+                op,
+                0xbd0003e9,
+                extra,
+                0x940000fc,
+                0x910083ff,
+                0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = crate::graph::Graph::build(0x2000, &bytes, |a| m.call_mask(a), 1).unwrap();
+            let facts = crate::usage::analyze(&g, &m);
+            let analysis = crate::infer::Analysis::new(&g, &m, 0, &facts);
+            crate::emit::render(&m, &g, 0, facts, analysis).unwrap().0
+        };
+        let text = run(0x1e202809, 0xd503201f); // fadd s9,s0,s0
+        assert!(
+            text.contains(", __v9_")
+                && text.matches(" + ").count() == 1
+                && !text.contains("StackArg")
+                && !text.contains("StackWrite"),
+            "{text}"
+        );
+        for (op, extra) in [(0x1e602809, 0xd503201f), (0x1e202809, 0x790007ff)] {
+            let text = run(op, extra);
+            assert!(text.contains("Native.StackArg()"), "{text}");
+        }
     }
 }

@@ -330,38 +330,45 @@ pub(crate) fn completion(
             cut = i;
         }
     }
-    // Keep a range-checked switch adjacent to its default path. Split
-    // the chain instead at a two-way branch to the first suspension.
-    // The renderer inverts that guard, including edge-specific copies.
-    if tail > done
-        && !shared
-        && tail + 1 < ep
-        && cut < sink_index
-        && entry.edges.first() == Some(&g.blocks[cut].start)
-        && g.blocks[3].switch.is_some()
-        && !skip(tail + 1)
-        && let Some(j) = (cut..sink_index).find(|&j| {
+    // Split only at a real two-way branch to the first suspension.
+    // If the restore immediately follows the callback we may park it
+    // behind the cold blocks. Otherwise keep a range-checked switch
+    // next to its default path. Preserve guard pairs and phi copies.
+    let adjacent = ep == tail + 1;
+    let cold = tail + 1 + usize::from(adjacent);
+    let mut park = !shared
+        && adjacent
+        && cut == sink_index
+        && g.blocks.get(cold).is_some_and(|next| {
+            g.blocks[sink_index - 1].edges == [next.start, g.blocks[sink_index].start]
+                && !skip(cold)
+        });
+    if !shared && !park && tail > done && cold < g.blocks.len() && !skip(cold) {
+        let split = |&j: &usize| {
             codes[j].condition.is_some()
-                && g.blocks[j].edges == [g.blocks[tail + 1].start, g.blocks[j + 1].start]
+                && g.blocks[j].edges == [g.blocks[cold].start, g.blocks[j + 1].start]
                 && !skip(j)
                 && !skip(j + 1)
                 && (j - 1..=j).all(|k| !codes[k].metadata_guard && !codes[k].class_guard)
                 && plan.redirect.iter().all(|(&h, &t)| {
                     (j + 1..sink_index).contains(&h) == (j + 1..sink_index).contains(&t)
                 })
-        })
-    {
-        cut = j + 1;
+        };
+        let pivot = if adjacent {
+            (3..sink_index).rfind(split)
+        } else if cut < sink_index
+            && entry.edges.first() == Some(&g.blocks[cut].start)
+            && g.blocks[3].switch.is_some()
+        {
+            (cut..sink_index).find(split)
+        } else {
+            None
+        };
+        if let Some(j) = pivot {
+            cut = j + 1;
+            park = adjacent;
+        }
     }
-    // The restore has no successors. Parking it behind the other
-    // blocks lets a conditional branch fall through to its taken edge.
-    let park = !shared
-        && ep == tail + 1
-        && cut == sink_index
-        && g.blocks.get(ep + 1).is_some_and(|next| {
-            g.blocks[sink_index - 1].edges == [next.start, g.blocks[sink_index].start]
-                && !skip(ep + 1)
-        });
     for i in completion_order(cut, sink_index, tail, ep, park, g.blocks.len()) {
         let b = &g.blocks[i];
         if skip(i) || removed(i) {

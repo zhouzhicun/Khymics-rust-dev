@@ -5,8 +5,8 @@
 //! edge, without intervening labels or scope boundaries. Incoming
 //! assignments at the join must agree with each edge independently.
 use super::*;
+mod exits;
 mod nulls;
-mod throws;
 pub(super) use nulls::NullChecks;
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ pub(super) struct Plan {
     previous: Option<GuardSite>,
     pending: Option<GuardSite>,
     edits: Vec<Edit>,
-    pub(super) throws: throws::Throws,
+    pub(super) exits: exits::Exits,
 }
 impl Plan {
     pub fn begin(&mut self, start: usize, owner: usize, depth: u8, reverse: bool) {
@@ -409,8 +409,8 @@ pub(crate) struct Scheduled {
 }
 impl Scheduled {
     pub(crate) fn finish(mut self) -> String {
-        let throws = std::mem::take(&mut self.plan.throws);
-        throws.expand(self.plan.apply(self.text))
+        let exits = std::mem::take(&mut self.plan.exits);
+        exits.expand(self.plan.apply(self.text))
     }
 }
 impl From<String> for Scheduled {

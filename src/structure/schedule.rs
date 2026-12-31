@@ -342,7 +342,7 @@ impl<'a> Candidate<'a> {
                         let end = result.len();
                         let _ = writeln!(result, "L_{:X}:", w.graph.blocks[index].start);
                         skips.label(&w, index, &result, end);
-                        skips.throws.label(&w, index);
+                        skips.exits.label(&w, index);
                         at = pos;
                     }
                     Mark::Body { index, depth } => {

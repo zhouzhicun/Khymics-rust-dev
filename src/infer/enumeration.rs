@@ -219,6 +219,11 @@ fn read_current(g: &Graph, create: Call, next: Call, dispose: Call) -> Option<us
     let memory = call.written(MEM)?;
     for i in b.ops.clone() {
         let load = &g.steps[i];
+        // A scheduled ADRP materializes a page without touching memory.
+        // It remains in the output before the load of Current.
+        if load.ins.word & 0x9f00_0000 == 0x9000_0000 {
+            continue;
+        }
         if load.ins.op != Op::Load
             || load.ins.flow != Flow::Next
             || load.read(MEM) != Some(memory)
@@ -426,7 +431,11 @@ fn promote(
                 return None;
             }
             hidden.insert(i);
-        } else if start < dst + 24 || occupies(start, bytes, src, src + 24) {
+        } else if occupies(start, bytes, link_start, dst + 24)
+            || occupies(start, bytes, src, src + 24)
+        {
+            // Ordinary spills below the cleanup record stay visible.
+            // Reject even a partial overlap with any private slot.
             return None;
         }
     }
@@ -563,6 +572,25 @@ mod tests {
             (17, 0x910063e0), // dispose a different slot
         ] {
             assert!(candidate(&[change]).is_none(), "{change:x?}");
+        }
+    }
+
+    #[test]
+    fn unrelated_frame_spill_and_page_load_stay_visible() {
+        let setup = [
+            (4, 0x910083e8),
+            (6, 0xd503201f),
+            (7, 0xf90003f8),
+            (8, 0xf94003f8),
+            (10, 0xd503201f),
+        ];
+        let e = scheduled(&setup, Some(0x90000008)).unwrap();
+        assert_eq!(e.read, 16);
+        assert!([7, 8, 15].iter().all(|i| !e.hidden.contains(i)));
+        for word in [0xf90007f8, 0xf9400bf8, 0xa90063f7, 0xf90013f8] {
+            let mut bad = setup;
+            bad[2].1 = word;
+            assert!(scheduled(&bad, Some(0x90000008)).is_none(), "{word:x}");
         }
     }
 

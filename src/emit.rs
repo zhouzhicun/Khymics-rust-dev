@@ -273,6 +273,8 @@ fn vector_lane(dst: &str, index: &str) -> Option<(Reg, &'static str, u8)> {
 // continue to operate on SSA edges.
 fn vector_uses(
     g: &Graph,
+    stack: &crate::stack::Plan,
+    outgoing: &mut std::collections::HashSet<Id>,
     consumed: &mut std::collections::HashSet<Id>,
 ) -> std::collections::HashSet<Id> {
     let mut repeated = std::collections::HashSet::new();
@@ -302,6 +304,26 @@ fn vector_uses(
                 }
             }
             continue;
+        }
+        // Save a floating argument at its definition even when shortening
+        // a member expression would otherwise move it through its SP store.
+        if s.ins.op == Op::Store
+            && s.ins
+                .operands
+                .first()
+                .is_some_and(|arg| arg.starts_with(['s', 'd']))
+        {
+            for (n, arg) in s.ins.operands.iter().take(2).enumerate() {
+                if let crate::stack::Action::Argument { kind, .. } = stack.action(s.ins.pc, n)
+                    && matches!(
+                        (kind, arg.as_bytes().first()),
+                        (12, Some(b's')) | (13, Some(b'd'))
+                    )
+                    && let Some(id) = reg(arg).and_then(|r| s.read(r))
+                {
+                    outgoing.insert(id);
+                }
+            }
         }
         let start = match s.ins.op {
             Op::Store if s.ins.operands.len() > 2 => 0,
@@ -355,6 +377,7 @@ struct Writer<'a> {
     calls: usize,
     comparisons: std::collections::HashMap<Id, condition::Source>,
     repeated: std::collections::HashSet<Id>,
+    outgoing: std::collections::HashSet<Id>,
     raw_q_words: std::collections::HashSet<Id>,
     raw_d_words: std::collections::HashSet<Id>,
     float_pairs: std::collections::HashSet<Id>,
@@ -430,7 +453,7 @@ impl<'a> Writer<'a> {
             } else if (V0..V0 + 8).contains(&r)
                 && let Some((_, count)) = model.hfa(t)
             {
-                let members = model.hfa_members(t);
+                let members = property::readable_lanes(model, t);
                 for n in 0..count {
                     parts.insert(Id::from(r + n), (Id::from(r), n));
                     let slot = usize::from(r + n);
@@ -543,7 +566,8 @@ impl<'a> Writer<'a> {
         } else {
             None
         };
-        let repeated = vector_uses(g, &mut consumed);
+        let mut outgoing = std::collections::HashSet::new();
+        let repeated = vector_uses(g, &stack, &mut outgoing, &mut consumed);
         Self {
             model,
             g,
@@ -566,6 +590,7 @@ impl<'a> Writer<'a> {
             calls: 0,
             comparisons: Default::default(),
             repeated,
+            outgoing,
             raw_q_words: Default::default(),
             raw_d_words: Default::default(),
             float_pairs: Default::default(),
@@ -1294,6 +1319,10 @@ impl<'a> Writer<'a> {
                 .pair_size(self.model.md.methods[self.id].return_type)
                 .is_some();
         if effect
+            || (!self.outgoing.is_empty()
+                && self.outgoing.contains(&id)
+                && !expr.contains("Native.")
+                && self.constants.bits(id).is_none())
             || !packed_return
                 && (r != crate::graph::SP || self.analysis.enumeration.is_none())
                 && (r != FLAGS || self.g.uses[i] != 1)
@@ -1372,7 +1401,8 @@ impl<'a> Writer<'a> {
             let parts = (0..count)
                 .map(|n| self.scalar_arg(s, first + n, width))
                 .collect::<Vec<_>>();
-            if let Some(names) = self.model.writable_hfa_members(
+            if let Some(names) = property::writable_lanes(
+                self.model,
                 ty,
                 parts
                     .iter()
@@ -2361,13 +2391,25 @@ impl<'a> Writer<'a> {
                             }
                         }
                     }
-                    let members = self.model.hfa_members(m.return_type);
+                    let fields = self.model.hfa_members(m.return_type);
+                    let by_property = fields.is_none();
+                    let members = fields
+                        .or_else(|| property::property_lanes(self.model, m.return_type, false));
                     for n in 0..count {
+                        // Repeated evaluations of a getter through a dynamic
+                        // receiver must share a scalar snapshot. In particular,
+                        // preserve the value for stack-passed call arguments.
+                        let snapshot = by_property
+                            && members.is_some()
+                            && s.written(V0 + n).is_some_and(|id| {
+                                !self.stack.silent(id)
+                                    && (self.g.uses[id as usize] > 1 || self.repeated.contains(&id))
+                            });
                         self.assign(
                             s,
                             V0 + n,
                             hfa_part(&result, n, members.as_deref()),
-                            false,
+                            snapshot,
                             c,
                         );
                     }
@@ -3295,6 +3337,16 @@ impl<'a> Writer<'a> {
                     let ty = self.model.md.methods[self.id].return_type;
                     let mut val = self.pack(s, r, ty);
                     if let Some(t) = self.model.info(ty as u32).filter(|v| !v.by_ref) {
+                        // Preserve the declared kind for a private return value.
+                        // The selected schedule still has to prove the incoming copy.
+                        if r == 0
+                            && matches!(t.kind, 2 | 8 | 0x0e | 0x12 | 0x1c | 0x1d)
+                            && let Some(id) = s.read(0)
+                            && self.g.uses[id as usize] == 1
+                            && val == ident_of(0, id)
+                        {
+                            c.return_kind = Some(t.kind);
+                        }
                         val = match (val.as_str(), t.kind) {
                             ("1", 2) => "true".into(),
                             ("0", 2) => "false".into(),
@@ -3535,6 +3587,18 @@ impl<'a> Writer<'a> {
                 && let Some(expr) = self.boolean_mask(s)
             {
                 self.assign_bit(s, r, dst, expr, c);
+                return;
+            }
+            // No arithmetic consumer can observe the changed representation.
+            // Keep the existing predicate when a stronger type proof succeeded.
+            if op == "and"
+                && r == 0
+                && let Some(dst) = s.written(r)
+                && self.bool_outputs.contains(&dst)
+                && let Some(src) = s.read(((ins.word >> 5) & 31) as Reg)
+                && let Some(expr) = scalar::returned_bit(ins.word, &self.values[src as usize])
+            {
+                self.values[dst as usize] = expr;
                 return;
             }
             // A full register move changes no bits. A scalar field, HFA

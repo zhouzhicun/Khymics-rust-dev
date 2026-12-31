@@ -2277,3 +2277,39 @@ fn shared_null_checks_can_keep_their_assignment_inside_the_pattern_test() {
         );
     }
 }
+
+#[test]
+fn a_shared_literal_edge_can_return_without_materializing_its_result_phi() {
+    let (mut g, mut c, mut names) = graph(&[&[3, 1], &[3, 2], &[4, 5], &[4], &[], &[1]]);
+    for b in &mut g.blocks[..4] {
+        b.phis.clear();
+    }
+    // A dynamically declared local is shared by two returns. Incoming
+    // constants are typed by the managed return, never by the variable name.
+    let p = &mut g.blocks[4].phis[0];
+    p.reg = 0;
+    let id = p.id;
+    let name = format!("__x0_{id}");
+    names[id as usize] = name.clone();
+    let mut values = EdgeValues::new();
+    values.insert((3, id), "false".into());
+    values.insert((2, id), "true".into());
+    c[2].body = vec!["Work();".into()];
+    c[3].body.clear();
+    c[4].body.clear();
+    c[4].exit = Some(format!("return {name};"));
+    let old = original(&g, &c, &names, &values).finish();
+    assert!(old.contains("goto L_3;"), "{old}");
+    c[4].return_kind = Some(2);
+    let out = original(&g, &c, &names, &values).finish();
+    assert_eq!(out.matches("return false;").count(), 2, "{out}");
+    assert_eq!(out.matches("Work();").count(), 1, "{out}");
+    assert!(!out.contains("goto L_3;") && !out.contains("L_3:"), "{out}");
+    c[4].return_kind = Some(8);
+    assert_eq!(original(&g, &c, &names, &values).finish(), old);
+    c[4].return_kind = Some(2);
+    c[3].body.push("Touch();".into());
+    let out = original(&g, &c, &names, &values).finish();
+    assert_eq!(out.matches("Touch();").count(), 1, "{out}");
+    assert!(!out.contains("return false;"), "{out}");
+}

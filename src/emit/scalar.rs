@@ -259,6 +259,24 @@ fn integer_argument(name: &str, value: &str, number: i64, kind: u8) -> String {
     }
 }
 
+// AND #1 on a private Boolean return tests bit zero, including when
+// different predecessors supplied a bool, a native int or a wider word.
+// Pattern variables are local to each arm. Read only an SSA temporary.
+pub(super) fn returned_bit(word: u32, value: &str) -> Option<String> {
+    if !matches!(word & !0x3ff, 0x12000000 | 0x92400000) {
+        return None;
+    }
+    let (r, n) = value.strip_prefix("__x")?.split_once('_')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(r) || !digits(n) {
+        return None;
+    }
+    let bit = format!("__bit{n}");
+    Some(format!(
+        "((object){value} switch {{ null => false, bool {bit} => {bit}, nint {bit} => ({bit} & 1) != 0, nuint {bit} => ({bit} & 1) != 0, _ => ({value} & 1) != 0 }})"
+    ))
+}
+
 impl Writer<'_> {
     // C# promotes the ternary int/uint pair to long. When FCVT writes
     // a signed W result, retain the exact 32-bit pattern of the
@@ -934,5 +952,33 @@ mod tests {
         for (t, v) in [(0, "2"), (1, "1"), (2, "0"), (3, "0"), (0, "arg")] {
             assert_eq!(lit(t, v), None);
         }
+    }
+}
+
+#[test]
+fn returning_a_mask_requires_the_exact_instruction_and_an_evaluated_value() {
+    let value = "__x19_115";
+    for op in [0x12000260, 0x92400260] {
+        assert_eq!(
+            returned_bit(op, value).as_deref(),
+            Some(
+                "((object)__x19_115 switch { null => false, bool __bit115 => __bit115, nint __bit115 => (__bit115 & 1) != 0, nuint __bit115 => (__bit115 & 1) != 0, _ => (__x19_115 & 1) != 0 })"
+            )
+        );
+    }
+    // AND #3, AND #2, EOR #1, and AND with a variable.
+    for op in [0x12000660, 0x121f0260, 0x52000260, 0x0a140260] {
+        assert!(returned_bit(op, value).is_none());
+    }
+    for operand in [
+        "Read()",
+        "__x0_6.Field",
+        "0",
+        "__x_1",
+        "item",
+        "__x1_0++",
+        "__v0_1",
+    ] {
+        assert!(returned_bit(0x12000000, operand).is_none());
     }
 }

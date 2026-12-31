@@ -176,6 +176,10 @@ pub struct GenericParameter {
 struct Cursor<'a>(&'a [u8]);
 
 impl Cursor<'_> {
+    // Decode the fixed-width little-endian fields inside the row reader.
+    // Out-of-line Result calls otherwise repeat both bounds and ABI work
+    // for every field in dense metadata tables.
+    #[inline(always)]
     fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
         let (value, rest) = self
             .0
@@ -185,14 +189,17 @@ impl Cursor<'_> {
         Ok(*value)
     }
 
+    #[inline(always)]
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take()?))
     }
+    #[inline(always)]
     fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_le_bytes(self.take()?))
     }
 
     // The all-ones sentinel survives index narrowing (0xff, 0xffff, 0xffffffff).
+    #[inline(always)]
     fn index(&mut self, width: usize) -> Result<i32> {
         Ok(match width {
             1 => match self.take::<1>()?[0] {
@@ -210,6 +217,33 @@ impl Cursor<'_> {
 }
 
 const NAME_SLOTS: usize = 8192;
+
+// Most names end in the first two words. Subtracting one in every byte
+// marks zero bytes in the high bit. A borrow can also mark a following
+// 0x01, but cannot change the first mark in little-endian order.
+#[inline]
+fn name_len(mut bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for _ in 0..4 {
+        let Some((word, rest)) = bytes.split_first_chunk::<8>() else {
+            break;
+        };
+        let w = u64::from_le_bytes(*word);
+        let zero = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        if zero != 0 {
+            return Some(offset + (zero.trailing_zeros() as usize >> 3));
+        }
+        offset += 8;
+        bytes = rest;
+    }
+    Some(
+        offset
+            + std::ffi::CStr::from_bytes_until_nul(bytes)
+                .ok()?
+                .to_bytes()
+                .len(),
+    )
+}
 
 struct Names<'a> {
     bytes: &'a [u8],
@@ -244,19 +278,8 @@ impl<'a> Names<'a> {
         {
             name
         } else {
-            // Scan short identifiers in place. Keep the bulk search for
-            // long names and malformed heaps without a terminator.
-            let prefix = &bytes[..bytes.len().min(32)];
-            let raw = match prefix.iter().position(|&b| b == 0) {
-                Some(end) => &prefix[..end],
-                None => {
-                    let rest = std::ffi::CStr::from_bytes_until_nul(&bytes[prefix.len()..])
-                        .ok()
-                        .context("unterminated metadata name")?;
-                    &bytes[..prefix.len() + rest.to_bytes().len()]
-                }
-            };
-            let name = std::str::from_utf8(raw).context("invalid UTF-8 metadata name")?;
+            let len = name_len(bytes).context("unterminated metadata name")?;
+            let name = std::str::from_utf8(&bytes[..len]).context("invalid UTF-8 metadata name")?;
             *slot = Some(name);
             name
         };
@@ -385,6 +408,7 @@ fn measured_index(table: Table, fixed: usize, fallback: usize) -> Result<usize> 
     }
 }
 
+#[inline(always)]
 fn span(start: i32, count: u32, limit: usize) -> Result<Range<usize>> {
     if count == 0 {
         return Ok(0..0);

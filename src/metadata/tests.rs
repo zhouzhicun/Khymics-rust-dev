@@ -338,3 +338,62 @@ fn name_terminators_and_utf8_across_the_short_scan_boundary() {
         );
     }
 }
+
+#[test]
+fn scanned_length_matches_first_nul_with_word_borrows_and_short_tails() {
+    for prefix in 0..8 {
+        for len in 0..74 {
+            for fill in [1u8, b'x', 0x80, 0xff] {
+                let mut guarded = vec![fill; prefix + len + 1];
+                guarded[prefix + len] = 0;
+                let names = &guarded[prefix..prefix + len];
+                assert_eq!(name_len(names), None);
+                for i in 0..len {
+                    guarded[prefix + i] = 0;
+                    assert_eq!(name_len(&guarded[prefix..prefix + len]), Some(i));
+                    guarded[prefix + i] = fill;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_names_match_reference_for_all_offsets_and_suffixes() {
+    let mut heap = "\0Aπ字\0ok\0βc\0😀\0no-trailing-zero".as_bytes().to_vec();
+    for valid in [true, false] {
+        if !valid {
+            heap.push(0xff);
+        }
+        let mut names = Names::new(&heap, usize::MAX);
+        for i in 0..=heap.len() {
+            let input = (i as u32).to_le_bytes();
+            let expected = std::ffi::CStr::from_bytes_until_nul(&heap[i..])
+                .ok()
+                .and_then(|s| s.to_str().ok());
+            for _ in 0..2 {
+                assert_eq!(names.borrow(&mut Cursor(&input)).ok(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrowed_indices_and_spans_preserve_boundaries_and_sentinels() {
+    for width in [1, 2, 4] {
+        let max = u32::MAX >> (32 - width * 8);
+        for raw in [0, 1, max / 2, max - 1, max] {
+            let buf = raw.to_le_bytes();
+            let mut r = Cursor(&buf);
+            let want = if raw == max { -1 } else { raw as i32 };
+            assert_eq!(r.index(width).unwrap(), want);
+            assert_eq!(r.0, &buf[width..]);
+            assert!(Cursor(&buf[..width - 1]).index(width).is_err());
+        }
+    }
+    assert!(Cursor(&[0; 4]).index(3).is_err());
+    assert_eq!(span(-1, 0, 0).unwrap(), 0..0);
+    assert!(span(-1, 1, 1).is_err());
+    assert_eq!(span(1, 2, 3).unwrap(), 1..3);
+    assert!(span(1, 3, 3).is_err());
+}

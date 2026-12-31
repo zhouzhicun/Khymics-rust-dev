@@ -31,6 +31,8 @@ pub(crate) struct Code {
     /// One verified runtime throw, including its optional private factory.
     /// None of the component calls has a local handler.
     pub direct_throw: bool,
+    /// Managed type of a result returned directly from a single-use X0 phi.
+    pub return_kind: Option<u8>,
     pub shared_publication: bool,
     pub class_guard: bool,
     pub reload_guard: bool,

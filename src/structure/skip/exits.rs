@@ -1,20 +1,79 @@
-//! Resolve remaining runtime traps after short-circuit edits. Work on
+//! Resolve shared returns and runtime traps after short-circuit edits. Work on
 //! one scheduled region at a time, before any exception wrapper. A
 //! shared handler is never inferred from matching exception names.
 use super::*;
 
 #[derive(Default)]
-pub(in crate::structure) struct Throws(HashMap<u64, Target>);
+pub(in crate::structure) struct Exits(HashMap<u64, Target>);
 
 #[derive(Default)]
 struct Target {
     statement: String,
+    original: Option<String>,
     jumps: Vec<usize>,
-    label: Option<(usize, usize)>,
+    label: Option<(usize, usize, String)>,
     ambiguous: bool,
 }
 
-// A scheduled fallthrough can be the last path to a throw. Drop its
+// A jump can target a private constant edge of an already inlined
+// return. The destination phi has a single use at RET, and all operands
+// are known at this exact edge. Never move a load, call or conversion.
+fn literal_return(w: &Writer<'_>, index: usize) -> Option<Target> {
+    let b = &w.graph.blocks[index];
+    let c = &w.codes[index];
+    let [next] = b.edges.as_slice() else {
+        return None;
+    };
+    let &join = w.graph.index.get(next)?;
+    let block = &w.graph.blocks[join];
+    let tail = &w.codes[join];
+    let kind = tail.return_kind?;
+    if !w.inline[join]
+        || !c.body.is_empty()
+        || c.exit.is_some()
+        || c.condition.is_some()
+        || c.switch.is_some()
+        || c.metadata_guard
+        || c.class_guard
+        || !tail.body.is_empty()
+        || !block.edges.is_empty()
+        || tail.metadata_guard
+        || tail.class_guard
+        || tail.condition.is_some()
+        || tail.switch.is_some()
+    {
+        return None;
+    }
+    let mut phis = block.phis.iter().filter(|p| p.reg != crate::graph::MEM);
+    let phi = phis.next()?;
+    let name = &w.values[phi.id as usize];
+    let ret = tail.exit.as_deref()?;
+    if phi.reg != 0
+        || phis.next().is_some()
+        || name != &format!("__x0_{}", phi.id)
+        || ret != format!("return {name};")
+    {
+        return None;
+    }
+    let copy = w.assignment(index, join);
+    let value = copy
+        .strip_prefix(name)?
+        .strip_prefix(" = ")?
+        .strip_suffix(";\n")?;
+    let exact = match kind {
+        2 => matches!(value, "false" | "true"),
+        8 => value.parse::<i32>().is_ok_and(|n| n.to_string() == value),
+        0x0e | 0x12 | 0x1c | 0x1d => value == "null",
+        _ => false,
+    };
+    exact.then(|| Target {
+        statement: format!("return {value};"),
+        original: Some(format!("    {copy}    {ret}\n")),
+        ..Default::default()
+    })
+}
+
+// A scheduled fallthrough can be the last path to an exit. Drop its
 // statement only behind a complete, outer, unconditional exit.
 fn closed(line: &str) -> bool {
     line.strip_prefix("    ").is_some_and(|s| {
@@ -26,7 +85,7 @@ fn closed(line: &str) -> bool {
     })
 }
 
-impl Throws {
+impl Exits {
     pub(in crate::structure) fn label(&mut self, w: &Writer<'_>, index: usize) {
         let c = &w.codes[index];
         if c.direct_throw
@@ -47,6 +106,8 @@ impl Throws {
                     ..Default::default()
                 },
             );
+        } else if let Some(t) = literal_return(w, index) {
+            self.0.insert(w.graph.blocks[index].start, t);
         }
     }
 
@@ -62,7 +123,10 @@ impl Throws {
                 && let Some(t) = self.0.get_mut(&pc)
             {
                 let following = start + line.len() + 1;
-                let expected = format!("    {}\n", t.statement);
+                let expected = t
+                    .original
+                    .take()
+                    .unwrap_or_else(|| format!("    {}\n", t.statement));
                 if t.label.is_some()
                     || !src
                         .get(following..)
@@ -70,12 +134,12 @@ impl Throws {
                 {
                     t.ambiguous = true;
                 } else {
-                    let end = if closed(previous) {
-                        following + expected.len()
+                    let keep = if closed(previous) {
+                        String::new()
                     } else {
-                        following
+                        format!("    {}\n", t.statement)
                     };
-                    t.label = Some((start, end));
+                    t.label = Some((start, following + expected.len(), keep));
                 }
             }
             // A preceding fold may have combined two checks. Only replace
@@ -108,7 +172,7 @@ impl Throws {
         }
         let mut edits = Vec::new();
         for (pc, t) in &self.0 {
-            let Some((start, end)) = t.label else {
+            let Some((start, end, ref keep)) = t.label else {
                 continue;
             };
             if t.ambiguous {
@@ -118,7 +182,7 @@ impl Throws {
             if t.jumps.iter().any(|&j| !src[j..].starts_with(&jump)) {
                 continue;
             }
-            edits.push((start, end, ""));
+            edits.push((start, end, keep.as_str()));
             edits.extend(
                 t.jumps
                     .iter()
@@ -149,7 +213,7 @@ mod tests {
             statement: NULL_THROW.into(),
             ..Default::default()
         };
-        Throws(HashMap::from([(0x1008, t)])).expand(s.into())
+        Exits(HashMap::from([(0x1008, t)])).expand(s.into())
     }
     #[test]
     fn retain_fallthrough_and_edge_copies() {

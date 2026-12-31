@@ -32,6 +32,159 @@ fn property(method: &MethodDef<'_>, index: usize, props: &[PropertyDef]) -> Opti
     Some((set, ident(name)))
 }
 
+// Keep writable HFA fields separate. An otherwise inaccessible lane
+// may be read through a public property if its entire getter is precisely
+// the load of that lane followed by RET. Metadata order is immaterial.
+pub(super) fn readable_lanes(m: &Model<'_>, ty: i32) -> Option<Vec<String>> {
+    if let Some(names) = m.hfa_members(ty) {
+        return Some(names);
+    }
+    property_lanes(m, ty, false)
+}
+
+pub(super) fn writable_lanes(m: &Model<'_>, ty: i32, scalar_lanes: bool) -> Option<Vec<String>> {
+    m.writable_hfa_members(ty, scalar_lanes).or_else(|| {
+        if !scalar_lanes {
+            return None;
+        }
+        property_lanes(m, ty, true)
+    })
+}
+
+pub(super) fn property_lanes(m: &Model<'_>, ty: i32, write: bool) -> Option<Vec<String>> {
+    let (bits, count) = m.hfa(ty)?;
+    let t = m.info(ty as u32)?;
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    let bytes = bits / 8;
+    if t.kind != 0x11
+        || d.flags & 0x1f != 9
+        || d.generic_container != -1
+        || d.property_count < u32::from(count)
+        || d.property_count > 128
+        || d.field_count > 128
+        || m.boxed_size(owner)? != 16 + u32::from(bytes * count)
+    {
+        return None;
+    }
+    // Neither a getter nor a setter should trigger strict type
+    // initialization. An initializer must additionally bypass user code.
+    let methods =
+        m.md.methods
+            .get(d.method_start as usize..d.method_start.checked_add(d.method_count)? as usize)?;
+    if methods.iter().any(|f| match f.name.as_ref() {
+        ".ctor" => write && f.parameters.is_empty(),
+        ".cctor" => d.flags & 0x0010_0000 == 0 || f.flags & 16 == 0 || !f.parameters.is_empty(),
+        _ => false,
+    }) {
+        return None;
+    }
+    let kind = if bits == 32 { 12 } else { 13 };
+    let mut n = 0u8;
+    for i in 0..d.field_count {
+        let f = m.md.fields.get(d.field_start.checked_add(i)? as usize)?;
+        let ft = m.info(f.type_index as u32)?;
+        if ft.attributes & 0x50 != 0 {
+            continue;
+        }
+        if ft.by_ref
+            || ft.kind != kind
+            || write && ft.attributes & 0x20 != 0
+            || n >= count
+            || m.native.field_offset(owner, i)? != 16 + i32::from(bytes * n)
+        {
+            return None;
+        }
+        n += 1;
+    }
+    if n != count {
+        return None;
+    }
+    let props = properties(m, d)?;
+    let mut lanes = vec![None; usize::from(count)];
+    for p in props {
+        let Ok(g) = u32::try_from(p.get) else {
+            continue;
+        };
+        if g >= d.method_count {
+            continue;
+        }
+        let id = d.method_start.checked_add(g)? as usize;
+        let f = m.md.methods.get(id)?;
+        if f.declaring_type != owner
+            || f.flags & 0x440 != 0
+            || f.impl_flags & 0x20 != 0
+            || !f.parameters.is_empty()
+        {
+            continue;
+        }
+        let Some((false, name)) = property(f, g as usize, props) else {
+            continue;
+        };
+        if name != p.name || props.iter().filter(|q| q.name == p.name).count() != 1 {
+            continue;
+        }
+        let ret = m.info(f.return_type as u32)?;
+        if ret.by_ref || ret.kind != kind {
+            continue;
+        }
+        let Some(pc) = m.addresses.get(id).copied().flatten() else {
+            continue;
+        };
+        let Some(code) = m.native.bytes_at(pc, 8) else {
+            continue;
+        };
+        let load = u32::from_le_bytes(code.get(..4)?.try_into().ok()?);
+        let expected = if bits == 32 { 0xbd40_0000 } else { 0xfd40_0000 };
+        if load & !0x003f_fc00 != expected || code[4..] != 0xd65f_03c0u32.to_le_bytes() {
+            continue;
+        }
+        if write {
+            let Ok(set) = u32::try_from(p.set) else {
+                continue;
+            };
+            if set >= d.method_count {
+                continue;
+            }
+            let setter = d.method_start.checked_add(set)? as usize;
+            let method = m.md.methods.get(setter)?;
+            let [param] = method.parameters.as_slice() else {
+                continue;
+            };
+            let arg = m.info(param.type_index as u32)?;
+            let ret = m.info(method.return_type as u32)?;
+            if method.declaring_type != owner
+                || method.flags & 0x440 != 0
+                || method.impl_flags & 0x20 != 0
+                || arg.by_ref
+                || arg.kind != kind
+                || ret.kind != 1
+                || ret.by_ref
+                || property(method, set as usize, props) != Some((true, name.clone()))
+            {
+                continue;
+            }
+            let Some(pc) = m.addresses.get(setter).copied().flatten() else {
+                continue;
+            };
+            // Same base, offset, precision and lane register as the
+            // getter, differing only in the direction of the transfer.
+            let store = load & !(1 << 22);
+            let body = (u64::from(store) | 0xd65f_03c0_0000_0000).to_le_bytes();
+            if m.native.bytes_at(pc, 8) != Some(&body[..]) {
+                continue;
+            }
+        }
+        if let Some(slot) = lanes.get_mut(((load >> 10) & 4095) as usize) {
+            slot.get_or_insert(name);
+            if lanes.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    lanes.into_iter().collect()
+}
+
 fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
     matches!(
         model.image(id),
@@ -396,6 +549,125 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_lanes_need_matching_registered_loads_and_public_properties() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        let mut put = |at: usize, x: u64| elf[at..at + 8].copy_from_slice(&x.to_le_bytes());
+        put(0x688, 0x8011_0000); // value type 0
+        put(0x698, 0x000c_0001); // private float 1
+        put(0x690, 0);
+        put(0x6b8, 0x0001_0000); // void 3
+        put(0x130, 0xd65f03c0_bd000400); // str s0,[x0,#4]; ret
+        put(0x138, 0xd65f03c0_bd000000); // str s0,[x0]; ret
+        put(0x140, 0xd65f03c0_bd000001); // wrong source
+        put(0x148, 0xd503201f_bd000000); // successor unknown
+        put(0x6f0, 16 | (20 << 32));
+        put(0x6e0, 24);
+        put(0x100, 0xd65f03c0_bd400400); // ldr s0,[x0,#4]; ret
+        put(0x108, 0xd65f03c0_bd400000); // ldr s0,[x0]; ret
+        put(0x110, 0xd65f03c0_fd400000); // wrong precision
+        put(0x118, 0xd65f03c0_bd400020); // wrong receiver
+        put(0x120, 0xd65f03c0_bd400001); // wrong output
+        put(0x128, 0xd503201f_bd400000); // no immediate return
+        let input = crate::input::Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.flags = 9;
+        d.bitfield = 1;
+        d.generic_container = -1;
+        d.byval_type = 0;
+        d.field_start = 0;
+        d.field_count = 2;
+        d.property_start = 0;
+        d.property_count = 2;
+        d.method_count = 2;
+        d.method_start = 0;
+        m.md.fields.clear();
+        m.md.properties.clear();
+        m.md.methods.resize(2, m.md.methods[0].clone());
+        for (i, name) in ["Back", "Front"].into_iter().enumerate() {
+            m.md.fields.push(crate::metadata::FieldDef {
+                name: format!("_{name}").into(),
+                type_index: 1,
+                token: 0,
+            });
+            m.md.properties.push(PropertyDef {
+                name: name.into(),
+                get: i as i32,
+                set: -1,
+                attributes: 0,
+                token: 0,
+            });
+            let f = &mut m.md.methods[i];
+            f.name = format!("get_{name}").into();
+            f.parameters.clear();
+            f.flags = 0x806;
+            f.return_type = 1;
+            f.generic_container = -1;
+            f.declaring_type = 0;
+        }
+        m.addresses = vec![Some(0x4100), Some(0x4108)];
+        assert_eq!(m.hfa(0), Some((32, 2)));
+        assert!(m.hfa_members(0).is_none());
+        assert_eq!(readable_lanes(&m, 0).unwrap(), ["Front", "Back"]);
+        assert!(m.writable_hfa_members(0, true).is_none());
+        for bad in [
+            None,
+            Some(0x4100),
+            Some(0x4110),
+            Some(0x4118),
+            Some(0x4120),
+            Some(0x4128),
+        ] {
+            m.addresses[1] = bad;
+            assert!(readable_lanes(&m, 0).is_none());
+        }
+        m.addresses[1] = Some(0x4108);
+        m.md.methods[1].flags = 0x804;
+        assert!(readable_lanes(&m, 0).is_none());
+        m.md.methods[1].flags = 0x806;
+        assert!(writable_lanes(&m, 0, true).is_none());
+        m.md.types[0].method_count = 4;
+        m.md.methods.resize(4, m.md.methods[0].clone());
+        for (i, p) in m.md.properties.iter_mut().enumerate() {
+            p.set = (i + 2) as i32;
+            let f = &mut m.md.methods[i + 2];
+            f.name = format!("set_{}", p.name).into();
+            f.return_type = 3;
+            f.parameters.push(crate::metadata::Parameter {
+                name: "value".into(),
+                type_index: 1,
+                token: 0,
+            });
+        }
+        m.addresses.extend([Some(0x4130), Some(0x4138)]);
+        assert_eq!(writable_lanes(&m, 0, true).unwrap(), ["Front", "Back"]);
+        assert!(writable_lanes(&m, 0, false).is_none());
+        for bad in [None, Some(0x4130), Some(0x4108), Some(0x4140), Some(0x4148)] {
+            m.addresses[3] = bad;
+            assert!(writable_lanes(&m, 0, true).is_none());
+        }
+        m.addresses[3] = Some(0x4138);
+        m.md.types[0].method_count = 5;
+        m.md.methods.push(m.md.methods[0].clone());
+        m.md.methods[4].name = ".ctor".into();
+        assert!(writable_lanes(&m, 0, true).is_none());
+        m.md.methods[4].name = ".cctor".into();
+        assert!(writable_lanes(&m, 0, true).is_none());
+        assert!(readable_lanes(&m, 0).is_none());
+        m.md.types[0].method_count = 4;
+        m.md.methods[0].impl_flags = 0x20;
+        assert!(readable_lanes(&m, 0).is_none());
+        m.md.methods[0].impl_flags = 0;
+        assert!(readable_lanes(&m, 0).is_some());
+        m.md.properties[1].get = 0;
+        assert!(readable_lanes(&m, 0).is_none());
+    }
 
     #[test]
     fn accessor_requires_owner_relative_row_and_public_special_name() {

@@ -267,6 +267,24 @@ fn identifier_preserves_unicode_letters_and_escapes_non_decimal_numbers() {
     assert_eq!(ident("return"), "@return");
 }
 
+// Keep parameters distinct from SSA expressions and switch pattern
+// variables. Match after normalization, just as the signature does.
+fn generated_local(label: &str) -> bool {
+    let Some(name) = label.strip_prefix("__") else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(id) = name.strip_prefix("bit") {
+        return digits(id);
+    }
+    let Some((reg, id)) = name.split_once('_') else {
+        return false;
+    };
+    digits(id)
+        && (matches!(reg, "sp" | "nzcv" | "mem")
+            || reg.strip_prefix(['x', 'v']).is_some_and(digits))
+}
+
 pub fn ident(text: &str) -> String {
     let mut s = String::with_capacity(text.len());
     for (i, c) in text.chars().enumerate() {
@@ -1224,8 +1242,12 @@ impl<'a> Model<'a> {
         self.layout(method, |n, r| {
             let p = &method.parameters[n];
             let mut label = ident(&p.name);
-            if label == "_" || list.iter().any(|(_, s, _)| *s == label) {
+            let taken = |name: &str| list.iter().any(|(_, s, _)| s == name);
+            if label == "_" || generated_local(&label) || taken(&label) {
                 label = format!("arg{n}");
+                while taken(&label) {
+                    label.push('_');
+                }
             }
             list.push((r, label, p.type_index));
         });
@@ -1361,6 +1383,59 @@ impl<'a> Model<'a> {
 mod abi_tests {
     use super::*;
     use crate::metadata::{FieldDef, Parameter};
+
+    #[test]
+    fn parameters_do_not_alias_generated_temporaries_or_pattern_variables() {
+        let pair = input(4, 24);
+        let mut m = Model::load(&pair).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.return_type = 3;
+        f.parameters = [
+            "arg2",
+            "arg2_",
+            "__bit115",
+            "__x0_123",
+            "__v1_3",
+            "__bitrate",
+            "__x2_",
+            "__bit.0",
+        ]
+        .map(|name| Parameter {
+            name: name.into(),
+            type_index: 3,
+            token: 0,
+        })
+        .to_vec();
+        let params = m.params(&m.md.methods[0]);
+        let names = params
+            .iter()
+            .map(|(_, s, _)| s.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "arg2",
+                "arg2_",
+                "arg2__",
+                "arg3",
+                "arg4",
+                "__bitrate",
+                "__x2_",
+                "__bit_0"
+            ]
+        );
+        let signature = m.signature(0);
+        assert!(
+            signature.contains(" arg2__,") && signature.contains(" arg3,"),
+            "{signature}"
+        );
+        let text = pair_render(&m, 0, &[0x2a0203e0, 0xd65f03c0]); // mov w0,w2; ret
+        assert!(
+            text.contains("arg2__") && !text.contains("__bit115"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn getter_cache_is_lazy_and_does_not_alias_specs_or_models() {
