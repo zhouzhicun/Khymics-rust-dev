@@ -39,7 +39,7 @@ impl Analysis {
         None
     }
 
-    fn class_result(
+    pub(crate) fn class_result(
         &self,
         m: &Model<'_>,
         call: &Step,
@@ -336,6 +336,87 @@ mod tests {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
         }
+    }
+
+    #[test]
+    fn stack_borrow_needs_matching_closed_class_and_exact_slot() {
+        let borrow = |actual, spec, between, init, receiver, result, kind| {
+            let mut input = fixture(false, actual);
+            let mut put = |offset: usize, bits: u64| {
+                input.elf[offset..offset + 8].copy_from_slice(&bits.to_le_bytes())
+            };
+            put(0x530, 5);
+            put(0x538, 0x800);
+            for (i, offset) in [0x680, 0x690, 0x6a0, 0x6b0, 0x740].into_iter().enumerate() {
+                put(0x800 + 8 * i, offset);
+            }
+            put(0x6a8, 0x2013_0002); // out T
+            put(0x748, 0x0002_0000); // bool
+            put(0x6b8, kind);
+            let mut m = Model::load(&input).unwrap();
+            let d = &mut m.md.types[0];
+            d.byval_type = 0;
+            d.generic_container = 0;
+            d.bitfield = 0;
+            let f = &mut m.md.methods[0];
+            f.generic_container = -1;
+            f.parameters[0].type_index = 2;
+            f.flags = 0;
+            f.return_type = result;
+            m.md.generic_containers = vec![GenericContainer {
+                owner: 0,
+                is_method: false,
+                parameter_start: 0,
+                parameter_count: 1,
+            }];
+            m.md.generic_parameters = vec![GenericParameter {
+                owner: 0,
+                number: 0,
+                name: "T".into(),
+                constraint_start: 0,
+                constraint_count: 0,
+                flags: 0,
+            }];
+            // sub sp,sp,16; str xzr,[sp,8]; add x1,sp,8; ldr x2,[x3];
+            // ...; bl 0x4100; ldr x8,[sp,8]; add sp,sp,16; ret
+            let bytes = [
+                0xd10043ffu32,
+                init,
+                0x910023e1,
+                0xf9400062,
+                between,
+                0x9400003b,
+                0xf94007e8,
+                0x910043ff,
+                0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &bytes, |_| 3, 1).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(g.steps[3].written(2).unwrap(), spec);
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.track(&g);
+            a.tags[0] = Tag::Value(receiver);
+            let p =
+                crate::stack::Plan::build_with_facts(&g, |_| None, Some((&m, &a)), Some(&facts));
+            matches!(p.action(0x4014, 1), crate::stack::Action::Borrow(_))
+        };
+        let nop = 0xd503201f;
+        let init = 0xf90007ff;
+        let reference = 0x1c0000;
+        assert!(borrow(0x6b0, 0, nop, init, 1, 4, reference));
+        assert!(!borrow(0x680, 0, nop, init, 1, 4, reference)); // receiver and spec disagree
+        assert!(!borrow(0x6b0, 1, nop, init, 1, 4, reference)); // missing spec
+        assert!(!borrow(0x6b0, 0, 0xaa1f03e2, init, 1, 4, reference)); // overwritten MethodInfo
+        assert!(!borrow(0x6b0, 0, nop, 0xb9000bff, 1, 4, reference)); // partial write
+        assert!(!borrow(0x6b0, 0, nop, init, 0, 4, reference)); // open receiver
+        assert!(!borrow(0x6b0, 0, nop, init, 1, 3, reference)); // uncertain return
+        assert!(!borrow(0x6b0, 0, nop, init, 1, 4, 0x0a0000)); // integer out
     }
 
     fn resolve(

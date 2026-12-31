@@ -252,6 +252,14 @@ bin=./target/release/khymics
 - [跳转表](src/graph/switch.rs)支持先读取 1、2 或 4 字节无符号行，再由 ADD 做同宽符号扩展或零扩展。仍须证明表的只读范围、边界保护、缩放和所有目标。
 - [调用实参分析](src/graph.rs)每个调用点只查询一次签名。全部已绑定时直接使用参数掩码。存在未绑定调用时才沿合流关系追踪可能有定义的参数，并仅对未绑定直接调用进行[参数数量检查](src/graph/arity.rs)。
 
+### 委托目标、泛型输出和只读表
+
+- [构造委托](src/emit/constructors/capture.rs)时，分别验证托管目标和调用约定。只有闭合接收者与唯一方法名匹配时才写出方法组。捕获字段时，沿控制流确认加载的同一个值通过了非空检查。后续间接调用仍需单独证明实参和返回值所在的位置。
+- [内嵌委托](src/infer/delegate/embedded.rs)沿值类型的已注册字段偏移查找委托，并检查调用前在同一栈地址写入的布尔参数。[虚调用](src/infer/checked_cast.rs)只在确认转型成功的路径上传播目标类型。
+- [泛型输出参数](src/stack/plan/borrow.rs)要求接收者类型与方法实例的泛型实参一致。按实际传址的栈槽恢复 ref 或 out。[返回值](src/emit/borrowed.rs)在选择或合流时保留引用值与 null 的区别。
+- [只读常量表](src/emit/tables.rs)支持布尔索引的两行浮点表，以及通过无符号上界检查、可带基值偏移的整数和枚举查询。仅在可证明地址、读取宽度、索引范围、只读段和重定位条件时提取常量。浮点值若为负零或非有限值则保留原始读取。此处处理的是数据表，间接跳转仍由[跳转表分析](src/graph/switch.rs)处理。
+- [嵌套枚举](src/emit/packed/transfer.rs)核对内外字段布局、访问权限、读写方向、实际宽度和符号扩展。写入还要求路径可修改。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

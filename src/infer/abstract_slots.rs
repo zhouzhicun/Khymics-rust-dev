@@ -780,6 +780,22 @@ mod tests {
             0x94000100,
         ];
         check(&depth, true);
+        let mut test = depth;
+        test[14] = 0xd65f03c0; // ordinary return, no InvalidCastException
+        check(&test, true);
+        for (i, w) in [
+            (0, 0xb4000163),  // alternate path into success
+            (1, 0xf9400048),  // different receiver
+            (5, 0x54000122),  // reversed depth branch
+            (6, 0xf940610a),  // wrong hierarchy
+            (9, 0xeb02013f),  // different class
+            (10, 0x54000080), // equality is failure
+            (11, 0xa9538428), // using expected instead of runtime class
+        ] {
+            let mut bad = test;
+            bad[i] = w;
+            check(&bad, false);
+        }
         for (i, w) in [
             (0, 0xb4000163), // path bypasses the cast
             (2, 0x3944bd0a),

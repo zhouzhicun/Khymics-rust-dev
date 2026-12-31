@@ -205,11 +205,23 @@ fn path(
         let f = crate::infer::container(fs, offset, size)?;
         let field = m.md.fields.get(f.number)?;
         let t = m.info(f.ty as u32)?;
+        let exact = offset == f.offset
+            && f.width == size
+            && t.kind == expected.kind
+            && t.data == expected.data;
+        // Only a matching nested leaf may be an enum. Its enclosing
+        // records still require a complete, sequential layout.
+        let enum_leaf = depth > 0
+            && size <= 8
+            && exact
+            && !t.by_ref
+            && t.definition == expected.definition
+            && crate::infer::enum_storage(m, f.ty).is_some();
         if t.attributes & 0x50 != 0
             || store && t.attributes & 0x20 != 0
             || depth > 0 && t.attributes & 7 != 6
             || f.ty != field.type_index
-            || !complete_value(m, t, f.width)
+            || !enum_leaf && !complete_value(m, t, f.width)
         {
             return None;
         }
@@ -222,17 +234,32 @@ fn path(
         }
         text.push('.');
         text.push_str(&name);
-        if offset == f.offset
-            && f.width == size
-            && t.kind == expected.kind
-            && t.data == expected.data
-        {
+        if exact {
             return Some(text);
         }
         offset = offset.checked_sub(f.offset)?.checked_add(16)?;
         ty = m.md.types.get(t.definition? as usize)?.byval_type;
     }
     None
+}
+
+// Exact register and extension requirements for a nested enum getter
+// or setter. No later conversion or escaping address can be involved.
+fn enum_access(word: u32, kind: u8, store: bool) -> Option<(i64, i64)> {
+    let (opcode, width) = match (kind, store) {
+        (4, false) => (0x39c0_0000, 1), // LDRSB W0,[X0,#imm]
+        (5, false) => (0x3940_0000, 1),
+        (6, false) => (0x79c0_0000, 2),
+        (7, false) => (0x7940_0000, 2),
+        (8 | 9, false) => (0xb940_0000, 4),
+        (10 | 11, false) => (0xf940_0000, 8),
+        (4 | 5, true) => (0x3900_0001, 1),
+        (6 | 7, true) => (0x7900_0001, 2),
+        (8 | 9, true) => (0xb900_0001, 4),
+        (10 | 11, true) => (0xf900_0001, 8),
+        _ => return None,
+    };
+    (word & 0xffc0_03ff == opcode).then_some((i64::from((word >> 10) & 4095) * width, width))
 }
 
 impl Writer<'_> {
@@ -287,6 +314,35 @@ impl Writer<'_> {
             return None;
         }
         let result = m.info(f.return_type as u32)?;
+        if let [s] = ops {
+            if ret.ins.word != 0xd65f03c0 || result.by_ref {
+                return None;
+            }
+            let (ty, arg) = match f.parameters.as_slice() {
+                [] => (f.return_type, None),
+                [p] if result.kind == 1 => {
+                    let (1, label, _) = m.params(f).pop()? else {
+                        return None;
+                    };
+                    (p.type_index, Some(label))
+                }
+                _ => return None,
+            };
+            let backing = crate::infer::enum_storage(m, ty)?;
+            let (off, sz) = enum_access(s.ins.word, m.info(backing as u32)?.kind, arg.is_some())?;
+            if off < 16 || off + sz > i64::from(m.boxed_size(f.declaring_type)?) {
+                return None;
+            }
+            let member = path(m, owner.byval_type, off, ty, sz, arg.is_some())?;
+            let mut code = Code::default();
+            code.exit = Some(if let Some(label) = arg {
+                code.body.push(format!("{member} = {label};"));
+                "return;".into()
+            } else {
+                format!("return {member};")
+            });
+            return Some(code);
+        }
         let (shape, ty, sz, arg) = match f.parameters.as_slice() {
             [] if !result.by_ref && matches!(result.kind, 0x11 | 0x15) => {
                 let n = width(m, result)?;
@@ -355,6 +411,24 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enum_transfer_preserves_width_extension_and_direction() {
+        assert_eq!(enum_access(0xb940cc00, 8, false), Some((204, 4)));
+        assert_eq!(enum_access(0xb900cc01, 9, true), Some((204, 4)));
+        assert_eq!(enum_access(0x39c06800, 4, false), Some((26, 1)));
+        for (op, k, store) in [
+            (0xb940cc00, 8, true),
+            (0xb900cc01, 8, false),
+            (0xb940cc00, 10, false),
+            (0x39406800, 4, false),
+            (0x39c06800, 5, false),
+            (0xb900cc02, 8, true),
+            (0xb940cc20, 8, false),
+        ] {
+            assert_eq!(enum_access(op, k, store), None);
+        }
+    }
 
     fn trace(words: &[u32], shape: Shape, size: i64) -> Option<i64> {
         let code = words

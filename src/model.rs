@@ -86,6 +86,7 @@ pub struct Model<'a> {
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
     pub(crate) fully_shared_methods: Vec<u16>,
     pub(crate) reference_owners: Vec<u8>,
+    callback_names: HashMap<u32, OnceLock<Vec<bool>>>,
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
@@ -457,12 +458,19 @@ impl<'a> Model<'a> {
             instantiated_fields: (0..native.type_count().min(500_000))
                 .map(|_| OnceLock::new())
                 .collect(),
-            md,
             native,
             addresses,
             address_map,
             image_of_type,
             boundaries,
+            callback_names: md
+                .types
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.method_count > 64)
+                .map(|(i, _)| (i as u32, OnceLock::new()))
+                .collect(),
+            md,
             layout_ctors,
             fully_shared_methods,
             reference_owners,
@@ -475,6 +483,41 @@ impl<'a> Model<'a> {
             guarded_initializers,
         })
     }
+    /// C# normalization can merge different compiler-generated names.
+    /// Cache collision flags for large owners only when a callback is
+    /// actually bound. Never accept an ambiguous overload by name.
+    pub(crate) fn unique_callback_name(&self, id: usize) -> Option<String> {
+        let f = self.md.methods.get(id)?;
+        let owner = f.declaring_type;
+        let d = self.md.types.get(owner as usize)?;
+        let start = d.method_start as usize;
+        let end = d.method_start.checked_add(d.method_count)? as usize;
+        let methods = self.md.methods.get(start..end)?;
+        let offset = id.checked_sub(start)?;
+        methods.get(offset)?;
+        let name = ident(&f.name);
+        let unique = if let Some(cache) = self.callback_names.get(&owner) {
+            let flags = cache.get_or_init(|| {
+                let mut flags = vec![true; methods.len()];
+                let mut seen = HashMap::with_capacity(methods.len());
+                for (i, method) in methods.iter().enumerate() {
+                    if let Some(other) = seen.insert(ident(&method.name), i) {
+                        flags[other] = false;
+                        flags[i] = false;
+                    }
+                }
+                flags
+            });
+            *flags.get(offset)?
+        } else {
+            !methods
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != offset && ident(&other.name) == name)
+        };
+        unique.then_some(name)
+    }
+
     /// Look up the exact T& record for a closed T. Never substitute a
     /// by-value type: a floating or composite T would use a different ABI.
     pub(crate) fn reference_to(&self, ty: i32) -> Option<i32> {
@@ -1155,6 +1198,33 @@ mod abi_tests {
             })
             .collect();
         m
+    }
+
+    #[test]
+    fn large_callback_owner_retains_only_unique_normalized_names() {
+        let data = input(4, 20);
+        let mut m = Model::load(&data).unwrap();
+        m.md.types[0].method_start = 0;
+        m.md.types[0].method_count = 1200;
+        let mut item = m.md.methods[0].clone();
+        item.declaring_type = 0;
+        m.md.methods = (0..1200)
+            .map(|i| {
+                item.name = format!("Callback_{i}").into();
+                item.clone()
+            })
+            .collect();
+        m.md.methods[2].name = "Callback+11".into();
+        m.md.methods[803].name = "Callback.11".into();
+        m.callback_names.insert(0, OnceLock::new());
+        for id in [2, 11, 803, 1200] {
+            assert_eq!(m.unique_callback_name(id), None);
+        }
+        assert_eq!(
+            m.unique_callback_name(1198).as_deref(),
+            Some("Callback_1198")
+        );
+        assert!(m.callback_names[&0].get().is_some());
     }
 
     #[test]

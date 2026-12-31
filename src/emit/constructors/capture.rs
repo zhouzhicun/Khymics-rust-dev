@@ -4,25 +4,6 @@
 use super::*;
 mod singleton;
 
-fn signature(m: &Model<'_>, a: &MethodDef, b: &MethodDef) -> bool {
-    let same = |x, y, result| {
-        let (Some(x), Some(y)) = (m.info(x), m.info(y)) else {
-            return false;
-        };
-        !x.by_ref
-            && !y.by_ref
-            && x.kind == y.kind
-            && x.data == y.data
-            && ((result && x.kind == 1) || crate::layout::closed_element(m, x))
-    };
-    a.parameters.len() == b.parameters.len()
-        && same(a.return_type as u32, b.return_type as u32, true)
-        && a.parameters
-            .iter()
-            .zip(&b.parameters)
-            .all(|(x, y)| same(x.type_index as u32, y.type_index as u32, false))
-}
-
 fn target(m: &Model<'_>, caller: u32, id: usize) -> Option<String> {
     let f = m.md.methods.get(id)?;
     let owner = f.declaring_type;
@@ -34,7 +15,6 @@ fn target(m: &Model<'_>, caller: u32, id: usize) -> Option<String> {
         || d.bitfield & 1 != 0
         || d.flags & 0x20 != 0
         || f.name.is_empty()
-        || d.method_count > 1024
     {
         return None;
     }
@@ -47,23 +27,56 @@ fn target(m: &Model<'_>, caller: u32, id: usize) -> Option<String> {
         }
     }
     // C# normalization can merge distinct compiler-generated names.
-    let name = ident(&f.name);
-    let start = d.method_start as usize;
-    let end = d.method_start.checked_add(d.method_count)? as usize;
-    if !(start..end).contains(&id)
-        || m.md
-            .methods
-            .get(start..end)?
-            .iter()
-            .enumerate()
-            .any(|(i, other)| i + start != id && ident(&other.name) == name)
-    {
-        return None;
-    }
-    Some(name)
+    m.unique_callback_name(id)
 }
 
 impl Writer<'_> {
+    // A capture read from a field can become a bound method group
+    // after the same exact SSA value passed a full-width null check.
+    // Never repeat the read or substitute a different closure instance.
+    fn checked_capture(&self, rx: Id, ty: i32, receiver: &str) -> Option<()> {
+        let m = self.model;
+        let actual = m.info(ty as u32)?;
+        let owner = actual.definition?;
+        let declaring = m.md.methods.get(self.id)?.declaring_type;
+        let class = m.md.types.get(owner as usize)?;
+        let caller = m.md.types.get(declaring as usize)?;
+        if class.flags & 7 != 1
+            && declaring != owner
+            && !(class.declaring_type >= 0
+                && (caller.declaring_type == class.declaring_type
+                    || m.info(class.declaring_type as u32)?.definition == Some(declaring)))
+        {
+            return None;
+        }
+        let (step, r) = self.g.steps[self.at.saturating_sub(64)..self.at]
+            .iter()
+            .rev()
+            .find_map(|s| {
+                s.outputs
+                    .iter()
+                    .find(|(_, id)| *id == rx)
+                    .map(|&(r, _)| (s, r))
+            })?;
+        if step.ins.mnemonic != "ldr"
+            || !step.ins.operands.first()?.starts_with('x')
+            || step.ins.memory.as_ref()?.writeback
+            || receiver != ident_of(r, rx)
+        {
+            return None;
+        }
+        let crate::infer::Access::Member(_, field) = self.analysis.access(m, step, 0, 8)? else {
+            return None;
+        };
+        if field.ty != ty || field.width != 8 || self.managed_access(step, 0, 8).is_none() {
+            return None;
+        }
+        let block = self.g.blocks.partition_point(|b| b.ops.end <= self.at);
+        self.analysis
+            .checked_receiver(self.g, block, rx)
+            .then_some(())
+    }
+
     pub(in crate::emit) fn delegate_group(
         &self,
         s: &Step,
@@ -96,10 +109,8 @@ impl Writer<'_> {
         }
         let id = *self.facts.methods.get(&source)?;
         let callback = m.md.methods.get(id)?;
-        let (_, invoke, _) = crate::infer::delegate_invoke(m, ty)?;
-        if !signature(m, &invoke, callback) {
-            return None;
-        }
+        let (invoke, _) = crate::infer::delegate_declaration(m, ty)?;
+        crate::specialize::callback(m, ty, m.md.methods.get(invoke)?, callback)?;
         let caller = &m.md.methods[self.id];
         let name = target(m, caller.declaring_type, id)?;
         let owner = callback.declaring_type;
@@ -123,7 +134,9 @@ impl Writer<'_> {
             {
                 "this".to_string()
             } else if self.values.get(rx as usize)? == receiver
-                && (self.constructed.contains(&rx) || self.readonly_receiver(rx, owner).is_some())
+                && (self.constructed.contains(&rx)
+                    || self.readonly_receiver(rx, owner).is_some()
+                    || self.checked_capture(rx, ty, receiver).is_some())
             {
                 // Bind statically even when the SSA temporary is dynamic.
                 format!("(({})(object)({receiver}))", m.ty(ty))

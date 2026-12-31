@@ -455,7 +455,7 @@ impl Scan {
         }
         // Keep calls in the same definite-assignment dataflow as local loads.
         // Even an out call may throw before writing to the slot.
-        let borrowed = managed.and_then(|(m, a)| self.borrowed(g, m, a));
+        let borrowed = managed.and_then(|(m, a)| self.borrowed(g, m, a, facts));
         if borrowed.is_some() {
             for &(site, start) in &self.arguments {
                 self.slots.get_mut(&start).unwrap().sites.push(site);

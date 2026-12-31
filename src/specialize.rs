@@ -280,6 +280,63 @@ fn class_container<'a>(
     Some((owner, c))
 }
 
+/// A delegate constructor only transports an object and method pointer.
+/// Check managed type identity without imposing the ABI of a later Invoke.
+/// This proof does not give a callable signature to indirect call analysis.
+pub(crate) fn callback(
+    m: &Model<'_>,
+    ty: i32,
+    invoke: &MethodDef,
+    target: &MethodDef,
+) -> Option<()> {
+    if invoke.parameters.len() != target.parameters.len()
+        || target.generic_container != -1
+        || invoke.generic_container != -1
+    {
+        return None;
+    }
+    let t = m.info(ty as u32)?;
+    let d = m.md.types.get(t.definition? as usize)?;
+    if t.by_ref || t.definition != Some(invoke.declaring_type) {
+        return None;
+    }
+    let class = match t.kind {
+        0x12 if d.generic_container == -1 => None,
+        0x15 => {
+            let args = crate::layout::arguments(m, t, d)?;
+            let (owner, c) = class_container(m, ty, invoke, &args)?;
+            for &index in &args {
+                let a = m.info(index as u32)?;
+                if a.by_ref || !crate::layout::closed_element(m, a) {
+                    return None;
+                }
+            }
+            Some((owner, c, args))
+        }
+        _ => return None,
+    };
+    let same = |formal: i32, actual: i32, result| {
+        let mut x = m.info(formal as u32)?;
+        if x.kind == 0x13 {
+            let (owner, c, args) = class.as_ref()?;
+            let index = argument(x, *owner, c, &m.md.generic_parameters, args)?;
+            x = m.info(index as u32)?;
+        }
+        let y = m.info(actual as u32)?;
+        (!x.by_ref
+            && !y.by_ref
+            && x.kind == y.kind
+            && x.data == y.data
+            && ((result && x.kind == 1) || crate::layout::closed_element(m, x)))
+        .then_some(())
+    };
+    same(invoke.return_type, target.return_type, true)?;
+    for (x, y) in invoke.parameters.iter().zip(&target.parameters) {
+        same(x.type_index, y.type_index, false)?;
+    }
+    Some(())
+}
+
 /// Separate result-only evidence from the argument ABI. Auto-layout
 /// constructor stores cannot justify changing unrelated call sites.
 pub(crate) fn interface_result(
@@ -569,6 +626,54 @@ mod tests {
         assert!(register_only(0x7f, [0, 1, V0, V0 + 7].into_iter()));
         assert!(!register_only(0xff, [0, 1, V0].into_iter()));
         assert!(!register_only(3, [0, 1, u8::MAX].into_iter()));
+    }
+
+    #[test]
+    fn method_group_can_transport_a_record_without_proving_an_invoke_abi() {
+        let mut input = method_spec_input(0x680, 0x000a_0000);
+        for (at, v) in [
+            (0x550, 2u64),
+            (0x560, 2),
+            (0x6a8, 0x130000),
+            (0x6b0, 0x780),
+            (0x6b8, 0x150000),
+            (0x780, 0x790),
+            (0x788, 0x660),
+            (0x790, 1),
+            (0x798, 0x120000),
+        ] {
+            input.elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut m = generic_model(&input);
+        m.md.types[0].bitfield = 1;
+        let mut owner = m.md.types[0].clone();
+        owner.bitfield = 0;
+        owner.generic_container = 0;
+        m.md.types.push(owner);
+        m.md.generic_containers[0].is_method = false;
+        m.md.generic_containers[0].owner = 1;
+        let invoke = &mut m.md.methods[0];
+        invoke.generic_container = -1;
+        invoke.declaring_type = 1;
+        invoke.flags = 0x46;
+        let mut target = invoke.clone();
+        target.declaring_type = 0;
+        target.parameters[0].type_index = 0;
+        target.return_type = 0;
+        let check = |m: &Model<'_>, f: &MethodDef| callback(m, 3, &m.md.methods[0], f);
+        assert!(class_signature(&m, 3, 0).is_none());
+        assert!(check(&m, &target).is_some());
+        target.parameters[0].type_index = 1;
+        assert!(check(&m, &target).is_none());
+        target.parameters[0].type_index = 0;
+        target.return_type = 1;
+        assert!(check(&m, &target).is_none());
+        target.return_type = 0;
+        m.md.generic_parameters[0].owner = 99;
+        assert!(check(&m, &target).is_none());
+        m.md.generic_parameters[0].owner = 0;
+        m.md.generic_parameters[0].number = 1;
+        assert!(check(&m, &target).is_none());
     }
 
     #[test]

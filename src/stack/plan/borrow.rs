@@ -67,12 +67,76 @@ fn element(s: &Step, r: Reg, m: &Model<'_>, a: &Analysis) -> Option<i32> {
     .then_some(ty)
 }
 
+// For an instance call on a closed class the original VAR is an
+// address, even though the substituted reference has no byref flag.
+// Prove the receiver and hidden MethodInfo independently. Restrict
+// the ABI to one X register per input, one out/ref and no stack window.
+fn closed_borrow(
+    g: &Graph,
+    site: Site,
+    m: &Model<'_>,
+    a: &Analysis,
+    facts: &crate::usage::Facts,
+) -> Option<i32> {
+    let step = &g.steps[site.i];
+    let Flow::Call(pc) = step.ins.flow else {
+        return None;
+    };
+    if m.helpers.contains_key(&pc) || a.specialized.contains_key(&step.ins.pc) {
+        return None;
+    }
+    let mid = m.unique(pc)?;
+    let original = m.md.methods.get(mid)?;
+    let hidden = u8::try_from(1 + original.parameters.len()).ok()?;
+    if original.flags & 16 != 0
+        || original.generic_container != -1
+        || hidden > 7
+        || site.n == 0
+        || site.n >= usize::from(hidden)
+        || step.read(site.n as Reg).is_none()
+    {
+        return None;
+    }
+    let formal = m.info(original.parameters[site.n - 1].type_index as u32)?;
+    let ret = m.info(original.return_type as u32)?;
+    if !formal.by_ref || formal.kind != 0x13 || ret.by_ref || !matches!(ret.kind, 1 | 2) {
+        return None;
+    }
+    let spec = a.local_method_spec(
+        &g.steps[g.blocks[site.block].ops.start..site.i],
+        hidden,
+        facts,
+    )?;
+    if m.native.method_spec(spec)? as usize != mid {
+        return None;
+    }
+    let closed = a.class_result(m, step, spec, mid, false)?;
+    let mask = (1u128 << hidden) - 1;
+    if m.param_mask(original) != mask || m.param_mask(&closed) != mask {
+        return None;
+    }
+    for (n, p) in original.parameters.iter().enumerate() {
+        let t = m.info(closed.parameters[n].type_index as u32)?;
+        if n + 1 != site.n
+            && (m.info(p.type_index as u32)?.by_ref
+                || t.by_ref
+                || !(matches!(t.kind, 2..=11 | 0x18 | 0x19) || crate::infer::reference(m, t)))
+        {
+            return None;
+        }
+    }
+    let ty = closed.parameters[site.n - 1].type_index;
+    let t = m.info(ty as u32)?;
+    (crate::infer::reference(m, t) && crate::layout::closed_element(m, t)).then_some(ty)
+}
+
 impl Scan {
     pub(super) fn borrowed(
         &self,
         g: &Graph,
         m: &Model<'_>,
         a: &Analysis,
+        facts: Option<&crate::usage::Facts>,
     ) -> Option<HashMap<i64, i32>> {
         if self.arguments.is_empty()
             || !self.pointer_slots.is_empty()
@@ -83,6 +147,7 @@ impl Scan {
         // Every escaped address must describe a full, aligned reference
         // slot. Reject aliases within one call, including non-adjacent args.
         let mut types = HashMap::new();
+        let mut validated = HashSet::new();
         for (n, &(site, start)) in self.arguments.iter().enumerate() {
             let slot = self.slots.get(&start)?;
             if start % 8 != 0
@@ -97,7 +162,11 @@ impl Scan {
             {
                 return None;
             }
-            let ty = element(&g.steps[site.i], site.n as Reg, m, a)?;
+            let ty = element(&g.steps[site.i], site.n as Reg, m, a).or_else(|| {
+                let ty = closed_borrow(g, site, m, a, facts?)?;
+                validated.insert(site.i);
+                Some(ty)
+            })?;
             if let Some(prev) = types.insert(start, ty)
                 && prev != ty
             {
@@ -106,7 +175,9 @@ impl Scan {
         }
         // No unmodelled outgoing stack window may inspect the frame.
         for &i in &self.unbounded {
-            signature(&g.steps[i], m, a)?;
+            if !validated.contains(&i) {
+                signature(&g.steps[i], m, a)?;
+            }
         }
         for (&start, &ty) in &types {
             let slot = self.slots.get(&start)?;

@@ -5,7 +5,7 @@ mod checked_cast;
 pub(crate) use checked_cast::Destination as CastDestination;
 mod context;
 mod delegate;
-pub(crate) use delegate::invoke as delegate_invoke;
+pub(crate) use delegate::{declaration as delegate_declaration, invoke as delegate_invoke};
 mod direct_results;
 mod elements;
 pub(crate) use elements::ScalarPath;
@@ -202,6 +202,8 @@ pub(crate) struct Analysis {
     tail_restores: std::collections::HashSet<u64>,
     dispatch_reads: HashMap<u64, (Id, Id)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
+    pub embedded_args: HashMap<u64, bool>,
+    embedded_receivers: HashMap<Id, (usize, Field)>,
     pub buffered_delegates: HashMap<u64, delegate::Buffered>,
     pub delegate_receivers: HashMap<u64, Id>,
     pub checked_receivers: HashMap<u64, i32>,
@@ -563,6 +565,15 @@ impl Analysis {
     }
 
     pub fn access(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Access> {
+        if !self.embedded_receivers.is_empty()
+            && bytes == 8
+            && n == 0
+            && s.ins.op == Op::Load
+            && let Some(id) = s.written(reg(s.ins.operands.first()?)?)
+            && let Some(&(outer, f)) = self.embedded_receivers.get(&id)
+        {
+            return Some(Access::Nested(0, outer, f));
+        }
         let a = self.memory(s, n, bytes)?;
         let load = s.ins.op == Op::Load;
         let access = self.classify(m, a, bytes, load)?;

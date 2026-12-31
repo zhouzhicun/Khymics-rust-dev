@@ -1,6 +1,7 @@
 //! A delegate's native trampoline receives method_code in x0, not the
 //! managed delegate. Require the companion MethodInfo from the same object.
 mod buffer;
+mod embedded;
 use super::*;
 use crate::{graph::MEM, metadata::MethodDef, specialize};
 pub(crate) use buffer::Buffered;
@@ -13,11 +14,9 @@ pub(crate) fn invoke(
     invoke_for(m, ty, None)
 }
 
-fn invoke_for(
-    m: &Model<'_>,
-    ty: i32,
-    shared_object: Option<i32>,
-) -> Option<(usize, MethodDef<'static>, std::ops::Range<usize>)> {
+// Identifying the sole Invoke declaration is independent of how
+// (or even whether) a later call passes its arguments in registers.
+pub(crate) fn declaration(m: &Model<'_>, ty: i32) -> Option<(usize, std::ops::Range<usize>)> {
     let t = m.info(ty as u32)?;
     if !reference(m, t) {
         return None;
@@ -48,6 +47,21 @@ fn invoke_for(
         return None;
     }
     let mid = d.method_start as usize + offset;
+    Some((
+        mid,
+        base.field_start as usize..base.field_start.checked_add(base.field_count)? as usize,
+    ))
+}
+
+fn invoke_for(
+    m: &Model<'_>,
+    ty: i32,
+    shared_object: Option<i32>,
+) -> Option<(usize, MethodDef<'static>, std::ops::Range<usize>)> {
+    let t = m.info(ty as u32)?;
+    let (mid, fields) = declaration(m, ty)?;
+    let d = m.md.types.get(t.definition? as usize)?;
+    let method = m.md.methods.get(mid)?;
     let sig = if t.kind == 0x15 {
         specialize::class_signature(m, ty, mid).or_else(|| {
             // For a delegate on a proven shared receiver, an owner's
@@ -80,11 +94,7 @@ fn invoke_for(
     } else {
         return None;
     };
-    Some((
-        mid,
-        sig,
-        base.field_start as usize..base.field_start.checked_add(base.field_count)? as usize,
-    ))
+    Some((mid, sig, fields))
 }
 
 fn arguments(s: &Step, mask: u128) -> Option<[Id; 3]> {
@@ -181,7 +191,7 @@ impl Analysis {
     // Folding the loads into Invoke must not postpone a null fault past
     // a field write. Each path to the call must pass the non-null edge of
     // a check of that exact receiver. Stop at a redefinition or a phi.
-    fn checked_receiver(&self, g: &Graph, block: usize, object: Id) -> bool {
+    pub(crate) fn checked_receiver(&self, g: &Graph, block: usize, object: Id) -> bool {
         let mut seen = HashSet::new();
         let mut work = vec![block];
         let mut budget = 128;

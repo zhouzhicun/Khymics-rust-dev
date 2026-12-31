@@ -720,5 +720,6 @@ impl Analysis {
         }
         self.bind_tails(g, m, facts, &interfaces, method, tails);
         self.bind_shared_refs(g, m, facts, method);
+        self.embedded_callbacks(g, m, method);
     }
 }

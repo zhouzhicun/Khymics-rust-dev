@@ -59,7 +59,10 @@ fn hierarchy(version: u32, first: &[Step], second: &[Step], mem: Id) -> Option<I
 }
 
 impl Analysis {
-    fn checked_cast(&self, g: &Graph, m: &Model<'_>, b: usize) -> Option<Cast> {
+    // A positive hierarchy test proves the receiver type even when its
+    // failure path returns normally. Only a proven throw permits replacing
+    // the test itself by a managed cast in the projection pass.
+    fn cast_fact(&self, g: &Graph, m: &Model<'_>, b: usize, require_throw: bool) -> Option<Cast> {
         let block = &g.blocks[b];
         let [fail, yes] = block.edges[..] else {
             return None;
@@ -71,22 +74,23 @@ impl Analysis {
         }
         let success = *g.index.get(&yes)?;
         let bad = &g.blocks[*g.index.get(&fail)?];
-        let raise = g.steps.get(bad.ops.clone())?.last()?;
-        let Flow::Call(pc) = raise.ins.flow else {
-            return None;
-        };
-        let h = m.helpers.get(&pc)?;
-        if h.name != "il2cpp_codegen_raise_invalid_cast_exception"
-            || h.args != 2
-            || !h.noreturn()
-            || !bad.edges.is_empty()
-            || fail == yes
-            || success == 0
-        {
+        if fail == yes || success == 0 {
             return None;
         }
         let expected = op_id(cmp, 1)?;
-        if raise.read(1)? != expected {
+        let throwing = g.steps.get(bad.ops.clone())?.last().and_then(|raise| {
+            let Flow::Call(pc) = raise.ins.flow else {
+                return None;
+            };
+            let h = m.helpers.get(&pc)?;
+            (h.name == "il2cpp_codegen_raise_invalid_cast_exception"
+                && h.args == 2
+                && h.noreturn()
+                && bad.edges.is_empty()
+                && raise.read(1)? == expected)
+                .then(|| raise.read(0).map(|v| self.root(v)))?
+        });
+        if require_throw && throwing.is_none() {
             return None;
         }
         let ty = self.class(expected)?;
@@ -101,11 +105,11 @@ impl Analysis {
         {
             return None;
         }
-        let receiver = self.root(raise.read(0)?);
+
         let exact = self
             .loads
             .get(&op_id(cmp, 0)?)
-            .is_some_and(|a| a.root == receiver && a.index.is_none() && a.offset == 0);
+            .is_some_and(|a| Some(a.root) == throwing && a.index.is_none() && a.offset == 0);
         let (prior, class) = if exact {
             (ops, op_id(cmp, 0)?)
         } else {
@@ -124,8 +128,12 @@ impl Analysis {
             .take(12)
             .find(|s| output(s) == Some(class))?;
         let memory = load.read(MEM)?;
+        let receiver = self.root(load.read(reg(&load.ins.memory.as_ref()?.base)?)?);
         if load.ins.word & 0xffff_fc00 != 0xf940_0000
-            || self.root(load.read(reg(&load.ins.memory.as_ref()?.base)?)?) != receiver
+            || match throwing {
+                Some(object) => object != receiver,
+                None => !reference(m, m.info(self.ty(receiver)? as u32)?),
+            }
             || (!exact && ops[0].read(MEM)? != memory)
         {
             return None;
@@ -176,7 +184,7 @@ impl Analysis {
         }
         let mut guards = HashMap::new();
         for i in 0..g.blocks.len() {
-            if let Some(cast) = self.checked_cast(g, m, i)
+            if let Some(cast) = self.cast_fact(g, m, i, false)
                 && g.blocks[cast.success].preds == [i]
             {
                 // A second cast of this receiver could describe a different
@@ -319,7 +327,7 @@ impl Analysis {
                 skip,
                 success,
             }) = self
-                .checked_cast(g, m, b)
+                .cast_fact(g, m, b, true)
                 .and_then(|cast| self.private_cast(g, m, facts, stack, b, &cast))
                 .or_else(|| self.instance_cast(g, m, facts, b))
             else {

@@ -82,6 +82,9 @@ pub(crate) struct Facts {
     // Uninterpreted register bits for coalesced stores. A single D load
     // can contain two floats, or even a non-finite double hiding two ints.
     pub literals: crate::fold::Constants,
+    // Indexed data accesses still need an independent proof of the
+    // subscript domain and the actual read-only extent in the image.
+    pub indexed_data: HashMap<Id, u64>,
     pub classes: HashMap<Id, i32>,
     // The address of the TypeInfo slot is fixed, not its runtime contents.
     pub class_slots: HashMap<Id, u64>,
@@ -329,6 +332,23 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                 }
                 f.slots.insert(id, text);
             }
+        }
+        if s.ins.mnemonic == "ldr"
+            && let Some(m) = s.ins.memory.as_ref()
+            && m.index.is_some()
+            && m.offset == 0
+            && !m.writeback
+            && !m.post_index
+            && let Some(src) = reg(&m.base).and_then(|r| s.read(r))
+            && let Some(addr) = values.get(&src).filter(|a| a.fixed)
+            && let Some(dst) = s
+                .ins
+                .operands
+                .first()
+                .and_then(|v| reg(v))
+                .and_then(|r| s.written(r))
+        {
+            f.indexed_data.insert(dst, addr.va);
         }
         if matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
             && let Some(m) = s.ins.memory.as_ref()

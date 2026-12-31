@@ -2,6 +2,7 @@
 mod arithmetic;
 mod barrier;
 mod boolean;
+mod borrowed;
 mod condition;
 mod constructors;
 mod cursors;
@@ -11,6 +12,7 @@ mod pair;
 mod receiver;
 mod runtime;
 mod scalar;
+mod tables;
 mod values;
 use crate::{
     arm64::{Flow, Op},
@@ -262,6 +264,7 @@ struct Writer<'a> {
     scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
     mixed_fmoves: std::collections::HashMap<Id, u8>,
     bool_outputs: std::collections::HashSet<Id>,
+    borrowed_returns: std::cell::OnceCell<std::collections::HashSet<Id>>,
     managed_bools: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
     field_copies: std::collections::HashMap<(u64, usize), String>,
@@ -403,6 +406,7 @@ impl<'a> Writer<'a> {
             scalar_views: Default::default(),
             mixed_fmoves: Default::default(),
             bool_outputs,
+            borrowed_returns: Default::default(),
             managed_bools: Default::default(),
             raw_integers: Default::default(),
             field_copies: Default::default(),
@@ -420,6 +424,11 @@ impl<'a> Writer<'a> {
         }
     }
     fn render(mut self, fields: Option<&mut Initializers>) -> Result<(String, usize, usize)> {
+        if !self.facts.indexed_data.is_empty()
+            && let Some(source) = self.guarded_word_table()
+        {
+            return Ok((source, 0, 0));
+        }
         let mut codes: Vec<Code> = Vec::with_capacity(self.g.blocks.len());
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
         let initializer = self.base_initializer(guard.as_ref());
@@ -464,7 +473,7 @@ impl<'a> Writer<'a> {
             self.allocation = None;
             let mut c = Code::default();
             if index == 0
-                && (3..=10).contains(&self.g.steps.len())
+                && (2..=10).contains(&self.g.steps.len())
                 && let Some(transfer) = self.field_transfer()
             {
                 codes.push(transfer);
@@ -684,7 +693,8 @@ impl<'a> Writer<'a> {
             }
             phis.push_str(";\n");
         }
-        let edge_values = self.boolean_returns();
+        let mut edge_values = self.boolean_returns();
+        self.borrowed_nulls(&mut edge_values);
         self.array_interval(&mut codes);
         if let Some(fields) = fields
             && !initialized
@@ -1032,6 +1042,10 @@ impl<'a> Writer<'a> {
                 )
             } else if label == "this" {
                 self.get(s, r)
+            } else if r == 1
+                && let Some(flag) = self.analysis.embedded_args.get(&s.ins.pc)
+            {
+                flag.to_string()
             } else if let Some(&(slot, (input, source))) = self
                 .analysis
                 .buffered_delegates
@@ -1120,6 +1134,18 @@ impl<'a> Writer<'a> {
             let parameter = original.next();
             if let Some(formal) = parameter.and_then(|p| self.model.info(p.type_index as u32))
                 && formal.by_ref
+                && let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, r as usize)
+            {
+                let mode = if formal.attributes & 3 == 2 {
+                    "out"
+                } else {
+                    "ref"
+                };
+                args.push(format!("{mode} __stack{k}"));
+                continue;
+            }
+            if let Some(formal) = parameter.and_then(|p| self.model.info(p.type_index as u32))
+                && formal.by_ref
                 && let Some(t) = self.model.info(ty as u32)
                 && crate::layout::closed_element(self.model, t)
                 && (t.by_ref
@@ -1133,10 +1159,6 @@ impl<'a> Writer<'a> {
                 } else {
                     "ref"
                 };
-                if let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, r as usize) {
-                    args.push(format!("{mode} __stack{k}"));
-                    continue;
-                }
                 let forwarded = s.read(r).and_then(|id| {
                     if cursor.is_some() {
                         return Some(&val);
@@ -1834,6 +1856,14 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if load
+            && !self.facts.indexed_data.is_empty()
+            && mem.index.is_some()
+            && let Some((r, value)) = self.two_way_scalar(s)
+        {
+            self.assign(s, r, value, true, c);
+            return true;
+        }
         if bytes == 16 && count == 1 && load && self.record_load(s, c).is_some() {
             return true;
         }
@@ -2787,7 +2817,9 @@ impl<'a> Writer<'a> {
                         "csetm" => Some(format!("({} ? -1 : 0)", self.branch(s))),
                         "csel" | "fcsel" => {
                             if op == "csel"
-                                && let Some(expr) = self.converted_select(s, &a, &b)
+                                && let Some(expr) = self
+                                    .converted_select(s, &a, &b)
+                                    .or_else(|| self.borrowed_select(s, &a, &b))
                             {
                                 Some(expr)
                             } else {
