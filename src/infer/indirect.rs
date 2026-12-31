@@ -117,6 +117,14 @@ pub(super) fn argument_step(s: &Step, facts: &Facts) -> bool {
 }
 
 impl Analysis {
+    pub(crate) fn virtual_at_offset(m: &Model<'_>, ty: i32, offset: i64) -> Option<usize> {
+        let off = u32::try_from(offset.checked_sub(layout(m.md.version)?.vtable)?).ok()?;
+        if off % 16 != 0 {
+            return None;
+        }
+        Self::virtual_method(m, ty, off / 16)
+    }
+
     pub(super) fn virtual_method(m: &Model<'_>, ty: i32, slot: u32) -> Option<usize> {
         let info = m.info(ty as u32)?;
         let d = m.md.types.get(info.definition? as usize)?;

@@ -966,7 +966,7 @@ impl<'a> Writer<'a> {
                 } else if let Some(&(entry, _)) = class_init.guarded.get(&i) {
                     self.call(op, Some(entry), &mut c);
                 } else if !matches!(op.ins.flow, Flow::Call(_))
-                    || !(barriers.contains(&i) || self.paired_barrier(b, i, &mut c))
+                    || !(barriers.absorb(i, &mut c) || self.paired_barrier(b, i, &mut c))
                 {
                     self.step(op, &mut c);
                 }
@@ -985,7 +985,7 @@ impl<'a> Writer<'a> {
                     let last = b.ops.end - 1;
                     let tail = if matches!(self.g.steps[last].ins.flow, Flow::Jump(_))
                         && ((initialized && base == Some(last))
-                            || barriers.contains(&last)
+                            || barriers.absorb(last, &mut c)
                             || self.paired_barrier(b, last, &mut c))
                     {
                         "return;".to_owned()

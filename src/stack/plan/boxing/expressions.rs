@@ -24,7 +24,7 @@ impl<'g> Sources<'g> {
                 if t.by_ref {
                     continue;
                 }
-                if matches!(t.kind, 8..=13) {
+                if matches!(t.kind, 3..=13) {
                     inputs[r as usize] = t.kind;
                 } else if r >= V0
                     && let Some((bits, lanes)) = m.hfa(ty)
@@ -573,7 +573,13 @@ impl Scan {
         if site.n != 0
             || self.returns == 0
             || !self.pointer_slots.is_empty()
-            || !self.unbounded.is_empty()
+            // An indirect call is initially unbounded. A complete
+            // register signature rules out an outgoing stack window.
+            // Only this receiver has an address into the frame.
+            || self.unbounded.iter().any(|&i| {
+                let s = &g.steps[i];
+                s.ins.flow != Flow::CallIndirect || !borrow::register_only(s, m, a)
+            })
             || self.outgoing_end.is_some()
             || self.call_sp? > start
             || m.helpers.contains_key(&target)
@@ -587,7 +593,7 @@ impl Scan {
         let (kind, size, view) = primitive(&d.name)?;
         let ty = d.byval_type;
         if width != size
-            || width < 4
+            || kind == 2 // A byte-sized Boolean is not a numeric conversion.
             || d.namespace != "System"
             || m.info(ty as u32)?.kind != kind
             || md.flags & 0x2417 != 6
@@ -632,7 +638,9 @@ impl Scan {
             let step = &g.steps[store.i];
             let mem = step.ins.memory.as_ref()?;
             if store.i >= site.i
-                || !matches!(step.ins.mnemonic.as_str(), "str" | "stur")
+                // Narrow numeric arguments arrive in W registers. Only
+                // accept an exact-width store and a matching typed source.
+                || !matches!(step.ins.mnemonic.as_str(), "str" | "stur" | "strh" | "sturh" | "strb" | "sturb")
                 || mem.writeback
                 || mem.index.is_some()
                 || mem.base != "sp"
@@ -677,6 +685,15 @@ impl Scan {
             let dead = dead_zeros && matches!(step.ins.operands[0].as_str(), "wzr" | "xzr");
             let action = if dead {
                 Action::Drop
+            } else if store
+                .reg(g)
+                .and_then(|r| step.read(r))
+                .and_then(|id| sources.inputs.get(id as usize))
+                == Some(&kind)
+            {
+                // A typed entry parameter already has the exact managed
+                // type. Keep the copy here, but avoid a redundant cast.
+                Action::Save(local)
             } else {
                 Action::SaveScalar(local)
             };
@@ -911,75 +928,103 @@ mod tests {
 
     #[test]
     fn scalar_receiver_can_cross_a_register_only_call_but_never_a_partial_alias() {
-        let mut elf = crate::native::tests::example();
-        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
-        elf[0x688..0x690].copy_from_slice(&0x0008_0000u64.to_le_bytes());
-        let data = Inputs {
-            elf,
-            metadata: crate::metadata::tests::fixture(31, 4),
-        };
-        let mut m = Model::load(&data).unwrap();
-        m.md.images[0].name = "mscorlib.dll".into();
-        let d = &mut m.md.types[0];
-        d.byval_type = 0;
-        d.name = "Int32".into();
-        d.namespace = "System".into();
-        d.bitfield = 1;
-        d.generic_container = -1;
-        let f = &mut m.md.methods[0];
-        f.name = "GetHashCode".into();
-        f.flags = 6;
-        f.generic_container = -1;
-        f.return_type = 0;
-        f.parameters[0].type_index = 0;
-        let mut caller = f.clone();
-        caller.flags = 16;
-        f.parameters.clear();
-        let index = m.md.methods.len();
-        m.md.methods.push(caller);
-        m.addresses[0] = Some(0x4100);
-        m.address_map
-            .insert(0x4100, crate::model::AddressMethods::Single(0));
-        let prove = |store, extra, stack| {
-            let bytes = [
-                0xd10083ff, 0xf9000bfe, 0xb9000fff, store, 0x94000040, 0x910033e0, 0x9400003a,
-                extra, 0xf9400bfe, 0x910083ff, 0xd65f03c0,
-            ]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>();
-            let g = Graph::build(0x4000, &bytes, |pc| u128::from(pc == 0x4100), 1).unwrap();
-            let mut scan = Scan::default();
-            walk(&g, |block, i, state, e| {
-                scan.observe(
-                    &g,
-                    Site { block, i, n: 0 },
-                    state,
-                    e,
-                    &|pc| if pc == 0x4100 { Some(0) } else { stack },
-                    Some(&m),
-                )
-            });
-            scan.mark_overlaps();
-            let mut p = Plan::default();
-            scan.scalar_receiver(&g, &mut p, &m, &Analysis::default(), index);
-            if p.action(0x4018, 0) == Action::Borrow(0) {
-                assert_eq!(p.action(0x4008, 0), Action::Drop); // pure zero overwritten before use
-                assert_eq!(p.action(0x400c, 0), Action::SaveScalar(0));
-            }
-            p.action(0x4018, 0)
-        };
-        let store = 0xb9000fe0; // str w0, [sp,#12]
-        let nop = 0xd503201f;
-        assert_eq!(prove(store, nop, Some(0)), Action::Borrow(0));
-        for rejected in [
-            prove(store, nop, None),
-            prove(store, nop, Some(16)),
-            prove(store, 0xb9400fe3, Some(0)), // subsequent read
-            prove(store, 0x79001fe3, Some(0)), // upper half of the same word
-            prove(0x79001be0, nop, Some(0)),   // only two bytes
+        for (name, kind, store) in [
+            ("Int32", 8u64, 0xb9000fe0u32),
+            ("Int16", 6, 0x79001be0),
+            ("Char", 3, 0x79001be0),
+            ("Byte", 5, 0x390033e0),
         ] {
-            assert_eq!(rejected, Action::Keep);
+            let mut elf = crate::native::tests::example();
+            elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+            elf[0x688..0x690].copy_from_slice(&(kind << 16).to_le_bytes());
+            let data = Inputs {
+                elf,
+                metadata: crate::metadata::tests::fixture(31, 4),
+            };
+            let mut m = Model::load(&data).unwrap();
+            m.md.images[0].name = "mscorlib.dll".into();
+            let d = &mut m.md.types[0];
+            d.byval_type = 0;
+            d.name = name.into();
+            d.namespace = "System".into();
+            d.bitfield = 1;
+            d.generic_container = -1;
+            let f = &mut m.md.methods[0];
+            f.name = "GetHashCode".into();
+            f.flags = 6;
+            f.generic_container = -1;
+            f.return_type = 0;
+            f.parameters[0].type_index = 0;
+            let mut caller = f.clone();
+            caller.flags = 16;
+            f.parameters.clear();
+            let index = m.md.methods.len();
+            m.md.methods.push(caller);
+            m.addresses[0] = Some(0x4100);
+            m.address_map
+                .insert(0x4100, crate::model::AddressMethods::Single(0));
+            let check = |written, extra, stack, ins, binding| {
+                let bytes = [
+                    0xd10083ff,
+                    0xf9000bfe,
+                    store | 31,
+                    written,
+                    ins,
+                    0x910033e0,
+                    0x9400003a,
+                    extra,
+                    0xf9400bfe,
+                    0x910083ff,
+                    0xd65f03c0,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+                let g = Graph::build(0x4000, &bytes, |pc| u128::from(pc == 0x4100), 1).unwrap();
+                let mut scan = Scan::default();
+                walk(&g, |block, i, state, e| {
+                    scan.observe(
+                        &g,
+                        Site { block, i, n: 0 },
+                        state,
+                        e,
+                        &|pc| if pc == 0x4100 { Some(0) } else { stack },
+                        Some(&m),
+                    )
+                });
+                scan.mark_overlaps();
+                let mut p = Plan::default();
+                let mut a = Analysis::default();
+                if let Some(id) = binding {
+                    a.calls.insert(0x4010, id);
+                }
+                scan.scalar_receiver(&g, &mut p, &m, &a, index);
+                if p.action(0x4018, 0) == Action::Borrow(0) {
+                    assert_eq!(p.action(0x4008, 0), Action::Drop); // pure zero overwritten before use
+                    assert_eq!(p.action(0x400c, 0), Action::Save(0));
+                }
+                p.action(0x4018, 0)
+            };
+            let wrong_width = if kind == 8 { 0x79001be0 } else { 0xb9000fe0 };
+            let nop = 0xd503201f;
+            // A register-only indirect call cannot read this private slot.
+            let indirect = |extra, binding| check(store, extra, None, 0xd63f0140, binding);
+            let prove = |store, extra, stack| check(store, extra, stack, 0x94000040, None);
+            assert_eq!(indirect(nop, Some(index)), Action::Borrow(0));
+            assert_eq!(prove(store, nop, Some(0)), Action::Borrow(0));
+            for rejected in [
+                indirect(nop, None),
+                indirect(nop, Some(usize::MAX)),
+                indirect(0xb9400fe3, Some(index)),
+                indirect(0x79001fe3, Some(index)),
+                prove(store, nop, None),
+                prove(store, nop, Some(16)),
+                prove(store, 0xb9400fe3, Some(0)), // subsequent read
+                prove(store, 0x79001fe3, Some(0)), // upper half of the same word
+                prove(wrong_width, nop, Some(0)),
+            ] {
+                assert_eq!(rejected, Action::Keep);
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Local protected calls (local) and complete-method catches with a shared, side-effect-free return tail.
 //! Exception values and the normal result of a call never share SSA ids.
 mod local;
+mod message;
 mod terminal;
 mod whole;
 use crate::{
@@ -114,6 +115,7 @@ pub(super) enum Clause {
         class: String,
         method: String,
         result: String,
+        prefix: Option<String>,
     },
 }
 
@@ -247,8 +249,16 @@ pub(super) fn wrap(body: &str, clause: &Clause) -> String {
             class,
             method,
             result,
+            prefix,
         } => {
-            s.push_str(&format!(" (global::System.Exception __caught)\n    {{\n        global::System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({class}).TypeHandle);\n        {class}.{method}(__caught);"));
+            s.push_str(" (global::System.Exception __caught)\n    {");
+            let arg = if let Some(text) = prefix {
+                s.push_str(&format!("\n        string __message = global::System.String.Concat({text}, __caught.Message);"));
+                "(object)__message"
+            } else {
+                "__caught"
+            };
+            s.push_str(&format!("\n        global::System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({class}).TypeHandle);\n        {class}.{method}({arg});"));
             result.as_str()
         }
     };

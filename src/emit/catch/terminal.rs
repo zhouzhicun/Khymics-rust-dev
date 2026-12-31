@@ -14,7 +14,11 @@ use crate::{
 };
 
 fn terminal_frame(g: &Graph) -> Option<Exit> {
-    let ops = &g.steps;
+    frame_prefix(g, g.steps.len())
+}
+
+fn frame_prefix(g: &Graph, len: usize) -> Option<Exit> {
+    let ops = &g.steps[..len];
     let (n, mask) = frame(ops)?;
     let end = ops.len().checked_sub(n + 1)?;
     let join = ops.get(end)?.ins.pc;
@@ -23,15 +27,26 @@ fn terminal_frame(g: &Graph) -> Option<Exit> {
         return None;
     }
     for (i, step) in ops.iter().enumerate() {
-        if step.ins.pc != ops[0].ins.pc + i as u64 * 4 {
-            return None;
+        if i > 0 && step.ins.pc != ops[i - 1].ins.pc + 4 {
+            // Clang can place the detached handler between the call
+            // and a normal default-return block. The normal edge must
+            // skip the gap and that block, entering the full restore.
+            if i + 1 != end
+                || !matches!(ops[i-1].ins.flow, Flow::Jump(t) if t==join)
+                || step.ins.pc.checked_add(4) != Some(join)
+                || step.ins.pc <= ops[i - 1].ins.pc
+            {
+                return None;
+            }
         }
         if !(n..end).contains(&i) {
             continue;
         }
         // No branch can enter a restore mid-way or replay the prologue.
         match step.ins.flow {
-            Flow::Jump(t) | Flow::Conditional(t) if (start..=join).contains(&t) => {}
+            Flow::Jump(t) | Flow::Conditional(t)
+                if (start..=join).contains(&t)
+                    || (len < g.steps.len() && g.steps[len..].iter().any(|s| s.ins.pc == t)) => {}
             Flow::Next | Flow::Call(_) | Flow::CallIndirect => {}
             _ => return None,
         }
@@ -75,13 +90,27 @@ impl Writer<'_> {
             return None;
         }
         let g = self.g;
-        let exit = terminal_frame(g)?;
+        // A cold throw may follow RET in address order. Accept only
+        // individually protected, nonreturning null helpers there.
+        let len = g.steps.iter().rposition(|s| s.ins.flow == Flow::Return)? + 1;
+        for step in &g.steps[len..] {
+            let Flow::Call(t) = step.ins.flow else {
+                return None;
+            };
+            if self.model.helpers.get(&t)?.name != "il2cpp_codegen_throw_null_reference_exception" {
+                return None;
+            }
+        }
+        let exit = frame_prefix(g, len)?;
         let mut calls = eh.edges().iter();
         for (i, b) in g.blocks.iter().enumerate() {
             for step in &g.steps[b.ops.clone()] {
                 let ins = &step.ins;
                 if ins.pc >= exit.join {
-                    break;
+                    if ins.pc > g.steps[len - 1].ins.pc && calls.next()?.call != ins.pc {
+                        return None;
+                    }
+                    continue;
                 }
                 match ins.flow {
                     Flow::Jump(t) | Flow::Conditional(t) if t > ins.pc => {}
@@ -89,7 +118,12 @@ impl Writer<'_> {
                     Flow::Call(t) if i >= 2 && calls.next()?.call == ins.pc => {
                         if self.model.unique(t).is_none()
                             && !self.analysis.calls.contains_key(&ins.pc)
-                            && self.model.helpers.get(&t)?.name != "il2cpp_runtime_class_init"
+                            && !matches!(
+                                self.model.helpers.get(&t)?.name,
+                                "il2cpp_runtime_class_init"
+                                    | "il2cpp_codegen_array_new_specific_u32"
+                                    | "il2cpp_array_new_specific"
+                            )
                         {
                             return None;
                         }
@@ -279,5 +313,24 @@ mod tests {
             assert_eq!(plain_invocation("cb", expr), expected);
         }
         assert!(!plain_invocation("o.cb", "o.cb.Invoke();"));
+    }
+}
+#[test]
+fn exception_only_gap_must_be_skipped_by_a_branch_to_the_epilogue() {
+    for (jump, ok) in [
+        (0x14000003u32, true),
+        (0x14000002, false),
+        (0x14000004, false),
+    ] {
+        let words = [
+            0xa9bf4ffe, 0xb4000080, 0xd63f0120, jump, 0xd503201f, 0x2a1f03e0, 0xa8c14ffe,
+            0xd65f03c0,
+        ];
+        let data = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &data, |_| 0, 1).unwrap();
+        assert_eq!(terminal_frame(&g).is_some(), ok, "{}", g.dump());
     }
 }

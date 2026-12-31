@@ -113,6 +113,37 @@ impl GetterCache {
     }
 }
 
+// Metadata includes every registered type, even for a single-method
+// recovery. Allocate pages independently; recursive lookups only
+// take place after the page itself is initialized.
+const TYPE_PAGE: usize = 4096;
+pub(crate) struct TypeCache<T> {
+    len: usize,
+    pages: Box<[OnceLock<Box<[T]>>]>,
+}
+impl<T: Default> TypeCache<T> {
+    fn new(len: usize) -> Self {
+        Self {
+            len,
+            pages: (0..len.div_ceil(TYPE_PAGE))
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len {
+            return None;
+        }
+        let slot = index / TYPE_PAGE;
+        let page = self.pages[slot].get_or_init(|| {
+            let n = TYPE_PAGE.min(self.len - slot * TYPE_PAGE);
+            (0..n).map(|_| T::default()).collect()
+        });
+        page.get(index % TYPE_PAGE)
+    }
+}
+
 pub struct Model<'a> {
     pub md: Metadata<'a>,
     pub native: Native<'a>,
@@ -121,12 +152,12 @@ pub struct Model<'a> {
     pub image_of_type: Vec<usize>,
     boundaries: Vec<u64>,
     hfas: Vec<OnceLock<Option<Hfa>>>,
-    pair_sizes: Vec<OnceLock<Option<u8>>>,
-    info_cache: Vec<OnceLock<Option<TypeInfo>>>,
+    pair_sizes: TypeCache<OnceLock<Option<u8>>>,
+    info_cache: TypeCache<OnceLock<Option<TypeInfo>>>,
     byref_types: OnceLock<HashMap<(u8, u64), i32>>,
     pub(crate) type_ids: OnceLock<HashMap<u64, i32>>,
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
-    pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
+    pub(crate) instantiated_fields: TypeCache<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
     pub(crate) binary_operators: OnceLock<Vec<usize>>,
     pub(crate) fully_shared_methods: Vec<(u16, u16)>,
@@ -529,21 +560,16 @@ impl<'a> Model<'a> {
             corlib.and_then(|pc| crate::usage::defaults::Table::find(pc, &native, md.version));
         let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
         let guarded_initializers = crate::helpers::guarded_initializers(&native, &helpers);
+        let cached_types = native.type_count().min(500_000) as usize;
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
-            pair_sizes: (0..native.type_count().min(500_000))
-                .map(|_| OnceLock::new())
-                .collect(),
+            pair_sizes: TypeCache::new(cached_types),
             type_ids: OnceLock::new(),
             byref_types: OnceLock::new(),
             constructed_types: OnceLock::new(),
-            info_cache: (0..native.type_count().min(500_000))
-                .map(|_| OnceLock::new())
-                .collect(),
+            info_cache: TypeCache::new(cached_types),
             fields: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
-            instantiated_fields: (0..native.type_count().min(500_000))
-                .map(|_| OnceLock::new())
-                .collect(),
+            instantiated_fields: TypeCache::new(cached_types),
             native,
             addresses,
             address_map,
@@ -2053,5 +2079,47 @@ mod abi_tests {
                 "{s}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sparse_registered_types_allocate_only_touched_pages_and_keep_the_limit() {
+        let cache = TypeCache::<OnceLock<Option<u64>>>::new(500_000);
+        let pages = || cache.pages.iter().filter(|p| p.get().is_some()).count();
+        assert_eq!(pages(), 0);
+        assert!(cache.get(500_000).is_none() && cache.get(usize::MAX).is_none());
+        let runs = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    assert_eq!(
+                        cache.get(499_999).unwrap().get_or_init(|| {
+                            runs.fetch_add(1, Ordering::Relaxed);
+                            Some(91)
+                        }),
+                        &Some(91)
+                    );
+                });
+            }
+        });
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(pages(), 1);
+        assert!(cache.get(0).unwrap().set(None).is_ok());
+        assert!(cache.get(1).unwrap().get().is_none());
+        assert_eq!(pages(), 2);
+        assert!(TypeCache::<u32>::new(0).get(0).is_none());
+
+        let tail = TypeCache::<OnceLock<usize>>::new(TYPE_PAGE + 1);
+        let first = tail.get(TYPE_PAGE - 1).unwrap();
+        let value = first.get_or_init(|| *tail.get(TYPE_PAGE - 2).unwrap().get_or_init(|| 11));
+        assert_eq!(*value, 11);
+        assert!(tail.get(TYPE_PAGE).unwrap().set(13).is_ok());
+        assert_eq!(tail.pages[1].get().unwrap().len(), 1);
+        assert!(tail.get(TYPE_PAGE + 1).is_none());
     }
 }

@@ -452,6 +452,14 @@ bin=./target/release/khymics
 - [异常分派](src/emit/catch/whole.rs)检查受保护区、类型过滤、清理与重抛路径。[尾调用报告异常](src/emit/catch/terminal.rs)还要验证保存寄存器的恢复、报告目标和原异常对象。
 - [分支合并](src/structure/diamonds.rs)允许独占分支位于汇合点之后，保留进出分支时的 SSA 赋值。[布局](src/structure/schedule.rs)选定后，才按删除地址复制所节省的字节数展开共享的异常出口。
 
+### 引用写入、异常消息和稀疏类型查询
+
+- [静态引用写屏障](src/emit/barrier.rs)需要确认写入地址、受管字段类型、内存版本和辅助函数签名。类初始化前后的每个前驱都必须指向同一元数据槽。保留初始化后的实际解引用和用户赋值，遇到未知调用、部分写入或地址冲突则保留原生操作。
+- [栈上标量接收者](src/stack/plan/boxing/expressions.rs)支持精确宽度的窄整数和 UTF-16 码元。对间接调用，需要已绑定的原型能用寄存器完整传参，并且标量的栈地址没有其他用途。保留原来的求值位置。
+- [异常消息](src/emit/catch/message.rs)根据虚表槽、声明类型、返回值和方法元数据确认 Exception.Message，再恢复字符串拼接与异常报告。异常报告保留在 catch 中。[处理器边界](src/emit/catch/whole.rs)允许受同一处理器保护的空引用异常路径位于返回指令之后。
+- [SSA 构造](src/graph.rs)在所有输入均已确定时，直接保留由冲突产生的合流值。有未确定的前驱时仍用工作队列求解，重定向输入的同时统计使用次数。两个分支都清除无用合流值。
+- [类型缓存](src/model.rs)按需为已访问的类型分配缓存页，保持原有索引边界。多个工作线程可以共享同一页，元素仍按类型分别初始化。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

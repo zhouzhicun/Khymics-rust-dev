@@ -71,6 +71,18 @@ fn indexed_slot(store: &Step, add: &Step) -> bool {
     inputs(store).is_some_and(|x| Some(x) == inputs(add))
 }
 
+#[derive(Default)]
+pub(super) struct StaticBarriers(std::collections::HashMap<usize, u16>);
+impl StaticBarriers {
+    pub(super) fn absorb(&self, i: usize, code: &mut Code) -> bool {
+        let Some(&bytes) = self.0.get(&i) else {
+            return false;
+        };
+        code.folded_bytes = code.folded_bytes.saturating_add(bytes);
+        true
+    }
+}
+
 impl Writer<'_> {
     // A TypeDef-level element may be absent for string[] and object[].
     // Recover the actual element from the registered SZARRAY, including
@@ -159,7 +171,7 @@ impl Writer<'_> {
     // again for the card mark. Require the same exact TypeInfo slot on both
     // sides. The managed static field cannot alias the metadata cell or the
     // class header. There must be no other write, call, or unaccounted load.
-    fn reload(&self, b: &Block, i: usize, slot: Id, tail: bool) -> Option<(Id, Id)> {
+    fn reload(&self, b: &Block, i: usize, slot: Id, tail: bool) -> Option<(Id, Id, bool)> {
         use crate::guard::class::pointer;
         let mut ops = self.g.steps[b.ops.start..i]
             .iter()
@@ -214,20 +226,53 @@ impl Writer<'_> {
         }
         let mut before =
             ops.filter(|s| !matches!(s.ins.mnemonic.as_str(), "mov" | "movz" | "movn" | "movk"));
-        let prior = before.next()?;
-        let (base, class, off) = pointer(prior)?;
-        let old = before.next()?;
         let input = store.read(MEM)?;
-        if base != store.read(r)?
-            || off != offset
-            || pointer(old)?.0 != class
-            || self.facts.class_slots.get(&class)? != va
-            || prior.read(MEM)? != input
-            || old.read(MEM)? != input
-        {
+        let value = reg(&store.ins.operands[0]).and_then(|r| store.read(r));
+        // An ordinary load supplying the value may be scheduled between
+        // the class and storage loads. Leave the value read in place.
+        let mut nonlocal = false;
+        let mut next_address = || {
+            let op = before.next()?;
+            if let Some((out, _, _)) = pointer(op)
+                && Some(out) == value
+                && op.read(MEM)? == input
+            {
+                nonlocal = true;
+                before.next()
+            } else {
+                Some(op)
+            }
+        };
+        let prior = next_address()?;
+        let (base, class, off) = pointer(prior)?;
+        if base != store.read(r)? || off != offset || prior.read(MEM)? != input {
             return None;
         }
-        Some((storage, slot))
+        if let Some(old) = next_address() {
+            if pointer(old)?.0 != class
+                || self.facts.class_slots.get(&class)? != va
+                || old.read(MEM)? != input
+            {
+                return None;
+            }
+        } else {
+            // The initialization diamond may reload the class on just
+            // its slow edge. Require the very same fixed TypeInfo slot
+            // on every incoming edge. A matching rendered type is not
+            // evidence of class address identity.
+            nonlocal = true;
+            let phi = b.phis.iter().find(|p| p.id == class)?;
+            if phi.args.len() < 2
+                || phi.args.len() != b.preds.len()
+                || !phi
+                    .args
+                    .iter()
+                    .all(|(pred, id)| pred.is_some() && self.facts.class_slots.get(id) == Some(va))
+            {
+                return None;
+            }
+        }
+        Some((storage, slot, nonlocal))
     }
 
     // A static field already has a printable owner before rendering.
@@ -236,8 +281,8 @@ impl Writer<'_> {
     pub(super) fn static_barriers(
         &self,
         covered: &mut std::collections::HashMap<Id, u32>,
-    ) -> std::collections::HashSet<usize> {
-        let mut folded = std::collections::HashSet::new();
+    ) -> StaticBarriers {
+        let mut folded = StaticBarriers::default();
         if self.facts.classes.is_empty() {
             return folded;
         }
@@ -247,12 +292,19 @@ impl Writer<'_> {
                     continue;
                 };
                 if self.facts.class_slots.len() >= 2
-                    && let Some((storage, arg)) = self.reload(b, i, slot, tail)
+                    && let Some((storage, arg, nonlocal)) = self.reload(b, i, slot, tail)
                 {
                     // Both definitions have one use, and can coincide.
                     covered.insert(storage, 1);
                     covered.insert(arg, 1);
-                    folded.insert(i);
+                    // Non-adjacent class and area loads materialize an
+                    // extra address temporary. Only count the fixed text.
+                    let credit = if nonlocal {
+                        "Native.ldr8(Native.TypeInfo(typeof()))".len() as u16
+                    } else {
+                        0
+                    };
+                    folded.0.insert(i, credit);
                 } else if let Some((store, _)) = self.paired_store(b, i, slot, tail)
                     && matches!(
                         self.analysis.access(self.model, store, 0, 8),
@@ -260,7 +312,7 @@ impl Writer<'_> {
                     )
                 {
                     *covered.entry(slot).or_default() += 1;
-                    folded.insert(i);
+                    folded.0.insert(i, 0);
                 }
             }
         }
@@ -289,23 +341,59 @@ impl Writer<'_> {
         if s.ins.op != Op::Store || self.stack.get(&s.ins.pc).is_some() {
             return None;
         }
-        let (bytes, 1) = crate::stack::layout(&s.ins)? else {
-            return None;
-        };
-        let Access::Member(0, field) = self.analysis.access(self.model, s, 0, bytes)? else {
-            return None;
-        };
-        let info = self.model.info(field.ty as u32)?;
-        if info.by_ref
-            || !matches!(info.kind, 2..=13)
-            || field.width != bytes
-            || field.offset != self.analysis.receiver_offset(s)?
-            || field.offset < 16
-            || self.managed_access(s, 0, bytes).is_none()
-        {
+        let (bytes, count) = crate::stack::layout(&s.ins)?;
+        let start = self.analysis.receiver_offset(s)?;
+        if start < 16 || !(1..=2).contains(&count) {
             return None;
         }
-        Some(field.offset..field.offset.checked_add(bytes)?)
+        let primitive = |f: &crate::infer::Field| -> Option<()> {
+            let info = self.model.info(f.ty as u32)?;
+            if info.by_ref {
+                return None;
+            }
+            let storage = if info.kind == 0x11 {
+                self.model
+                    .info(crate::infer::enum_storage(self.model, f.ty)? as u32)?
+            } else {
+                info
+            };
+            (matches!(storage.kind, 2..=13)
+                && crate::layout::width(self.model, storage)? == f.width)
+                .then_some(())
+        };
+        // An STP changes two independent members. A condensed write
+        // may cover several complete scalar fields. Reject any unknown
+        // lane, padding, partial field, reference or foreign receiver.
+        for n in 0..count {
+            let offset = start.checked_add(bytes * n as i64)?;
+            match self.analysis.access(self.model, s, n, bytes) {
+                Some(Access::Member(0, f)) if f.offset == offset && f.width == bytes => {
+                    primitive(&f)?;
+                    self.managed_access(s, n, bytes)?;
+                }
+                Some(Access::Nested(0, _, f)) if f.width == bytes => {
+                    // The nested classifier checked the byte range in
+                    // its parent. Its own offset is relative to that parent.
+                    primitive(&f)?;
+                    self.managed_access(s, n, bytes)?;
+                }
+                None if count == 1 => {
+                    let span = self.analysis.span(self.model, s, n, bytes)?;
+                    if span.root != 0
+                        || span.delta != 0
+                        || span.fields.len() < 2
+                        || span.fields.first()?.offset != offset
+                    {
+                        return None;
+                    }
+                    for field in &span.fields {
+                        primitive(field)?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(start..start.checked_add(bytes * count as i64)?)
     }
 
     fn paired_store(
@@ -453,6 +541,7 @@ mod tests {
         }
         if extra_scalar {
             elf[0x6f4..0x6f8].copy_from_slice(&24u32.to_le_bytes());
+            elf[0x6f8..0x6fc].copy_from_slice(&32u32.to_le_bytes());
         }
         let pair = Inputs {
             elf,
@@ -463,8 +552,10 @@ mod tests {
             let mut f = model.md.fields[0].clone();
             f.name = "Number".into();
             f.type_index = 2;
-            model.md.fields.insert(1, f);
-            model.md.types[0].field_count = 2;
+            model.md.fields.insert(1, f.clone());
+            f.name = "Other".into();
+            model.md.fields.insert(2, f);
+            model.md.types[0].field_count = 3;
         }
         model.md.types[0].byval_type = 1;
         model.md.fields[0].type_index = if reference { 0 } else { 2 };
@@ -569,6 +660,88 @@ mod tests {
         }
         assert!(run(&matched, false, false).contains(DIRTY.name));
         assert!(run(&matched, true, true).contains(DIRTY.name));
+    }
+
+    #[test]
+    fn reloaded_static_store_can_take_a_class_phi_from_one_exact_slot() {
+        let render = |slot, prior, read, other| {
+            fixture(
+                &[
+                    0xd0ffffe9, // adrp x9, 0
+                    0xf943c128, // ldr x8, [x9, #0x780]
+                    0xb5000041, // cbnz x1, join
+                    slot, prior, // load static storage from phi
+                    STORE, read, 0xf9405d00, other,
+                ],
+                Some(DIRTY),
+                true,
+                false,
+                true,
+                false,
+            )
+        };
+        let class = 0xf943c128;
+        let area = 0xf9405d00;
+        let text = render(class, area, class, ADD);
+        assert!(
+            text.contains("Example.Field =") && !text.contains(DIRTY.name),
+            "{text}"
+        );
+        for text in [
+            render(0xf943c528, area, class, ADD), // one incoming slot differs
+            render(class, 0xf9406100, class, ADD), // wrong storage member
+            render(class, area, 0xf943c528, ADD), // reload uses another slot
+            render(class, area, class, 0x91006000), // different card address
+        ] {
+            assert!(text.contains(DIRTY.name), "{text}");
+        }
+    }
+
+    #[test]
+    fn reload_accepts_a_scheduled_read_of_the_actual_stored_value() {
+        let render = |read| {
+            fixture(
+                &[
+                    0xd0ffffe9, 0xf943c128, read, 0xf9405d00, STORE, 0xf943c128, 0xf9405d00, ADD,
+                ],
+                Some(DIRTY),
+                true,
+                false,
+                true,
+                false,
+            )
+        };
+        let source = render(0xf9400021); // ldr x1, [x1]
+        assert!(
+            source.contains("Example.Field =") && !source.contains(DIRTY.name),
+            "{source}"
+        );
+        assert!(
+            source.contains("Native.ldr8("),
+            "the read must remain: {source}"
+        );
+        assert!(render(0xf9000021).contains(DIRTY.name)); // str x1, [x1]
+        assert!(render(0xf9400022).contains(DIRTY.name)); // ldr x2, [x1]
+    }
+
+    #[test]
+    fn both_halves_of_intervening_pair_must_be_complete_primitive_fields() {
+        let src = |stp| fixture(&[STORE, stp, ADD], Some(DIRTY), true, false, false, true);
+        let text = src(0xa901fc1f); // stp xzr, xzr, [x0, #24]
+        assert!(
+            text.contains("this.Number")
+                && text.contains("this.Other")
+                && !text.contains(DIRTY.name),
+            "{text}"
+        );
+        for word in [
+            0xa9017c1f, // pair includes the reference slot
+            0xa9027c1f, // second lane unknown
+            0xa901fc3f, // base x1
+            0x29037c1f, // two partial four-byte writes
+        ] {
+            assert!(src(word).contains(DIRTY.name), "{word:x}");
+        }
     }
 
     #[test]

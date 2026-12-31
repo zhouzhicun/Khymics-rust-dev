@@ -175,7 +175,19 @@ pub(super) fn finish(
     }
     p += 4;
     let effect = if report {
-        let (class, reporter, next) = reporter(&wrapper, p, a.saved, &exit.restore)?;
+        let prefix = if code.word(p)? & 0xff00001f == 0xb4000000 | a.saved {
+            let ty = wrapper.initialized_type(d.matched + 12)?;
+            let text = super::message::prefix(&wrapper, p, a.saved, ty)?;
+            if model.signature(id).contains("__message") {
+                return None;
+            }
+            p += 52;
+            Some(text)
+        } else {
+            None
+        };
+        let (class, reporter, next) =
+            reporter(&wrapper, p, a.saved, &exit.restore, prefix.is_some())?;
         if model.signature(id).contains("__caught") {
             return None;
         }
@@ -183,14 +195,26 @@ pub(super) fn finish(
             return (ret.kind == 1).then_some(Clause::Report {
                 class,
                 method: reporter,
+                prefix,
                 result: String::new(),
             });
         };
         p = next;
-        Some((class, reporter))
+        Some((class, reporter, prefix))
     } else {
         None
     };
+    // A normal null-delegate branch and a catch can share the
+    // very same default assignment before the restore. Never move
+    // another normal instruction or consume its SSA result here.
+    if !report && ret.kind != 1 && p.checked_add(4) == Some(exit.join) {
+        let value = g.steps.iter().find(|s| s.ins.pc == p)?;
+        return Some(Clause::Exception(constant(
+            value.ins.word,
+            ret.kind,
+            reference(model, ret),
+        )?));
+    }
     let result = if ret.kind == 1 {
         String::new()
     } else {
@@ -201,11 +225,12 @@ pub(super) fn finish(
     if destination(p, code.word(p)?, false)? != exit.join {
         return None;
     }
-    Some(if let Some((class, method)) = effect {
+    Some(if let Some((class, method, prefix)) = effect {
         Clause::Report {
             class,
             method,
             result,
+            prefix,
         }
     } else {
         Clause::Exception(result)
@@ -247,6 +272,7 @@ fn reporter(
     pc: u64,
     saved: u32,
     restore: &[u32],
+    message: bool,
 ) -> Option<(String, String, Option<u64>)> {
     use crate::model::ident;
     let m = w.model;
@@ -267,7 +293,14 @@ fn reporter(
     let [param] = method.parameters.as_slice() else {
         return None;
     };
-    w.system_exception(param.type_index as u32)?;
+    if message {
+        let arg = m.info(param.type_index as u32)?;
+        if arg.by_ref || arg.kind != 28 {
+            return None;
+        }
+    } else {
+        w.system_exception(param.type_index as u32)?;
+    }
     let ret = m.info(method.return_type as u32)?;
     let class = m.typedef(method.declaring_type);
     if method.flags & 0x817 != 0x16

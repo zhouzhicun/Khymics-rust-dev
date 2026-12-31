@@ -465,6 +465,7 @@ impl Graph {
             id
         };
         let mut ends = Vec::<[Id; N]>::with_capacity(n);
+        let mut deferred_join = false;
         for (b, block) in blocks.iter_mut().enumerate() {
             let mut state = [NONE; N];
             for r in regs(reads[b]) {
@@ -472,6 +473,7 @@ impl Graph {
                 let mut join = false;
                 for &p in &block.preds {
                     if p >= b {
+                        deferred_join = true;
                         join = true;
                         break;
                     }
@@ -519,7 +521,7 @@ impl Graph {
             }
         }
         drop(ends);
-        let uses = simplify(&mut blocks, &mut steps, next);
+        let uses = simplify(&mut blocks, &mut steps, next, deferred_join);
         for block in &mut blocks {
             if let Some(sw) = &mut block.switch {
                 sw.prune(&steps, &uses);
@@ -730,20 +732,27 @@ fn phi_representatives(phis: &[&Phi], next: Id) -> Vec<Id> {
     rep
 }
 
-fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
-    let count: usize = blocks.iter().map(|b| b.phis.len()).sum();
-    if count == 0 {
+fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id, deferred_join: bool) -> Vec<u32> {
+    // Without a deferred input the forward builder creates a phi only
+    // after two *different* incoming definitions. By induction neither
+    // can collapse to the other, so only dead joins need pruning.
+    if !deferred_join {
         return retain_live(blocks, steps, next as usize);
     }
+    let count: usize = blocks.iter().map(|b| b.phis.len()).sum();
     let mut phis = Vec::with_capacity(count);
     phis.extend(blocks.iter().flat_map(|b| &b.phis));
     let rep = phi_representatives(&phis, next);
     drop(phis);
     // Later definitions need an explicit name at the start of earlier blocks.
     let resolve = |id: Id| rep[id as usize].min(id);
+    // Count ordinary uses while redirecting them. A second full walk
+    // would have to fetch every instruction and operand list again.
+    let mut uses = vec![0u32; next as usize];
     for step in steps.iter_mut() {
         for (_, id) in &mut step.inputs {
-            *id = resolve(*id)
+            *id = resolve(*id);
+            uses[*id as usize] += 1;
         }
     }
     for block in blocks.iter_mut() {
@@ -754,7 +763,7 @@ fn simplify(blocks: &mut [Block], steps: &mut [Step], next: Id) -> Vec<u32> {
         }
     }
     drop(rep);
-    retain_live(blocks, steps, next as usize)
+    retain_used_joins(blocks, uses)
 }
 
 fn retain_live(blocks: &mut [Block], steps: &[Step], len: usize) -> Vec<u32> {
@@ -767,6 +776,10 @@ fn retain_live(blocks: &mut [Block], steps: &[Step], len: usize) -> Vec<u32> {
             uses[id as usize] += 1;
         }
     }
+    retain_used_joins(blocks, uses)
+}
+
+fn retain_used_joins(blocks: &mut [Block], mut uses: Vec<u32>) -> Vec<u32> {
     let mut work = Vec::new();
     let mut pending = HashMap::new();
     for p in blocks.iter().flat_map(|b| &b.phis) {
@@ -998,5 +1011,35 @@ mod tests {
         assert_eq!(g.steps.len(), 1);
         assert!(g.blocks[0].edges.is_empty());
         assert_eq!(Graph::build(0, &bytes, |_| 0, 0).unwrap().steps.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn folding_an_invariant_preserves_multiplicity_and_discards_unreachable_joins() {
+        let mut g = Graph::build(0, &0xd65f03c0_u32.to_le_bytes(), |_| 0, bit(0)).unwrap();
+        let phi = |id, x, y| Phi {
+            reg: 0,
+            id,
+            args: vec![(None, x), (Some(0), y)],
+        };
+        g.blocks[0].phis = vec![
+            phi(66, 0, 66),
+            phi(67, 66, 1),
+            phi(68, 67, 67),
+            phi(69, 1, 2),
+        ];
+        g.steps[0].inputs = vec![(1, 68), (2, 68), (3, 66)];
+        let uses = simplify(&mut g.blocks, &mut g.steps, 70, true);
+        assert_eq!(g.steps[0].inputs, [(1, 67), (2, 67), (3, 0)]);
+        assert_eq!(g.blocks[0].phis.len(), 1);
+        assert_eq!(g.blocks[0].phis[0].id, 67);
+        assert_eq!(g.blocks[0].phis[0].args, [(None, 0), (Some(0), 1)]);
+        assert_eq!(&uses[66..], &[0, 2, 0, 0]);
+        assert_eq!(&uses[..3], &[2, 1, 0]);
+        assert_eq!(uses, simplify(&mut g.blocks, &mut g.steps, 70, false));
     }
 }
