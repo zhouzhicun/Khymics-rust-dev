@@ -774,6 +774,34 @@ impl Writer<'_> {
 
     // C# does not allow explicit calls to operator methods. Only recover
     // equality when metadata fixes both operand types and the result type.
+    // A user-defined conversion to bool can encode engine-specific
+    // lifetime checks. Never turn it into a reference-null comparison.
+    pub(super) fn reference_bool(&self, id: usize, args: &[String]) -> Option<String> {
+        let m = &self.model.md.methods[id];
+        if m.name != "op_Implicit" || m.flags & 0x857 != 0x816 || m.generic_container != -1 {
+            return None;
+        }
+        let [formal] = m.parameters.as_slice() else {
+            return None;
+        };
+        let [value] = args else { return None };
+        let input = self.model.info(formal.type_index as u32)?;
+        let out = self.model.info(m.return_type as u32)?;
+        let d = self.model.md.types.get(m.declaring_type as usize)?;
+        if input.by_ref
+            || input.kind != 0x12
+            || input.definition != Some(m.declaring_type)
+            || d.flags & 0x20 != 0
+            || out.by_ref
+            || out.kind != 2
+            || value == "0"
+        {
+            return None;
+        }
+        let ty = super::exact::public_type(d)?;
+        Some(format!("((bool)({ty})(object)({value}))"))
+    }
+
     pub(super) fn equality(&self, id: usize, args: &[String]) -> Option<String> {
         let m = &self.model.md.methods[id];
         let symbol = match m.name.as_ref() {
@@ -811,7 +839,12 @@ impl Writer<'_> {
             } else {
                 v
             };
-            Some(format!("({})({v})", self.model.ty(p.type_index)))
+            let name =
+                super::exact::external_type(owner).unwrap_or_else(|| self.model.ty(p.type_index));
+            if ty.kind == 0x12 && v == format!("({name})null") {
+                return Some(v.to_owned());
+            }
+            Some(format!("({name})({v})"))
         };
         Some(format!("({} {symbol} {})", render(x, a)?, render(y, b)?))
     }
@@ -998,5 +1031,116 @@ fn returning_a_mask_requires_the_exact_instruction_and_an_evaluated_value() {
         "__v0_1",
     ] {
         assert!(returned_bit(0x12000000, operand).is_none());
+    }
+}
+
+// Recover the declared scalar only on a matching machine channel. A
+// floating value loaded into a GPR (or a word in an FP lane) is still
+// its bit representation. The declaration belongs to this SSA snapshot.
+pub(super) fn snapshot(kind: u8, reg: Reg, operand: Option<(&str, i64)>) -> Option<&'static str> {
+    let (ty, bank, bytes) = match kind {
+        2 => ("bool", 'w', 1),
+        8 => ("int", 'w', 4),
+        9 => ("uint", 'w', 4),
+        10 => ("long", 'x', 8),
+        11 => ("ulong", 'x', 8),
+        12 => ("float", 's', 4),
+        13 => ("double", 'd', 8),
+        _ => return None,
+    };
+    if (reg >= V0) != matches!(bank, 's' | 'd')
+        || operand.is_some_and(|(name, n)| n != bytes || !name.starts_with(bank))
+    {
+        return None;
+    }
+    Some(ty)
+}
+
+#[test]
+fn snapshots_keep_the_register_channel_and_exact_width() {
+    assert_eq!(snapshot(8, 3, Some(("w3", 4))), Some("int"));
+    assert_eq!(snapshot(9, 3, Some(("x3", 4))), None);
+    assert_eq!(snapshot(12, 0, Some(("w0", 4))), None);
+    assert_eq!(snapshot(13, V0, Some(("d0", 4))), None);
+    assert_eq!(snapshot(12, V0, None), Some("float"));
+    assert_eq!(snapshot(8, V0, None), None);
+    assert_eq!(snapshot(0x15, 0, None), None);
+}
+
+impl Writer<'_> {
+    // A managed type on the definition is insufficient. A compiler can reuse
+    // the physical register as an integer, an unused receiver, or a different
+    // return channel. Check every use before narrowing the SSA temporary.
+    pub(super) fn local_type(
+        &self,
+        s: &Step,
+        r: Reg,
+        kind: u8,
+        source: Option<(&str, i64)>,
+    ) -> Option<&'static str> {
+        let name = snapshot(kind, r, source)?;
+        let id = s.written(r)?;
+        let mut left = *self.g.uses.get(id as usize)?;
+        if left == 0 || left > 16 {
+            return None;
+        }
+        let same = |i: i32| {
+            self.model
+                .info(i as u32)
+                .is_some_and(|t| !t.by_ref && t.kind == kind)
+        };
+        for op in self.g.steps.get(self.at + 1..)?.iter().take(48) {
+            if op.read(r) != Some(id) {
+                continue;
+            }
+            let compatible = match op.ins.flow {
+                Flow::Return => {
+                    same(self.model.md.methods[self.id].return_type)
+                        && self.model.return_reg(self.id) == Some(r)
+                }
+                Flow::Call(pc) | Flow::Jump(pc) => {
+                    let callee = &self.model.md.methods[self.model.unique(pc)?];
+                    self.model
+                        .abi_inputs(callee)
+                        .any(|(reg, recv, ty)| !recv && reg == r && same(ty))
+                }
+                Flow::Next if op.ins.op == Op::Store => {
+                    let (bytes, n) = crate::stack::layout(&op.ins)?;
+                    let i = op
+                        .ins
+                        .operands
+                        .iter()
+                        .take(n)
+                        .position(|x| reg(x) == Some(r))?;
+                    matches!(self.analysis.access(self.model,op,i,bytes)?,crate::infer::Access::Member(_,f) if same(f.ty))
+                }
+                _ => match op.ins.mnemonic.as_str() {
+                    "cbz" | "cbnz" => matches!(kind, 2 | 8..=11),
+                    "tbz" | "tbnz" => {
+                        kind == 2 && op.ins.operands.get(1).and_then(|s| imm(s)) == Some(0)
+                    }
+                    "cmp" | "cmn" => matches!(kind, 8..=11),
+                    "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" | "fabs" | "fsqrt" | "fcmp"
+                    | "fcmpe" | "fcsel" | "fmin" | "fmax" | "fmadd" | "fmsub" => {
+                        matches!(kind, 12 | 13)
+                            && op.ins.operands.first()?.starts_with(if kind == 12 {
+                                's'
+                            } else {
+                                'd'
+                            })
+                    }
+                    _ => false,
+                },
+            };
+            if !compatible {
+                return None;
+            }
+            left -= 1;
+            if left == 0 {
+                return Some(name);
+            }
+        }
+        // Unknown, phi, or out-of-window use.
+        None
     }
 }

@@ -17,8 +17,10 @@ mod exits;
 mod field_return;
 mod field_store;
 mod finally;
+mod forward_member;
 mod inline_static;
 mod lane;
+mod list_add;
 mod list_clear;
 pub(crate) mod native_refs;
 mod packed;
@@ -716,6 +718,7 @@ impl<'a> Writer<'a> {
             self.values[id as usize].clear();
         }
         self.consumed.extend(class_init.consumed);
+        let mut add_return = None;
         let mut exact_nulls = crate::structure::EdgeValues::new();
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
@@ -741,6 +744,13 @@ impl<'a> Writer<'a> {
                 codes.push(c);
                 continue;
             }
+            if add_return == Some(index) {
+                // Both terminal edges are now represented by one managed call.
+                c.external.push((b.edges[0], "return;".into()));
+                codes.push(c);
+                add_return = None;
+                continue;
+            }
             let other = internal.next_if(|(i, _)| *i == index);
             let current = if index == 0 {
                 guard.as_ref()
@@ -753,6 +763,20 @@ impl<'a> Writer<'a> {
                 c.area_copies = saved;
             }
             let scan = self.lookup.redirect.contains_key(&index);
+            if !scan
+                && !class_head
+                && current.is_none()
+                && b.ops.len() == 8
+                && exception
+                    .as_ref()
+                    .is_none_or(|(_, eh)| eh.edges().is_empty())
+                && let Some((fast, stmt)) = self.list_add(index)
+            {
+                add_return = Some(fast);
+                c.body.push(stmt);
+                codes.push(c);
+                continue;
+            }
             let array_test = self.array_test(b);
             let mut cleared_until = 0;
             for i in b.ops.clone() {
@@ -996,6 +1020,39 @@ impl<'a> Writer<'a> {
                         RecordOp::Statement(text) => c.body.push(text.clone()),
                         RecordOp::Read(expr) => self.assign(op, 0, expr.clone(), true, &mut c),
                     }
+                    continue;
+                }
+                if op.ins.word & 0xffe0ffff == 0xaa0003e0
+                    && !scan
+                    && !class_head
+                    && current.is_none()
+                    && b.switch.is_none()
+                    && exception
+                        .as_ref()
+                        .is_none_or(|(_, eh)| eh.edges().is_empty())
+                    && let Some(stmt) = self.inline_wrapper(&self.g.steps[i..b.ops.end])
+                {
+                    c.body.push(stmt);
+                    cleared_until = i + 5;
+                    continue;
+                }
+                if op.ins.op == Op::Load
+                    && !scan
+                    && current.is_none()
+                    && b.switch.is_none()
+                    && exception
+                        .as_ref()
+                        .is_none_or(|(_, eh)| eh.edges().is_empty())
+                    && let Some((n, stmt)) = self.inline_writer(&self.g.steps[i..b.ops.end])
+                    && (!class_head
+                        || (i + n < b.ops.end
+                            && (i..i + n).all(|j| !class_init.loads.contains(&j))))
+                {
+                    c.body.push(stmt);
+                    // A pure MOVZ in the region can also feed later stores.
+                    self.at = i + 1;
+                    self.step(&self.g.steps[i + 1], &mut c);
+                    cleared_until = i + n;
                     continue;
                 }
                 if op.ins.op == Op::Store
@@ -1288,6 +1345,17 @@ impl<'a> Writer<'a> {
         }
     }
     fn assign(&mut self, s: &Step, r: Reg, expr: String, effect: bool, c: &mut Code) {
+        self.assign_value(s, r, expr, effect.then_some("dynamic"), c)
+    }
+    fn assign_value(
+        &mut self,
+        s: &Step,
+        r: Reg,
+        expr: String,
+        snapshot: Option<&str>,
+        c: &mut Code,
+    ) {
+        let effect = snapshot.is_some();
         let Some(id) = s.written(r) else {
             if effect {
                 c.body.push(format!("_ = {expr};"))
@@ -1347,7 +1415,7 @@ impl<'a> Writer<'a> {
             if let Some(ty) = self.stack.boxed_types.get(&id) {
                 let _ = write!(self.decls, "    {} ", self.model.ty(*ty));
             } else {
-                self.decls.push_str("    dynamic ");
+                let _ = write!(self.decls, "    {} ", snapshot.unwrap_or("dynamic"));
             }
             self.decls.push_str(&symbol);
             self.decls.push_str(";\n");
@@ -1510,6 +1578,20 @@ impl<'a> Writer<'a> {
         {
             return name.to_owned();
         }
+        // W registers are zero-extended physically. A signed formal
+        // selects the low word, including during overload resolution.
+        if first < 8
+            && matches!(s.ins.flow, Flow::Call(_) | Flow::Jump(_))
+            && value.starts_with("0x")
+            && let Some(n) = imm(&value)
+            && (0x8000_0000..=0xffff_ffff).contains(&n)
+            && self
+                .model
+                .info(ty as u32)
+                .is_some_and(|t| !t.by_ref && t.kind == 8)
+        {
+            return (n as i32).to_string();
+        }
         // A zero-extending load can still feed a signed short through a
         // W register. Overload resolution cannot recover its managed type
         // from a dynamic argument. Narrow only at the bound call site.
@@ -1545,7 +1627,10 @@ impl<'a> Writer<'a> {
             String::new()
         } else {
             self.analysis.static_owners.get(&s.ins.pc).map_or_else(
-                || bare(&self.model.typedef(m.declaring_type).name),
+                || {
+                    let d = self.model.typedef(m.declaring_type);
+                    exact::external_type(d).unwrap_or_else(|| bare(&d.name))
+                },
                 |&ty| self.model.ty(ty),
             )
         };
@@ -1815,10 +1900,15 @@ impl<'a> Writer<'a> {
         if let Some(expr) = self.accessor(s, id, &receiver, &args) {
             return expr;
         }
+        if let Some(expr) = self.reference_bool(id, &args) {
+            return expr;
+        }
         if let Some(expr) = self.equality(id, &args) {
             return expr;
         }
-        if let Some(ty) = self.elided_receiver(s, id) {
+        if self.unused_this(s, id) {
+            receiver = "this".into();
+        } else if let Some(ty) = self.elided_receiver(s, id) {
             if m.name == ".ctor" && !args.is_empty() {
                 return format!("new {ty}({})", args.join(", "));
             }
@@ -1994,6 +2084,13 @@ impl<'a> Writer<'a> {
                 helper.name,
                 "il2cpp_runtime_class_init" | "il2cpp_codegen_runtime_class_init_guarded"
             ) {
+                let ty = self
+                    .model
+                    .info(t as u32)
+                    .filter(|info| matches!(info.kind, 0x11 | 0x12))
+                    .and_then(|info| self.model.md.types.get(info.definition? as usize))
+                    .and_then(exact::external_type)
+                    .unwrap_or(ty);
                 return Some((
                     format!(
                         "System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({ty}).TypeHandle)"
@@ -2476,7 +2573,12 @@ impl<'a> Writer<'a> {
                         self.enum_results.insert(id, backing.kind);
                     }
                 }
-                self.assign(s, r, text, true, c)
+                let known = self
+                    .model
+                    .info(m.return_type as u32)
+                    .filter(|t| !t.by_ref && mask == bit(r))
+                    .and_then(|t| self.local_type(s, r, t.kind, None));
+                self.assign_value(s, r, text, Some(known.unwrap_or("dynamic")), c)
             } else {
                 c.body.push(format!("{text};"))
             }
@@ -2528,6 +2630,16 @@ impl<'a> Writer<'a> {
             if s.ins.op == Op::Load
                 && let crate::infer::Access::Member(root, f) = access
                 && let Some(name) = self.list_count(root, f)
+            {
+                return Some((name, f.ty));
+            }
+            if s.ins.op == Op::Load
+                && let crate::infer::Access::Member(root, f) = access
+                && matches!(
+                    s.ins.mnemonic.as_str(),
+                    "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+                )
+                && let Some(name) = self.private_getter(root, f)
             {
                 return Some((name, f.ty));
             }
@@ -3075,7 +3187,10 @@ impl<'a> Writer<'a> {
                         _ => text,
                     };
                     if let Some(r) = ins.operands.get(n).and_then(|o| reg(o)) {
-                        self.assign(s, r, text, true, c)
+                        let known = info.and_then(|t| {
+                            self.local_type(s, r, t.kind, Some((&ins.operands[n], bytes)))
+                        });
+                        self.assign_value(s, r, text, Some(known.unwrap_or("dynamic")), c)
                     } else {
                         c.body.push(format!("_ = {text};"))
                     }

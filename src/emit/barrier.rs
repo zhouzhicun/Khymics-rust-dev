@@ -1,6 +1,7 @@
 //! Elide only the card mark already implied by a managed reference
 //! assignment. Keep independent uses of the address and value.
 use super::*;
+mod fluent;
 mod forward;
 use crate::{graph::Block, infer::Access};
 
@@ -325,6 +326,12 @@ impl Writer<'_> {
         let Some((store, scaled)) = self.paired_store(block, index, slot, tail) else {
             return false;
         };
+        if !scaled
+            && let Some(line) = c.body.last_mut()
+            && let Some(replacement) = self.fluent_store(store, &self.g.steps[index], line)
+        {
+            *line = replacement;
+        }
         if scaled {
             // The pointer expression itself may be large. Only count
             // the fixed helper text, once per elided array card mark.

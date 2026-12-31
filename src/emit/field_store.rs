@@ -110,9 +110,59 @@ impl Writer<'_> {
             return None;
         }
         let e = m.md.types.get(m.info(ty as u32)?.definition? as usize)?;
-        let name = public_type(e)?;
+        let name = if e.declaring_type >= 0
+            && m.info(e.declaring_type as u32)?.definition
+                == Some(m.md.methods[self.id].declaring_type)
+            && ident(&e.name) == e.name
+        {
+            e.name.clone()
+        } else {
+            public_type(e)?
+        };
+        if let Some(member) = named_variant(m, ty, e, backing.kind, width, super::imm(val)?) {
+            return Some(format!("{name}.{member}"));
+        }
         Some(format!("unchecked(({name})({val}))"))
     }
+}
+// Literal aliases need not be unique, and stripped members can have
+// no default blob. Keep the typed conversion for either ambiguity.
+fn named_variant(
+    m: &Model<'_>,
+    ty: i32,
+    e: &TypeDef,
+    kind: u8,
+    width: i64,
+    word: i64,
+) -> Option<String> {
+    if e.field_count > 256 || !matches!(width, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let mask = (1i128 << (width * 8)) - 1;
+    let owner = m.info(ty as u32)?.definition?;
+    let mut found = None;
+    for id in e.field_start..e.field_start.checked_add(e.field_count)? {
+        let f = m.md.fields.get(id as usize)?;
+        let info = m.info(f.type_index as u32)?;
+        if info.attributes & 0x50 != 0x50 {
+            continue;
+        }
+        if info.by_ref || info.kind != 0x11 || info.definition != Some(owner) {
+            return None;
+        }
+        let (storage, value) = m.md.integral_default(id, kind)?;
+        let t = m.info(storage)?;
+        if t.by_ref || t.kind != kind {
+            return None;
+        }
+        if (value ^ i128::from(word)) & mask == 0 {
+            if found.is_some() || ident(&f.name) != f.name || f.name == "value__" {
+                return None;
+            }
+            found = Some(f.name.to_string());
+        }
+    }
+    found
 }
 #[cfg(test)]
 mod tests {

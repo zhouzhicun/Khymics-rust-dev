@@ -97,14 +97,30 @@ impl Writer<'_> {
         let Some(stmt) = text.strip_suffix(';') else {
             return false;
         };
-        if !stmt.starts_with("__")
-            || stmt.contains([';', '\n', '\r', '#'])
-            || stmt.contains("//")
-            || stmt.contains("/*")
-        {
+        if stmt.contains([';', '\n', '\r', '#']) || stmt.contains("//") || stmt.contains("/*") {
             return false;
         }
         let id = |s: &str| s.len() > 2 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        // A property setter on a cast SSA receiver is still a single
+        // statement. Recognize only the emitter's closed cast and simple
+        // argument; never move the setter or duplicate its evaluation.
+        if let Some(rest) = stmt.strip_prefix("((global::")
+            && let Some((owner, rest)) = rest.split_once(")(object)(")
+            && let Some((receiver, rest)) = rest.split_once(")).")
+            && let Some((member, value)) = rest.split_once(" = ")
+        {
+            let word = |s: &str| {
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            };
+            return owner.split('.').all(word)
+                && receiver.starts_with("__")
+                && id(receiver)
+                && word(member)
+                && (value == "this" || value.starts_with("__") && id(value));
+        }
+        if !stmt.starts_with("__") {
+            return false;
+        }
         stmt.split_once(" = ").is_some_and(|(name, _)| id(name))
             || stmt
                 .strip_suffix(')')

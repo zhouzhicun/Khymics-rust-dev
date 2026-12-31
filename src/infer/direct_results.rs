@@ -313,14 +313,18 @@ impl Analysis {
                 }
                 if !facts.fixed_specs.is_empty() {
                     let prior = &earlier[block.ops.start..];
-                    if let Some(bits) = self.direct_fp(m, caller, step, prior, facts, &mut g.uses) {
+                    let history = floating::History {
+                        local: prior,
+                        earlier,
+                    };
+                    if let Some((bits, start)) =
+                        self.direct_fp(m, caller, step, history, facts, &mut g.uses)
+                    {
                         // The open prototype cannot describe these readers.
                         fp_uses.extend(
                             step.inputs
                                 .iter()
-                                .filter(|(r, _)| {
-                                    (crate::graph::V0..crate::graph::V0 + 4).contains(r)
-                                })
+                                .filter(|(r, _)| (start..crate::graph::V0 + 8).contains(r))
                                 .map(|&(_, v)| (v, bits)),
                         );
                         continue;
@@ -777,6 +781,111 @@ mod tests {
             }
         }
         assert!(!site(false, true, 0, single, 0x94000040)); // no class arguments
+    }
+
+    #[test]
+    fn closing_a_generic_before_float_shifts_the_scalar_not_method_info() {
+        use crate::graph::V0;
+        let site = |actual, saved, transfer, tail, suffix| {
+            let mut input = fixture(true, 0x6b0);
+            let mut put =
+                |at: usize, data: u64| input.elf[at..at + 8].copy_from_slice(&data.to_le_bytes());
+            put(0x530, 6);
+            put(0x538, 0x800);
+            for (i, addr) in [0x680, 0x690, 0x6a0, 0x6b0, 0x740, 0x750]
+                .into_iter()
+                .enumerate()
+            {
+                put(0x800 + i * 8, addr);
+            }
+            put(0x6b8, 0x0c0000); // float
+            put(0x748, 0x020000); // bool
+            put(0x758, 0x0d0000); // double
+            let mut m = Model::load(&input).unwrap();
+            m.md.types[0].byval_type = 0;
+            m.md.types[0].generic_container = -1;
+            m.md.types[0].bitfield = 0;
+            m.md.generic_containers = vec![GenericContainer {
+                owner: 0,
+                is_method: true,
+                parameter_start: 0,
+                parameter_count: 1,
+            }];
+            m.md.generic_parameters = vec![GenericParameter {
+                owner: 0,
+                number: 0,
+                name: "T".into(),
+                constraint_start: 0,
+                constraint_count: 0,
+                flags: 0,
+            }];
+            let f = &mut m.md.methods[0];
+            f.flags = 6;
+            f.generic_container = 0;
+            f.return_type = 4;
+            f.parameters[0].type_index = 2;
+            let mut caller = f.owned_signature();
+            caller.generic_container = -1;
+            caller.parameters[0].type_index = actual;
+            let mut trailing = f.parameters[0].clone();
+            trailing.type_index = suffix;
+            f.parameters.push(trailing);
+            let mask = m.param_mask(&m.md.methods[0]);
+            m.md.methods.push(caller);
+            // Save V0 across a call. The open signature assigns X1 to T
+            // and S0 to float. In reality X1 is the hidden MethodInfo,
+            // S0 contains T and S1 carries the forwarded argument.
+            let branch = if tail { 0x1400003d } else { 0x9400003d };
+            let words = [
+                saved, 0x94000300, 0xf9400041, 0x1e2703e0, transfer, branch, 0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g =
+                Graph::build(0x4000, &bytes, |t| if t == 0x4108 { mask } else { 0 }, 1).unwrap();
+            let hidden = g.steps[2].written(1).unwrap();
+            let mut facts = Facts::default();
+            facts.methods.insert(hidden, 0);
+            facts.specs.insert(hidden, 0);
+            facts.fixed_specs.insert(hidden);
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.track(&g);
+            let mut uses = g.uses.clone();
+            a.direct_pairs(&mut g, &m, 1, &facts);
+            if let Some((sig, suffix)) = a.specialized.get(&0x4014) {
+                assert_eq!(suffix, "<float>");
+                assert_eq!(m.param_mask(sig), 1 | bit(V0) | bit(V0 + 1));
+                assert_eq!(g.steps[5].read(1), None);
+                assert_eq!(g.steps[5].read(V0), g.steps[3].written(V0));
+                let forwarded = g.steps[4].written(V0 + 1).unwrap();
+                assert_eq!(g.steps[5].read(V0 + 1), Some(forwarded));
+                uses[hidden as usize] -= 1;
+                uses[forwarded as usize] += 1;
+                assert_eq!(g.uses, uses);
+                true
+            } else {
+                assert_eq!(g.uses, uses);
+                assert_eq!(g.steps[5].read(1), Some(hidden));
+                false
+            }
+        };
+        let save = 0x4ea01c08; // mov v8.16b,v0.16b
+        let forward = 0x4ea81d01; // mov v1.16b,v8.16b
+        for tail in [false, true] {
+            assert!(site(3, save, forward, tail, 3));
+            assert!(site(3, save, 0x1e204101, tail, 3)); // fmov s1,s8
+            assert!(!site(5, save, forward, tail, 3)); // caller double
+            assert!(!site(3, save, forward, tail, 5)); // incompatible suffix
+            assert!(!site(3, 0x4ea11c28, forward, tail, 3)); // undeclared v1
+            assert!(!site(3, save, 0x4ea01c01, tail, 3)); // clobbered v0
+            assert!(!site(3, save, 0x1e604101, tail, 3)); // fmov d1,d8
+            assert!(!site(3, save, 0xd503201f, tail, 3)); // no local definition
+        }
     }
 
     #[test]

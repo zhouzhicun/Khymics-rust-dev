@@ -16,6 +16,7 @@ use std::{
 
 mod bases;
 mod enums;
+mod properties;
 
 const LARGE_METHOD: usize = 16_384;
 // File bodies stream to disk. Bound the pending manifest by row count
@@ -644,8 +645,47 @@ impl<'a, 'data> Batch<'a, 'data> {
         }
         write_fields(model, tid, &mut out, &initial)?;
         let mut rows = Vec::with_capacity(ty.method_count as usize);
-        for id in range {
-            if let Some((_, text, row)) = staged.take_if(|(i, _, _)| *i == id) {
+        let mut range = range.peekable();
+        while let Some(id) = range.next() {
+            if let Some(prop) = model.projected_property(id as usize)
+                && prop.first == id as usize
+                && (!prop.paired || range.peek() == Some(&(id + 1)))
+                && (prop.first..=prop.first + usize::from(prop.paired))
+                    .all(|i| model.body(i, self.limit.min(1024)).is_ok())
+            {
+                let mut buffers = [Vec::new(), Vec::new()];
+                let mut successful = true;
+                for (i, buffer) in buffers
+                    .iter_mut()
+                    .enumerate()
+                    .take(1 + usize::from(prop.paired))
+                {
+                    let row = self.method(prop.first + i, buffer, None)?;
+                    successful &= matches!(row.status, Status::Emitted | Status::Partial);
+                    rows.push(row);
+                }
+                if prop.paired {
+                    range.next();
+                }
+                let get = properties::accessor(std::str::from_utf8(&buffers[0])?, "get");
+                let set = properties::accessor(std::str::from_utf8(&buffers[1])?, "set");
+                if successful
+                    && let Some(get) = get
+                    && (!prop.paired || set.is_some())
+                {
+                    writeln!(
+                        out,
+                        "\n    {}\n    {{\n{}{}    }}",
+                        prop.header(model),
+                        get,
+                        set.unwrap_or_default()
+                    )?;
+                } else {
+                    for bytes in buffers {
+                        out.write_all(&bytes)?;
+                    }
+                }
+            } else if let Some((_, text, row)) = staged.take_if(|(i, _, _)| *i == id) {
                 out.write_all(&text)?;
                 rows.push(row);
             } else {

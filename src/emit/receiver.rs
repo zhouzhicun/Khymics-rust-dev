@@ -6,7 +6,7 @@ use super::*;
 /// Follow forward edges while x0 still denotes the incoming address.
 /// Stop each path at an unconditional write. Unknown instructions, escaping
 /// edges, loops and calls before the first overwrite defeat the proof.
-fn unused_on_entry(start: u64, bytes: &[u8]) -> bool {
+fn unused_on_entry(start: u64, bytes: &[u8], terminal: impl Fn(u64) -> bool) -> bool {
     let mut pending = 1u64;
     while pending != 0 {
         let i = pending.trailing_zeros() as usize;
@@ -18,6 +18,11 @@ fn unused_on_entry(start: u64, bytes: &[u8]) -> bool {
             return false;
         };
         let ins = crate::arm64::decode(u32::from_le_bytes(raw.try_into().unwrap()), pc);
+        if let Flow::Call(to) = ins.flow
+            && terminal(to)
+        {
+            continue;
+        }
         let (reads, writes) = ins.register_masks();
         if reads & bit(0) != 0 {
             return false;
@@ -69,6 +74,43 @@ fn unused_on_entry(start: u64, bytes: &[u8]) -> bool {
 }
 
 impl Writer<'_> {
+    // A proven Boolean left in X0 is not an object receiver. Only use
+    // this for a private, nonvirtual member of the current class when the
+    // entry value is dead on every path (including zero-argument throws).
+    pub(super) fn unused_this(&self, s: &Step, id: usize) -> bool {
+        let (Flow::Jump(pc) | Flow::Call(pc)) = s.ins.flow else {
+            return false;
+        };
+        let method = &self.model.md.methods[id];
+        let current = &self.model.md.methods[self.id];
+        if method.flags & 0x57 != 1
+            || current.flags & 16 != 0
+            || method.declaring_type != current.declaring_type
+            || method.generic_container != -1
+            || !method.parameters.is_empty()
+            || !s
+                .read(0)
+                .is_some_and(|v| self.managed_bools.contains(&self.analysis.root(v)))
+            || self.model.return_mask(id) != 0
+            || self.model.unique(pc) != Some(id)
+            || self.model.addresses[id] != Some(pc)
+        {
+            return false;
+        }
+        let d = self.model.typedef(method.declaring_type);
+        if d.generic_container != -1 || d.flags & 0x20 != 0 || d.bitfield & 1 != 0 {
+            return false;
+        }
+        self.model.body(id, 128).is_ok_and(|(start, bytes)| {
+            unused_on_entry(start, bytes, |target| {
+                self.model
+                    .helpers
+                    .get(&target)
+                    .is_some_and(|h| h.args == 0 && h.noreturn())
+            })
+        })
+    }
+
     pub(super) fn elided_receiver(&self, s: &Step, id: usize) -> Option<String> {
         let Flow::Call(target) = s.ins.flow else {
             return None;
@@ -88,6 +130,26 @@ impl Writer<'_> {
             return None;
         }
         let (start, bytes) = self.model.body(id, 128).ok()?;
-        unused_on_entry(start, bytes).then(|| bare(&def.name))
+        unused_on_entry(start, bytes, |_| false).then(|| bare(&def.name))
     }
+}
+
+#[test]
+fn receiver_must_be_dead_even_on_cold_paths() {
+    let bytes = |words: &[u32]| {
+        words
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    // cbz x8,+12 ; mov x0,x1 ; ret ; bl terminal
+    let guarded = bytes(&[0xb4000068, 0xaa0103e0, 0xd65f03c0, 0x94000010]);
+    assert!(unused_on_entry(0x1000, &guarded, |to| to == 0x104c));
+    assert!(!unused_on_entry(0x1000, &guarded, |_| false));
+    assert!(!unused_on_entry(
+        0x1000,
+        &bytes(&[0xaa0003e1, 0xd65f03c0]),
+        |_| false
+    ));
 }

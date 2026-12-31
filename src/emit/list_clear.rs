@@ -181,7 +181,7 @@ fn contains_reference(m: &Model<'_>, ty: i32, budget: &mut usize) -> Option<bool
     Some(false)
 }
 
-fn list_layout(m: &Model<'_>, ty: i32) -> Option<()> {
+pub(super) fn list_layout(m: &Model<'_>, ty: i32) -> Option<i32> {
     let info = m.info(ty as u32)?;
     let owner = info.definition?;
     let d = m.md.types.get(owner as usize)?;
@@ -248,7 +248,7 @@ fn list_layout(m: &Model<'_>, ty: i32) -> Option<()> {
             break;
         }
     }
-    (n == 3).then_some(())
+    (n == 3).then_some(element)
 }
 
 impl Writer<'_> {

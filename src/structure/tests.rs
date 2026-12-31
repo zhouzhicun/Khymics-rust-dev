@@ -2118,7 +2118,7 @@ fn skip_keeps_other_callers_of_shared_targets_and_avoids_dynamic_negation() {
         if fold {
             assert_eq!(
                 out,
-                "    if (!(__r is null)) __a.Read();\nL_3:\n    More();\n"
+                "    if (__r is not null) __a.Read();\nL_3:\n    More();\n"
             );
         } else {
             assert_eq!(out, src);
@@ -2312,4 +2312,68 @@ fn a_shared_literal_edge_can_return_without_materializing_its_result_phi() {
     let out = original(&g, &c, &names, &values).finish();
     assert_eq!(out.matches("Touch();").count(), 1, "{out}");
     assert!(!out.contains("return false;"), "{out}");
+}
+
+#[test]
+fn simple_loop_header_can_be_a_pretest_but_keeps_edge_copies_and_effects() {
+    let (mut g, mut c, v) = graph(&[&[2, 1], &[0], &[3], &[]]);
+    c[0].body.clear();
+    c[0].condition = Some("!(ready)".into());
+    for b in &mut g.blocks {
+        b.phis.clear();
+    }
+    let src = structure(&g, &c, &v);
+    assert!(
+        src.contains("while (ready)") && src.matches("B1;").count() == 1,
+        "{src}"
+    );
+    c[0].body.push("Refresh();".into());
+    let src = structure(&g, &c, &v);
+    assert!(
+        src.contains("while (true)") && src.contains("Refresh();"),
+        "{src}"
+    );
+    c[0].body.clear();
+    g.blocks[2].phis.push(Phi {
+        reg: 0,
+        id: 2,
+        args: vec![(Some(0), 4)],
+    });
+    let src = structure(&g, &c, &v);
+    assert!(
+        src.contains("while (true)") && src.contains("p2 = v0;"),
+        "{src}"
+    );
+}
+#[test]
+fn inverse_of_a_null_pattern_or_boolean_uses_one_test() {
+    for (cond, expected) in [
+        ("v is not null", "if (v is null)"),
+        ("v is null", "if (v is not null)"),
+        ("!(__x0_23)", "if (__x0_23)"),
+        ("a > b", "if (!(a > b))"),
+        ("!(v) && (a)", "if (!(!(v) && (a)))"),
+    ] {
+        let mut out = String::new();
+        Guard {
+            cond,
+            reverse: true,
+        }
+        .emit(&mut out, 0, None);
+        assert_eq!(out.trim(), expected);
+    }
+}
+
+#[test]
+fn only_embed_closed_property_assignments_on_temporaries() {
+    assert!(Writer::embedded(
+        "((global::Game.Panel)(object)(__x0_78)).Active = this;"
+    ));
+    for text in [
+        "((global::Panel)(object)(factory())).Active = this;",
+        "((global::Panel)(object)(__x0_78)).Active = this; Other();",
+        "((global::Panel)(object)(__x0_78)).Active = Get(out var q);",
+    ] {
+        assert!(!Writer::embedded(text));
+    }
 }

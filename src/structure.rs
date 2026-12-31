@@ -94,12 +94,45 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
+    // Only remove a negation on a single Boolean leaf or invert a null
+    // pattern. Relational opposites would mishandle unordered FP operands.
+    fn predicate(self, dst: &mut String) {
+        if !self.reverse {
+            dst.push_str(self.cond);
+            return;
+        }
+        let leaf = |x: &str| {
+            !x.is_empty()
+                && x.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@'))
+        };
+        if let Some(inner) = self
+            .cond
+            .strip_prefix("!(")
+            .and_then(|s| s.strip_suffix(')'))
+            .filter(|x| leaf(x))
+        {
+            dst.push_str(inner);
+            return;
+        }
+        for (suffix, opposite) in [(" is not null", " is null"), (" is null", " is not null")] {
+            if let Some(x) = self.cond.strip_suffix(suffix).filter(|x| leaf(x)) {
+                dst.push_str(x);
+                dst.push_str(opposite);
+                return;
+            }
+        }
+        dst.push_str("!(");
+        dst.push_str(self.cond);
+        dst.push(')');
+    }
+
     fn emit(self, dst: &mut String, depth: usize, exit: Option<&str>) {
         dst.reserve(depth * 4 + self.cond.len() + 9 + exit.map_or(0, |s| s.len() + 1));
         indent(dst, depth);
-        dst.push_str(if self.reverse { "if (!(" } else { "if (" });
-        dst.push_str(self.cond);
-        dst.push_str(if self.reverse { "))" } else { ")" });
+        dst.push_str("if (");
+        self.predicate(dst);
+        dst.push(')');
         if let Some(exit) = exit {
             dst.push(' ');
             dst.push_str(exit);
@@ -856,6 +889,50 @@ impl Writer<'_> {
         Some(*taken)
     }
 
+    // A pure header whose two edges need no copies can become the
+    // loop condition. Back-edge assignments still happen at the latch.
+    fn pretest(&self, head: usize, end: usize, limit: usize) -> Option<Guard<'_>> {
+        if head + 1 >= end || end >= limit || self.inline[head + 1] || self.inline[end] {
+            return None;
+        }
+        let code = &self.codes[head];
+        if !code.body.is_empty()
+            || code.exit.is_some()
+            || code.switch.is_some()
+            || !code.external.is_empty()
+            || code.metadata_guard
+            || code.class_guard
+            || code.reload_guard
+        {
+            return None;
+        }
+        let blocks = self.graph.blocks;
+        let [yes, no] = blocks[head].edges.as_slice() else {
+            return None;
+        };
+        let body = &blocks[head + 1];
+        let after = &blocks[end];
+        if body
+            .phis
+            .iter()
+            .chain(&after.phis)
+            .any(|p| p.reg != crate::graph::MEM)
+        {
+            return None;
+        }
+        let reverse = if *yes == body.start && *no == after.start {
+            false
+        } else if *no == body.start && *yes == after.start {
+            true
+        } else {
+            return None;
+        };
+        Some(Guard {
+            cond: code.condition.as_deref()?,
+            reverse,
+        })
+    }
+
     fn region(&mut self, mut i: usize, r: Region) {
         let d = r.depth;
         let g = self.graph;
@@ -876,17 +953,31 @@ impl Writer<'_> {
                     while after < r.end && self.inline[after] {
                         after += 1;
                     }
+                    let mut opening = String::from("while (");
+                    // An intervening private throw/return already inlined at
+                    // its uses is not the physical post-loop continuation.
+                    let start = if i + 1 < end
+                        && let Some(guard) = self.pretest(i, after, r.end)
+                    {
+                        guard.predicate(&mut opening);
+                        i + 1
+                    } else {
+                        opening.push_str("true");
+                        i
+                    };
+                    opening.push(')');
                     if matches!(
                         self.style,
                         Style::Guarded | Style::Forward | Style::Cascade | Style::Brief
                     ) {
-                        line(&mut self.out, d, "while (true) {");
+                        opening.push_str(" {");
+                        line(&mut self.out, d, &opening);
                     } else {
-                        line(&mut self.out, d, "while (true)");
+                        line(&mut self.out, d, &opening);
                         line(&mut self.out, d, "{");
                     }
                     self.region(
-                        i,
+                        start,
                         Region {
                             end,
                             then: Some(i),

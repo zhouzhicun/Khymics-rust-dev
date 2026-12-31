@@ -432,7 +432,7 @@ impl Writer<'_> {
             .md
             .images
             .get(*model.image_of_type.get(m.declaring_type as usize)?)?;
-        if crate::model::user_image(&image.name) {
+        if crate::model::user_image(&image.name) && model.projected_property(id).is_none() {
             return None;
         }
         let owner = exact::public_type(d)?;

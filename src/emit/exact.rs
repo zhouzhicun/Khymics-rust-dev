@@ -157,3 +157,12 @@ impl Writer<'_> {
         Some(())
     }
 }
+
+// Global qualification avoids shadowing by System.Object, System.Random
+// and project namespaces. Keep aliases and generic arguments elsewhere.
+pub(super) fn external_type(d: &TypeDef) -> Option<String> {
+    if d.namespace == "UnityEngine" || d.namespace.starts_with("UnityEngine.") {
+        return public_type(d);
+    }
+    None
+}

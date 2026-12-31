@@ -1,8 +1,81 @@
-// A direct call to a closed generic may put the last parameter in S0/D0
+// A direct call to a closed generic may put its last integer argument in S0/D0
 // or a homogeneous set of FP lanes. The open signature reads an X register
 // there instead, incorrectly treating the hidden MethodInfo* as a value.
 use super::*;
 use crate::graph::V0;
+
+pub(super) struct History<'a> {
+    pub local: &'a [Step],
+    pub earlier: &'a [Step],
+}
+
+// A vector move has no scalar width of its own. Follow only whole V
+// copies to an exact incoming scalar formal. SSA identity excludes a
+// clobber or phi, including copies saved across calls in V8..V15.
+fn scalar_forward(
+    m: &Model<'_>,
+    caller: usize,
+    earlier: &[Step],
+    mut r: u8,
+    mut id: Id,
+    bits: u8,
+) -> Option<()> {
+    let mut earlier = earlier.iter().rev().take(256);
+    for _ in 0..8 {
+        let def = earlier.find(|s| s.written(r) == Some(id))?;
+        let [dst, src] = def.ins.operands.as_slice() else {
+            return None;
+        };
+        if def.ins.mnemonic != "mov"
+            || !dst.ends_with(".16b")
+            || !src.ends_with(".16b")
+            || reg(dst)? != r
+        {
+            return None;
+        }
+        r = reg(src)?;
+        id = def.read(r)?;
+        if id == Id::from(r) {
+            let (_, _, ty) = m
+                .abi_inputs(m.md.methods.get(caller)?)
+                .find(|&(arg, _, _)| arg == r)?;
+            let t = m.info(ty as u32)?;
+            return (!t.by_ref && matches!((t.kind, bits), (12, 32) | (13, 64))).then_some(());
+        }
+    }
+    None
+}
+
+fn scalar_definition(step: &Step, r: u8, bits: u8) -> Option<Id> {
+    let p = if bits == 32 { 's' } else { 'd' };
+    let dst = step.ins.operands.first()?;
+    // LDP has two independent scalar destinations. The second is not
+    // a use of the first, and an overlapping pair is unpredictable.
+    if step.ins.mnemonic == "ldp" {
+        let other = step.ins.operands.get(1)?;
+        let (a, b) = (reg(dst)?, reg(other)?);
+        if step.ins.op != Op::Load
+            || a == b
+            || (r != a && r != b)
+            || !dst.starts_with(p)
+            || !other.starts_with(p)
+            || crate::stack::layout(&step.ins)? != (i64::from(bits) / 8, 2)
+        {
+            return None;
+        }
+        return step.written(r);
+    }
+    // MOVI Dn,#0 defines +0 in either scalar view.
+    let zero = step.ins.word == 0x2f00e400 | u32::from(r - V0);
+    if reg(dst) != Some(r)
+        || !(zero
+            || (dst.starts_with(p)
+                && matches!(step.ins.op, Op::Float | Op::Copy | Op::Load | Op::Select)))
+    {
+        return None;
+    }
+    step.written(r)
+}
 
 struct Binding {
     hidden: u8,
@@ -24,21 +97,10 @@ impl Analysis {
         if !matches!(bits, 32 | 64) || !(1..=4).contains(&count) {
             return None;
         }
-        let p = if bits == 32 { 's' } else { 'd' };
         (V0..V0 + count)
             .map(|r| {
                 let step = prior.iter().rev().find(|s| s.written(r).is_some())?;
-                let dst = step.ins.operands.first()?;
-                // MOVI Dn,#0 defines +0 in either scalar view.
-                let zero = step.ins.word == 0x2f00e400 | u32::from(r - V0);
-                if reg(dst) != Some(r)
-                    || !(zero
-                        || (dst.starts_with(p)
-                            && matches!(step.ins.op, Op::Float | Op::Copy | Op::Load | Op::Select)))
-                {
-                    return None;
-                }
-                Some((r, step.written(r)?))
+                Some((r, scalar_definition(step, r, bits)?))
             })
             .collect()
     }
@@ -48,7 +110,7 @@ impl Analysis {
         m: &Model<'_>,
         caller: usize,
         call: &Step,
-        prior: &[Step],
+        history: History<'_>,
         facts: &Facts,
         uses: &[u32],
     ) -> Option<Binding> {
@@ -63,7 +125,12 @@ impl Analysis {
         let spec = *facts.specs.get(&method)?;
         let mid = *facts.methods.get(&method)?;
         let open = m.md.methods.get(mid)?;
-        let last = m.info(open.parameters.last()?.type_index as u32)?;
+        // X(hidden) is the final open integer argument. A following
+        // scalar suffix uses V0.. and shifts up when that argument closes
+        // to a float. An earlier HFA or stack argument is not this ABI.
+        let index = (hidden as usize).checked_sub(usize::from(open.flags & 16 == 0))?;
+        let last = m.info(open.parameters.get(index)?.type_index as u32)?;
+        let trailing = u8::try_from(open.parameters.len().checked_sub(index + 1)?).ok()?;
         if !matches!(last.kind, 0x13 | 0x1e)
             || last.by_ref
             || m.helpers.contains_key(&target)
@@ -72,13 +139,14 @@ impl Analysis {
             || m.native.method_spec(spec)? as usize != mid
             || m.unique_spec(target)? != spec
             || m.unique(target)? != mid
-            || m.param_mask(open) != bit(hidden + 1) - 1
-            || open.parameters.len() + usize::from(open.flags & 16 == 0) != hidden as usize + 1
-            || m.abi_inputs(open).last()?.0 != hidden
+            || trailing >= 8
+            || m.param_mask(open) != (bit(hidden + 1) - 1) | ((bit(trailing) - 1) << V0)
+            || m.abi_inputs(open).nth(hidden as usize)?.0 != hidden
             || (0..hidden).any(|r| call.read(r).is_none())
         {
             return None;
         }
+        let prior = history.local;
         let prior = &prior[prior.len().saturating_sub(24)..];
         let start = prior
             .iter()
@@ -112,16 +180,25 @@ impl Analysis {
                 return None;
             }
         }
-        let ty = sig.parameters.last()?.type_index;
+        let ty = sig.parameters.get(index)?.type_index;
         let (bits, count) = match m.info(ty as u32)?.kind {
             12 => (32, 1),
             13 => (64, 1),
             _ => m.hfa(ty)?,
         };
-        if m.param_mask(&sig) != (bit(hidden) - 1) | ((bit(count) - 1) << V0)
+        // Existing readers must keep the same scalar view. Do not
+        // reinterpret S as D, split an aggregate or spill onto the stack.
+        let lanes = trailing + count;
+        if lanes > 8
+            || m.param_mask(&sig) != (bit(hidden) - 1) | ((bit(lanes) - 1) << V0)
             || sig.parameters.len() != open.parameters.len()
-            || m.abi_inputs(&sig).last()?.0 != V0
-            || (V0..V0 + count).any(|r| call.read(r).is_some())
+            || m.abi_inputs(&sig).nth(hidden as usize)?.0 != V0
+            || open.parameters[index + 1..].iter().any(|p| {
+                !m.info(p.type_index as u32)
+                    .is_some_and(|t| !t.by_ref && matches!((t.kind, bits), (12, 32) | (13, 64)))
+            })
+            || (V0..V0 + trailing).any(|r| call.read(r).is_none())
+            || (V0 + trailing..V0 + lanes).any(|r| call.read(r).is_some())
         {
             return None;
         }
@@ -136,7 +213,15 @@ impl Analysis {
                 self.reference_access(m, call.read(r)?, t)?;
             }
         }
-        let inputs = Self::float_inputs(prior, bits, count)?;
+        let mut inputs = Vec::with_capacity(count as usize);
+        for r in V0 + trailing..V0 + lanes {
+            let def = prior.iter().rev().find(|s| s.written(r).is_some())?;
+            let id = def.written(r)?;
+            if scalar_definition(def, r, bits).is_none() {
+                scalar_forward(m, caller, history.earlier, r, id, bits)?;
+            }
+            inputs.push((r, id));
+        }
         Some(Binding {
             hidden,
             method,
@@ -152,11 +237,12 @@ impl Analysis {
         m: &Model<'_>,
         caller: usize,
         call: &mut Step,
-        prior: &[Step],
+        history: History<'_>,
         facts: &Facts,
         uses: &mut [u32],
-    ) -> Option<u8> {
-        let b = self.fp_binding(m, caller, call, prior, facts, uses)?;
+    ) -> Option<(u8, u8)> {
+        let b = self.fp_binding(m, caller, call, history, facts, uses)?;
+        let start = b.inputs.first()?.0;
         call.inputs.retain(|&(r, _)| r != b.hidden);
         uses[b.method as usize] -= 1;
         for (reg, id) in b.inputs {
@@ -164,6 +250,32 @@ impl Analysis {
             uses[id as usize] += 1;
         }
         self.specialized.insert(call.ins.pc, (b.sig, b.suffix));
-        Some(b.bits)
+        Some((b.bits, start))
+    }
+}
+
+#[test]
+fn paired_scalar_definitions_are_width_and_destination_specific() {
+    let observes = |word, bits, r| {
+        let bytes = [word, 0xd65f03c0u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+        let def = &g.steps[0];
+        let actual = scalar_definition(def, r, bits);
+        if actual.is_some() {
+            assert_eq!(actual, def.written(r));
+        }
+        actual.is_some()
+    };
+    for (opcode, bits) in [(0x2d400500, 32), (0x6d400500, 64)] {
+        // ldp s0,s1 or d0,d1,[x8]
+        assert!(observes(opcode, bits, V0));
+        assert!(observes(opcode, bits, V0 + 1));
+        assert!(!observes(opcode, 96 - bits, V0 + 1));
+        assert!(!observes(opcode, bits, V0 + 2));
+        assert!(!observes(opcode & !0x400, bits, V0)); // overlapping destinations
+        assert!(!observes(opcode & !0x0040_0000, bits, V0 + 1)); // STP reads its operands
     }
 }
