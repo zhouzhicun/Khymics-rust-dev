@@ -41,28 +41,6 @@ fn chain(prior: &[Step], call: &Step, hidden: u8, uses: &[u32]) -> Option<Chain>
     })
 }
 
-// A missing FP input must have an explicit local scalar definition. No
-// reaching into a previous block, vector lane or unknown call clobber.
-fn float_inputs(prior: &[Step], bits: u8, count: u8) -> Option<Vec<(u8, Id)>> {
-    if !matches!(bits, 32 | 64) || !(1..=4).contains(&count) {
-        return None;
-    }
-    let p = if bits == 32 { 's' } else { 'd' };
-    (V0..V0 + count)
-        .map(|r| {
-            let step = prior.iter().rev().find(|s| s.written(r).is_some())?;
-            let dst = step.ins.operands.first()?;
-            if !dst.starts_with(p)
-                || reg(dst) != Some(r)
-                || !matches!(step.ins.op, Op::Float | Op::Copy | Op::Load)
-            {
-                return None;
-            }
-            Some((r, step.written(r)?))
-        })
-        .collect()
-}
-
 impl Analysis {
     pub(in crate::infer) fn direct_context(
         &mut self,
@@ -147,7 +125,7 @@ impl Analysis {
                 {
                     return None;
                 }
-                float_inputs(prior, bits, count)?
+                Self::float_inputs(prior, bits, count)?
             };
             let same_reference = reference(m, m.info(closed.parameters.last()?.type_index as u32)?);
             Some((c, closed, extra, same_reference))

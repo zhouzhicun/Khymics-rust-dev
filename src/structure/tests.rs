@@ -2160,3 +2160,96 @@ fn reversed_skip_preserves_crossed_parallel_copies_and_last_use_label() {
         "    if (!(Observe())) (p2, p1) = (p1, p2);\n    else {\n        (p2, p1) = (fresh(), v2);\n    }\n    Consume(p2, p1);\n"
     );
 }
+
+#[test]
+fn scheduled_null_tests_keep_the_assignment_on_the_short_circuit_edge() {
+    for case in 0..18 {
+        let (mut g, mut c, values) = graph(&[&[3, 1], &[3, 2], &[], &[]]);
+        for i in [1, 3] {
+            g.blocks[i].phis.clear();
+        }
+        c[0].condition = Some("__x1_10 is null".into());
+        c[1].condition = Some("__x2_11 is null".into());
+        c[1].body = vec!["__x2_11 = Read(__x1_10);".into()];
+        let mut text = String::from(
+            "    if (__x1_10 is null) goto L_3;\n    __x2_11 = Read(__x1_10);\n    if (__x2_11 is null) goto L_3;\n    Work();\n",
+        );
+        match case {
+            1 => g.blocks[1].preds.push(2),
+            2 => g.blocks[1].edges[0] = 0,
+            3 | 4 => g.blocks[if case == 3 { 1 } else { 3 }].phis.push(Phi {
+                reg: 1,
+                id: 0,
+                args: vec![],
+            }),
+            5 => text = text.replace("Read(", "Other("),
+            6 => text = text.replace("    __x2", "    Extra();\n    __x2"),
+            7 => c[1].class_guard = true,
+            8 => c[1].body.push("Extra();".into()),
+            9 => text = text.replacen("goto L_3;", "throw error;", 1),
+            10 => {
+                text = text.replace(
+                    "if (__x2_11 is null) goto L_3;",
+                    "if (__x2_11 is null) throw error;",
+                )
+            }
+            11 => {
+                c[0].condition = Some("__x1_10 == null".into());
+                text = text.replace("__x1_10 is null", "__x1_10 == null");
+            }
+            12 => {
+                c[1].body = vec!["__x3_12 = Read(__x1_10);".into()];
+                text = text.replace("__x2_11 =", "__x3_12 =");
+            }
+            13 => {
+                c[1].body = vec!["__x2_11 = ref Read(__x1_10);".into()];
+                text = text.replace("= Read", "= ref Read");
+            }
+            14 => {
+                c[1].body = vec!["__x2_11 = Read(__x1_10); // effect".into()];
+                text = text.replace("10);", "10); // effect");
+            }
+            15 => {
+                c[1].body = vec!["__x2_property = Read(__x1_10);".into()];
+                c[1].condition = Some("__x2_property is null".into());
+                text = text.replace("__x2_11", "__x2_property");
+            }
+            16 => {
+                c[1].condition = Some("__x2_11 == null".into());
+                text = text.replace("__x2_11 is null", "__x2_11 == null");
+            }
+            17 => {
+                c[1].condition = Some("__x2_11 is not null".into());
+                text = text.replace("__x2_11 is null", "__x2_11 is not null");
+            }
+            _ => (),
+        }
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &EdgeValues::new(),
+        };
+        let mut w = detached_writer(&view, &c, &values);
+        w.labels[3] = 2;
+        let mut plan = skip::Plan::default();
+        plan.begin(0, 0, 1, false);
+        plan.begin(text.find("    if (__x2").unwrap(), 1, 1, false);
+        let end = text.len();
+        text.push_str("L_2:\n    More();\nL_3:\n    return;\n");
+        plan.label(&w, 2, &text, end);
+        let result = plan.apply(text.clone());
+        if case == 0 {
+            assert_eq!(
+                result,
+                "    if (__x1_10 is null || (__x2_11 = Read(__x1_10)) is null) goto L_3;\n    Work();\nL_2:\n    More();\nL_3:\n    return;\n"
+            );
+        } else if case == 17 {
+            assert_eq!(
+                result,
+                "    if (__x1_10 is null || (__x2_11 = Read(__x1_10)) is not null) goto L_3;\n    Work();\nL_2:\n    More();\nL_3:\n    return;\n"
+            );
+        } else {
+            assert_eq!(result, text, "case {case}");
+        }
+    }
+}

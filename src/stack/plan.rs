@@ -585,6 +585,15 @@ impl Scan {
             };
             self.highest_escape = Some((*ptr).max(self.highest_escape.unwrap_or(i64::MIN)));
             if slot.blocked || slot.sites.iter().any(|s| s.load(g)) {
+                // A copied frame pointer can alias application data. Even
+                // after the call becomes register-only, retain the separate
+                // unwind proof for dead, plain nonvolatile reloads. Never
+                // use it to elide stores or promote application slots.
+                if let Some((m, _)) = managed
+                    && let Some(offsets) = self.frame_offsets(g, m)
+                {
+                    self.dead_restores(g, plan, &offsets);
+                }
                 return;
             }
         }

@@ -64,29 +64,36 @@ fn copy(word: u32) -> bool {
     word == 0xd503201f || word & 0x7fe0_ffe0 == 0x2a00_03e0 || null_context(word)
 }
 
-// A skipped constructor must consist entirely of a null MethodInfo
-// assignment and an unconditional transfer. Keep the actual destination
-// so each intermediate method can be checked against the next parent.
-fn forwarding_target(m: &Model<'_>, id: usize) -> Option<u64> {
+// A skipped constructor must contain only a transfer to its parent,
+// optionally clearing X1 first. A bare B is valid only if the destination
+// cannot observe any incoming MethodInfo.
+fn forwarding_target(m: &Model<'_>, id: usize, context_dead: bool) -> Option<u64> {
     let (pc, body) = m.body(id, 2).ok()?;
-    if m.unique(pc) != Some(id)
-        || body.len() != 8
-        || !null_context(u32::from_le_bytes(body[..4].try_into().ok()?))
-    {
+    if m.unique(pc) != Some(id) {
         return None;
     }
-    let tail = u32::from_le_bytes(body[4..].try_into().ok()?);
-    match crate::arm64::decode(tail, pc + 4).flow {
+    let (pc, last) = match body.as_chunks::<4>() {
+        ([tail], []) if context_dead => (pc, tail),
+        ([first, tail], []) if null_context(u32::from_le_bytes(*first)) => (pc + 4, tail),
+        _ => return None,
+    };
+    match crate::arm64::decode(u32::from_le_bytes(*last), pc).flow {
         Flow::Jump(addr) => Some(addr),
         _ => None,
     }
 }
 
 fn empty_thunk(m: &Model<'_>, id: usize, addr: u64) -> Option<()> {
-    (forwarding_target(m, id)? == addr).then_some(())
+    (forwarding_target(m, id, false)? == addr).then_some(())
 }
 
-fn inlined_parent(m: &Model<'_>, mut child: u32, target: &MethodDef, addr: u64) -> Option<()> {
+fn inlined_parent(
+    m: &Model<'_>,
+    mut child: u32,
+    target: &MethodDef,
+    addr: u64,
+    context_dead: bool,
+) -> Option<()> {
     let mut expected = None;
     for _ in 0..8 {
         let derived = m.md.types.get(child as usize)?;
@@ -112,7 +119,7 @@ fn inlined_parent(m: &Model<'_>, mut child: u32, target: &MethodDef, addr: u64) 
         if expected.is_some_and(|pc| m.unique(pc) != Some(id) || m.addresses[id] != Some(pc)) {
             return None;
         }
-        let next = forwarding_target(m, id)?;
+        let next = forwarding_target(m, id, context_dead)?;
         // Optimizers can thread several tail jumps to the same final
         // ancestor. Still check each skipped constructor independently.
         if next == addr && direct_base(m, owner, target).is_some() {
@@ -187,14 +194,53 @@ impl Writer<'_> {
             || s.read(0).map(|id| self.analysis.root(id)) != Some(0)
             || m.unique(addr) != Some(target)
             || m.addresses.get(target) != Some(&Some(addr))
-            || direct_base(m, caller.declaring_type, callee).is_none()
             || s.outputs
                 .iter()
                 .any(|&(r, v)| r != MEM && self.g.uses[v as usize] != 0)
         {
             return false;
         }
-        empty_chain(m, target, addr).is_some()
+        let child = caller.declaring_type;
+        if empty_chain(m, target, addr).is_none() {
+            return false;
+        }
+        if direct_base(m, child, callee).is_some() {
+            return true;
+        }
+        if m.typedef(callee.declaring_type).generic_container >= 0 {
+            return self
+                .fixed_parent_context(s)
+                .and_then(|spec| self.closed_parent(child, addr, spec))
+                .is_some();
+        }
+        // Every skipped frame is a pure transfer. The ultimate target's
+        // entire chain was checked above, so it cannot read X1 either.
+        inlined_parent(m, child, callee, addr, true).is_some()
+    }
+
+    // Managed call masks do not include MethodInfo. Recover its last
+    // definition only along an unbroken straight-line suffix of this block.
+    fn fixed_parent_context(&self, call: &Step) -> Option<u32> {
+        if self.g.steps.get(self.at)?.ins.pc != call.ins.pc
+            || self.g.index.contains_key(&call.ins.pc)
+        {
+            return None;
+        }
+        for step in self.g.steps[..self.at].iter().rev().take(24) {
+            if step.ins.flow != Flow::Next {
+                return None;
+            }
+            if let Some(id) = step.written(1) {
+                if !self.facts.fixed_specs.contains(&id) || self.g.uses[id as usize] != 0 {
+                    return None;
+                }
+                return self.facts.specs.get(&id).copied();
+            }
+            if self.g.index.contains_key(&step.ins.pc) {
+                break;
+            }
+        }
+        None
     }
 
     // Match the original SSA definitions, including through X-register
@@ -378,20 +424,19 @@ impl Writer<'_> {
                             self.forwarded_arguments(s, &closed)?
                         }
                     } else {
-                        if arity == 0 && zero {
+                        let bare = i == 0 && matches!(s.ins.flow, Flow::Jump(_));
+                        if !zero
+                            && (!bare && matches!(s.ins.flow, Flow::Jump(_))
+                                || !Graph::ignores_context(m, addr, hidden))
+                        {
+                            return None;
+                        }
+                        if arity == 0 && (zero || bare) {
                             direct_base(m, caller.declaring_type, target).or_else(|| {
-                                inlined_parent(m, caller.declaring_type, target, addr)
+                                inlined_parent(m, caller.declaring_type, target, addr, !zero)
                             })?;
                         } else {
                             direct_base(m, caller.declaring_type, target)?;
-                            if !zero {
-                                if i != 0 && matches!(s.ins.flow, Flow::Jump(_)) {
-                                    return None;
-                                }
-                                if !Graph::ignores_context(m, addr, hidden) {
-                                    return None;
-                                }
-                            }
                         }
                         self.forwarded_arguments(s, target)?
                     };

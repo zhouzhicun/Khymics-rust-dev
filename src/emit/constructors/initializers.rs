@@ -1,6 +1,6 @@
 //! Class export can express effects before the base call on the actual
 //! field declarations. Keep the method body intact unless the complete
-//! block consists of proven field values in declaration order.
+//! block consists of proven field values whose evaluation order can be preserved.
 use super::*;
 
 // Do not allow a general C# expression here. In particular an identifier
@@ -56,6 +56,49 @@ fn constant(kind: u8, value: &str) -> Option<String> {
     }
 }
 
+// The optimizer may group independent scalar stores out of declaration
+// order. Never move a store across a reference initialization, allocation
+// or literal resolution. Track physical overlap separately from ordinals.
+#[derive(Default)]
+struct StoreOrder {
+    ranges: std::collections::BTreeMap<i64, i64>,
+    last_effect: Option<u32>,
+    highest: Option<u32>,
+}
+
+impl StoreOrder {
+    fn record(&mut self, field: u32, start: i64, end: i64, scalar: bool) -> Option<()> {
+        if start < 16
+            || end <= start
+            || self.last_effect.is_some_and(|i| field <= i)
+            || !scalar && self.highest.is_some_and(|i| field <= i)
+            || self
+                .ranges
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &e)| start < e)
+        {
+            return None;
+        }
+        if !scalar {
+            self.last_effect = Some(field);
+        }
+        self.highest = self.highest.max(Some(field));
+        self.ranges.insert(start, end);
+        Some(())
+    }
+}
+
+// Keep declaration staging when the native jump bypassed a forwarding
+// parent to reach the final RET. A direct RET alone is not a forwarder.
+pub(super) fn has_empty_forwarder(m: &Model<'_>, child: u32, target: usize, addr: u64) -> bool {
+    match empty_chain(m, target, addr) {
+        None => false,
+        Some(0) => inlined_parent(m, child, &m.md.methods[target], addr, true).is_some(),
+        Some(_) => true,
+    }
+}
+
 impl Writer<'_> {
     pub(in crate::emit) fn pre_base_initializers(&self, codes: &[Code]) -> Option<Initializers> {
         let m = self.model;
@@ -88,7 +131,7 @@ impl Writer<'_> {
         // Prefer verified field declarations even when a parent's
         // entire forwarding chain has already been reduced to RET.
         if !(tail == "Native.Constructor(this); return;"
-            || tail == "return;" && empty_chain(m, target_id, *addr)? > 0)
+            || tail == "return;" && has_empty_forwarder(m, ctor.declaring_type, target_id, *addr))
             || last.ins.flow != Flow::Jump(*addr)
             || last.read(0).map(|v| self.analysis.root(v)) != Some(0)
             || code.exit.is_some()
@@ -109,7 +152,7 @@ impl Writer<'_> {
             .find(|s| s.written(1).is_some())?;
         if null_context(x1.ins.word) {
             direct_base(m, ctor.declaring_type, target)
-                .or_else(|| inlined_parent(m, ctor.declaring_type, target, *addr))?;
+                .or_else(|| inlined_parent(m, ctor.declaring_type, target, *addr, false))?;
         } else {
             // A generic constructor may be shared by unrelated classes.
             // Match both its method and the full closed parent arguments.
@@ -145,16 +188,12 @@ impl Writer<'_> {
         let mut values = Initializers::new();
         let mut declarations = self.decls.lines();
         let mut lines = code.body.iter();
+        let mut order = StoreOrder::default();
         let mut end = 16i64;
         let mut record = |name: &str, value: &str, allocated: Option<Id>| {
             let &(n, f) = names.get(name)?;
             let info = m.info(f.type_index as u32)?;
-            if info.by_ref
-                || info.attributes & 0x50 != 0
-                || values
-                    .last_key_value()
-                    .is_some_and(|(&prior, _)| prior >= n)
-            {
+            if info.by_ref || info.attributes & 0x50 != 0 || values.contains_key(&n) {
                 return None;
             }
             let offset = m.native.field_offset(ctor.declaring_type, n)? as i64;
@@ -162,7 +201,7 @@ impl Writer<'_> {
                 let store = stores.next()?;
                 let (width, count) = crate::stack::layout(&store.ins)?;
                 remaining = width.checked_mul(count as i64)?;
-                if offset < end || self.analysis.receiver_offset(store)? != offset {
+                if self.analysis.receiver_offset(store)? != offset {
                     return None;
                 }
             } else if offset != end {
@@ -174,6 +213,12 @@ impl Writer<'_> {
             }
             remaining -= width;
             end = offset.checked_add(width)?;
+            order.record(
+                n,
+                offset,
+                end,
+                allocated.is_none() && matches!(info.kind, 2 | 4..=13),
+            )?;
             let text = if let Some(id) = allocated {
                 let actual = m.info(self.analysis.ty(id)? as u32)?;
                 if !crate::infer::reference(m, actual)
@@ -243,7 +288,23 @@ impl Writer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::constant;
+    use super::{StoreOrder, constant};
+
+    #[test]
+    fn reordered_scalars_cannot_cross_effects_or_overlap() {
+        let mut order = StoreOrder::default();
+        assert!(order.record(1, 20, 24, true).is_some());
+        assert!(order.record(0, 16, 20, false).is_none());
+        assert!(order.record(0, 16, 20, true).is_some());
+        assert!(order.record(3, 24, 32, false).is_some());
+        assert!(order.record(2, 32, 36, true).is_none());
+        assert!(order.record(6, 40, 44, true).is_some());
+        assert!(order.record(5, 36, 42, true).is_none());
+        assert!(order.record(5, 42, 46, true).is_none());
+        assert!(order.record(5, 36, 40, true).is_some());
+        assert!(order.record(4, 32, 36, true).is_some());
+        assert!(order.record(7, 44, 48, false).is_some());
+    }
 
     #[test]
     fn initializer_constants_are_width_checked_and_cannot_capture_locals() {

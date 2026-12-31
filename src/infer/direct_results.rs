@@ -1,6 +1,7 @@
 //! A shared generic implementation address identifies the method definition,
 //! not its type arguments. A local load of the corresponding MethodInfo in
 //! the trailing integer register can supply that missing evidence.
+mod floating;
 use super::*;
 use crate::{graph::bit, metadata::MethodDef};
 
@@ -302,6 +303,7 @@ impl Analysis {
             return;
         }
         let mut floating = Vec::new();
+        let mut fp_uses = Vec::new();
         for block in &g.blocks {
             for i in block.ops.clone() {
                 let (earlier, rest) = g.steps.split_at_mut(i);
@@ -309,10 +311,23 @@ impl Analysis {
                 if matches!(step.ins.flow, Flow::Jump(pc) if g.index.contains_key(&pc)) {
                     continue;
                 }
-                if !facts.fixed_specs.is_empty()
-                    && self.direct_context(m, step, &earlier[block.ops.start..], facts, &mut g.uses)
-                {
-                    continue;
+                if !facts.fixed_specs.is_empty() {
+                    let prior = &earlier[block.ops.start..];
+                    if let Some(bits) = self.direct_fp(m, caller, step, prior, facts, &mut g.uses) {
+                        // The open prototype cannot describe these readers.
+                        fp_uses.extend(
+                            step.inputs
+                                .iter()
+                                .filter(|(r, _)| {
+                                    (crate::graph::V0..crate::graph::V0 + 4).contains(r)
+                                })
+                                .map(|&(_, v)| (v, bits)),
+                        );
+                        continue;
+                    }
+                    if self.direct_context(m, step, prior, facts, &mut g.uses) {
+                        continue;
+                    }
                 }
                 let Some(PairSignature {
                     extra,
@@ -346,7 +361,7 @@ impl Analysis {
         // Demand analysis walks the graph once for all candidates. The exact
         // MethodInfo gives us the type. Every live result must agree with it,
         // including uses reached through scalar copies and phi nodes.
-        let widths = crate::graph::scalar::scalar_views(g, m, caller);
+        let widths = crate::graph::scalar::scalar_views_with(g, m, caller, fp_uses);
         for (i, owner, signature, suffix) in floating {
             let step = &g.steps[i];
             if fp_result_matches(m, g, step, &signature, &widths) {
@@ -623,6 +638,97 @@ mod tests {
         assert!(!borrow(0x6b0, 0, nop, init, 0, 4, reference)); // open receiver
         assert!(!borrow(0x6b0, 0, nop, init, 1, 3, reference)); // uncertain return
         assert!(!borrow(0x6b0, 0, nop, init, 1, 4, 0x0a0000)); // integer out
+    }
+
+    #[test]
+    fn direct_float_needs_matching_entry_spec_and_local_width() {
+        use crate::graph::V0;
+        let site = |method, fixed, receiver, definition, branch| {
+            let mut input = fixture(method, 0x6b0);
+            input.elf[0x6b8..0x6c0].copy_from_slice(&0x0c0000u64.to_le_bytes());
+            input.elf[0x530..0x538].copy_from_slice(&5u64.to_le_bytes());
+            input.elf[0x538..0x540].copy_from_slice(&0x800u64.to_le_bytes());
+            for (i, addr) in [0x680u64, 0x690, 0x6a0, 0x6b0, 0x740]
+                .into_iter()
+                .enumerate()
+            {
+                input.elf[0x800 + 8 * i..0x808 + 8 * i].copy_from_slice(&addr.to_le_bytes());
+            }
+            input.elf[0x748..0x750].copy_from_slice(&0x020000u64.to_le_bytes());
+            let mut m = Model::load(&input).unwrap();
+            m.md.types[0].byval_type = 0;
+            m.md.types[0].generic_container = if method { -1 } else { 0 };
+            m.md.types[0].bitfield = 0;
+            m.md.generic_containers = vec![GenericContainer {
+                owner: 0,
+                is_method: method,
+                parameter_start: 0,
+                parameter_count: 1,
+            }];
+            m.md.generic_parameters = vec![GenericParameter {
+                owner: 0,
+                number: 0,
+                name: "T".into(),
+                constraint_start: 0,
+                constraint_count: 0,
+                flags: 0,
+            }];
+            let f = &mut m.md.methods[0];
+            f.flags = 6;
+            f.generic_container = if method { 0 } else { -1 };
+            f.return_type = 4;
+            f.parameters[0].type_index = 2;
+            let caller = f.owned_signature();
+            m.md.methods.push(caller);
+            // ldr x1,[x2]; <scalar definition>; bl/b 0x4108
+            let bytes = [0xf9400041u32, definition, branch, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let mut g = Graph::build(0x4000, &bytes, |_| 3, 1).unwrap();
+            let hidden = g.steps[0].written(1).unwrap();
+            let mut facts = Facts::default();
+            facts.specs.insert(hidden, 0);
+            facts.methods.insert(hidden, 0);
+            if fixed {
+                facts.fixed_specs.insert(hidden);
+            }
+            let mut a = Analysis {
+                tags: vec![Tag::Unknown; g.uses.len()],
+                ..Default::default()
+            };
+            a.track(&g);
+            a.tags[0] = Tag::Value(receiver);
+            let old = g.uses.clone();
+            a.direct_pairs(&mut g, &m, 1, &facts);
+            if let Some((sig, suffix)) = a.specialized.get(&0x4008) {
+                assert_eq!(sig.parameters[0].type_index, 3);
+                assert_eq!(suffix, if method { "<float>" } else { "" });
+                assert_eq!(g.steps[2].read(1), None);
+                let v = g.steps[1].written(V0).unwrap();
+                assert_eq!(g.steps[2].read(V0), Some(v));
+                let mut wanted = old;
+                wanted[hidden as usize] -= 1;
+                wanted[v as usize] += 1;
+                assert_eq!(wanted, g.uses);
+                true
+            } else {
+                assert_eq!(old, g.uses);
+                assert_eq!(g.steps[2].read(1), Some(hidden));
+                false
+            }
+        };
+        let single = 0x1e204020; // fmov s0,s1
+        for method in [false, true] {
+            for branch in [0x94000040, 0x14000040] {
+                assert!(site(method, true, 1, single, branch));
+                assert!(!site(method, false, 1, single, branch));
+                assert!(!site(method, true, 1, 0x1e604020, branch)); // fmov d0,d1
+                assert!(!site(method, true, 1, 0xd503201f, branch)); // no definition
+                assert!(!site(method, true, 1, single, branch - 2)); // same MethodDef, wrong entry
+            }
+        }
+        assert!(!site(false, true, 0, single, 0x94000040)); // no class arguments
     }
 
     #[test]

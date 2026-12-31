@@ -480,7 +480,10 @@ impl<'a> Writer<'a> {
         consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
         consumed.extend(analysis.shared_results.values().map(|b| b.metadata));
         consumed.extend(analysis.predicates.values().map(|b| b.metadata));
-        let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
+        let mut lookup = analysis.folded_lookups(g, model, &facts, &consumed);
+        lookup
+            .guards
+            .extend(analysis.virtual_guards(g, model, &consumed));
         consumed.extend(lookup.retired.iter().copied());
         let cursors = cursors::plan(g, model, &analysis, &mut consumed);
         let mut decls = String::new();
@@ -2663,6 +2666,36 @@ impl<'a> Writer<'a> {
             {
                 if bytes == 16 && ins.operands[n].starts_with('q') {
                     self.vector_defs.insert(id);
+                }
+                // A proven dispatch still observes the receiver here.
+                // Never move its null check across another argument read.
+                if !self.lookup.guards.is_empty()
+                    && self.lookup.guards.contains(&id)
+                    && let Some(object) = s.read(base).map(|v| self.analysis.root(v))
+                {
+                    if self.analysis.checked_receiver(
+                        self.g,
+                        self.g.blocks.partition_point(|b| b.ops.end <= self.at),
+                        object,
+                    ) {
+                        // Private header reads used to materialize a dynamic
+                        // temporary. Count only the minimum declaration and
+                        // assignment text, excluding receiver and indentation.
+                        let saved = "dynamic __x0_0;\n__x0_0 = Native.ldr8();".len();
+                        c.vector_savings = c.vector_savings.saturating_add(saved as u16);
+                        continue;
+                    }
+                    if self
+                        .analysis
+                        .ty(object)
+                        .and_then(|t| self.model.info(t as u32))
+                        .is_some_and(|ty| crate::infer::reference(self.model, ty))
+                    {
+                        c.body.push(format!(
+                            "if ({baseval} is null) throw new System.NullReferenceException();"
+                        ));
+                        continue;
+                    }
                 }
                 // The real managed call/access is emitted at its use site.
                 // No unresolved operation is attributed to these proven reads.

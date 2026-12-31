@@ -2929,3 +2929,79 @@ fn static_reference_arguments_require_a_matching_byref_and_bound_target() {
         assert!(bad.contains("Native.ldr8"), "{bad}");
     }
 }
+
+#[test]
+fn private_virtual_header_preserves_the_position_of_its_null_fault() {
+    const CLASS: u32 = 0xf9400008; // ldr x8,[x0]
+    const FIELD: u32 = 0xb940100a; // ldr w10,[x0,#16]
+    const PAIR: u32 = 0xa9538909; // ldp x9,x2,[x8,#312]
+    const CALL: u32 = 0xd63f0120;
+    const RET: u32 = 0xd65f03c0;
+    let render = |code: &[u32]| {
+        let input = example(code);
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.flags = 0x81;
+        d.vtable_start = 0;
+        d.vtable_count = 1;
+        m.md.vtable_methods = vec![1];
+        m.md.methods[0].flags = 0x446;
+        m.md.methods[0].slot = 0;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let guard = "if (this is null) throw new System.NullReferenceException();";
+    let src = render(&[CLASS, FIELD, PAIR, CALL, RET]);
+    assert!(
+        src.contains(guard) && src.contains("this.Do(") && !src.contains("Native.ldr8"),
+        "{src}"
+    );
+    assert!(src.find(guard).unwrap() < src.find("this.Field").unwrap());
+    let adjacent = render(&[CLASS, PAIR, CALL, RET]);
+    assert!(
+        !adjacent.contains(guard) && !adjacent.contains("Native.ldr8"),
+        "{adjacent}"
+    );
+    for seq in [
+        &[CLASS, FIELD, 0xaa0803ec, PAIR, CALL, RET][..], // extra use of the header
+        &[CLASS, FIELD, PAIR, 0xaa0903ec, CALL, RET],     // escaping target
+        &[CLASS, FIELD, 0xa9538509, CALL, RET],           // missing MethodInfo companion
+        &[CLASS, FIELD, PAIR, 0xd63f0140, RET],           // other call target
+        &[CLASS, FIELD, PAIR, 0xaa0103e0, CALL, RET],     // different receiver
+        &[CLASS + 0x400, FIELD, PAIR, CALL, RET],         // not the header
+    ] {
+        let src = render(seq);
+        assert!(
+            !src.contains(guard) && src.contains("Native.ldr8"),
+            "{seq:x?} {src}"
+        );
+    }
+}
+
+#[test]
+fn repeated_virtual_dispatch_accounts_for_the_entire_class_pointer() {
+    let render = |extra| {
+        let input = example(&[
+            0xaa0003f4, // mov x20,x0
+            0xf9400293, // ldr x19,[x20]
+            0xa9538a69, 0xd63f0120, // ldp x9,x2,[x19,#312]; blr x9
+            extra, 0xaa1403e0, 0x528000e1, // restore receiver and set second argument
+            0xa9538a69, 0xd63f0120, 0xd65f03c0,
+        ]);
+        let mut m = Model::load(&input).unwrap();
+        m.md.types[0].vtable_start = 0;
+        m.md.types[0].vtable_count = 1;
+        m.md.vtable_methods = vec![0x60000001];
+        m.md.methods[0].flags = 0x46;
+        m.md.methods[0].slot = 0;
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    let src = render(0xd503201f);
+    assert_eq!(src.matches("this.Do(").count(), 2, "{src}");
+    assert_eq!(src.matches("is null").count(), 1, "{src}");
+    assert!(!src.contains("Native.ldr8"), "{src}");
+    let escaped = render(0xaa1303ec); // mov x12,x19
+    assert!(
+        escaped.contains("Native.ldr8(this)") && !escaped.contains("is null"),
+        "{escaped}"
+    );
+}

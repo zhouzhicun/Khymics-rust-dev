@@ -13,6 +13,7 @@ pub(crate) struct LookupPlan {
     pub fallthrough: Vec<bool>,
     pub redirect: HashMap<usize, usize>,
     pub silent: HashSet<usize>,
+    pub guards: HashSet<Id>,
     pub retired: HashSet<Id>,
 }
 
@@ -30,6 +31,7 @@ struct Region {
     join: usize,
     count: usize,
     class: Option<usize>,
+    guard: Option<Id>,
     pair: Id,
     interface: Option<Id>,
     extra: Vec<Id>,
@@ -177,6 +179,7 @@ impl Analysis {
             plan.silent.insert(block.ops.end - 1);
             plan.silent.insert(region.count);
             plan.silent.extend(region.class);
+            plan.guards.extend(region.guard);
             plan.retired.insert(region.pair);
             plan.retired.extend(region.interface);
             plan.retired.extend(region.extra);
@@ -524,13 +527,20 @@ impl Analysis {
                         || (extra.contains(&v) && facts.specs.contains_key(&v))
                 })
         });
-        let class = (safe && g.uses[klass as usize] == uses.get(&klass).copied().unwrap_or(0) + 1)
-            .then_some(class_pos);
+        // All uses must belong to the verified lookup, including the
+        // count read in the header block. Preserve the original fault
+        // before an independent argument read unless all incoming paths
+        // already establish non-nullness of this exact SSA receiver.
+        let private = g.uses[klass as usize] == uses.get(&klass).copied().unwrap_or(0) + 1;
+        let class = (safe && private).then_some(class_pos);
+        let guard = (private && !safe && g.steps[class_pos].ins.word & 0xffff_fc00 == 0xf940_0000)
+            .then_some(klass);
         Some(Region {
             inner,
             join,
             count,
             class,
+            guard,
             pair: p.id,
             extra,
             interface: (local(interface) && find(interface).is_some()).then_some(interface),

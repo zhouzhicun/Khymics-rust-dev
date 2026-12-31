@@ -95,6 +95,136 @@ fn size_leaf(bytes: &[u8], offset: i64) -> bool {
     bytes[..4] == ldr.to_le_bytes() && bytes[4..] == 0xd65f03c0u32.to_le_bytes()
 }
 
+// Interface dispatch is already bound to an exact declaration and a
+// closed signature. Preserve static interface dispatch even if the SSA
+// temporary is dynamic or its runtime class implements Item explicitly.
+fn item_shape(owner: &str, set: bool, slot: u16) -> Option<usize> {
+    if slot != u16::from(set) {
+        return None;
+    }
+    match owner {
+        "IList`1" => Some(1),
+        "IReadOnlyList`1" if !set => Some(1),
+        "IDictionary`2" => Some(2),
+        "IReadOnlyDictionary`2" if !set => Some(2),
+        _ => None,
+    }
+}
+
+impl Writer<'_> {
+    fn interface_item(
+        &self,
+        s: &Step,
+        id: usize,
+        receiver: &str,
+        args: &[String],
+        set: bool,
+        discard: &str,
+    ) -> Option<String> {
+        let model = self.model;
+        let f = model.md.methods.get(id)?;
+        let d = model.typedef(f.declaring_type);
+        let pc = s.ins.pc;
+        let arity = item_shape(&d.name, set, f.slot)?;
+        if !matches!(s.ins.flow, Flow::CallIndirect | Flow::JumpIndirect)
+            || self.analysis.calls.get(&pc) != Some(&id)
+            || d.flags & 0xa0 != 0xa0
+            || d.bitfield & 1 != 0
+            || f.flags & 0x440 != 0x440
+            || d.namespace != "System.Collections.Generic"
+            || !matches!(
+                model.image(id),
+                "mscorlib.dll" | "System.Private.CoreLib.dll"
+            )
+            || args.len() != 1 + usize::from(set)
+            || s.read(1).is_none()
+        {
+            return None;
+        }
+        let ty = self.analysis.ty(s.read(0)?)?;
+        let t = model.info(ty as u32)?;
+        if t.by_ref
+            || t.kind != 0x15
+            || t.definition != Some(f.declaring_type)
+            || !crate::layout::closed_element(model, t)
+        {
+            return None;
+        }
+        let types = crate::layout::arguments(model, t, d)?;
+        let (sig, suffix) = self.analysis.specialized.get(&pc)?;
+        let c = model
+            .md
+            .generic_containers
+            .get(d.generic_container as usize)?;
+        if types.len() != arity
+            || !suffix.is_empty()
+            || sig.declaring_type != f.declaring_type
+            || sig.parameters.len() != args.len()
+        {
+            return None;
+        }
+        let variable = |idx: i32, pos: usize| {
+            let v = model.info(idx as u32)?;
+            (v.kind == 0x13 && !v.by_ref && v.data == u64::from(c.parameter_start) + pos as u64)
+                .then_some(())
+        };
+        let parameter = f.parameters[0].type_index;
+        let key = if arity == 1 {
+            let index = model.info(parameter as u32)?;
+            if index.by_ref || index.kind != 8 {
+                return None;
+            }
+            parameter
+        } else {
+            variable(parameter, 0)?;
+            types[0]
+        };
+        if sig.parameters[0].type_index != key {
+            return None;
+        }
+        let element = types[arity - 1];
+        if set {
+            variable(f.parameters[1].type_index, arity - 1)?;
+            if sig.parameters[1].type_index != element || s.read(2).is_none() {
+                return None;
+            }
+        } else {
+            variable(f.return_type, arity - 1)?;
+            if sig.return_type != element {
+                return None;
+            }
+        }
+        // Keep conversions in their original evaluation order and avoid
+        // invoking a dynamic binder on an explicitly implemented interface.
+        let convert = |ty: i32, expr: &str| {
+            let t = model.info(ty as u32)?;
+            let name = model.ty(ty);
+            if t.by_ref || name == "dynamic" {
+                return None;
+            }
+            if matches!(t.kind, 4..=11) {
+                Some(format!("unchecked(({name})({expr}))"))
+            } else if crate::infer::reference(model, t) {
+                if expr == "0" {
+                    return Some(format!("({name})null"));
+                }
+                Some(format!("({name})({expr})"))
+            } else {
+                None
+            }
+        };
+        let index = convert(key, &args[0])?;
+        let owner = model.ty(ty);
+        let target = format!("((global::System.Collections.Generic.{owner})({receiver}))[{index}]");
+        if set {
+            let value = convert(element, &args[1])?;
+            Some(format!("{target} = {value}"))
+        } else {
+            Some(format!("{discard}{target}"))
+        }
+    }
+}
+
 impl Writer<'_> {
     pub(super) fn accessor(
         &self,
@@ -173,6 +303,9 @@ impl Writer<'_> {
         } else {
             ""
         };
+        if name == "Item" && d.flags & 0x20 != 0 && !args.is_empty() {
+            return self.interface_item(s, id, receiver, args, set, discard);
+        }
         if text {
             let kind = |i: usize| {
                 self.model
@@ -385,5 +518,24 @@ mod text_tests {
             .as_deref(),
             Some("s.Length = n")
         );
+    }
+}
+
+#[cfg(test)]
+mod item_tests {
+    use super::item_shape;
+    #[test]
+    fn item_slots_are_relative_and_read_only_interfaces_have_no_setter() {
+        for (owner, arity) in [("IList`1", 1), ("IDictionary`2", 2)] {
+            assert_eq!(item_shape(owner, false, 0), Some(arity));
+            assert_eq!(item_shape(owner, true, 1), Some(arity));
+            assert_eq!(item_shape(owner, true, 0), None);
+            assert_eq!(item_shape(owner, false, 1), None);
+        }
+        for name in ["IReadOnlyList`1", "IReadOnlyDictionary`2"] {
+            assert!(item_shape(name, false, 0).is_some());
+            assert_eq!(item_shape(name, true, 1), None);
+        }
+        assert_eq!(item_shape("Collection`1", false, 0), None);
     }
 }

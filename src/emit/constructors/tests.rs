@@ -533,7 +533,7 @@ fn object_allocation_must_match_the_exact_public_root_constructor() {
 
 #[test]
 fn generic_base_needs_exact_method_and_identical_closed_type_arguments() {
-    let run = |arg: u64, target: u64, fixed: bool, visibility: u16| {
+    let run = |arg: u64, target: u64, fixed: bool, visibility: u16, words: &[u32], leaf: u32| {
         let mut data = image(THUNK);
         // Native parent is TypeDef 0. Its closed TypeInfo (index 19)
         // and its MethodSpec own separate one-element type lists.
@@ -552,6 +552,7 @@ fn generic_base_needs_exact_method_and_identical_closed_type_arguments() {
         ] {
             data.elf[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
+        data.elf[0x1c0..0x1c4].copy_from_slice(&leaf.to_le_bytes());
         let mut m = model(&data);
         m.md.types[1].parent_type = 19;
         m.md.types[1].method_start = 0;
@@ -567,8 +568,7 @@ fn generic_base_needs_exact_method_and_identical_closed_type_arguments() {
         m.md.methods[0].declaring_type = 1;
         m.md.methods[1].declaring_type = 0;
         m.md.methods[1].flags = visibility;
-        let words = [0xf9400041u32, THUNK[1]]; // ldr x1,[x2]; b parent
-        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
         let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
         let id = g.steps[0].written(1).unwrap();
         let mut f = crate::usage::Facts::default();
@@ -580,21 +580,58 @@ fn generic_base_needs_exact_method_and_identical_closed_type_arguments() {
         let a = crate::infer::Analysis::new(&g, &m, 0, &f);
         crate::emit::render(&m, &g, 0, f, a).unwrap().0
     };
-    let ok = run(0x810, 1, true, 0x1884);
+    let initialize =
+        |arg, target, fixed, vis| run(arg, target, fixed, vis, &[0xf9400041u32, THUNK[1]], 0);
+    let ok = initialize(0x810, 1, true, 0x1884);
     assert!(
         ok.contains(" : base()") && !ok.contains("Native.Constructor"),
         "{ok}"
     );
     for bad in [
-        run(0x800, 1, true, 0x1884),
-        run(0x810, 0, true, 0x1884),
-        run(0x810, 1, false, 0x1884),
-        run(0x810, 1, true, 0x1881),
+        initialize(0x800, 1, true, 0x1884),
+        initialize(0x810, 0, true, 0x1884),
+        initialize(0x810, 1, false, 0x1884),
+        initialize(0x810, 1, true, 0x1881),
     ] {
         assert!(
             !bad.contains(" : base()") && bad.contains("Native.Constructor"),
             "{bad}"
         );
+    }
+
+    // Blindly moving the parent call ahead of a store is invalid. Its entire
+    // implementation must return without effects, with the correct context.
+    let stores = [0xf9400041, 0xb900101f, 0x1400002e];
+    let ret = 0xd65f03c0;
+    let ok = run(0x810, 1, true, 0x1884, &stores, ret);
+    assert!(
+        !ok.contains("Native.Constructor") && ok.contains("Native.str"),
+        "{ok}"
+    );
+    for bad in [
+        run(0x800, 1, true, 0x1884, &stores, ret),
+        run(0x810, 0, true, 0x1884, &stores, ret),
+        run(0x810, 1, false, 0x1884, &stores, ret),
+        run(0x810, 1, true, 0x1881, &stores, ret),
+        run(0x810, 1, true, 0x1884, &stores, 0xb9001001),
+        run(
+            0x810,
+            1,
+            true,
+            0x1884,
+            &[0xf9400041, 0xb900101f, THUNK[0], 0x1400002d],
+            ret,
+        ),
+        run(
+            0x810,
+            1,
+            true,
+            0x1884,
+            &[0xf9400041, 0x14000001, 0xb900101f, 0x1400002d],
+            ret,
+        ),
+    ] {
+        assert!(bad.contains("Native.Constructor"), "{bad}");
     }
 }
 
@@ -1294,5 +1331,100 @@ fn forwarding_chain_requires_every_intermediate_constructor() {
         run(THUNK[0], THUNK[0], true, 0x14000001),
     ] {
         assert!(bad.contains("Native.Constructor"), "{bad}");
+    }
+}
+
+#[test]
+fn inlined_empty_parent_must_end_in_an_effect_free_ancestor() {
+    let run = |parent: [u32; 2], leaf: u32, private: bool| {
+        let mut data = image(parent);
+        data.elf[0x1c0..0x1c4].copy_from_slice(&leaf.to_le_bytes());
+        let mut m = model(&data);
+        m.md.types[0].byval_type = 16;
+        let mut child = m.md.types[0].clone();
+        child.method_start = 2;
+        child.parent_type = 16;
+        m.md.types.push(child);
+        m.image_of_type.push(0);
+        let mut ctor = m.md.methods[0].clone();
+        ctor.declaring_type = 2;
+        m.md.methods.push(ctor);
+        m.addresses.push(Some(0x4160));
+        m.address_map
+            .insert(0x4160, crate::model::AddressMethods::Single(2));
+        if parent == THUNK && !private {
+            assert_eq!(
+                initializers::has_empty_forwarder(&m, 2, 1, 0x41c0),
+                leaf == 0xd65f03c0
+            );
+            // A direct RET alone doesn't justify changing the field form.
+            assert!(!initializers::has_empty_forwarder(&m, 0, 1, 0x41c0));
+        }
+        if private {
+            m.md.methods[0].flags = 0x1881;
+        }
+        let bytes: Vec<_> = [0xb900101f, THUNK[0], 0x14000016]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let g = Graph::build(0x4160, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let f = crate::usage::Facts::default();
+        let a = crate::infer::Analysis::new(&g, &m, 2, &f);
+        crate::emit::render(&m, &g, 2, f, a).unwrap().0
+    };
+    let ret = 0xd65f03c0;
+    let ok = run(THUNK, ret, false);
+    assert!(
+        !ok.contains("Native.Constructor") && ok.contains("Native.str"),
+        "{ok}"
+    );
+    for bad in [
+        run(THUNK, 0xb9001001, false),
+        run(THUNK, ret, true),
+        run([0xb9001001, THUNK[1]], ret, false),
+        run([THUNK[0], 0x1400002e], ret, false),
+    ] {
+        assert!(bad.contains("Native.Constructor"), "{bad}");
+    }
+}
+
+#[test]
+fn bare_transfer_needs_a_dead_context_and_the_complete_thunk() {
+    for (code, expected) in [
+        (&[0x14000030u32][..], Some(0x41c0)),
+        (&[0x94000030], None), // BL also changes the return address
+        (&[0x14000030, 0xd503201f], None),
+        (&[0xb9001001, THUNK[1]], None),
+    ] {
+        let input = extended(code);
+        let m = model(&input);
+        assert_eq!(forwarding_target(&m, 0, true), expected);
+        assert_eq!(forwarding_target(&m, 0, false), None);
+    }
+}
+
+#[test]
+fn declaration_staging_can_sort_disjoint_scalar_stores_only() {
+    let words = [
+        0x52800068, 0xb9001408, 0x528000a8, 0xb9001008, THUNK[0], 0x1400002b,
+    ];
+    let mut input = extended(&words);
+    input.elf[0x6f4..0x6f8].copy_from_slice(&20u32.to_le_bytes());
+    let mut m = with_int(&input);
+    m.md.methods[0].parameters.clear();
+    let mut field = m.md.fields[0].clone();
+    field.name = "Other".into();
+    m.md.fields.push(field);
+    m.md.types[0].field_count = 2;
+    let (values, text) = staged(&m, &words);
+    assert_eq!(
+        values,
+        Initializers::from([(0, "5".into()), (1, "3".into())]),
+        "{text}"
+    );
+    for bad in [0xb9001408, 0xf9000808, 0xb9001001, 0xb9001028] {
+        let mut mutated = words;
+        mutated[3] = bad;
+        assert!(staged(&m, &mutated).0.is_empty(), "{bad:x}");
     }
 }

@@ -161,6 +161,12 @@ fn a_potentially_throwing_load_retains_the_original_receiver_check() {
     let p = custom(|words| words.insert(4, 0xf94002ec), true, true, 302);
     assert!(!p.redirect.is_empty());
     assert!(!p.silent.contains(&2));
+    assert_eq!(p.guards.len(), 1);
+
+    // A second user of the class still needs its actual value.
+    let shared = custom(|words| words.insert(4, 0xf940010c), true, true, 302);
+    assert!(!shared.redirect.is_empty());
+    assert!(!shared.silent.contains(&2) && shared.guards.is_empty());
 }
 
 #[test]

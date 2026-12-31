@@ -76,12 +76,32 @@ impl std::ops::Deref for AddressMethods {
     }
 }
 
+/// Both IL2CPP table indices are u32. A shared native entry can still have
+/// one MethodDef while being unsuitable to prove an exact instantiation.
+/// MAX is not a row index in a table with a u32 count.
+#[derive(Clone, Copy)]
+struct Specialization {
+    method: u32,
+    spec: u32,
+}
+
+impl Specialization {
+    fn merge(&mut self, other: Self) {
+        if self.method != other.method {
+            self.method = u32::MAX;
+        }
+        if self.spec != other.spec {
+            self.spec = u32::MAX;
+        }
+    }
+}
+
 // Build both indexes from the final entry points. The lookup must preserve
 // definition order for aliases. The upper bound must also include generic
 // bodies that were not selected as representatives of their definition.
 fn address_indexes(
     addresses: &[Option<u64>],
-    specializations: &HashMap<u64, usize>,
+    specializations: &HashMap<u64, Specialization>,
     parallel: bool,
 ) -> (HashMap<u64, AddressMethods>, Vec<u64>) {
     let count = addresses.iter().flatten().count();
@@ -118,7 +138,8 @@ fn address_indexes(
 #[test]
 fn shared_and_specialized_bodies_constrain_both_address_indexes() {
     let addresses = [Some(0x180), None, Some(0x100), Some(0x180), Some(0x180)];
-    let specs = HashMap::from([(0x140, 0), (0x180, 2), (0x120, usize::MAX)]);
+    let specs =
+        HashMap::from([0x140, 0x180, 0x120].map(|pc| (pc, Specialization { method: 0, spec: 1 })));
     let verify = |parallel| {
         let (map, bounds) = address_indexes(&addresses, &specs, parallel);
         assert_eq!(map.len(), 2);
@@ -222,7 +243,7 @@ pub struct Model<'a> {
     pub(crate) reference_owners: Vec<u8>,
     callback_names: HashMap<u32, OnceLock<Vec<bool>>>,
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
-    specializations: HashMap<u64, usize>,
+    specializations: HashMap<u64, Specialization>,
     static_sources: HashMap<u32, u64>,
     pub(crate) property_sources: HashMap<u32, u64>,
     pub(crate) getter_cache: GetterCache,
@@ -581,10 +602,15 @@ impl<'a> Model<'a> {
                         *source = 0;
                     }
                 }
-                let existing = specializations.entry(addr).or_insert(id);
-                if *existing != id {
-                    *existing = usize::MAX
-                }
+                // link_generics obtains the definition from a u32 row.
+                let entry = Specialization {
+                    method: id as u32,
+                    spec,
+                };
+                specializations
+                    .entry(addr)
+                    .and_modify(|s: &mut Specialization| s.merge(entry))
+                    .or_insert(entry);
             })
         };
         let scan = || crate::helpers::discover(elf, &native);
@@ -739,12 +765,17 @@ impl<'a> Model<'a> {
             && !self.specializations.contains_key(&target)
             && !self.helpers.contains_key(&target)
     }
+    pub(crate) fn unique_spec(&self, addr: u64) -> Option<u32> {
+        let s = self.specializations.get(&addr)?;
+        (s.spec != u32::MAX && self.unique(addr) == Some(s.method as usize)).then_some(s.spec)
+    }
+
     pub fn unique(&self, addr: u64) -> Option<usize> {
         match (
             self.address_map.get(&addr).map(AddressMethods::as_slice),
-            self.specializations.get(&addr).copied(),
+            self.specializations.get(&addr).map(|s| s.method as usize),
         ) {
-            (None, Some(id)) if id != usize::MAX => Some(id),
+            (None, Some(id)) if id != u32::MAX as usize => Some(id),
             (Some([id]), other) if other.is_none_or(|x| x == *id) => Some(*id),
             _ => None,
         }
@@ -1413,7 +1444,13 @@ mod abi_tests {
         assert_eq!(m.static_source(11, addr), Some(0x5000));
         assert_eq!(m.static_source(12, addr), None);
         assert_eq!(m.static_source(13, addr), None);
-        m.specializations.insert(addr, usize::MAX);
+        m.specializations.insert(
+            addr,
+            Specialization {
+                method: u32::MAX,
+                spec: 0,
+            },
+        );
         assert_eq!(m.static_source(11, addr), None);
         m.specializations.remove(&addr);
         m.address_map.insert(addr, AddressMethods::Single(1));
@@ -1427,9 +1464,19 @@ mod abi_tests {
         let addr = 0x4010;
         m.address_map.insert(addr, AddressMethods::Single(1));
         assert_eq!(m.unique(addr), Some(1));
-        m.specializations.insert(addr, 1);
+        m.specializations
+            .insert(addr, Specialization { method: 1, spec: 0 });
         assert_eq!(m.unique(addr), Some(1));
-        m.specializations.insert(addr, 2);
+        assert_eq!(m.unique_spec(addr), Some(0));
+        m.specializations
+            .get_mut(&addr)
+            .unwrap()
+            .merge(Specialization { method: 1, spec: 7 });
+        assert_eq!(m.unique(addr), Some(1));
+        assert_eq!(m.unique_spec(addr), None);
+        m.specializations
+            .insert(addr, Specialization { method: 2, spec: 0 });
+        assert_eq!(m.unique_spec(addr), None);
         assert_eq!(m.unique(addr), None);
         m.specializations.remove(&addr);
         let ids = m.address_map.get_mut(&addr).unwrap();

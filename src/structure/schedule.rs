@@ -307,6 +307,11 @@ impl<'a> Candidate<'a> {
                         depth,
                         reverse,
                     } => {
+                        if skips.paired() {
+                            result.push_str(&w.out[at..pos]);
+                            at = pos;
+                            skips.combine(&w, &result);
+                        }
                         skips.begin(result.len() + (pos - at), owner, depth, reverse);
                     }
                     Mark::Guard { target, padding } if !expansions.is_empty() => {
@@ -363,6 +368,7 @@ impl<'a> Candidate<'a> {
         } else {
             append(0, w.out.len(), &w.marks);
         }
+        skips.combine(&w, &result);
         debug_assert_eq!(result.len(), bytes);
         #[cfg(test)]
         assert_eq!(expected, Shape::text(&result));

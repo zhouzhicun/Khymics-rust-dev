@@ -39,6 +39,17 @@ pub(crate) fn scalar_views(
     m: &Model<'_>,
     method: usize,
 ) -> std::collections::HashMap<Id, u8> {
+    scalar_views_with(g, m, method, Vec::new())
+}
+
+/// Additional observations come from closed direct call signatures. They
+/// must participate in the same width and use-count checks as all readers.
+pub(crate) fn scalar_views_with(
+    g: &Graph,
+    m: &Model<'_>,
+    method: usize,
+    mut pending: Vec<(Id, u8)>,
+) -> std::collections::HashMap<Id, u8> {
     use std::collections::HashMap;
     let shape = |ty: i32| {
         let t = m.info(ty as u32)?;
@@ -52,7 +63,6 @@ pub(crate) fn scalar_views(
         }
     };
     let ret = shape(m.md.methods[method].return_type);
-    let mut pending = Vec::new();
     let mut copies = HashMap::new();
     for step in &g.steps {
         let observe = |start: Reg, (bits, n): (u8, u8), todo: &mut Vec<(Id, u8)>| {

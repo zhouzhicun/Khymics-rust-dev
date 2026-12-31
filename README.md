@@ -529,6 +529,14 @@ bin=./target/release/khymics
 - [构造器](src/emit/constructors.rs)逐级检查无副作用的父类转发，最多检查八层。泛型父类的初始化要求类型实参与构造器上下文一致，写入的字段、顺序和宽度都能对应到声明。
 - [短分支](src/structure/skip.rs)确认另一臂没有外部入口，并逐项核对分支条件与合流边上的赋值后，才把跳过该臂的 goto 改写为 if/else。
 
+### 调用点、对象头与条件求值
+
+- [闭合泛型调用](src/infer/direct_results/floating.rs)核对唯一的 MethodSpec、形参布局、末尾隐藏参数和同一基本块内的浮点寄存器定义。末尾形参具体化为浮点数或同构浮点聚合时，SSA 使用对应的 S 或 D 寄存器。共享入口无法确定实参时保留原调用。[栈计划](src/stack/plan.rs)独立核验无后续用途的非易失寄存器恢复。
+- [虚表读取](src/infer/indirect/headers.rs)逐条比对接收者、目标、槽位、伴随的 MethodInfo 和对象头的所有用途。[接口查找](src/infer/lookup.rs)也检查每个用途。若其他参数的读取可能先抛出异常，且无法证明接收者已经过空值检查，就在原位置保留显式判空。类指针还有其他用途时保留读取。
+- [接口索引器](src/emit/property.rs)要求核心库接口、属性行、方法槽和闭合签名一致。按接口类型访问元素，支持显式实现，避免对动态对象直接调用属性访问器。
+- [构造器](src/emit/constructors.rs)检查转发目标、隐藏参数是否被读取、泛型父类身份和初始化次序。只有互不重叠的纯常量写入才允许在同一段内按字段声明排序。
+- [短路条件](src/structure/skip.rs)在同一出口的两次条件跳转之间允许一条 SSA 局部赋值。只在右侧求值，保留涉及的读取、异常顺序和跳转目标。第二个块有其他入口或条件需要动态布尔转换时放弃合并。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

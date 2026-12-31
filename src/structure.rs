@@ -32,7 +32,8 @@ pub(crate) struct Code {
     pub class_guard: bool,
     pub reload_guard: bool,
     pub indexed_marks: u8,
-    /// Bytes removed by a reference store through an inferred array field.
+    /// Flexible layout credit from an inferred array store or a private
+    /// dispatch read. Compare early and late spending on guard expansion.
     pub vector_savings: u16,
     /// Lower bound on removed text available for spelling out short exits.
     pub folded_bytes: u16,

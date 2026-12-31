@@ -392,7 +392,7 @@ impl Scan {
         }
     }
 
-    fn dead_restores(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>; 20]) {
+    pub(super) fn dead_restores(&self, g: &Graph, plan: &mut Plan, offsets: &[Option<i64>; 20]) {
         let Some(sp) = self.call_sp.filter(|sp| *sp < 0 && *sp % 16 == 0) else {
             return;
         };

@@ -1,23 +1,175 @@
-//! A guard can skip a short straight-line arm after layout. Only
+//! A guard can skip a short straight-line arm after layout or share a
+//! short-circuit condition with the next guard on its false edge. Only
 //! consider genuine branch and label events in final schedule order.
 //! The scheduled interval must still be the complete arm on the other
 //! edge, without intervening labels or scope boundaries. Incoming
 //! assignments at the join must agree with each edge independently.
 use super::*;
 
+#[derive(Clone, Copy)]
+struct GuardSite {
+    start: usize,
+    owner: usize,
+    depth: u8,
+    reverse: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
-    pending: Option<(usize, usize, u8, bool)>,
+    previous: Option<GuardSite>,
+    pending: Option<GuardSite>,
     edits: Vec<(usize, usize, String, usize)>,
 }
 impl Plan {
     pub fn begin(&mut self, start: usize, owner: usize, depth: u8, reverse: bool) {
-        self.pending = Some((start, owner, depth, reverse));
+        self.previous = self.pending.replace(GuardSite {
+            start,
+            owner,
+            depth,
+            reverse,
+        });
     }
-    pub fn label(&mut self, w: &Writer<'_>, index: usize, src: &str, end: usize) {
-        let Some((start, owner, d, reverse)) = self.pending.take() else {
+    pub fn paired(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    // A short-circuit test can contain a single local assignment on its
+    // right. Delay this until both transfers have actually been printed:
+    // the layout winner may already have expanded one into a throw.
+    pub fn combine(&mut self, w: &Writer<'_>, src: &str) {
+        let (Some(a), Some(b)) = (self.previous.take(), self.pending) else {
             return;
         };
+        let (first, second) = (a.owner, b.owner);
+        if a.reverse || b.reverse || a.depth != b.depth || b.start <= a.start || first == second {
+            return;
+        }
+        let g = w.graph;
+        let block = &g.blocks[second];
+        let [to, fall] = g.blocks[first].edges.as_slice() else {
+            return;
+        };
+        let [target, other] = block.edges.as_slice() else {
+            return;
+        };
+        if *fall != block.start
+            || target != to
+            || target == other
+            || to == fall
+            || block.preds != [first]
+            || block.switch.is_some()
+        {
+            return;
+        }
+        let c = &w.codes[second];
+        let [stmt] = c.body.as_slice() else { return };
+        if c.class_guard
+            || c.metadata_guard
+            || c.exit.is_some()
+            || c.switch.is_some()
+            || stmt.len() > 120
+            || !Writer::embedded(stmt)
+        {
+            return;
+        }
+        let Some(assign) = stmt.strip_suffix(';') else {
+            return;
+        };
+        let Some((name, value)) = assign.split_once(" = ") else {
+            return;
+        };
+        // Only merge an SSA register temporary. A property read after
+        // an assignment can run a getter or yield a different value.
+        let Some((reg, id)) = name.strip_prefix("__x").and_then(|s| s.split_once('_')) else {
+            return;
+        };
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !number(reg) || !number(id) {
+            return;
+        }
+        let Some(right) = c.condition.as_deref() else {
+            return;
+        };
+        let Some(cond) = right.strip_prefix(name) else {
+            return;
+        };
+        let Some(left) = w.codes[first].condition.as_deref() else {
+            return;
+        };
+        // Pattern tests produce built-in bool even when the local is
+        // dynamic. Never turn a dynamic equality or truth test into ||.
+        if !matches!(cond, " is null" | " is not null")
+            || !cascade::predicate(left, true)
+            || value.trim_start().starts_with("ref ")
+            || value.contains("out var ")
+        {
+            return;
+        }
+        let Some(&join) = g.index.get(to) else { return };
+        if w.labels[join] < 2
+            || block
+                .phis
+                .iter()
+                .chain(&g.blocks[join].phis)
+                .any(|p| p.reg != crate::graph::MEM)
+        {
+            return;
+        }
+        let depth = usize::from(a.depth);
+        let jump = format!("goto L_{to:X};");
+        let start = a.start;
+        let mut check = String::new();
+        Guard {
+            cond: left,
+            reverse: false,
+        }
+        .emit(&mut check, depth, Some(&jump));
+        line(&mut check, depth, stmt);
+        if check.len() != b.start - start {
+            return;
+        }
+        Guard {
+            cond: right,
+            reverse: false,
+        }
+        .emit(&mut check, depth, Some(&jump));
+        if !src.get(start..).is_some_and(|s| s.starts_with(&check)) {
+            return;
+        }
+        let mut replacement = String::new();
+        Guard {
+            cond: &format!("{left} || ({assign}){cond}"),
+            reverse: false,
+        }
+        .emit(&mut replacement, depth, Some(&jump));
+        // Limit the line to 120 columns plus the newline.
+        if replacement.len() <= 121 && replacement.len() < check.len() {
+            self.edits
+                .push((start, start + check.len(), replacement, depth * 4));
+            self.pending = None;
+        }
+    }
+
+    pub fn label(&mut self, w: &Writer<'_>, index: usize, src: &str, end: usize) {
+        let Some(site) = self.pending else { return };
+        // First try to eliminate the last jump and possibly its label.
+        // If this failed, the last pair might still share a destination.
+        let count = self.edits.len();
+        self.skip_arm(w, index, src, end, site);
+        if self.edits.len() == count {
+            self.combine(w, &src[..end]);
+        }
+        self.previous = None;
+        self.pending = None;
+    }
+
+    fn skip_arm(&mut self, w: &Writer<'_>, index: usize, src: &str, end: usize, site: GuardSite) {
+        let GuardSite {
+            start,
+            owner,
+            depth: d,
+            reverse,
+        } = site;
         let g = w.graph;
         let depth = usize::from(d);
         let b = &g.blocks[owner];

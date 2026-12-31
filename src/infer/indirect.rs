@@ -1,5 +1,6 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
+mod headers;
 mod loop_slot;
 mod outgoing;
 mod scheduled;
