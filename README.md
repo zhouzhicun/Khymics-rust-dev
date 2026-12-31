@@ -392,6 +392,13 @@ bin=./target/release/khymics
 - [局部异常处理](src/emit/catch/local.rs)对照空值检查、受保护调用和处理程序的出口。只有正常执行、跳过调用与处理后继续这三条路径在同一位置汇合，且后续使用的值已验证时，才在原保护范围内生成 `try/catch`。
 - [共享异常出口的布局](src/structure/schedule.rs)在小型控制流图中额外尝试紧凑的分支排版。该候选必须保持字节数不增加，并同时减少行数、最大缩进和跳转数。
 
+### 运行时泛型上下文中的直接调用
+
+- [类泛型上下文](src/infer/context/method/direct.rs)沿固定 MethodSpec、声明类和运行时泛型上下文的 METHOD 表项核对直接调用目标。接收者与实例化参数必须一致，表读取只能用于该处调用。末尾的类型参数具体化为标量浮点或同构浮点聚合时，从同一基本块找回实际的 S/D 寄存器定义，并同步更新 SSA 使用计数。隐藏的 MethodInfo 不进入托管实参列表。
+- [共享实现](src/infer/shared_refs.rs)分别核对类参数与方法参数的个数和归属。通过寄存器和栈指针数据流验证两个按引用传递的参数，包括未装箱的当前实例。保留不能证明来源的调用。
+- [栈上输出参数](src/stack/plan/borrow/records.rs)依据字段布局和内存版本恢复包含两个引用的值类型。区分调用前的初始化、调用写入和之后的覆盖。额外的地址逃逸、窄位读取或不一致的合流会中止替换。
+- [分支布局](src/structure.rs)比较共享异常出口与 switch 分支的多种排版。只有排除了其他入口、隐式落入和回边，才将独立的短分支移入对应的 case。跳往后续块时先完成必要的合流赋值，再生成 break。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

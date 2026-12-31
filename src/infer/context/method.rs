@@ -2,6 +2,7 @@
 //! method through the declaring class's RGCTX. Verify the closed receiver
 //! independently. Never reinterpret a method context as a class context.
 use super::*;
+mod direct;
 use crate::{graph::MEM, metadata::MethodDef};
 
 /// Follow only direct pointer-sized loads in one memory version and block.
@@ -104,8 +105,8 @@ fn signature(
         }
     }
     let closed = crate::specialize::class_signature(m, receiver, mid)?;
-    // This pass runs after type propagation. Only accept void calls and
-    // one-register integer-bank arguments, never a hidden aggregate result.
+    // The indirect path separately requires an all-integer register mask.
+    // A direct call can also prove a final floating-point argument.
     if m.result_mask(&closed) != 0
         || closed.parameters.iter().any(|p| {
             m.pair_size(p.type_index).is_some()

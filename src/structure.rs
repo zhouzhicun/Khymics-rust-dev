@@ -178,10 +178,13 @@ impl Region {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Style {
     Original,
+    Cases, // Private switch arms with case labels aligned to the switch.
     Returns,
     Relocate,
     CompactArms,
+    Guarded, // Compact branch braces and inline shared throw guards.
     Tight,
+    Forward, // Tight guards and private arms, with cold blocks shared.
 }
 
 // Only the first line of each statement gets the layout indentation.
@@ -313,7 +316,7 @@ impl Writer<'_> {
                 return None;
             }
             for &p in &self.graph.blocks[i].preds {
-                if p < head || p >= end && !(self.cleanup || self.style == Style::Tight) {
+                if p < head || p >= end && !(self.cleanup || self.style >= Style::Tight) {
                     return None;
                 }
                 end = end.max(p + 1);
@@ -365,7 +368,7 @@ impl Writer<'_> {
                 Some(l) if Some(index) == l.after => line(&mut self.out, depth, "break;"),
                 Some(l) if l.after.is_some() && Some(index) == l.through_inline => {
                     line(&mut self.out, depth, "break;");
-                    if !(self.cleanup || self.style == Style::Tight) {
+                    if !(self.cleanup || self.style >= Style::Tight) {
                         self.breaks.push(index);
                         self.labels[index] += 1;
                     }
@@ -383,7 +386,10 @@ impl Writer<'_> {
         let d = region.depth;
         // arm() always immediately follows its own guard or else.
         // Join their opening brace without touching user statements.
-        if self.style == Style::CompactArms {
+        if matches!(
+            self.style,
+            Style::CompactArms | Style::Forward | Style::Guarded
+        ) {
             let newline = self.out.pop();
             debug_assert_eq!(newline, Some('\n'));
             self.out.push_str(" {\n");
@@ -439,7 +445,12 @@ impl Writer<'_> {
             }
             .emit(&mut self.out, d, None);
             self.arm(i, t, join, arms);
-            line(&mut self.out, d, "else");
+            if matches!(self.style, Style::Forward | Style::Guarded) {
+                self.out.pop();
+                self.out.push_str(" else\n");
+            } else {
+                line(&mut self.out, d, "else");
+            }
             self.arm(i, a, t, arms);
             return Some(join);
         }
@@ -609,7 +620,9 @@ impl Writer<'_> {
     fn private_case(&mut self, i: usize, pc: u64, r: Region) -> Option<()> {
         let g = self.graph;
         let a = *g.index.get(&pc)?;
-        if r.depth + 2 > MAX_DEPTH
+        let compact = matches!(self.style, Style::Cases | Style::Forward);
+        let depth = r.depth + if compact { 1 } else { 2 };
+        if depth > MAX_DEPTH
             || r.enclosing.is_some()
             || a <= i + 1
             || a >= r.end
@@ -624,11 +637,14 @@ impl Writer<'_> {
             return None;
         };
         let end = *g.index.get(&target)?;
-        if end <= a + 1
+        if end <= i
+            || end == a
+            || end == a + 1
+            || (!compact && end < a)
             || end >= r.end
             || self.inline[end]
             || b.preds != [i]
-            || !b.phis.is_empty()
+            || !b.phis.is_empty() && (!compact || b.phis.iter().any(|p| p.reg != crate::graph::MEM))
             || b.switch.is_some()
             || code.exit.is_some()
             || code.condition.is_some()
@@ -637,8 +653,9 @@ impl Writer<'_> {
         {
             return None;
         }
-        // Each moved line gains two indents. The old goto and its
-        // sole label disappear; allow one line for a parallel copy.
+        // A compact case moves by one indent instead of two. Keep
+        // room for the outgoing copy and a label. The final check
+        // accounts for the entire rendered method, including switches.
         let lines = code.body.len()
             + 1
             + usize::from(
@@ -648,11 +665,21 @@ impl Writer<'_> {
                     .any(|p| p.reg != crate::graph::MEM),
             );
         let digits = (u64::BITS - pc.leading_zeros()).div_ceil(4) as usize;
-        if 8 * lines > 4 * (r.depth + 2) + 13 + 2 * digits {
+        let (cost, credit) = if compact {
+            (4, 4 * r.depth)
+        } else {
+            (8, 4 * depth)
+        };
+        if cost * lines > credit + 13 + 2 * digits {
             return None;
         }
-        self.write_block(a, r.depth + 2);
-        self.edge(a, target, r.depth + 2, None, None);
+        self.write_block(a, depth);
+        if compact && r.next(i + 1) == Some(end) {
+            copies(&mut self.out, depth, a, end, g, self.values);
+            line(&mut self.out, depth, "break;");
+        } else {
+            self.edge(a, target, depth, None, None);
+        }
         self.inline[a] = true;
         Some(())
     }
@@ -726,8 +753,12 @@ impl Writer<'_> {
                     while after < r.end && self.inline[after] {
                         after += 1;
                     }
-                    line(&mut self.out, d, "while (true)");
-                    line(&mut self.out, d, "{");
+                    if matches!(self.style, Style::Guarded | Style::Forward) {
+                        line(&mut self.out, d, "while (true) {");
+                    } else {
+                        line(&mut self.out, d, "while (true)");
+                        line(&mut self.out, d, "{");
+                    }
                     self.region(
                         i,
                         Region {
@@ -782,9 +813,16 @@ impl Writer<'_> {
                 let next = arms.as_ref().map(|(j, _)| *j).or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
+                let label_depth =
+                    if arms.is_none() && matches!(self.style, Style::Cases | Style::Forward) {
+                        d
+                    } else {
+                        d + 1
+                    };
+                let body_depth = label_depth + 1;
                 for (pc, labels) in &dispatch.cases {
                     for case in labels {
-                        indent(&mut self.out, d + 1);
+                        indent(&mut self.out, label_depth);
                         let _ = writeln!(self.out, "case {case}:");
                     }
                     // A break here exits the switch, never the enclosing loop.
@@ -793,17 +831,17 @@ impl Writer<'_> {
                         && let Some(&start) = g.index.get(pc)
                         && let Some(&end) = ends.get(&start)
                     {
-                        copies(&mut self.out, d + 2, i, start, g, self.values);
+                        copies(&mut self.out, body_depth, i, start, g, self.values);
                         self.region(
                             start,
                             Region {
                                 end,
                                 then: next,
                                 enclosing,
-                                depth: d + 2,
+                                depth: body_depth,
                             },
                         );
-                        line(&mut self.out, d + 2, "break;");
+                        line(&mut self.out, body_depth, "break;");
                         continue;
                     }
                     if arms.is_none()
@@ -812,29 +850,29 @@ impl Writer<'_> {
                     {
                         continue;
                     }
-                    self.edge(i, *pc, d + 2, next, enclosing);
+                    self.edge(i, *pc, body_depth, next, enclosing);
                     if let Some(j) = next
                         && g.blocks[j].start == *pc
                         && !self.inline[j]
                     {
-                        line(&mut self.out, d + 2, "break;");
+                        line(&mut self.out, body_depth, "break;");
                     }
                 }
                 if let Some(target) = default {
-                    line(&mut self.out, d + 1, "default:");
+                    line(&mut self.out, label_depth, "default:");
                     let enclosing = r.enclosing.map(|l| Loop { after: None, ..l });
-                    self.edge(i - 1, target, d + 2, next, enclosing);
+                    self.edge(i - 1, target, body_depth, next, enclosing);
                     if let Some(j) = next
                         && g.blocks[j].start == target
                         && !self.inline[j]
                     {
-                        line(&mut self.out, d + 2, "break;");
+                        line(&mut self.out, body_depth, "break;");
                     }
                 } else if dispatch.residual {
-                    line(&mut self.out, d + 1, "default:");
+                    line(&mut self.out, label_depth, "default:");
                     line(
                         &mut self.out,
-                        d + 2,
+                        body_depth,
                         code.switch_default
                             .as_deref()
                             .expect("missing residual jump"),
@@ -843,7 +881,7 @@ impl Writer<'_> {
                     // Only a proven range guard makes the default impossible.
                     line(
                         &mut self.out,
-                        d + 1,
+                        label_depth,
                         "default: throw new System.InvalidOperationException(); // unreachable after range check",
                     );
                 }
@@ -914,18 +952,23 @@ impl Writer<'_> {
                 guard.emit(&mut self.out, d, None);
                 // Only join a guard to a single jump with no copies. Leave
                 // space for the longest label, indentation and negation.
-                let short = (self.style == Style::Tight || self.track_guards)
+                let short = (self.style >= Style::Guarded || self.track_guards)
                     && bare
                     && d * 4 + cond.len() <= 86
                     && !cond.contains('\n')
                     && !cond.contains("//");
-                let compact = self.style == Style::Tight && short;
+                let compact = self.style >= Style::Guarded && short;
                 if compact {
                     self.out.pop();
                     self.out.push(' ');
                 }
                 if !bare {
-                    line(&mut self.out, d, "{");
+                    if matches!(self.style, Style::Forward | Style::Guarded) {
+                        self.out.pop();
+                        self.out.push_str(" {\n");
+                    } else {
+                        line(&mut self.out, d, "{");
+                    }
                 }
                 if let Some(j) = arm {
                     let split = self.out.len() - 1;
@@ -963,7 +1006,7 @@ impl Writer<'_> {
                 let mut adjacent = i + 1;
                 while adjacent < r.end
                     && self.inline[adjacent]
-                    && (self.cleanup || self.style == Style::Tight)
+                    && (self.cleanup || self.style >= Style::Tight)
                 {
                     adjacent += 1;
                 }
@@ -1344,13 +1387,58 @@ fn render_layout(
             }
         }
     }
+    // Never explore more layouts in a huge graph. Only the private
+    // switch and guard candidates need snapshots of the unmoved blocks.
+    let cases = baseline_jumps > 1
+        && n <= 4096
+        && graph
+            .blocks
+            .iter()
+            .any(|b| b.switch.as_ref().is_some_and(|s| !s.residual));
+    let guards = (!shared.is_empty() && baseline_jumps > 1 && n <= MAX_LOOP).then(|| {
+        let mut any = inline.clone();
+        for &i in &shared {
+            any[i] = true;
+        }
+        any
+    });
+    let retry = (baseline_jumps > 1 && n <= 4096 && (may_relocate || track_guards || cases))
+        .then(|| inline.clone());
     // Compare the actual final texts after all guard and label savings.
     // Jump counts come from live edges, never from strings or comments.
     let choose = |writer: Writer<'_>, bytes: usize| {
-        let Some(other) = alternative else {
+        if alternative.is_none() && retry.is_none() {
             return writer.finish(bytes);
-        };
-        choose_compact(writer.measured(bytes, true), other)
+        }
+        let mut winner = writer.measured(bytes, true);
+        if let Some(other) = alternative {
+            winner = choose_compact(winner, other);
+        }
+        if let Some(selection) = retry
+            && winner.1 > 0
+        {
+            let mut compare = |blocks, style| {
+                if winner.1 == 0 {
+                    return;
+                }
+                let limit = winner.0.len();
+                let mut next = write(blocks, style, limit);
+                next.schedule();
+                let (_, cost) = next.cost();
+                let other = next.with_limit(cost, true, limit);
+                if better(&winner, &other, false) {
+                    winner = other;
+                }
+            };
+            if let Some(expand) = guards {
+                compare(expand, Style::Guarded);
+            }
+            if cases {
+                compare(selection.clone(), Style::Cases);
+            }
+            compare(selection, Style::Forward);
+        }
+        winner.0
     };
     // Give preference to low fanout
     // exceptions. The saved label and shared exit usually pay for two
@@ -1422,17 +1510,19 @@ fn render_layout(
     choose(alt, bytes)
 }
 
-fn choose_compact((current, jumps): (String, usize), (other, left): (String, usize)) -> String {
+fn better(
+    (current, jumps): &(String, usize),
+    (other, left): &(String, usize),
+    strict: bool,
+) -> bool {
     let depth = |s: &str| s.lines().map(indent_width).max().unwrap_or(0);
-    if left < jumps
+    left < jumps
         && other.len() <= current.len()
-        && other.lines().count() < current.lines().count()
-        && depth(&other) < depth(&current)
-    {
-        other
-    } else {
-        current
-    }
+        && other.lines().count() + usize::from(strict) <= current.lines().count()
+        && depth(other) + usize::from(strict) <= depth(current)
+}
+fn choose_compact(a: (String, usize), b: (String, usize)) -> (String, usize) {
+    if better(&a, &b, true) { b } else { a }
 }
 
 #[cfg(test)]

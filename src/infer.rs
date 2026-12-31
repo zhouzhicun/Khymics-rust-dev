@@ -203,6 +203,7 @@ pub(crate) struct Analysis {
     pub(crate) spilled_values: std::collections::HashSet<Id>,
     shared_fields: Vec<Field>,
     has_float_pair: bool,
+    pub(crate) context_reads: Vec<Id>,
     pub(crate) static_reads: HashMap<u64, static_value::Read>,
     static_joins: HashMap<Id, i32>,
     copies: HashMap<Id, Id>,

@@ -307,6 +307,51 @@ pub(crate) fn indirect_frames(g: &Graph) -> HashMap<u64, (i64, [Option<i64>; 9])
     result
 }
 
+/// At direct calls only, the number of bytes between an in-frame X1
+/// address and the incoming SP. Offset agreement is required on all paths.
+/// The caller still has to prove the full width of its byref argument.
+pub(crate) fn byref_capacity(g: &Graph) -> HashMap<u64, i64> {
+    let mut result = HashMap::new();
+    walk(g, |_, i, state, _| {
+        let step = &g.steps[i];
+        if matches!(step.ins.flow, crate::arm64::Flow::Call(_))
+            && let (Some(sp), Some(p)) = (state.offsets[SP as usize], state.offsets[1])
+            && sp <= p
+            && p < 0
+            && let Some(capacity) = p.checked_neg()
+        {
+            result.insert(step.ins.pc, capacity);
+        }
+    });
+    result
+}
+
+#[test]
+fn direct_borrow_tracks_frame_bounds_and_full_width_copies() {
+    let capacity = |words: &[u32]| {
+        let bytes = words
+            .iter()
+            .copied()
+            .chain([0x94000400, 0xd65f03c0])
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 2, 0).unwrap();
+        byref_capacity(&g)
+            .get(&(0x1000 + 4 * words.len() as u64))
+            .copied()
+    };
+    let alloc = 0xd10083ff; // SUB SP,SP,#32
+    let ptr = 0x910043f5; // ADD X21,SP,#16
+    let copy = 0xaa1503e1;
+    assert_eq!(capacity(&[alloc, ptr, copy]), Some(16));
+    assert_eq!(capacity(&[alloc, ptr, 0x94000200, copy]), Some(16));
+    assert_eq!(capacity(&[alloc, ptr, 0x2a1503e1]), None); // narrowing MOV
+    assert_eq!(capacity(&[alloc, ptr, 0x910083ff, copy]), None); // popped frame
+    assert_eq!(capacity(&[alloc, 0x910083e1]), None); // incoming SP
+    assert_eq!(capacity(&[alloc, 0xd10043e1]), None); // below SP
+    assert_eq!(capacity(&[alloc, ptr, 0xb4000040, 0x910023f5, copy]), None); // two incoming addresses
+}
+
 #[cfg(test)]
 fn analyze(g: &Graph) -> HashMap<u64, i64> {
     let mut slots = HashMap::new();

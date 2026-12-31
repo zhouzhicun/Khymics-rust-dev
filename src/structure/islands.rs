@@ -36,7 +36,7 @@ impl Writer<'_> {
             || code.metadata_guard
             || g.index
                 .get(&out)
-                .is_some_and(|&end| end == at || (self.style != Style::Tight && end > at))
+                .is_some_and(|&end| end == at || (self.style < Style::Tight && end > at))
         {
             return None;
         }

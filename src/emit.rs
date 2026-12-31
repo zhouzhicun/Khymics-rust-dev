@@ -451,6 +451,7 @@ impl<'a> Writer<'a> {
             }
         }
         let mut consumed = analysis.consumed_dispatch(g, &facts);
+        consumed.extend(&analysis.context_reads);
         consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
         let lookup = analysis.folded_lookups(g, model, &facts, &consumed);
         consumed.extend(lookup.retired.iter().copied());

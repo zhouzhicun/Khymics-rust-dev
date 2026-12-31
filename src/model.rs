@@ -127,7 +127,7 @@ pub struct Model<'a> {
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: Vec<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
-    pub(crate) fully_shared_methods: Vec<u16>,
+    pub(crate) fully_shared_methods: Vec<(u16, u16)>,
     pub(crate) reference_owners: Vec<u8>,
     callback_names: HashMap<u32, OnceLock<Vec<bool>>>,
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,

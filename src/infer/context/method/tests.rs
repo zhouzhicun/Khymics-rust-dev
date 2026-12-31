@@ -43,13 +43,8 @@ fn input(change: Option<(usize, u64)>) -> Inputs {
     }
 }
 
-fn test(
-    elf: Option<(usize, u64)>,
-    ins: Option<(usize, u32)>,
-    edit: impl FnOnce(&mut Model<'_>),
-) -> bool {
-    let input = input(elf);
-    let mut m = Model::load(&input).unwrap();
+fn example(input: &Inputs) -> Model<'_> {
+    let mut m = Model::load(input).unwrap();
     let d = &mut m.md.types[0];
     d.flags = 0;
     d.bitfield = 0;
@@ -74,6 +69,16 @@ fn test(
     f.slot = u16::MAX;
     f.parameters[0].type_index = 3;
     f.return_type = 4;
+    m
+}
+
+fn test(
+    elf: Option<(usize, u64)>,
+    ins: Option<(usize, u32)>,
+    edit: impl FnOnce(&mut Model<'_>),
+) -> bool {
+    let input = input(elf);
+    let mut m = example(&input);
     edit(&mut m);
     let mut code = [
         0xf9401288u32, // ldr x8,[x20,#32]
@@ -145,4 +150,97 @@ fn runtime_pointer_chain_needs_exact_loads_and_same_hidden_method() {
     ] {
         assert!(!test(None, Some(change), |_| {}), "{change:x?}");
     }
+}
+
+fn direct_case(fp: bool, tail: bool, change: Option<(usize, u32)>, fixed: bool) -> bool {
+    let input = input(fp.then_some((0x688, 0xc0000))); // C<float> or C<int>
+    let mut m = example(&input);
+    let pc = 0x1014;
+    let dst = pc + 0x80;
+    m.address_map
+        .insert(dst, crate::model::AddressMethods::Single(0));
+    let mut ops = [
+        0xf9401288u32, // ldr x8,[x20,#32]
+        0xf9406108,    // ldr x8,[x8,#192]
+        if fp { 0xf9400101 } else { 0xf9400102 },
+        0x1e204120, // fmov s0,s9
+        0xd503201f,
+        if tail { 0x14000020 } else { 0x94000020 },
+        0xd65f03c0,
+    ];
+    if let Some((i, opcode)) = change {
+        ops[i] = opcode;
+    }
+    let data = ops
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let mut g = Graph::build(0x1000, &data, |_| 3, 0).unwrap();
+    let mut a = Analysis {
+        tags: vec![Tag::Unknown; g.uses.len()],
+        ..Default::default()
+    };
+    a.tags[0] = Tag::Value(2);
+    a.track(&g);
+    let mut facts = Facts::default();
+    facts.methods.insert(20, 0);
+    facts.specs.insert(20, 0);
+    if fixed {
+        facts.fixed_specs.insert(20);
+    }
+    let before = g.uses.clone();
+    a.direct_pairs(&mut g, &m, 0, &facts);
+    if a.context_reads.is_empty() {
+        assert_eq!(before, g.uses);
+        assert!(a.specialized.is_empty());
+        return false;
+    }
+    assert_eq!(a.context_reads.len(), 4);
+    assert_eq!(a.specialized[&pc].0.parameters[0].type_index, 0);
+    let call = &g.steps[5];
+    if fp {
+        let arg = g.steps[3].written(crate::graph::V0).unwrap();
+        assert_eq!(call.read(1), None);
+        assert_eq!(call.read(crate::graph::V0), Some(arg));
+        assert_eq!(g.uses[arg as usize], 1);
+        assert_eq!(g.uses[g.steps[2].written(1).unwrap() as usize], 0);
+    } else {
+        assert_eq!(call.read(1), Some(1));
+        assert_eq!(g.uses, before);
+    }
+    true
+}
+
+#[test]
+fn direct_context_keeps_integer_inputs_and_moves_floating_arguments() {
+    for tail in [false, true] {
+        for fp in [false, true] {
+            assert!(direct_case(fp, tail, None, true), "{fp} {tail}");
+            assert!(!direct_case(fp, tail, None, false));
+        }
+    }
+}
+
+#[test]
+fn direct_context_refuses_aliases_wrong_width_and_unproven_slots() {
+    for (i, ins) in [
+        (0, 0xf9401688), // wrong owner offset
+        (1, 0xf9405d08), // static storage
+        (2, 0xf9400501), // slot 1 is outside the class range
+        (2, 0xb9400101), // narrow pointer
+        (3, 0x1e604120), // fmov d0,d9
+        (3, 0xd503201f), // no definition in the block
+        (4, 0xaa0103e3), // hidden input escapes
+        (4, 0xaa0803e3), // table escapes
+        (4, 0xf900014b), // intervening store
+        (4, 0xaa0903e1), // argument clobber
+        (4, 0x1e604140), // d0 clobber
+        (5, 0x94000021), // not the registered method
+    ] {
+        assert!(
+            !direct_case(true, false, Some((i, ins)), true),
+            "{i}: {ins:x}"
+        );
+    }
+    assert!(!direct_case(false, true, Some((2, 0xf9400101)), true));
 }

@@ -1,6 +1,7 @@
 //! A proven managed by-reference argument borrows the *place*, not the
 //! value it held before the call. No prior store is forwarded past a call.
 use super::*;
+mod records;
 use crate::{graph::Step, metadata::MethodDef, native::TypeInfo};
 
 fn signature<'a>(
@@ -77,6 +78,72 @@ fn word_parameter(m: &Model<'_>, ty: i32) -> bool {
                 || crate::infer::reference(m, t)
                 || crate::infer::enum_storage(m, ty).is_some())
     })
+}
+
+// A non-borrowing call can share a generic implementation, so its open
+// signature alone cannot bound the outgoing argument window. Check the
+// actual receiver, MethodInfo and one-register ABI together.
+fn fixed_member(
+    g: &Graph,
+    i: usize,
+    m: &Model<'_>,
+    facts: &crate::usage::Facts,
+) -> Option<(usize, u32, u8)> {
+    let call = g.steps.get(i)?;
+    let Flow::Call(target) = call.ins.flow else {
+        return None;
+    };
+    if m.helpers.contains_key(&target) {
+        return None;
+    }
+    let mid = m.unique(target)?;
+    let method = m.md.methods.get(mid)?;
+    if method.flags & 16 != 0 || method.generic_container != -1 || method.parameters.len() > 6 {
+        return None;
+    }
+    let hidden = 1 + method.parameters.len() as u8;
+    let block = g.blocks.get(g.blocks.partition_point(|b| b.ops.end <= i))?;
+    for prior in g.steps[block.ops.start..i].iter().rev().take(24) {
+        if prior.ins.flow != Flow::Next || prior.ins.op == crate::arm64::Op::Opaque {
+            return None;
+        }
+        if let Some(id) = prior.written(hidden) {
+            let spec = *facts.specs.get(&id)?;
+            return (facts.fixed_specs.contains(&id)
+                && m.native.method_spec(spec)? as usize == mid)
+                .then_some((mid, spec, hidden));
+        }
+    }
+    None
+}
+
+fn closed_companion(
+    g: &Graph,
+    i: usize,
+    m: &Model<'_>,
+    a: &Analysis,
+    facts: &crate::usage::Facts,
+) -> Option<()> {
+    let (mid, spec, hidden) = fixed_member(g, i, m, facts)?;
+    let method = m.md.methods.get(mid)?;
+    let call = &g.steps[i];
+    let closed = a.class_result(m, call, spec, mid, false)?;
+    let result = m.info(closed.return_type as u32)?;
+    let mask = (1u128 << hidden) - 1;
+    if result.by_ref
+        || !(result.kind == 1 || word_parameter(m, closed.return_type))
+        || m.param_mask(method) != mask
+        || m.param_mask(&closed) != mask
+        || (0..hidden).any(|r| call.read(r).is_none())
+    {
+        return None;
+    }
+    for (p, value) in method.parameters.iter().zip(&closed.parameters) {
+        if m.info(p.type_index as u32)?.by_ref || !word_parameter(m, value.type_index) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 // For an instance call on a closed class the original VAR is an
@@ -184,9 +251,18 @@ impl Scan {
             }
         }
         // No unmodelled outgoing stack window may inspect the frame.
+        let mut inferred = false;
         for &i in &self.unbounded {
-            if !validated.contains(&i) {
-                signature(&g.steps[i], m, a)?;
+            if !validated.contains(&i) && signature(&g.steps[i], m, a).is_none() {
+                closed_companion(g, i, m, a, facts?)?;
+                inferred = true;
+            }
+        }
+        // When extending a frame proof, hold the companion call and the
+        // borrowed call to the same MethodInfo provenance requirement.
+        if inferred {
+            for &i in &validated {
+                fixed_member(g, i, m, facts?)?;
             }
         }
         for (&start, &ty) in &types {
@@ -237,5 +313,98 @@ mod tests {
         assert!(!eligible(3, 0x000c_0006)); // non-integral member
         assert!(!eligible(3, 0x2008_0006)); // borrowed member
         assert!(!eligible(3, 0x0008_0016)); // static member
+    }
+}
+
+#[cfg(test)]
+mod companions {
+    use super::*;
+    use crate::{
+        input::Inputs,
+        metadata::{GenericContainer, GenericParameter},
+        model::AddressMethods,
+        usage::Facts,
+    };
+    fn accepts(actual: u64, fixed: bool, between: u32, formal: u64, mask: u128, spec: u32) -> bool {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        for (off, bits) in [
+            (0x640, 0),
+            (0x648, 0xffff_ffff),
+            (0x670, actual),
+            (0x680, 0),
+            (0x688, 0x120000),
+            (0x690, 0x700),
+            (0x698, 0x150000),
+            (0x6a0, 0),
+            (0x6a8, formal),
+            (0x6b0, 0),
+            (0x6b8, 0x1c0000),
+            (0x700, 0x680),
+            (0x708, 0x720),
+            (0x720, 1),
+            (0x728, 0x730),
+            (0x730, 0x6b0),
+        ] {
+            elf[off..off + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+        let input = Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let mut m = Model::load(&input).unwrap();
+        let d = &mut m.md.types[0];
+        d.byval_type = 0;
+        d.generic_container = 0;
+        d.bitfield = 0;
+        let f = &mut m.md.methods[0];
+        f.generic_container = -1;
+        f.parameters[0].type_index = 2;
+        f.flags = 0;
+        f.return_type = 3;
+        let mut caller = f.clone();
+        caller.flags = 16;
+        caller.parameters[0].type_index = 1;
+        m.md.methods.push(caller);
+        m.md.generic_containers = vec![GenericContainer {
+            owner: 0,
+            is_method: false,
+            parameter_start: 0,
+            parameter_count: 1,
+        }];
+        m.md.generic_parameters = vec![GenericParameter {
+            owner: 0,
+            name: "T".into(),
+            number: 0,
+            constraint_start: 0,
+            constraint_count: 0,
+            flags: 0,
+        }];
+        m.address_map.insert(0x4100, AddressMethods::Single(0));
+        let bytes = [0xf9400062u32, between, 0x9400003e, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x4000, &bytes, |_| mask, 1).unwrap();
+        let mut facts = Facts::default();
+        let info = g.steps[0].written(2).unwrap();
+        facts.specs.insert(info, spec);
+        if fixed {
+            facts.fixed_specs.insert(info);
+        }
+        let analysis = Analysis::new(&g, &m, m.md.methods.len() - 1, &facts);
+        closed_companion(&g, 2, &m, &analysis, &facts).is_some()
+    }
+    #[test]
+    fn generic_sibling_requires_an_exact_closed_register_only_call() {
+        let nop = 0xd503201f;
+        let var = 0x130000;
+        assert!(accepts(0x6b0, true, nop, var, 3, 0));
+        assert!(!accepts(0x680, true, nop, var, 3, 0)); // Different receiver instantiation
+        assert!(!accepts(0x6b0, false, nop, var, 3, 0)); // Mutable MethodInfo
+        assert!(!accepts(0x6b0, true, 0xaa1f03e2, var, 3, 0)); // Overwritten X2
+        assert!(!accepts(0x6b0, true, nop, 0x2013_0002, 3, 0)); // Another byref
+        assert!(!accepts(0x6b0, true, nop, var, 1, 0)); // Missing register
+        assert!(!accepts(0x6b0, true, nop, var, 3, 1)); // Invalid MethodSpec
     }
 }

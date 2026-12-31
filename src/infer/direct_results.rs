@@ -233,6 +233,11 @@ impl Analysis {
                 if matches!(step.ins.flow, Flow::Jump(pc) if g.index.contains_key(&pc)) {
                     continue;
                 }
+                if !facts.fixed_specs.is_empty()
+                    && self.direct_context(m, step, &earlier[block.ops.start..], facts, &mut g.uses)
+                {
+                    continue;
+                }
                 let Some(PairSignature {
                     extra,
                     owner,

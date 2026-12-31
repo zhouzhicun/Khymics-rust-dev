@@ -112,6 +112,19 @@ fn check_copies(edges: &[&[usize]], copies: bool) -> String {
     assert_eq!(source, render_layout(&view, &codes, &values, false, true));
     let mut rows = Vec::new();
     for row in source.lines().map(str::trim) {
+        // Split only the explicit brace arrangements used by compact
+        // arms. Keep the scope and edge checks below unchanged.
+        if row == "} else {" {
+            rows.extend(["}", "else", "{"]);
+            continue;
+        }
+        if let Some(head) = row.strip_suffix(" {")
+            && (matches!(head, "else" | "while (true)")
+                || head.starts_with("if (") && head.ends_with(')'))
+        {
+            rows.extend([head, "{"]);
+            continue;
+        }
         // The compact layout may put a bare transfer on the guard line.
         if row.starts_with("if (")
             && let Some((cond, transfer)) = row.rsplit_once(") ")
@@ -1034,7 +1047,7 @@ fn ordinary_split_guard_still_contributes_to_shared_throw_budget() {
 fn compact_branches_cannot_spend_a_missing_line_or_hide_a_real_jump() {
     let original = "    if (a)\n    {\n        goto L_A;\n    }\n";
     let choose = |candidate: &str, remaining| {
-        choose_compact((original.to_owned(), 1), (candidate.to_owned(), remaining))
+        choose_compact((original.to_owned(), 1), (candidate.to_owned(), remaining)).0
     };
     let shorter = "    if (a) { Hit(); }\n";
     assert_eq!(choose(shorter, 0), shorter);
@@ -1085,5 +1098,40 @@ fn compact_retry_retains_diamond_calls_once() {
     }
     for i in 0..tail_lines {
         assert_eq!(body.matches(&format!("T{i}();")).count(), 1);
+    }
+}
+
+#[test]
+fn private_case_can_break_to_the_switch_continuation_after_its_own_copy() {
+    let (mut g, code, values) = table_with_forward_stub();
+    g.blocks[4].edges = vec![2];
+    g.blocks[2].preds.push(4);
+    g.blocks[2].phis[0].args.push((Some(4), 12));
+    g.blocks[6].preds.clear();
+    g.blocks[6].phis.clear();
+    let text = structure(&g, &code, &values);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("case 1: B4; p2 = v4; break; case 2:"),
+        "{text}"
+    );
+    assert!(flat.contains("p2 = v1; break;"), "{text}");
+    assert_eq!(text.matches("B4;").count(), 1);
+    assert!(!text.contains("L_4"));
+}
+
+#[test]
+fn extra_throw_budget_cannot_hide_a_longer_or_deeper_result() {
+    let old = ("    if (f) goto L_A;\n".to_owned(), 2);
+    let equal_depth = ("    if (f) break;\n".to_owned(), 1);
+    assert!(better(&old, &equal_depth, false));
+    assert!(!better(&old, &equal_depth, true));
+    for other in [
+        ("     more();\n".to_owned(), 0),
+        ("x;\ny;\n".to_owned(), 1),
+        ("z".repeat(old.0.len() + 1), 0),
+        ("x;\n".to_owned(), 2),
+    ] {
+        assert!(!better(&old, &other, false));
     }
 }

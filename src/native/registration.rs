@@ -365,6 +365,29 @@ impl Native<'_> {
         self.inst_arguments(inst, arity)
     }
 
+    /// A MethodSpec with both class_inst and method_inst must describe
+    /// precisely the class carried by the actual unboxed receiver.
+    pub(crate) fn member_arguments(
+        &self,
+        spec: u32,
+        owner: TypeInfo,
+        class_arity: u32,
+        method_arity: u32,
+    ) -> Option<Vec<u64>> {
+        if !(1..=32).contains(&class_arity) || !(1..=32).contains(&method_arity) || owner.by_ref {
+            return None;
+        }
+        let row = self.method_spec_row(spec)?;
+        let insts = self.table(self.metadata.as_ref()?.address.checked_add(16)?, 8)?;
+        let inst = |n| self.pointer(insts.slot(self.word(row + n)?)?);
+        if self.inst_arguments(inst(4)?, class_arity)?
+            != self.class_arguments(owner, class_arity)?
+        {
+            return None;
+        }
+        self.inst_arguments(inst(8)?, method_arity)
+    }
+
     /// Il2CppGenericClass.context is (class_inst, method_inst) on ARM64.
     pub(crate) fn class_arguments(&self, t: TypeInfo, arity: u32) -> Option<Vec<u64>> {
         if t.kind != 0x15 || t.definition.is_none() || arity == 0 || arity > u32::from(u16::MAX) {
@@ -461,4 +484,41 @@ fn byref_prefix_cannot_vote_against_the_value_type_layout() {
     }
     assert_eq!(infer_byref([Some(0x00120000)].into_iter()), Some(29));
     assert_eq!(infer_byref([None].into_iter()), None);
+}
+
+#[test]
+fn mixed_method_spec_requires_exact_owner_and_both_arities() {
+    let check = |owner_arg, class, method, n, k| {
+        let mut elf = crate::native::tests::example();
+        let mut put = |at: usize, x: u64| elf[at..at + 8].copy_from_slice(&x.to_le_bytes());
+        put(0x510, 2);
+        put(0x608, 0x760);
+        put(0x640, u64::from(class) << 32);
+        put(0x648, u64::from(method));
+        put(0x688, 0x110000);
+        put(0x690, 0x700);
+        put(0x698, 0x150000);
+        put(0x700, 0x680);
+        put(0x708, 0x720);
+        put(0x720, 1);
+        put(0x728, 0x730);
+        put(0x730, owner_arg);
+        put(0x760, 2);
+        put(0x768, 0x770);
+        put(0x770, 0x6a0);
+        put(0x778, 0x6b0);
+        let native = Native::read_image(&elf)
+            .unwrap()
+            .register(&["A.dll".into(), "B.dll".into()])
+            .unwrap();
+        let ty = native.type_info(1).unwrap();
+        assert_eq!(native.method_arguments(0, 2), None);
+        native.member_arguments(0, ty, n, k)
+    };
+    assert_eq!(check(0x680, 0u32, 1u32, 1, 2), Some(vec![0x6a0, 0x6b0]));
+    assert_eq!(check(0x6a0, 0, 1, 1, 2), None);
+    assert_eq!(check(0x680, 0, 1, 2, 1), None);
+    assert_eq!(check(0x680, 0, 1, 1, 1), None);
+    assert_eq!(check(0x680, 0, u32::MAX, 1, 2), None);
+    assert_eq!(check(0x680, 1, 0, 1, 2), None);
 }

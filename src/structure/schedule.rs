@@ -140,14 +140,18 @@ impl Writer<'_> {
         self.measured(bytes, false).0
     }
 
-    pub(super) fn measured(mut self, bytes: usize, count: bool) -> (String, usize) {
+    pub(super) fn measured(self, bytes: usize, count: bool) -> (String, usize) {
+        self.with_limit(bytes, count, 0)
+    }
+
+    pub(super) fn with_limit(mut self, bytes: usize, count: bool, limit: usize) -> (String, usize) {
         let bytes = self.actual_size(bytes);
         if self.layout.is_none() && self.extra_bytes == 0 && bytes == self.out.len() {
             return (self.out, 0);
         }
         // Compaction can exactly pay for all the live labels. Check
         // the raw-buffer fast path above, before subtracting its savings.
-        let (bytes, mut expansions) = self.compact_guards(bytes);
+        let (bytes, mut expansions) = self.compact_guards(bytes, limit);
         let jumps = if count {
             self.labels.iter().sum::<usize>() - expansions.values().map(|p| p.copies).sum::<usize>()
         } else {
@@ -224,14 +228,15 @@ struct Terminal {
 }
 impl Writer<'_> {
     // The selected layout determines actual jump sites, label widths,
-    // indentation and fallthrough. Spend only the split-guard bytes
-    // saved in this same layout. No extra traversal of the CFG.
-    fn compact_guards(&self, bytes: usize) -> (usize, HashMap<usize, Terminal>) {
+    // indentation and fallthrough. A retry may also spend bytes saved
+    // against the previously rendered method. The same expansion
+    // cannot use these savings twice. No extra traversal of the CFG.
+    fn compact_guards(&self, bytes: usize, limit: usize) -> (usize, HashMap<usize, Terminal>) {
         let mut plans = HashMap::<usize, Terminal>::new();
         if !self.track_guards || self.labels.iter().all(|&n| n < 2) {
             return (bytes, plans);
         }
-        let mut credit = 0;
+        let mut credit = limit.saturating_sub(bytes);
         for &(pos, mark) in &self.marks {
             if let Mark::Guard { target, padding } = mark {
                 credit += usize::from(padding);
@@ -315,7 +320,7 @@ impl Writer<'_> {
         if plans.is_empty() {
             (bytes, plans)
         } else {
-            (bytes - credit, plans)
+            (bytes.max(limit) - credit, plans)
         }
     }
 }

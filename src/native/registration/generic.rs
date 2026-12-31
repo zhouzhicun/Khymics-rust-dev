@@ -22,6 +22,19 @@ impl Arguments {
         }
     }
 
+    // Record each context separately. A partially specialized class or
+    // method has a different ABI even if the other half is fully shared.
+    fn shared_method(self, method: Self) -> (u16, u16) {
+        if self.total == self.placeholders
+            && method.total == method.placeholders
+            && method.total != 0
+        {
+            (self.total as u16, method.total as u16)
+        } else {
+            (0, 0)
+        }
+    }
+
     // Preserve the first equally good body in registration order. A body
     // specialized only for concrete value types has a different ABI.
     fn priority(self, method: Self) -> (u8, u32) {
@@ -64,7 +77,7 @@ impl Native<'_> {
         addresses: &mut [Option<u64>],
         types: &[TypeDef],
         mut visit: impl FnMut(u64, usize, u32, u8),
-    ) -> Vec<u16> {
+    ) -> Vec<(u16, u16)> {
         let Some(GenericTables {
             functions,
             pointer_offset,
@@ -75,7 +88,7 @@ impl Native<'_> {
         else {
             return vec![];
         };
-        let mut fully_shared = vec![0; addresses.len()];
+        let mut fully_shared = vec![(0, 0); addresses.len()];
         let arguments = (0..insts.count)
             .map(|i| self.instance_arguments(insts, i, types))
             .collect::<Vec<_>>();
@@ -120,12 +133,7 @@ impl Native<'_> {
                 }
                 // Only the selected MethodSpec supplies the entry ABI. A
                 // concrete body superseding it must clear the previous fact.
-                fully_shared[definition] =
-                    if class.total == 0 && method.total == method.placeholders {
-                        method.total as u16
-                    } else {
-                        0
-                    };
+                fully_shared[definition] = class.shared_method(method);
                 *best = priority;
                 addresses[definition] = Some(entry);
             }
@@ -241,4 +249,21 @@ fn class_storage_rejects_placeholders_mixed_arguments_and_method_specs() {
     pair.placeholders = 1;
     assert_eq!(pair.reference_arity(none), 0);
     assert_eq!(none.reference_arity(none), 0);
+}
+
+#[test]
+fn shared_byref_requires_fully_erased_contexts() {
+    let erased = |n| Arguments {
+        total: n,
+        placeholders: n,
+        ..Default::default()
+    };
+    let mut concrete = erased(2);
+    concrete.placeholders = 1;
+    assert_eq!(erased(0).shared_method(erased(2)), (0, 2));
+    assert_eq!(erased(1).shared_method(erased(2)), (1, 2));
+    assert_eq!(erased(2).shared_method(erased(1)), (2, 1));
+    assert_eq!(erased(1).shared_method(erased(0)), (0, 0));
+    assert_eq!(concrete.shared_method(erased(2)), (0, 0));
+    assert_eq!(erased(1).shared_method(concrete), (0, 0));
 }

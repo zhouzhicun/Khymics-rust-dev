@@ -697,11 +697,14 @@ impl Scan {
                 }
             }
         }
-        if let (Some((m, _)), Some(facts), Some(id)) = (managed, facts, id)
+        if let (Some((m, a)), Some(facts), Some(id)) = (managed, facts, id)
             && !facts.fixed_specs.is_empty()
-            && self.arguments.len() >= 3
         {
-            self.borrowed_record(g, plan, m, facts, id);
+            if self.arguments.len() >= 3 {
+                self.borrowed_record(g, plan, m, facts, id);
+            } else if self.arguments.len() == 1 && borrowed.is_none() {
+                self.borrowed_fields(g, plan, m, a, facts, id);
+            }
         }
     }
 

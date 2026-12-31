@@ -27,7 +27,9 @@ fn variable(m: &Model<'_>, method: usize, info: TypeInfo) -> Option<u32> {
 }
 
 fn context(a: &Analysis, g: &Graph, m: &Model<'_>, method: usize) -> Option<Id> {
-    let arity = *m.fully_shared_methods.get(method)?;
+    let &(0, arity) = m.fully_shared_methods.get(method)? else {
+        return None;
+    };
     if arity == 0
         || !matches!(m.md.version, 29 | 31)
         || m.addresses.get(method)?.as_ref()? != &g.blocks.first()?.start

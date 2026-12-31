@@ -115,15 +115,17 @@ fn matching_copy(
     ))
 }
 
-fn types(m: &Model<'_>, id: usize, spec: u32, caller: i32) -> Option<[i32; 2]> {
+fn types(m: &Model<'_>, id: usize, spec: u32, caller: i32, receiver: i32) -> Option<[i32; 2]> {
     let f = m.md.methods.get(id)?;
     let c = m.md.generic_containers.get(f.generic_container as usize)?;
     let owner = m.typedef(f.declaring_type);
     let ret = m.info(f.return_type as u32)?;
-    if *m.fully_shared_methods.get(id)? != 2
+    let &(class_arity, 2) = m.fully_shared_methods.get(id)? else {
+        return None;
+    };
+    if m.native.method_spec(spec)? as usize != id
         || f.flags & 0x857 != 6
         || f.impl_flags & 0x20 != 0
-        || owner.generic_container != -1
         || owner.bitfield & 3 != 1
         || ret.kind != 1
         || ret.by_ref
@@ -134,7 +136,28 @@ fn types(m: &Model<'_>, id: usize, spec: u32, caller: i32) -> Option<[i32; 2]> {
     {
         return None;
     }
-    let args = m.native.method_arguments(spec, 2)?;
+    let args = if owner.generic_container == -1 {
+        if class_arity != 0 || owner.byval_type != receiver {
+            return None;
+        }
+        m.native.method_arguments(spec, 2)?
+    } else {
+        let t = m.info(receiver as u32)?;
+        let class =
+            m.md.generic_containers
+                .get(owner.generic_container as usize)?;
+        if class.parameter_count != u32::from(class_arity)
+            || class.is_method
+            || class.owner != f.declaring_type
+            || t.definition != Some(f.declaring_type)
+            || t.kind != 0x15
+            || !crate::layout::closed_element(m, t)
+        {
+            return None;
+        }
+        m.native
+            .member_arguments(spec, t, class.parameter_count, 2)?
+    };
     let mut types = [0; 2];
     for (i, p) in f.parameters.iter().enumerate() {
         let formal = m.info(p.type_index as u32)?;
@@ -298,6 +321,7 @@ impl Analysis {
         {
             return;
         }
+        let capacities = std::cell::OnceCell::new();
         let mut checked = HashMap::new();
         for block in &g.blocks {
             let steps = &g.steps[block.ops.clone()];
@@ -321,17 +345,48 @@ impl Analysis {
                 let Some(&mid) = facts.methods.get(&meta) else {
                     continue;
                 };
-                if m.native.method_spec(spec).map(|v| v as usize) != Some(mid) {
-                    continue;
-                }
-                let Some(types) = types(m, mid, spec, d.byval_type) else {
-                    continue;
-                };
                 let callee = &m.md.methods[mid];
                 let owner = m.typedef(callee.declaring_type);
-                let Some(Access::Member(0, member)) = step
-                    .read(0)
-                    .and_then(|v| self.reference_access(m, v, m.info(owner.byval_type as u32)?))
+                let Some(arg) = step.read(0) else {
+                    continue;
+                };
+                let generic = owner.generic_container != -1;
+                let receiver = if !generic {
+                    owner.byval_type
+                } else {
+                    // Recover the receiver from the concrete field. Recheck
+                    // its width, uniqueness and writability with reference_access.
+                    if !m.unregistered(target)
+                        || step.ins.word >> 26 != 0x25
+                        || facts.init.contains(&target)
+                        || step
+                            .outputs
+                            .iter()
+                            .any(|&(r, v)| r != crate::graph::MEM && g.uses[v as usize] != 0)
+                        || !local_info(g, &steps[..i], step, meta, 3)
+                    {
+                        continue;
+                    }
+                    let origin = self.origin(arg);
+                    if origin.root != 0 || origin.index.is_some() {
+                        continue;
+                    }
+                    let Some(offset) = origin.offset.checked_add(16) else {
+                        continue;
+                    };
+                    let Some(f) = fields(m, d.byval_type)
+                        .and_then(|fs| fs.iter().find(|f| !f.is_static && f.offset == offset))
+                    else {
+                        continue;
+                    };
+                    f.ty
+                };
+                let Some(types) = types(m, mid, spec, d.byval_type, receiver) else {
+                    continue;
+                };
+                let Some(Access::Member(0, member)) = m
+                    .info(receiver as u32)
+                    .and_then(|t| self.reference_access(m, arg, t))
                 else {
                     continue;
                 };
@@ -357,11 +412,28 @@ impl Analysis {
                         spec_load = true;
                     }
                 }
+                if generic {
+                    // A preserved register may carry a pointer created in
+                    // another block. Prove its entire range at the call.
+                    let Some(bytes) = m.info(types[0] as u32).and_then(|t| width(m, t)) else {
+                        continue;
+                    };
+                    slot = bytes > 0
+                        && capacities
+                            .get_or_init(|| stack::byref_capacity(g))
+                            .get(&step.ins.pc)
+                            .is_some_and(|&n| n >= bytes);
+                }
                 if slot
                     && spec_load
-                    && *checked
-                        .entry((mid, target))
-                        .or_insert_with(|| duplicate(m, mid, target) == Some(true))
+                    && *checked.entry((mid, target)).or_insert_with(|| {
+                        if generic {
+                            m.addresses[mid].and_then(|a| matching_copy(m, mid, a, target, true))
+                                == Some(true)
+                        } else {
+                            duplicate(m, mid, target) == Some(true)
+                        }
+                    })
                 {
                     self.calls.insert(step.ins.pc, mid);
                     self.shared_refs.insert(
@@ -782,18 +854,18 @@ mod tests {
         f.parameters = vec![f.parameters[0].clone(); 2];
         f.parameters[0].type_index = 1;
         f.parameters[1].type_index = 2;
-        m.fully_shared_methods = vec![2];
-        assert_eq!(types(&m, 0, 0, 0), Some([0, 0]));
-        assert_eq!(types(&m, 0, 0, 2), None);
-        m.fully_shared_methods[0] = 1;
-        assert_eq!(types(&m, 0, 0, 0), None);
-        m.fully_shared_methods[0] = 2;
+        m.fully_shared_methods = vec![(0, 2)];
+        assert_eq!(types(&m, 0, 0, 0, 0), Some([0, 0]));
+        assert_eq!(types(&m, 0, 0, 2, 0), None);
+        m.fully_shared_methods[0] = (0, 1);
+        assert_eq!(types(&m, 0, 0, 0, 0), None);
+        m.fully_shared_methods[0] = (0, 2);
         m.md.generic_parameters[1].owner = 1;
-        assert_eq!(types(&m, 0, 0, 0), None);
+        assert_eq!(types(&m, 0, 0, 0, 0), None);
         m.md.generic_parameters[1].owner = 0;
         m.md.methods[0].parameters.swap(0, 1);
-        assert_eq!(types(&m, 0, 0, 0), None);
+        assert_eq!(types(&m, 0, 0, 0, 0), None);
         m.md.methods[0].parameters[0].type_index = 0;
-        assert_eq!(types(&m, 0, 0, 0), None);
+        assert_eq!(types(&m, 0, 0, 0, 0), None);
     }
 }
