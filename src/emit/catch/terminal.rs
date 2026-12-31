@@ -76,7 +76,8 @@ fn guarded_invoke(ops: &[Step], rx: u32, invoke: u64, cold: u64) -> bool {
         return false;
     };
     let r = (test.ins.word & 31) as u8;
-    if test.ins.word >> 24 != 0xb4
+    if cold <= invoke
+        || test.ins.word >> 24 != 0xb4
         || test.ins.flow != Flow::Conditional(cold)
         || test.read(r) != Some(rx)
         || call.ins.pc != invoke
@@ -94,6 +95,35 @@ fn guarded_invoke(ops: &[Step], rx: u32, invoke: u64, cold: u64) -> bool {
         }
     }
     loads == 3
+}
+
+// A local try may start only at a delegate null check. The same guard
+// must be the unique predecessor of both the invoke block and the
+// nonreturning null helper. Never fold an edge carrying an SSA copy.
+fn private_null_guard(g: &Graph, i: usize, call: u64, cold: u64) -> Option<(usize, usize, u32)> {
+    let invoke = &g.blocks[i];
+    let &[guard] = invoke.preds.as_slice() else {
+        return None;
+    };
+    let head = &g.blocks[guard];
+    let j = *g.index.get(&cold)?;
+    let throw = &g.blocks[j];
+    let test = g.steps.get(head.ops.start)?;
+    let rx = test.read((test.ins.word & 31) as u8)?;
+    if head.ops.len() != 1
+        || head.ops.end != invoke.ops.start
+        || head.edges != [cold, invoke.start]
+        || !invoke.phis.is_empty()
+        || throw.preds != [guard]
+        || !throw.phis.is_empty()
+        || !throw.edges.is_empty()
+        || throw.ops.len() != 1
+        || throw.ops.end != g.steps.len()
+        || !guarded_invoke(&g.steps[head.ops.start..invoke.ops.end], rx, call, cold)
+    {
+        return None;
+    }
+    Some((guard, j, rx))
 }
 
 // Dispatch through this: read the class pointer and the two adjacent
@@ -246,6 +276,13 @@ impl Writer<'_> {
             }
             return finish(self.model, self.id, g, bytes, eh, &d, exit);
         }
+        // For an isolated delegate call prefer terminal_catch, which
+        // leaves receiver evaluation and argument setup outside the try.
+        if let [invoke] = eh.edges()
+            && self.analysis.delegate_receivers.contains_key(&invoke.call)
+        {
+            return None;
+        }
         let [head, init, ..] = codes else { return None };
         if !head.metadata_guard || head.body.len() != 1 || !init.body.is_empty() {
             return None;
@@ -274,6 +311,28 @@ impl Writer<'_> {
                     return None;
                 }
                 remaining = &remaining[3..];
+            } else if i >= 2
+                && let [pred] = b.preds.as_slice()
+                && let Some(k) = remaining
+                    .iter()
+                    .position(|s| s.ins.flow == Flow::CallIndirect)
+                && let Some(&rx) = self.analysis.delegate_receivers.get(&remaining[k].ins.pc)
+            {
+                // Only the non-null edge may evaluate the delegate slots.
+                // A skipped call can return a normal default or throw on
+                // a separate protected edge. Neither path is folded here.
+                let pc = remaining[k].ins.pc;
+                let start = g.blocks[*pred].ops.end - 1;
+                let Flow::Conditional(skip) = g.steps[start].ins.flow else {
+                    return None;
+                };
+                if start + 1 != b.ops.start
+                    || !guarded_invoke(&g.steps[start..=b.ops.start + k], rx, pc, skip)
+                    || calls.next()?.call != pc
+                {
+                    return None;
+                }
+                remaining = &remaining[k + 1..];
             } else if i >= 2
                 && let [pred] = b.preds.as_slice()
                 && let Some((checked, base)) =
@@ -321,6 +380,13 @@ impl Writer<'_> {
                     Flow::Next if i < 2 => {}
                     Flow::Next
                         if matches!(ins.op, Op::Address | Op::Copy | Op::Logical | Op::Nop) => {}
+                    // Scalar selection, quiet comparison with zero and
+                    // zeroing a D register carry no managed call or memory
+                    // effect. Keep each operation at its original site.
+                    Flow::Next
+                        if ins.word & !31 == 0x2f00e400
+                            || ins.word & !0x004003e0 == 0x1e202008
+                            || ins.word & 0xffa00c00 == 0x1e200c00 => {}
                     Flow::Next if ins.op == Op::Load && self.private_read(i, step, &codes[i]) => {}
                     _ => return None,
                 }
@@ -360,10 +426,30 @@ impl Writer<'_> {
         {
             return true;
         }
-        if !matches!(
-            self.analysis.access(self.model, s, 0, size),
-            Some(crate::infer::Access::Member(_, _))
-        ) {
+        let access = self.analysis.access(self.model, s, 0, size);
+        if size == 8 {
+            // Resolve only a class's own static area or an exact field
+            // in that area. A type initializer could be observable before
+            // the first protected call, so reject any such class.
+            let owner = self
+                .model
+                .typedef(self.model.md.methods[self.id].declaring_type);
+            let ty = owner.byval_type;
+            if self.facts.classes.get(&base) == Some(&ty)
+                && crate::infer::statics_offset(self.model.md.version) == Some(m.offset)
+                || matches!(access,Some(crate::infer::Access::Static(t,_))if t==ty)
+            {
+                let start = owner.method_start as usize;
+                return owner.generic_container == -1
+                    && self
+                        .model
+                        .md
+                        .methods
+                        .get(start..start.saturating_add(owner.method_count as usize))
+                        .is_some_and(|members| !members.iter().any(|m| m.name == ".cctor"));
+            }
+        }
+        if !matches!(access, Some(crate::infer::Access::Member(_, _))) {
             return false;
         }
         if self.analysis.root(base) == 0 && self.model.md.methods[self.id].flags & 16 == 0 {
@@ -381,12 +467,22 @@ impl Writer<'_> {
     }
 
     pub(in crate::emit) fn terminal_catch(
-        &self,
+        &mut self,
         bytes: &[u8],
         eh: &ExceptionGraph,
         codes: &mut [Code],
     ) -> Option<()> {
-        let [edge] = eh.edges() else { return None };
+        let (edge, cold) = match eh.edges() {
+            [edge] => (edge, None),
+            [edge, cold]
+                if self.lookup.redirect.is_empty()
+                    && self.lookup.fallthrough.is_empty()
+                    && self.fixed_arrays.is_empty() =>
+            {
+                (edge, Some(cold.call))
+            }
+            _ => return None,
+        };
         let rx = *self.analysis.delegate_receivers.get(&edge.call)?;
         let method = &self.model.md.methods[self.id];
         let ret = self.model.info(method.return_type as u32)?;
@@ -402,14 +498,13 @@ impl Writer<'_> {
             return None;
         }
         let g = self.g;
-        let exit = terminal_frame(g)?;
         let (i, call) = g.blocks.iter().enumerate().find_map(|(i, b)| {
             let op = g.steps[b.ops.clone()]
                 .iter()
                 .find(|s| s.ins.pc == edge.call && s.ins.flow == Flow::CallIndirect)?;
             Some((i, op))
         })?;
-        let c = &mut codes[i];
+        let c = &codes[i];
         let [statement] = c.body.as_slice() else {
             return None;
         };
@@ -431,9 +526,54 @@ impl Writer<'_> {
         {
             return None;
         }
+        let mut body = String::new();
+        let mut fold = None;
+        let exit = if let Some(pc) = cold {
+            let (guard, j, checked) = private_null_guard(g, i, edge.call, pc)?;
+            // Delegate binding names the original receiver. Guard and
+            // slot loads may share a nonvolatile X-register copy.
+            if self.analysis.root(checked) != rx {
+                return None;
+            }
+            let Flow::Call(t) = g.steps.last()?.ins.flow else {
+                return None;
+            };
+            let test = &codes[guard];
+            let throw = &codes[j];
+            let condition = test.condition.as_deref()?;
+            let failure = throw.exit.as_deref()?;
+            if self.model.helpers.get(&t)?.name != "il2cpp_codegen_throw_null_reference_exception"
+                || !test.body.is_empty()
+                || test.exit.is_some()
+                || test.metadata_guard
+                || test.class_guard
+                || test.switch.is_some()
+                || !throw.body.is_empty()
+                || condition != format!("{receiver} is null")
+                || failure != "throw new System.NullReferenceException();"
+            {
+                return None;
+            }
+            body.push_str(&format!("    if ({condition}) {failure}\n"));
+            fold = Some((guard, j));
+            frame_prefix(g, g.steps.len() - 1)?
+        } else {
+            terminal_frame(g)?
+        };
+        body.push_str(&format!("    {statement}"));
         let d = eh.shared_dispatch()?;
         let clause = finish(self.model, self.id, g, bytes, eh, &d, exit)?;
-        c.body = wrap(&format!("    {statement}"), &clause)
+        // Move the check and its throw together into the protected body
+        // only after validating the common handler. The machine graph is
+        // untouched, including both original exception edges.
+        if let Some((guard, j)) = fold {
+            self.lookup.skip.resize(codes.len(), false);
+            self.lookup.fallthrough.resize(codes.len(), false);
+            self.lookup.skip[j] = true;
+            self.lookup.fallthrough[guard] = true;
+            codes[guard].condition = None;
+        }
+        codes[i].body = wrap(&body, &clause)
             .lines()
             .map(|line| line[4..].to_owned())
             .collect();
@@ -698,5 +838,81 @@ fn guarded_assignment_must_keep_the_checked_base_and_written_value() {
             ok,
             "{word:x}"
         );
+    }
+}
+
+#[test]
+fn delegate_guard_must_skip_the_call_on_the_null_edge() {
+    for (branch, valid) in [
+        (0xb40000c8, true),
+        (0xb4000028, false),
+        (0xb40000a8, false),
+        (0xb4ffffe8, false),
+        (0x340000c8, false),
+        (0xb50000c8, false),
+    ] {
+        let words = [
+            branch,
+            0xf9402100,
+            0xf9400d09,
+            0xf9401502,
+            0x2a1303e1,
+            0xd63f0120,
+            0xd65f03c0u32,
+        ];
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+        let Flow::Conditional(null) = g.steps[0].ins.flow else {
+            unreachable!()
+        };
+        assert_eq!(
+            guarded_invoke(&g.steps[..6], 8, 0x1014, null),
+            valid,
+            "{branch:x}"
+        );
+    }
+}
+
+#[test]
+fn protected_null_path_requires_an_exclusive_guard_and_terminal_throw() {
+    // A preceding branch may skip both the invocation and its null guard.
+    for (index, w, ok) in [
+        (0, 0x360000e0, true),  // tbz w0,#0,restore
+        (0, 0x36000040, false), // enters the call without the guard
+        (0, 0x36000100, false), // shares the throw with another branch
+        (1, 0xb50000e1, false), // reversed guard
+        (1, 0xb40000e2, false), // wrong object
+        (1, 0x340000e1, false), // low 32 bits only
+        (4, 0xf9000c28, false), // store while setting up the call
+    ] {
+        let mut ops = [
+            0x360000e0u32,
+            0xb40000e1,
+            0xf9402020,
+            0xf9401422,
+            0xf9400c28,
+            0xaa0303e1,
+            0xd63f0100,
+            0xd65f03c0,
+            0x94000100,
+        ];
+        ops[index] = w;
+        let bytes = ops
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build_with_islands(0x1000, &bytes, |_| 0u128, 0, |t| t == 0x1420, |_| None)
+            .unwrap();
+        let i = *g.index.get(&0x1008).unwrap();
+        assert_eq!(
+            private_null_guard(&g, i, 0x1018, 0x1020).is_some(),
+            ok,
+            "{w:x}"
+        );
+        assert!(private_null_guard(&g, i, 0x1014, 0x1020).is_none());
+        assert!(private_null_guard(&g, i, 0x1018, 0x101c).is_none());
     }
 }

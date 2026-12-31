@@ -615,6 +615,22 @@ impl Scan {
         let mut link = None;
         let private_only =
             borrowed.is_none() && (!self.unbounded.is_empty() || self.highest_escape.is_some());
+        // Both boxing paths verify the actual type width, match every
+        // payload lane to a private store and reject overlapping accesses.
+        // Once every pointer is such a bounded read, an alignment gap no
+        // longer exposes the saves on either side. Verify the stack window
+        // independently, including the hidden MethodInfo argument.
+        let boxes_only = !plan.boxed_arguments.is_empty()
+            && self.pointer_slots.is_empty()
+            && self.arguments.len() == plan.boxed_arguments.len()
+            && self
+                .arguments
+                .iter()
+                .all(|(s, _)| plan.boxed_arguments.contains_key(&g.steps[s.i].ins.pc))
+            && self
+                .unbounded
+                .iter()
+                .all(|&i| managed.is_some_and(|(m, a)| borrow::register_only(&g.steps[i], m, a)));
         for (&start, slot) in self.slots.iter().rev() {
             if slot.blocked {
                 continue;
@@ -636,6 +652,12 @@ impl Scan {
                 continue;
             }
             let save = self.preserved(g, slot);
+            if private_only && boxes_only {
+                if save.is_some() {
+                    candidates.push((start, slot, true));
+                }
+                continue;
+            }
             if private_only {
                 // Only the contiguous ABI save area at the top of the frame
                 // can be disjoint from an unknown outgoing argument window.
@@ -692,6 +714,7 @@ impl Scan {
             candidates.push((start, slot, save.is_some()));
         }
         if private_only
+            && !boxes_only
             && (saved & (1 << 30) == 0 || self.highest_escape.is_some_and(|p| p >= boundary))
         {
             // A local can share a 16-byte allocation with LR. When there

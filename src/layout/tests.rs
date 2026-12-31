@@ -1921,3 +1921,46 @@ fn embedded_auto_layout_needs_exact_registered_offsets_and_one_reference() {
         assert_eq!(result, None);
     }
 }
+
+#[test]
+fn auto_record_leaf_requires_registered_outer_layout_and_managed_storage() {
+    let mut input = ref_layout_fixture();
+    for (at, value) in [
+        (0x788, 0x8011_0000u64),
+        (0x798, 0x0013_0006),
+        (0x7d8, 0x8015_0006),
+        (0x800, 1),
+        (0x808, 0xa011_0000),
+        (0x818, 0x8011_0000),
+        (0x6e0, 16),
+        (0x8e8, 0x8f0),
+        (0x8f0, 24),
+    ] {
+        input.elf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let check = |i: &Inputs, flags, param, op| {
+        let mut m = holder(i);
+        m.md.types[1].bitfield = 1;
+        m.md.types[1].flags = flags;
+        access_source(&mut m, param, &[op, 0xd65f03c0])
+    };
+    let load = 0xb9400400;
+    let good = check(&input, 0, 8, load);
+    assert!(good.contains(".record.number"), "{good}");
+    for (flags, param, op) in [
+        (0x10, 8, load),
+        (0, 9, load),
+        (0, 8, 0xb900041f),
+        (0, 8, 0xbd400400),
+    ] {
+        let bad = check(&input, flags, param, op);
+        assert!(!bad.contains(".record.number"), "{bad}");
+    }
+    for (at, other) in [(0x8f0, 28), (0x6e0, 20), (0x798, 1), (0x7d8, 1)] {
+        let old = input.elf[at];
+        input.elf[at] = other;
+        let bad = check(&input, 0, 8, load);
+        assert!(!bad.contains(".record.number"), "{bad}");
+        input.elf[at] = old;
+    }
+}

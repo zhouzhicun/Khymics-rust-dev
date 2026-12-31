@@ -9,6 +9,7 @@ use crate::{
     usage::Facts,
 };
 use std::collections::{HashMap, HashSet};
+mod cycles;
 mod reload;
 
 #[derive(Default)]
@@ -82,10 +83,14 @@ pub(crate) fn initializers(
                         && facts.class_slots.contains_key(&base)
                 })
                 || match analysis.access(m, step, 0, bytes) {
-                    Some(crate::infer::Access::Member(receiver, _)) => analysis
-                        .ty(receiver)
-                        .and_then(|t| m.info(t as u32))
-                        .is_some_and(|t| crate::infer::reference(m, t)),
+                    Some(crate::infer::Access::Nested(..)) => step.ins.op == Op::Load,
+                    Some(crate::infer::Access::Member(receiver, _)) => {
+                        step.ins.op == Op::Load
+                            || analysis
+                                .ty(receiver)
+                                .and_then(|t| m.info(t as u32))
+                                .is_some_and(|t| crate::infer::reference(m, t))
+                    }
                     Some(crate::infer::Access::Static(_, _)) => true,
                     Some(crate::infer::Access::Length(_) | crate::infer::Access::Index { .. }) => {
                         step.ins.op == Op::Load
@@ -298,8 +303,10 @@ struct Slot {
     location: Location,
     ty: i32,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Addresses {
+    has_back_edge: bool,
+    cyclic: HashSet<Id>,
     // A class or storage address can have several kinds of uses: an
     // ordinary field access, a barrier, a guard, or an incoming phi edge.
     // Only the sum of all justified uses may retire its definition.
@@ -336,7 +343,7 @@ impl Addresses {
         if f.classes.is_empty() {
             return a;
         }
-        for b in &g.blocks {
+        for (i, b) in g.blocks.iter().enumerate() {
             // Every predecessor must independently supply the very same
             // metadata address. Never infer a slot from a displayed name.
             for p in &b.phis {
@@ -356,6 +363,11 @@ impl Addresses {
                         .all(|(pred, arg)| pred.is_some() && a.area_slot(*arg) == Some(slot))
                 {
                     a.joined_storage.insert(p.id, slot);
+                } else if p.reg < 31
+                    && !a.has_back_edge
+                    && p.args.iter().any(|&(pred, _)| pred.is_some_and(|j| j >= i))
+                {
+                    a.has_back_edge = true;
                 }
             }
             for i in b.ops.clone() {
@@ -391,7 +403,8 @@ impl Addresses {
     // Walk uses in reverse CFG order. Only forward, grounded joins enter
     // these tables. A direct storage load has one more edge to its class.
     fn retire_join(&mut self, g: &Graph, phi: &crate::graph::Phi) -> bool {
-        if !self.retired(g, phi.id)
+        if self.cyclic.contains(&phi.id)
+            || !self.retired(g, phi.id)
             || !(self.classes.contains_key(&phi.id) || self.joined_storage.contains_key(&phi.id))
         {
             return false;
@@ -505,8 +518,13 @@ impl Addresses {
 // managed instance, a separate static field area, or the current stack
 // frame cannot update it. Leave those instructions in the original head.
 fn scheduled(s: &Step, field: &impl Fn(&Step, i64) -> bool) -> bool {
-    if s.ins.mnemonic == "ldp" {
-        return crate::stack::layout(&s.ins).is_some_and(|(bytes, n)| n == 2 && field(s, bytes));
+    if matches!(s.ins.mnemonic.as_str(), "ldp" | "stp") {
+        let Some((bytes, 2)) = crate::stack::layout(&s.ins) else {
+            return false;
+        };
+        return s.ins.memory.as_ref().is_some_and(|m| {
+            m.base == "sp" && m.offset >= 0 && m.index.is_none() && !m.writeback && !m.post_index
+        }) || (s.ins.mnemonic == "ldp" && field(s, bytes));
     }
     if !matches!(
         s.ins.mnemonic.as_str(),
@@ -545,7 +563,7 @@ fn flag(
     offset: i64,
     facts: &Facts,
     field: &impl Fn(&Step, i64) -> bool,
-) -> Option<(usize, Id, Id)> {
+) -> Option<(usize, Id, Id, bool)> {
     let head = &g.blocks[block];
     let test = &g.steps[head.ops.end - 1];
     let dst = test.ins.operands.first().filter(|r| r.starts_with('w'))?;
@@ -557,22 +575,25 @@ fn flag(
     // Never cross an alternate entry or a back edge. The shared parent
     // ends in a branch, not a store or a call. Both the flag and the
     // class used by the helper must be the exact SSA values.
-    let pred = match head.preds.as_slice() {
-        &[p] if p < block && head.phis.is_empty() => {
-            let parent = &g.blocks[p];
-            if parent.ops.is_empty()
-                || !matches!(g.steps[parent.ops.end - 1].ins.flow, Flow::Conditional(_))
-            {
-                0..0
-            } else {
-                parent.ops.start..parent.ops.end - 1
-            }
-        }
-        _ => 0..0,
-    };
-    for index in (head.ops.start..head.ops.end - 1)
-        .rev()
-        .chain(pred.rev())
+    let chain = std::iter::successors(Some(block), |&i| {
+        let b = &g.blocks[i];
+        let &[p] = b.preds.as_slice() else {
+            return None;
+        };
+        let parent = &g.blocks[p];
+        (b.phis.is_empty()
+            && p < i
+            && !parent.ops.is_empty()
+            && matches!(g.steps[parent.ops.end - 1].ins.flow, Flow::Conditional(_)))
+        .then_some(p)
+    });
+    let mut paired = false;
+    for index in chain
+        .take(8)
+        .flat_map(|i| {
+            let ops = &g.blocks[i].ops;
+            (ops.start..ops.end - 1).rev()
+        })
         .take(24)
     {
         let s = &g.steps[index];
@@ -587,8 +608,12 @@ fn flag(
             {
                 return None;
             }
-            return Some((index, s.read(reg(&m.base)?)?, id));
+            let distant = index < head.ops.start
+                && !head.preds.iter().any(|&p| g.blocks[p].ops.contains(&index));
+            return Some((index, s.read(reg(&m.base)?)?, id, paired || distant));
         }
+        paired |= matches!(s.ins.mnemonic.as_str(), "ldp" | "stp")
+            && s.ins.memory.as_ref().is_some_and(|m| m.base == "sp");
         // No call, barrier, or unproved memory alias may intervene.
         let pure = s.ins.flow == Flow::Next
             && s.ins.memory.is_none()
@@ -636,7 +661,7 @@ fn flag(
 fn recognize(
     g: &Graph,
     facts: &Facts,
-    mut a: Addresses,
+    a: Addresses,
     offset: Option<i64>,
     init: impl Fn(u64) -> bool,
     (class, read): (
@@ -645,6 +670,43 @@ fn recognize(
     ),
     field: impl Fn(&Step, i64) -> bool,
 ) -> Initializers {
+    let scan = |input| scan(g, facts, input, offset, &init, (&class, &read), &field);
+    if offset.is_some()
+        && a.has_back_edge
+        && !a.classes.is_empty()
+        && let Some(speculative) = a.with_cycles(g, &class)
+        && let Some(mut result) = scan(speculative)
+    {
+        // Some two-phi loops are already covered by a local proof.
+        // A new plan may spend only the additional flag and phi copies.
+        let local = scan(a).expect("ordinary scan has no assumptions");
+        let retired: HashSet<_> = result.retired_phis.iter().copied().collect();
+        if !local.retired_phis.iter().all(|phi| retired.contains(phi))
+            || !result.heads.is_superset(&local.heads)
+            || !result.consumed.is_superset(&local.consumed)
+        {
+            return local;
+        }
+        result
+            .expanded_arms
+            .extend(result.heads.difference(&local.heads));
+        return result;
+    }
+    scan(a).expect("the ordinary guard scan assumes no cyclic uses")
+}
+
+fn scan(
+    g: &Graph,
+    facts: &Facts,
+    mut a: Addresses,
+    offset: Option<i64>,
+    init: impl Fn(u64) -> bool,
+    (class, read): (
+        impl Fn(Id) -> Option<i32>,
+        impl Fn(&Step, i64) -> Option<reload::Source>,
+    ),
+    field: impl Fn(&Step, i64) -> bool,
+) -> Option<Initializers> {
     let mut proof = Initializers::default();
     // Visit later guards first. A use of a joined pointer counts only
     // after the downstream access has been fully accounted for.
@@ -683,7 +745,7 @@ fn recognize(
         {
             continue;
         }
-        let Some((index, klass, condition)) = flag(g, i, offset, facts, &field) else {
+        let Some((index, klass, condition, expanded)) = flag(g, i, offset, facts, &field) else {
             continue;
         };
         let cycle = if a.classes.contains_key(&klass) {
@@ -778,7 +840,7 @@ fn recognize(
                             helper.read(0) == Some(phi.id)
                                 && matches!(helper.ins.flow, Flow::Call(pc) if init(pc))
                                 && flag(g, j, offset, facts, &field).is_some_and(
-                                    |(load, id, cond)| {
+                                    |(load, id, cond, _)| {
                                         !proof.loads.contains(&load)
                                             && id == phi.id
                                             && g.uses[cond as usize] == 1
@@ -829,15 +891,25 @@ fn recognize(
         if a.retired(g, condition) {
             a.cover(klass, 1);
             proof.loads.insert(index);
+            if expanded {
+                proof.expanded_arms.insert(i);
+            }
         }
         proof.heads.insert(i);
+    }
+    // A single unaccounted use invalidates the whole tentative plan.
+    if !a.cyclic.is_empty() {
+        if !a.cyclic.iter().all(|&id| a.retired(g, id)) {
+            return None;
+        }
+        proof.retired_phis.extend(&a.cyclic);
     }
     proof.consumed = a
         .covered
         .into_iter()
         .filter_map(|(id, count)| (count == g.uses[id as usize]).then_some(id))
         .collect();
-    proof
+    Some(proof)
 }
 
 #[cfg(test)]

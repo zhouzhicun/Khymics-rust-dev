@@ -79,6 +79,14 @@ fn constant(w: u32, kind: u8, is_ref: bool) -> Option<String> {
         return matches!(w, 0xaa1f03e0 | 0x2a1f03e0 | 0xd2800000 | 0x52800000)
             .then(|| "null".to_owned());
     }
+    // MOVI D0, #0 clears the complete scalar return register.
+    if w == 0x2f00e400 {
+        return match kind {
+            12 => Some("0.0F".to_owned()),
+            13 => Some("0.0D".to_owned()),
+            _ => None,
+        };
+    }
     let imm = w >> 5 & 0xffff;
     let value = match w & 0xffe0_001f {
         0x5280_0000 => imm as i32,
@@ -249,22 +257,11 @@ pub(super) fn finish(
     } else {
         None
     };
-    // A normal null-delegate branch and a catch can share the
-    // very same default assignment before the restore. Never move
-    // another normal instruction or consume its SSA result here.
-    if !report && ret.kind != 1 && p.checked_add(4) == Some(exit.join) {
-        let value = g.steps.iter().find(|s| s.ins.pc == p)?;
-        return Some(Clause::Exception(constant(
-            value.ins.word,
-            ret.kind,
-            reference(model, ret),
-        )?));
-    }
     // A message builder could clobber additional saved registers. Only
     // allow the proven direct reporter, with no message computation.
     if ret.kind == 2
         && let Some((class, method, None)) = &effect
-        && let Some(target) = destination(p, code.word(p)?, false)
+        && let Some(target) = code.word(p).and_then(|word| destination(p, word, false))
         && target.checked_add(4) == Some(exit.join)
     {
         let available = exit.mask & !d.writes & !(1 << a.saved);
@@ -285,15 +282,15 @@ pub(super) fn finish(
         });
     }
     let result = if ret.kind == 1 {
+        if destination(p, code.word(p)?, false)? != exit.join {
+            return None;
+        }
         String::new()
     } else {
-        let value = constant(code.word(p)?, ret.kind, reference(model, ret))?;
-        p += 4;
-        value
+        fallback(g, p, exit.join, ret.kind, reference(model, ret), |pc| {
+            code.word(pc)
+        })?
     };
-    if destination(p, code.word(p)?, false)? != exit.join {
-        return None;
-    }
     Some(if let Some((class, method, prefix)) = effect {
         Clause::Report {
             class,
@@ -304,6 +301,26 @@ pub(super) fn finish(
     } else {
         Clause::Exception(result)
     })
+}
+
+// Normal and caught paths can share a single constant assignment just
+// before the full epilogue. Account for any report above before returning
+// the value. A detached assignment must explicitly jump to that epilogue.
+fn fallback(
+    g: &Graph,
+    p: u64,
+    join: u64,
+    kind: u8,
+    is_ref: bool,
+    word: impl Fn(u64) -> Option<u32>,
+) -> Option<String> {
+    if p.checked_add(4) == Some(join) {
+        let value = g.steps.iter().find(|s| s.ins.pc == p)?;
+        return constant(value.ins.word, kind, is_ref);
+    }
+    let result = constant(word(p)?, kind, is_ref)?;
+    let branch = p.checked_add(4)?;
+    (destination(branch, word(branch)?, false)? == join).then_some(result)
 }
 
 // For a tail call every normal restore must reappear, in order. Its
@@ -533,4 +550,49 @@ fn boolean_fallback_requires_stable_incoming_value_at_every_unwind() {
             "{index} {word:x}"
         );
     }
+}
+
+#[test]
+fn fp_zero_requires_a_complete_lane_and_matching_destination() {
+    assert_eq!(constant(0x2f00e400, 12, false).as_deref(), Some("0.0F"));
+    assert_eq!(constant(0x2f00e400, 13, false).as_deref(), Some("0.0D"));
+    for bad in [0x2f00e401, 0x2f00e420, 0xd2800000, 0x52800000] {
+        assert_eq!(constant(bad, 12, false), None);
+    }
+    assert_eq!(constant(0x2f00e400, 8, false), None);
+    assert_eq!(constant(0x2f00e400, 14, true), None);
+}
+
+#[test]
+fn a_reporter_may_fall_through_to_the_exact_normal_default() {
+    let make = |mov: u32| {
+        let words = [mov, 0xa8c14ffe, 0xd65f03c0];
+        Graph::build(
+            0x1000,
+            &words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            |_| 0,
+            0,
+        )
+        .unwrap()
+    };
+    let check = |op, p, j| fallback(&make(op), p, j, 29, true, |_| None);
+    assert_eq!(check(0xaa1f03e0, 0x1000, 0x1004).as_deref(), Some("null"));
+    assert_eq!(check(0xaa1f03e1, 0x1000, 0x1004), None);
+    assert_eq!(check(0xaa1303e0, 0x1000, 0x1004), None);
+    assert_eq!(check(0xaa1f03e0, 0x1000, 0x1008), None);
+    assert_eq!(check(0xaa1f03e0, 0xffc, 0x1000), None);
+    // Detached defaults must branch to the full epilogue.
+    let detached = |branch| {
+        fallback(&make(0xaa1f03e0), 0xff0, 0x1004, 29, true, |pc| match pc {
+            0xff0 => Some(0xaa1f03e0),
+            0xff4 => Some(branch),
+            _ => None,
+        })
+    };
+    assert_eq!(detached(0x14000004).as_deref(), Some("null"));
+    assert_eq!(detached(0x14000005), None);
+    assert_eq!(detached(0x94000004), None);
 }

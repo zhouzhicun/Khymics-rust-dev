@@ -542,6 +542,36 @@ pub(crate) fn complete_value(m: &Model<'_>, t: TypeInfo, bytes: i64) -> bool {
             .is_some_and(|s| s.bytes == bytes)
 }
 
+/// Auto-layout has no portable declaration order. Accept a concrete
+/// unboxed owner only when the registration proves every instance offset
+/// and the entire footprint agrees with the independent field walk.
+pub(crate) fn registered_auto(m: &Model<'_>, t: TypeInfo) -> Option<()> {
+    let id = t.definition?;
+    let d = m.md.types.get(id as usize)?;
+    if t.kind != 0x11
+        || t.by_ref
+        || d.bitfield & 3 != 1
+        || d.generic_container >= 0
+        || d.flags & 0x18 != 0
+        || !closed_element(m, t)
+    {
+        return None;
+    }
+    let expected = registered_size(m, id)?;
+    let mut members = Vec::new();
+    let extent = Walker::new(m).measure(t, Some(&mut members))?;
+    if extent.bytes != expected || members.is_empty() {
+        return None;
+    }
+    for f in members {
+        let i = u32::try_from(f.number).ok()?.checked_sub(d.field_start)?;
+        if i64::from(m.native.field_offset(id, i)?) != f.offset {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// AAPCS64 places the same small aggregate in a single X register both
 /// as a parameter and as a result. A failed HFA query is not evidence:
 /// a closed generic of floats may have an unresolved definition-level HFA.

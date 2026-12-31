@@ -6,6 +6,7 @@ mod barrier;
 mod boolean;
 mod borrowed;
 mod bounds;
+mod byref;
 mod catch;
 mod condition;
 mod constructors;
@@ -373,6 +374,7 @@ struct Writer<'a> {
     live_in: Vec<bool>,
     projection: Option<(Reg, u8)>,
     argument_types: [Option<i32>; 8],
+    byref: byref::Plan,
     integer_moves: std::collections::HashMap<Id, u8>,
     stack: crate::stack::Plan,
     facts: crate::usage::Facts,
@@ -581,6 +583,7 @@ impl<'a> Writer<'a> {
             live_in,
             projection,
             argument_types,
+            byref: byref::Plan::default(),
             integer_moves: Default::default(),
             stack,
             constants: std::mem::take(&mut facts.literals),
@@ -598,6 +601,15 @@ impl<'a> Writer<'a> {
         {
             return Ok((source, 0, 0));
         }
+        self.byref = byref::Plan::new(
+            self.model,
+            self.g,
+            &self.analysis,
+            &self.argument_types,
+            exception
+                .as_ref()
+                .is_some_and(|(_, eh)| !eh.edges().is_empty()),
+        );
         let mut codes: Vec<Code> = Vec::with_capacity(self.g.blocks.len());
         let guard = crate::guard::detect(self.g, self.model, &self.facts, &self.stack);
         let initializer = self.base_initializer(guard.as_ref());
@@ -1428,13 +1440,23 @@ impl<'a> Writer<'a> {
         if first < 8
             && let Some(t) = self.model.info(ty as u32).filter(|t| !t.by_ref)
             && matches!(t.kind, 3..=7)
-            && (s.ins.flow != Flow::Return || t.kind == 3)
+            && (s.ins.flow != Flow::Return || t.kind == 3 || self.joined_return(s, first))
             && s.read(first).and_then(|id| self.entry_integer(id)) != Some(t.kind)
             && let Some(cast) = scalar::narrow_argument(t.kind, &value)
         {
             return cast;
         }
         value
+    }
+    // A join stored as dynamic can mix a narrow argument and an
+    // int-valued computation. The C# binder cannot narrow that int
+    // implicitly when returning from the joined block.
+    fn joined_return(&self, s: &Step, r: Reg) -> bool {
+        let block = self.g.blocks.partition_point(|b| b.ops.end <= self.at);
+        self.g
+            .blocks
+            .get(block)
+            .is_some_and(|b| b.phis.iter().any(|p| p.reg == r && s.read(r) == Some(p.id)))
     }
     fn arguments(&mut self, s: &Step, id: usize) -> (String, Vec<String>) {
         let m = self
@@ -2545,6 +2567,9 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if self.byref.active() && self.scalar_reference(s, base, bytes, c).is_some() {
+            return true;
+        }
         if load
             && !self.analysis.static_reads.is_empty()
             && let Some(&read) = self.analysis.static_reads.get(&ins.pc)
@@ -2677,13 +2702,36 @@ impl<'a> Writer<'a> {
                         kind,
                         private,
                     } => {
-                        if let Some(bits) = self.constants.stored_bits(s, n)
-                            && let Some(literal) =
-                                packed::literal(kind, bits & ((1u128 << (8 * bytes)) - 1))
-                        {
+                        // The argument proof found one complete reaching store.
+                        // Only reuse an already evaluated scalar of the exact
+                        // lane width. Inlining its expression could duplicate a
+                        // read or move it across evaluation of another argument.
+                        let snapshot = || {
+                            let width = match kind {
+                                12 => 32,
+                                13 => 64,
+                                _ => return None,
+                            };
+                            let op = ins.operands.get(n)?;
+                            if !op.starts_with(if width == 32 { 's' } else { 'd' }) {
+                                return None;
+                            }
+                            let r = reg(op)?;
+                            let id = s.read(r)?;
+                            let text = self.stored_scalar(s, r, width)?;
+                            // A live scalar formal also names a stable value.
+                            let formal = id == Id::from(r)
+                                && self.live_in[r as usize]
+                                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                            (formal || text == ident_of(r, id)).then_some(text)
+                        };
+                        let literal = self.constants.stored_bits(s, n).and_then(|bits| {
+                            packed::literal(kind, bits & ((1u128 << (8 * bytes)) - 1))
+                        });
+                        if let Some(value) = literal.or_else(snapshot) {
                             self.stack
                                 .arguments
-                                .insert((call, parameter as usize), literal);
+                                .insert((call, parameter as usize), value);
                             if private {
                                 continue;
                             }
@@ -3146,6 +3194,11 @@ impl<'a> Writer<'a> {
         }
     }
     fn step(&mut self, s: &Step, c: &mut Code) {
+        // The byref plan accounts for every use of this address. Emitting
+        // a temporary for the MOV would read an unassigned out parameter.
+        if self.byref.active() && self.byref.copied_address(s, &self.analysis) {
+            return;
+        }
         let ins = &s.ins;
         let op = ins.mnemonic.as_str();
         let ret = self.model.return_reg(self.id);

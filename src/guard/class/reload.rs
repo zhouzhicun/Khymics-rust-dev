@@ -10,13 +10,20 @@ pub(super) enum Source {
     Length(Id),
     Literal(u64),
     Static(i32, usize),
+    ReadOnly(i32, usize),
 }
 
 pub(super) fn source(a: &Analysis, m: &Model<'_>, s: &Step, bytes: i64) -> Option<Source> {
     match a.access(m, s, 0, bytes)? {
         Access::Length(id) => Some(Source::Length(a.root(id))),
         Access::Static(ty, f) if f.is_static && f.width == bytes => {
-            Some(Source::Static(ty, f.number))
+            if m.info(f.ty as u32)
+                .is_some_and(|t| t.attributes & 0x70 == 0x30 && !t.by_ref)
+            {
+                Some(Source::ReadOnly(ty, f.number))
+            } else {
+                Some(Source::Static(ty, f.number))
+            }
         }
         _ => None,
     }
@@ -130,8 +137,32 @@ impl Addresses {
         let [call, rest @ ..] = ops else { return None };
         let arm = &g.blocks[i + 1];
         let join = &g.blocks[i + 2];
+        // A reload can also carry its class pointer to the next guard.
+        // Only ignore an already retired class merge from this exact slot.
         let mut phis = join.phis.iter().filter(|p| p.reg != MEM);
-        let phi = phis.next()?;
+        let first = phis.next()?;
+        let (phi, companion) = if let Some(second) = phis.next() {
+            let (klass, value) = if self.classes.contains_key(&first.id) {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            if !self.retired(g, klass.id)
+                || self.classes.get(&klass.id) != Some(&slot)
+                || klass.args.len() != 2
+            {
+                return None;
+            }
+            let arg = |b| klass.args.iter().find(|a| a.0 == Some(b)).map(|a| a.1);
+            let pair = (arg(i)?, arg(i + 1)?);
+            if self.classes.get(&pair.0) != Some(&slot) || self.classes.get(&pair.1) != Some(&slot)
+            {
+                return None;
+            }
+            (value, Some(pair))
+        } else {
+            (first, None)
+        };
         if phis.next().is_some() || join.preds.len() != 2 || phi.args.len() != 2 {
             return None;
         }
@@ -176,12 +207,14 @@ impl Addresses {
             return None;
         }
         let key = classify(after, bytes)?;
-        if classify(before, bytes) != Some(key) {
+        if classify(before, bytes) != Some(key)
+            || companion.is_some() && !matches!(key, Source::ReadOnly(..))
+        {
             return None;
         }
         match (key, prefix) {
             (Source::Length(_) | Source::Literal(_), []) if !check && prior == base => Some(()),
-            (Source::Static(..), [meta, storage]) => {
+            (Source::Static(..) | Source::ReadOnly(..), [meta, storage]) => {
                 let (class, _, _) = pointer(meta)?;
                 let (area, parent, off) = pointer(storage)?;
                 let previous = self.storage.get(&prior)?;
@@ -191,7 +224,8 @@ impl Addresses {
                     || parent != class
                     || self.statics != Some(off)
                     || area != base
-                    || g.uses[class as usize] != 1
+                    || companion.is_some_and(|pair| pair != (*previous, class))
+                    || g.uses[class as usize] != 1 + u32::from(companion.is_some())
                     || g.uses[area as usize] != 1
                     || !self.retired(g, area)
                     || !self.retired(g, class)

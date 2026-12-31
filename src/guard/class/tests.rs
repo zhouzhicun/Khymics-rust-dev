@@ -708,3 +708,139 @@ fn mutable_value_keeps_both_incoming_paths_when_address_joins_retire() {
         }
     }
 }
+
+#[test]
+fn class_loop_needs_one_fixed_source_and_every_use_accounted_for() {
+    // The header, the cctor join and an optional reload form a cycle.
+    // A normal field read is a use of the join, not a fourth phi edge.
+    for (last, extra, known, ty, expected) in [
+        (Some(88), 0xd503201f, true, 7, true),
+        (Some(80), 0xd503201f, true, 7, false),
+        (None, 0xd503201f, true, 7, false),
+        (Some(88), 0xaa0003f6, true, 7, false), // escapes after the third phi
+        (Some(88), 0xd503201f, false, 7, false), // unknown storage use
+        (Some(88), 0xd503201f, true, 6, false),
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x35000068, 0x94000030, 0xf9400280, 0xf9405c08, 0xf9400109,
+            0x34000055, 0xf94002a0, extra, 0x35fffef3, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        for (pos, address, kind) in [(0, Some(88), 7), (4, Some(88), 7), (8, last, ty)] {
+            let id = g.steps[pos].written(0).unwrap();
+            if let Some(address) = address {
+                f.classes.insert(id, kind);
+                f.class_slots.insert(id, address);
+            }
+        }
+        let mut uses = HashMap::new();
+        if known {
+            uses.insert(g.steps[5].written(8).unwrap(), 1);
+        }
+        let a = Addresses::collect(&g, &f, uses, Some(184));
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (|_| Some(7), |_: &Step, _| None),
+            |_, _| false,
+        );
+        assert_eq!(p.heads.contains(&1), expected, "{}", g.dump());
+        assert_eq!(p.retired_phis.len(), if expected { 3 } else { 0 });
+        for pos in [0, 4, 8] {
+            assert_eq!(
+                p.consumed.contains(&g.steps[pos].written(0).unwrap()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn paired_frame_access_preserves_completion_test_order() {
+    for (op, ok) in [
+        (0xa90153f3, true),  // stp x19,x20,[sp,#16]
+        (0xa94153f3, true),  // ldp x19,x20,[sp,#16]
+        (0xa90152d3, false), // unknown pointer
+        (0xa98153f3, false), // pre-index
+        (0xa88153f3, false), // post-index
+        (0xa93f53f3, false), // below SP
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, op, 0x35000048, 0x94000030, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let p = plan(&g, &[(0, 0)], HashMap::new());
+        assert_eq!(p.heads.contains(&0), ok, "{}", g.dump());
+    }
+}
+
+#[test]
+fn scheduled_flag_can_cross_several_closed_predecessors() {
+    for (between, ok) in [
+        (0xaa1503f6, true),  // copy in the middle of the unique predecessor chain
+        (0xd5033bbf, false), // fence
+        (0x94000040, false), // BL
+        (0xf90002a1, false), // unknown store
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x340000d3, between, 0x34000094, 0x35000048, 0x94000030,
+            0xaa1303fe, 0xd65f03c0,
+        ]);
+        let p = plan(&g, &[(0, 0)], HashMap::new());
+        assert_eq!(p.heads.contains(&2), ok, "{}", g.dump());
+        assert_eq!(p.consumed.contains(&g.steps[1].written(8).unwrap()), ok);
+    }
+}
+#[test]
+fn readonly_field_reload_can_carry_a_second_private_class_phi() {
+    // X0 and X8 both merge. X0 is used solely by a proved static read.
+    for (address, known, extra, readonly, ok) in [
+        (88, true, 0xd503201f, true, true),
+        (88, true, 0xd503201f, false, false),
+        (96, true, 0xd503201f, true, false),
+        (88, false, 0xd503201f, true, false),
+        (88, true, 0xaa0003f6, true, false),
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xf9405c08, 0xf9401908, 0xb4000188, 0xb940e009, 0x350000c9, 0x94000030,
+            0xf9400280, 0xf9405c08, 0xf9401908, 0xb40000a8, 0xaa0803f5, 0xf9405c09, 0xf9400129,
+            extra, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        for (pos, slot) in [(0, 88), (7, address)] {
+            let id = g.steps[pos].written(0).unwrap();
+            f.classes.insert(id, 7);
+            f.class_slots.insert(id, slot);
+        }
+        let mut used = HashMap::from([
+            (g.steps[1].written(8).unwrap(), 1),
+            (g.steps[8].written(8).unwrap(), 1),
+        ]);
+        if known {
+            used.insert(g.steps[12].written(9).unwrap(), 1);
+        }
+        let a = Addresses::collect(&g, &f, used, Some(184));
+        let p = recognize(
+            &g,
+            &f,
+            a,
+            Some(224),
+            |_| true,
+            (
+                |_| Some(7),
+                |_: &Step, _| {
+                    Some(if readonly {
+                        reload::Source::ReadOnly(7, 1)
+                    } else {
+                        reload::Source::Static(7, 1)
+                    })
+                },
+            ),
+            |_, _| false,
+        );
+        assert_eq!(p.heads.contains(&1), ok, "{}", g.dump());
+        assert!(!p.consumed.contains(&g.steps[9].written(8).unwrap()));
+    }
+}

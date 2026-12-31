@@ -724,16 +724,17 @@ mod tests {
         assert_eq!(load_lane(s, 8, 4, b'w'), None);
     }
 
-    #[test]
-    fn box_class_copies_require_register_only_calls_and_unshared_x_values() {
+    fn box_fixture() -> Inputs {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         elf[0x688..0x690].copy_from_slice(&0x0008_0000_u64.to_le_bytes());
-        let data = Inputs {
+        Inputs {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
-        };
-        let mut m = Model::load(&data).unwrap();
+        }
+    }
+    fn box_model(data: &Inputs) -> (Model<'_>, usize) {
+        let mut m = Model::load(data).unwrap();
         let f = &mut m.md.methods[0];
         f.flags = 16;
         f.generic_container = -1;
@@ -743,6 +744,73 @@ mod tests {
         large.parameters = vec![f.parameters[0].clone(); 8];
         let other = m.md.methods.len();
         m.md.methods.push(large);
+        (m, other)
+    }
+
+    #[test]
+    fn a_box_in_the_alignment_gap_cannot_observe_private_saves() {
+        let data = box_fixture();
+        let (mut m, other) = box_model(&data);
+        m.helpers
+            .insert(0x1098, Helper::new("il2cpp_value_box", 2, true));
+        let prove = |payload, extra, resolved| {
+            let bytes = [
+                0xf81e0ffe, // str lr,[sp,#-32]!
+                0xa9014ff4, // stp x20,x19,[sp,#16]
+                payload,    // str w0,[sp,#12]
+                0xf9400048, // ldr x8,[x2]
+                0xaa0803e0, // mov x0,x8
+                0x910033e1, // add x1,sp,#12
+                0x94000020, // box
+                0xd63f0140, // blr x10
+                extra, 0xa9414ff4, // ldp x20,x19,[sp,#16]
+                0xf84207fe, // ldr lr,[sp],#32
+                0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 3, 1).unwrap();
+            let mut facts = Facts::default();
+            facts
+                .default_classes
+                .push((g.steps[3].written(8).unwrap(), None, "Int32"));
+            let mut a = Analysis::default();
+            if let Some(mid) = resolved {
+                a.calls.insert(0x101c, mid);
+            }
+            Plan::for_method(&g, |_| Some(0), Some((&m, &a)), Some(&facts), Some(0))
+        };
+        let payload = 0xb9000fe0;
+        let nop = 0xd503201f;
+        let p = prove(payload, nop, Some(0));
+        assert_eq!(p.action(0x1008, 0), Action::BoxInput("int"));
+        for (pc, lane) in [
+            (0x1000, 0),
+            (0x1004, 0),
+            (0x1004, 1),
+            (0x1024, 0),
+            (0x1024, 1),
+            (0x1028, 0),
+        ] {
+            assert_eq!(p.action(pc, lane), Action::Drop);
+        }
+        for rejected in [
+            prove(payload, nop, None),
+            prove(payload, nop, Some(other)), // hidden MethodInfo on stack
+            prove(0xb90007e0, nop, Some(0)),  // partial overwrite of LR
+            prove(payload, 0xb94007e1, Some(0)), // application reads saved LR
+            prove(payload, 0xf90003ff, Some(0)), // late clobber
+        ] {
+            assert_eq!(rejected.action(0x1000, 0), Action::Keep);
+            assert_eq!(rejected.action(0x1028, 0), Action::Keep);
+        }
+    }
+
+    #[test]
+    fn box_class_copies_require_register_only_calls_and_unshared_x_values() {
+        let data = box_fixture();
+        let (mut m, other) = box_model(&data);
         m.helpers
             .insert(0x109c, Helper::new("il2cpp_value_box", 2, true));
         let prove = |mov, extra, resolved| {

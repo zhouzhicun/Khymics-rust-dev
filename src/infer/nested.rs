@@ -38,13 +38,14 @@ pub(super) fn member(
     let object = m.info(ty as u32)?;
     let class = m.md.types.get(object.definition? as usize)?;
     let unboxed = class.bitfield & 1 != 0;
+    let auto = class.flags & 0x18 == 0;
     let start = if unboxed {
         // Native offsets are relative to the unboxed payload, registration
         // offsets include the header. Never adjust twice at either level.
         if !addressable
             || start < 0
             || class.bitfield & 3 != 1
-            || class.flags & 0x18 != 8
+            || (class.flags & 0x18 != 8 && !(auto && load))
             || object.by_ref
             || !matches!(object.kind, 0x11 | 0x15)
         {
@@ -68,11 +69,15 @@ pub(super) fn member(
     if !matches!(inner.kind, 0x11 | 0x15) || inner.by_ref {
         return None;
     }
-    if unboxed
-        && (!crate::layout::complete_value(m, object, width(m, object)?)
-            || !crate::layout::complete_value(m, inner, parent.width))
-    {
-        return None;
+    if unboxed {
+        if !crate::layout::complete_value(m, inner, parent.width) {
+            return None;
+        }
+        if auto {
+            crate::layout::registered_auto(m, object)?;
+        } else if !crate::layout::complete_value(m, object, width(m, object)?) {
+            return None;
+        }
     }
     let record = m.md.types.get(inner.definition? as usize)?;
     if record.bitfield & 3 != 1

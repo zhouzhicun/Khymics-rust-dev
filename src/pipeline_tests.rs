@@ -2707,3 +2707,134 @@ fn literal_constructor_requires_fixed_slot_private_argument_and_same_memory() {
         );
     }
 }
+
+fn scalar_reference(code: &[u32], kind: u64) -> String {
+    let mut input = example(code);
+    input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    input.elf[0x838..0x840].copy_from_slice(&kind.to_le_bytes());
+    let mut model = Model::load(&input).unwrap();
+    let f = &mut model.md.methods[0];
+    f.parameters[0].type_index = 17;
+    f.return_type = 18;
+    recover(&model, 0, 128, true).unwrap().source
+}
+
+#[test]
+fn ref_scalar_read_precedes_aliased_store_and_reused_register() {
+    // mov x9,x1 ; ldr s0,[x9] ; str wzr,[x1] ; str s0,[x9]
+    let src = scalar_reference(
+        &[
+            0xaa0103e9, 0xbd400120, 0xb900003f, 0xbd000120, 0x52800000, 0xd65f03c0,
+        ],
+        0x200c0000,
+    );
+    assert!(src.contains("ref float arg"), "{src}");
+    let read = src.find(" = arg;").unwrap_or(usize::MAX);
+    let clear = src.find("arg = 0").unwrap_or(usize::MAX);
+    assert!(
+        read < clear && src[clear..].contains("arg = __v0_") && !src.contains("Native."),
+        "{src}"
+    );
+    let src = scalar_reference(
+        &[0xf900003f, 0xfd400021, 0xfd000021, 0x52800000, 0xd65f03c0],
+        0x200d0002,
+    );
+    assert!(
+        src.contains("out double arg") && src.contains(" = arg;") && !src.contains("Native."),
+        "{src}"
+    );
+}
+
+#[test]
+fn out_scalar_requires_definite_assignment_and_exact_pointer_uses() {
+    // cbz x0,join ; str wzr,[x1] ; join: ldr w0,[x1] ; ret
+    let src = scalar_reference(
+        &[0xb4000040, 0xb900003f, 0xb9400020, 0xd65f03c0],
+        0x20080002,
+    );
+    assert!(
+        src.contains("Native.ldr4") && src.contains("Native.str4"),
+        "{src}"
+    );
+    // Both arms assign first.
+    let src = scalar_reference(
+        &[
+            0xb4000060, 0xb900003f, 0x14000002, 0xb900003f, 0xb9400020, 0xd65f03c0,
+        ],
+        0x20080002,
+    );
+    assert!(
+        src.contains("out int arg") && src.contains(" = arg;") && !src.contains("Native."),
+        "{src}"
+    );
+    for bad in [
+        0xb940003f, // no target SSA register for the read
+        0xb9400420, // nonzero offset
+        0xf9400020, // width mismatch
+        0xbd400020, // integer loaded as floating bits
+        0xb8404420, // post-index
+        0xb9000021, // pointer stored as data
+        0x2a0103e9, // copy truncates pointer
+    ] {
+        let src = scalar_reference(&[0xb900003f, bad, 0x52800000, 0xd65f03c0], 0x20080000);
+        assert!(src.contains("Native.str4"), "{src}");
+    }
+}
+
+#[test]
+fn narrow_return_join_converts_the_selected_machine_word() {
+    for (kind, ty) in [(4, "sbyte"), (5, "byte"), (6, "short"), (7, "ushort")] {
+        let mut input = example(&[0x34000061, 0x52800020, 0x14000002, 0x52800040, 0xd65f03c0]);
+        input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        input.elf[0x83a] = kind;
+        let mut model = Model::load(&input).unwrap();
+        model.md.methods[0].return_type = 17;
+        let src = recover(&model, 0, 128, true).unwrap().source;
+        assert!(
+            src.contains(&format!("return unchecked(({ty})(__x0_")),
+            "{src}"
+        );
+    }
+}
+#[test]
+fn copying_an_unassigned_out_address_must_not_read_the_argument() {
+    let mut input = example(&[0xaa0103e9, 0xb900013f, 0xb9400120, 0xd65f03c0]);
+    input.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+    input.elf[0x838..0x840].copy_from_slice(&0x2008_0002u64.to_le_bytes());
+    let mut model = Model::load(&input).unwrap();
+    model.md.methods[0].parameters[0].type_index = 17;
+    model.md.methods[0].parameters[0].name = "aLongParameterNameThatWouldOtherwiseBeCopied".into();
+    let src = recover(&model, 0, 128, true).unwrap().source;
+    assert_eq!(src.matches("aLongParameterName").count(), 3, "{src}");
+}
+
+#[test]
+fn floating_stack_argument_uses_the_typed_snapshot_once() {
+    const S: u32 = 0xbd400009; // ldr s9,[x0]
+    const D: u32 = 0xfd400009; // ldr d9,[x0]
+    const Q: u32 = 0x3dc00009; // ldr q9,[x0]
+    const SAVE: u32 = 0xbd0003e9; // str s9,[sp]
+    for (kind, load, store) in [(12, S, SAVE), (13, D, 0xfd0003e9)] {
+        let text = spilled_scalar_call(&[load, store], &[], kind, 9).source;
+        assert!(
+            text.contains(", __v9_") && !text.contains("StackArg") && !text.contains("StackWrite"),
+            "{text}"
+        );
+        let retained = spilled_scalar_call(&[load, store], &[0xbd4003e1], kind, 9).source;
+        assert!(
+            retained.contains(", __v9_")
+                && !retained.contains("StackArg")
+                && retained.contains("StackWrite"),
+            "{retained}"
+        );
+    }
+    for words in [
+        vec![D, SAVE],
+        vec![Q, SAVE],
+        vec![S, SAVE, 0x790007ff],
+        vec![S, SAVE, 0x94000100],
+    ] {
+        let text = spilled_scalar_call(&words, &[], 12, 9).source;
+        assert!(text.contains("Native.StackArg()"), "{text}");
+    }
+}
