@@ -312,6 +312,51 @@ impl Writer<'_> {
         }
     }
 
+    // Keep the complete input available. Only an exact scalar consumer
+    // may select a field. Full X moves preserve the same SSA root, but
+    // W moves, calls, spills and phi merges cannot pass this check.
+    pub(super) fn input_member(&self, id: Id, high: bool) -> Option<(i32, u8, String)> {
+        let (first, width) = self.projection?;
+        let index = input_index(first, width, self.analysis.root(id), high)?;
+        let entry = usize::from(first);
+        let ty = self.argument_types[entry]?;
+        let f = crate::layout::fields(self.model, ty)?.get(index)?;
+        let name = member(self.model, self.id, ty, &self.values[entry], f)?;
+        Some((f.ty, width, name))
+    }
+    pub(super) fn typed_input(&self, s: &Step, r: Reg, ty: i32) -> Option<String> {
+        let (src, _, name) = self.input_member(s.read(r)?, false)?;
+        let mut a = self.model.info(src as u32)?;
+        let b = self.model.info(ty as u32)?;
+        if b.by_ref {
+            return None;
+        }
+        for _ in 0..16 {
+            if a.kind == b.kind && a.data == b.data {
+                return Some(name);
+            }
+            if a.kind != 0x12 || b.kind != 0x12 {
+                return None;
+            }
+            let parent = self.model.md.types.get(a.definition? as usize)?.parent_type;
+            a = self.model.info(parent as u32)?;
+            if a.by_ref {
+                return None;
+            }
+        }
+        None
+    }
+    pub(super) fn integer_input(&self, s: &Step, r: Reg, high: bool) -> Option<String> {
+        let (src, 4, name) = self.input_member(s.read(r)?, high)? else {
+            return None;
+        };
+        Some(if self.model.info(src as u32)?.kind == 9 {
+            format!("unchecked((int)({name}))")
+        } else {
+            name
+        })
+    }
+
     pub(super) fn direct_field(&self, s: &Step, first: Reg, ty: i32) -> Option<String> {
         let &(group, n) = self.parts.get(&s.read(first)?)?;
         let (source, value) = self.aggregates.get(&group)?;
@@ -801,4 +846,29 @@ fn scalar_transfer_uses_the_observed_view_without_numeric_conversion() {
         mixed.contains("double.PositiveInfinity") && mixed.contains("0.0f"),
         "{mixed}"
     );
+}
+
+// Full-width copies refer to the original incoming register. Packed
+// integers use the high half of that same register. A second reference
+// must come from the next register and never from a bit extraction.
+fn input_index(first: Reg, width: u8, root: Id, high: bool) -> Option<usize> {
+    let delta = root.checked_sub(Id::from(first))?;
+    match (width, delta, high) {
+        (4, 0, _) => Some(usize::from(high)),
+        (8, 0..=1, false) => Some(delta as usize),
+        _ => None,
+    }
+}
+
+#[test]
+fn projected_input_observes_the_exact_register_slice() {
+    assert_eq!(input_index(1, 4, 1, false), Some(0));
+    assert_eq!(input_index(1, 4, 1, true), Some(1));
+    assert_eq!(input_index(1, 8, 1, false), Some(0));
+    assert_eq!(input_index(1, 8, 2, false), Some(1));
+    assert_eq!(input_index(1, 4, 2, false), None);
+    assert_eq!(input_index(1, 8, 1, true), None);
+    for id in [0, 3, 66, 256] {
+        assert_eq!(input_index(1, 8, id, false), None);
+    }
 }

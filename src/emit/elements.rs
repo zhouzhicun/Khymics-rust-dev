@@ -92,7 +92,7 @@ impl Writer<'_> {
     // STP Sx,Sy observes only the low 32 bits. A double, integer or
     // untyped register is not a float conversion. Require a matching
     // scalar producer or an exact constant and otherwise keep the raw store.
-    fn stored_scalar(&self, s: &Step, r: Reg, width: u8) -> Option<String> {
+    pub(super) fn stored_scalar(&self, s: &Step, r: Reg, width: u8) -> Option<String> {
         let id = s.read(r)?;
         if let Some(v) = self.constants.scalar_float(id, width) {
             return Some(v);

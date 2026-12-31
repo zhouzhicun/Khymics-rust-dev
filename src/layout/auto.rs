@@ -2,7 +2,9 @@
 //! registered native constructor. Canonical sharing may replace a managed
 //! reference with System.Object but never a value type with a placeholder.
 use super::*;
+mod references;
 use crate::arm64::{Flow, decode};
+pub(crate) use references::reference_record;
 
 pub(super) fn confirmed(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> bool {
     if members.len() == 3 {
@@ -44,6 +46,49 @@ fn witness(m: &Model<'_>, t: TypeInfo, members: &[Field], bytes: i64) -> Option<
             .is_some_and(|h| h.name == "il2cpp_codegen_write_barrier_dirty")
     })
     .then_some(())
+}
+
+/// Width of two equally sized fields with constructor-proven order.
+/// References reuse the two-register proof. Integer fields share one
+/// register and require STP W1,W2,[X0] in this closed constructor.
+pub(crate) fn input_width(m: &Model<'_>, ty: i32) -> Option<u8> {
+    let t = m.info(ty as u32)?;
+    if t.kind != 0x15 || t.by_ref {
+        return None;
+    }
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    if d.bitfield & 3 != 1
+        || d.flags & 0x18 != 0
+        || d.field_count != 2
+        || !m.layout_ctors.contains_key(&owner)
+        || pack(d)? != 8
+        || !closed_element(m, t)
+    {
+        return None;
+    }
+    let [a, b] = fields(m, ty)? else { return None };
+    let first = m.info(a.ty as u32)?;
+    let second = m.info(b.ty as u32)?;
+    if reference(m, first) && reference(m, second) && auto_return(m, t) == Some(16) {
+        return Some(8);
+    }
+    if !matches!(first.kind, 8 | 9)
+        || !matches!(second.kind, 8 | 9)
+        || first.by_ref
+        || second.by_ref
+        || [a.ty, b.ty] != arguments(m, t, d)?.as_slice()
+        || [a.width, b.width] != [4, 4]
+        || [a.offset, b.offset] != [HEADER, HEADER + 4]
+    {
+        return None;
+    }
+    let pc = pair_constructor(m, owner, a, b, first, second)?;
+    integer_pair(m.native.bytes_at(pc, 8)?).then_some(4)
+}
+fn integer_pair(code: &[u8]) -> bool {
+    code.get(..4) == Some(&0x29000801u32.to_le_bytes())
+        && code.get(4..8) == Some(&0xd65f03c0u32.to_le_bytes())
 }
 
 fn pair_constructor(
@@ -369,6 +414,19 @@ fn writes(code: &[u8], pc: u64, left: i64, right: i64, barrier: impl Fn(u64) -> 
 #[cfg(test)]
 mod tests {
     use super::writes;
+    #[test]
+    fn integer_pair_uses_both_original_sources_in_order() {
+        let check = |store: u32, ret: u32| {
+            super::integer_pair(&[store.to_le_bytes(), ret.to_le_bytes()].concat())
+        };
+        let ret = 0xd65f03c0;
+        assert!(check(0x29000801, ret));
+        for word in [0x29000402, 0x29000821, 0x29008801, 0xa9000801, 0x29400801] {
+            assert!(!check(word, ret));
+        }
+        assert!(!check(0x29000801, 0x14000001));
+        assert!(!super::integer_pair(&0x29000801u32.to_le_bytes()));
+    }
     fn check(words: &[u32], l: i64, r: i64) -> bool {
         let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         writes(&code, 0x1000, l, r, |pc| pc == 0x1400)

@@ -273,6 +273,7 @@ struct Writer<'a> {
     arithmetic_types: std::collections::HashMap<Id, u8>,
     bool_masks: std::collections::HashMap<Id, String>,
     live_in: Vec<bool>,
+    projection: Option<(Reg, u8)>,
     argument_types: [Option<i32>; 8],
     integer_moves: std::collections::HashMap<Id, u8>,
     stack: crate::stack::Plan,
@@ -292,6 +293,7 @@ impl<'a> Writer<'a> {
         let mut aggregates = std::collections::HashMap::new();
         let mut parts = std::collections::HashMap::new();
         let mut live_in = vec![false; 66];
+        let mut projection = None;
         let mut argument_types = [None; 8];
         // Explicit inputs and live phi edges are accounted for by the
         // final use counts. Most methods read very few entry registers.
@@ -323,6 +325,13 @@ impl<'a> Writer<'a> {
                 }
                 aggregates.insert(Id::from(r), (t, label));
             } else if r < 64 {
+                if r < 7
+                    && label != "this"
+                    && model.md.methods[id].parameters.len() == 1
+                    && let Some(width) = crate::layout::input_width(model, t)
+                {
+                    projection = Some((r, width));
+                }
                 values[r as usize] = label;
 
                 live_in[r as usize] = true
@@ -415,6 +424,7 @@ impl<'a> Writer<'a> {
             arithmetic_types: Default::default(),
             bool_masks: Default::default(),
             live_in,
+            projection,
             argument_types,
             integer_moves: Default::default(),
             stack,
@@ -501,7 +511,11 @@ impl<'a> Writer<'a> {
             };
             let class_head = class_init.heads.contains(&index);
             let scan = self.lookup.redirect.contains_key(&index);
+            let mut cleared_until = 0;
             for i in b.ops.clone() {
+                if i < cleared_until {
+                    continue;
+                }
                 if !checked.is_empty()
                     && let Some(cast) = checked.get(&i)
                 {
@@ -621,6 +635,15 @@ impl<'a> Writer<'a> {
                 {
                     c.exit = Some(ret);
                     break;
+                }
+                if op.ins.op == Op::Store
+                    && i + 1 < b.ops.end
+                    && self.g.steps[i + 1].ins.op == Op::Store
+                    && let Some((count, stmt)) = self.clear_record(&self.g.steps[i..b.ops.end])
+                {
+                    c.body.push(stmt);
+                    cleared_until = i + count;
+                    continue;
                 }
                 if op.ins.op == Op::Load
                     && let Some(ret) = self.aggregate_return(b, i)
@@ -761,6 +784,12 @@ impl<'a> Writer<'a> {
                     .scalar_float(id, if a.starts_with('s') { 32 } else { 64 })
             {
                 return v;
+            }
+            if a.starts_with('w')
+                && self.projection.is_some()
+                && let Some(member) = self.integer_input(s, r, false)
+            {
+                return member;
             }
             if a.starts_with('w')
                 && !self.parts.is_empty()
@@ -941,6 +970,12 @@ impl<'a> Writer<'a> {
         {
             return self.scalar_arg(s, first, if info.kind == 0xc { 32 } else { 64 });
         }
+        if first < 8
+            && self.projection.is_some()
+            && let Some(member) = self.typed_input(s, first, ty)
+        {
+            return member;
+        }
         if first < 7 && self.model.pair_size(ty).is_some() {
             return self.pack_pair(s, first, ty);
         }
@@ -1041,7 +1076,12 @@ impl<'a> Writer<'a> {
                     self.values[index as usize]
                 )
             } else if label == "this" {
-                self.get(s, r)
+                // A value type receiver is an address, not a W-register scalar.
+                if matches!(self.projection, Some((_, 8))) {
+                    self.typed_input(s, r, ty).unwrap_or_else(|| self.get(s, r))
+                } else {
+                    self.get(s, r)
+                }
             } else if r == 1
                 && let Some(flag) = self.analysis.embedded_args.get(&s.ins.pc)
             {
@@ -2071,6 +2111,18 @@ impl<'a> Writer<'a> {
                         c.body.push(format!("{text} = {exact};"));
                         continue;
                     }
+                    // C# gives a high-bit hex literal type uint. Preserve
+                    // the bits of an exact W store to a signed int field.
+                    if bytes == 4
+                        && info.is_some_and(|i| i.kind == 8)
+                        && ins.operands[n].starts_with('w')
+                        && val.starts_with("0x")
+                        && let Some(bits) = self.constants.stored_bits(s, n)
+                        && let Some(value) = packed::signed_word(&val, bits)
+                    {
+                        c.body.push(format!("{text} = {value};"));
+                        continue;
+                    }
                     let literal = match (val.as_str(), info) {
                         ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",
                         ("0", Some(t)) if self.analysis.shared_variable(self.model, t) => "default",
@@ -2392,6 +2444,17 @@ impl<'a> Writer<'a> {
                         return;
                     }
                     if ins.operands[0].starts_with('x')
+                        && self.projection.is_some()
+                        && let Some((_, 8, member)) = self.input_member(id, false)
+                    {
+                        c.condition = Some(format!(
+                            "{} is {}null",
+                            member,
+                            if op == "cbz" { "" } else { "not " }
+                        ));
+                        return;
+                    }
+                    if ins.operands[0].starts_with('x')
                         && (t.is_some_and(|t| {
                             crate::infer::reference(self.model, t)
                                 || self.analysis.shared_variable(self.model, t)
@@ -2465,6 +2528,17 @@ impl<'a> Writer<'a> {
                 {
                     return;
                 }
+            }
+            if ins.word & 0xffff_fc00 == 0xd360_fc00
+                && self.projection.is_some()
+                && let Some(source) = ins.operands.get(1).and_then(|a| reg(a))
+                && let Some(field) = self.integer_input(s, source, true)
+                && let Some(dst) = s.written(r)
+            {
+                self.raw_integers.insert(dst);
+                self.arithmetic_types.insert(dst, 8);
+                self.assign(s, r, field, false, c);
+                return;
             }
             if !self.parts.is_empty()
                 && matches!(op, "lsr" | "and" | "mov")

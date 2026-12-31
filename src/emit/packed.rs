@@ -1,5 +1,6 @@
 //! IL2CPP can coalesce adjacent stores or consume part of an integer
 //! field. Decode the little-endian pieces only with exact layout evidence.
+mod clear;
 mod copy;
 mod transfer;
 use super::*;
@@ -33,6 +34,10 @@ pub(super) fn literal(kind: u8, bits: u128) -> Option<String> {
         }
         _ => return None,
     })
+}
+pub(super) fn signed_word(text: &str, bits: u128) -> Option<i32> {
+    let raw = u32::from_str_radix(text.strip_prefix("0x")?, 16).ok()?;
+    (raw == bits as u32 && raw > i32::MAX as u32).then_some(raw as i32)
 }
 fn unsigned(width: i64) -> Option<&'static str> {
     Some(match width {
@@ -97,16 +102,24 @@ impl Writer<'_> {
 
     fn whole_record(&self, s: &Step, width: i64, store: bool) -> Option<(String, i32)> {
         let m = self.model;
-        let method = &m.md.methods[self.id];
         let span = self.analysis.span(m, s, 0, width)?;
         let [f] = span.fields.as_slice() else {
             return None;
         };
-        if span.root != 0 || method.flags & 16 != 0 || span.delta != 0 || f.width != width {
+        if span.root != 0 || span.delta != 0 || f.width != width {
+            return None;
+        }
+        self.record_member(f, store)
+    }
+
+    fn record_member(&self, f: &Field, store: bool) -> Option<(String, i32)> {
+        let m = self.model;
+        let method = &m.md.methods[self.id];
+        if method.flags & 16 != 0 {
             return None;
         }
         let owner = m.typedef(method.declaring_type);
-        let ty = self.analysis.ty(span.root)?;
+        let ty = self.analysis.ty(0)?;
         let declared = m.md.fields.get(
             owner.field_start as usize..owner.field_start.checked_add(owner.field_count)? as usize,
         )?;
@@ -238,6 +251,16 @@ impl Writer<'_> {
             return Some(());
         }
         let span = self.analysis.span(self.model, s, n, bytes)?;
+        if matches!(
+            (operand.as_bytes().first(), bytes),
+            (Some(b's'), 4) | (Some(b'd'), 8)
+        ) && span.root == 0
+            && span.fields.len() == 1
+            && span.fields[0].width > bytes
+            && self.float_leaf(s, n, bytes, &span, c).is_some()
+        {
+            return Some(());
+        }
         if load {
             if span.fields.len() > 1 && self.copy_load(s, n, bytes, c, &span).is_some() {
                 return Some(());
@@ -424,6 +447,15 @@ mod tests {
             assert_eq!(storage(&m, &f, 0x11), None);
         }
     }
+    #[test]
+    fn signed_store_demands_matching_low_word_and_literal() {
+        assert_eq!(signed_word("0xffffffff", u64::MAX.into()), Some(-1));
+        assert_eq!(signed_word("0x80000000", 1 << 31), Some(i32::MIN));
+        assert_eq!(signed_word("0x7fffffff", 0x7fffffff), None);
+        assert_eq!(signed_word("0x80000000", 0), None);
+        assert_eq!(signed_word("0xffffffffU", 0xffffffff), None);
+    }
+
     #[test]
     fn split_signed_and_float_bits_without_normalizing_invalid_values() {
         assert_eq!(literal(8, 0xffff_ffff).as_deref(), Some("-1"));

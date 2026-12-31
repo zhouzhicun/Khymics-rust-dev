@@ -294,6 +294,26 @@ impl Writer<'_> {
         // Avoid building and retaining a fallback call for each compare /
         // branch pair. Conservatively keep it for non-predicate consumers.
         let direct = self.common_test(id);
+        // CMP Xn,#0 compares both fields of a packed integer input.
+        // A W-width compare selects only the first member in arg().
+        if self.projection.is_some()
+            && let Some(cc @ (Eq | Ne)) = direct
+            && op == "cmp"
+            && let [src, rhs] = s.ins.operands.as_slice()
+            && src.starts_with('x')
+            && imm(rhs) == Some(0)
+            && let Some(r) = reg(src)
+            && let Some(lo) = self.integer_input(s, r, false)
+            && let Some(hi) = self.integer_input(s, r, true)
+        {
+            let test = if cc == Eq {
+                format!("({lo} == 0 && {hi} == 0)")
+            } else {
+                format!("({lo} != 0 || {hi} != 0)")
+            };
+            self.boolean_flags(s, id, cc, test, c);
+            return;
+        }
         // Canonical Boolean inputs are exactly zero or one. Preserve
         // the full flags for other masks, order comparisons or carry tests.
         if let Some(cc @ (Eq | Ne)) = direct

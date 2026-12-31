@@ -244,6 +244,129 @@ impl Writer<'_> {
         Some(t)
     }
 
+    // Layout alone is not evidence for a common continuation. Every case
+    // must own a forward region with one entry, and every final edge must
+    // agree on the same continuation. Never consume a loop or another table.
+    fn switch_arms(&self, i: usize, r: Region) -> Option<(usize, HashMap<usize, usize>)> {
+        let g = self.graph;
+        let sw = g.blocks[i].switch.as_ref()?;
+        if r.depth + 2 > MAX_DEPTH || sw.residual || !(2..=MAX_LOOP).contains(&sw.cases.len()) {
+            return None;
+        }
+        let mut starts = sw
+            .cases
+            .iter()
+            .map(|(pc, _)| g.index.get(pc).copied())
+            .collect::<Option<Vec<_>>>()?;
+        starts.sort_unstable();
+        if starts.first().copied()? != i + 1 || starts[1] > r.end {
+            return None;
+        }
+        let &[pc] = g.blocks[starts[1] - 1].edges.as_slice() else {
+            return None;
+        };
+        let join = *g.index.get(&pc)?;
+        if join <= starts[1]
+            || join > r.end
+            || r.next(join) != Some(join)
+            || join - i > MAX_LOOP
+            || self.inline[join]
+            || *starts.last()? > join
+        {
+            return None;
+        }
+        if starts.last() != Some(&join) {
+            starts.push(join);
+        }
+        let mut arms = HashMap::with_capacity(starts.len() - 1);
+        for pair in starts.windows(2) {
+            let [a, end] = [pair[0], pair[1]];
+            if end - a > MAX_ARM || g.blocks[end - 1].edges != [pc] {
+                return None;
+            }
+            for k in a..end {
+                let b = &g.blocks[k];
+                if self.inline[k]
+                    || b.switch.is_some()
+                    || self.codes[k].exit.is_some()
+                    || b.preds
+                        .iter()
+                        .any(|&p| if k == a { p != i } else { p < a || p >= k })
+                {
+                    return None;
+                }
+                if k + 1 == end {
+                    continue;
+                }
+                if b.edges.last() != Some(&g.blocks[k + 1].start) {
+                    return None;
+                }
+                if self.codes[k].class_guard || self.codes[k].metadata_guard {
+                    if k + 2 >= end || b.edges[0] != g.blocks[k + 2].start {
+                        return None;
+                    }
+                } else if let [out, _] = b.edges.as_slice()
+                    && g.index.get(out).is_some_and(|t| {
+                        (i..=join).contains(t) || r.enclosing.is_some_and(|l| l.after == Some(*t))
+                    })
+                {
+                    return None;
+                }
+            }
+            arms.insert(a, end);
+        }
+        Some((join, arms))
+    }
+
+    // The range test and dispatch can become a single switch only if
+    // selecting the default never runs any part of the dispatch block.
+    // Keep its predecessor identity for all default-side parallel copies.
+    fn switch_default(&self, i: usize, r: Region) -> Option<u64> {
+        let g = self.graph;
+        let a = i + 1;
+        let [taken, fall] = g.blocks[i].edges.as_slice() else {
+            return None;
+        };
+        if a >= r.end || self.codes[i].condition.is_none() || self.codes[i].class_guard {
+            return None;
+        }
+        let b = &g.blocks[a];
+        let dispatch = b.switch.as_ref()?;
+        let code = &self.codes[a];
+        if !dispatch.direct_guard
+            || dispatch.residual
+            || *fall != b.start
+            || b.preds != [i]
+            || !b.phis.is_empty()
+            || !code.body.is_empty()
+            || code.exit.is_some()
+            || code.class_guard
+            || code.metadata_guard
+            || code.condition.is_some()
+        {
+            return None;
+        }
+        // A previously structured short branch can already reach its join
+        // with no goto. Do not make its default jump over an arm.
+        if let Some(&t) = g.index.get(taken)
+            && t > a + 1
+            && t <= r.end
+            && t - a <= MAX_ARM
+            && !self.inline[t]
+            && r.next(t) == Some(t)
+            && self.closed(i, a, t)
+            && !self.switch_arms(a, r).is_some_and(|(join, _)| join == t)
+        {
+            return None;
+        }
+        if r.enclosing
+            .is_some_and(|l| l.after.is_some() && l.after.as_ref() == g.index.get(taken))
+        {
+            return None;
+        }
+        Some(*taken)
+    }
+
     fn region(&mut self, mut i: usize, r: Region) {
         let d = r.depth;
         let g = self.graph;
@@ -295,6 +418,11 @@ impl Writer<'_> {
                 i = join;
                 continue;
             }
+            let default = self.switch_default(i, r);
+            if default.is_some() {
+                i += 1;
+            }
+            let code = &self.codes[i];
             let next = r.next(i + 1);
             if code.class_guard {
                 // Enter the verified idempotent init helper on either path.
@@ -307,6 +435,8 @@ impl Writer<'_> {
                     &format!("switch (unchecked((uint)({value})))"),
                 );
                 line(&mut self.out, d, "{");
+                let arms = self.switch_arms(i, r);
+                let next = arms.as_ref().map(|(j, _)| *j).or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
                 for (pc, labels) in &dispatch.cases {
@@ -315,6 +445,23 @@ impl Writer<'_> {
                     }
                     // A break here exits the switch, never the enclosing loop.
                     let enclosing = r.enclosing.map(|l| Loop { after: None, ..l });
+                    if let Some((_, ends)) = &arms
+                        && let Some(&start) = g.index.get(pc)
+                        && let Some(&end) = ends.get(&start)
+                    {
+                        copies(&mut self.out, d + 2, i, start, g, self.values);
+                        self.region(
+                            start,
+                            Region {
+                                end,
+                                then: next,
+                                enclosing,
+                                depth: d + 2,
+                            },
+                        );
+                        line(&mut self.out, d + 2, "break;");
+                        continue;
+                    }
                     self.edge(i, *pc, d + 2, next, enclosing);
                     if let Some(j) = next
                         && g.blocks[j].start == *pc
@@ -323,7 +470,17 @@ impl Writer<'_> {
                         line(&mut self.out, d + 2, "break;");
                     }
                 }
-                if dispatch.residual {
+                if let Some(target) = default {
+                    line(&mut self.out, d + 1, "default:");
+                    let enclosing = r.enclosing.map(|l| Loop { after: None, ..l });
+                    self.edge(i - 1, target, d + 2, next, enclosing);
+                    if let Some(j) = next
+                        && g.blocks[j].start == target
+                        && !self.inline[j]
+                    {
+                        line(&mut self.out, d + 2, "break;");
+                    }
+                } else if dispatch.residual {
                     line(&mut self.out, d + 1, "default:");
                     line(
                         &mut self.out,
@@ -341,6 +498,10 @@ impl Writer<'_> {
                     );
                 }
                 line(&mut self.out, d, "}");
+                if let Some((join, _)) = arms {
+                    i = join;
+                    continue;
+                }
             } else if let (Some(cond), [taken, fall]) =
                 (&code.condition, g.blocks[i].edges.as_slice())
             {

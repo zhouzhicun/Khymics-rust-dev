@@ -11,6 +11,9 @@ pub struct Switch {
     /// The checked register and the actual index may differ after a
     /// call. In this case keep the physical dispatch for the default.
     pub(crate) residual: bool,
+    /// Unsigned W comparison against precisely this unmodified index.
+    /// The bounded edge must be the physical fallthrough.
+    pub(crate) direct_guard: bool,
     pub(crate) cases: Vec<(u64, Vec<usize>)>,
     branch: usize,
     suppressed: u32,
@@ -636,6 +639,12 @@ pub(super) fn recognize<'a>(
     if source != checked {
         return None;
     }
+    let direct_guard = if let Some(g) = &guard {
+        let cmp = usize::try_from(g.proof.checked_sub(entry)? / 4).ok()?;
+        !g.taken && g.spill.is_none() && before == load && ins.get(cmp)?.word >> 31 == 0
+    } else {
+        false
+    };
     // A W comparison alone cannot constrain the upper half of an X offset.
     if let Some(g) = &mut guard
         && matches!(extend, 3 | 7)
@@ -709,6 +718,7 @@ pub(super) fn recognize<'a>(
             branch,
             suppressed: d.mask,
             residual: false,
+            direct_guard,
             cases,
         },
     })
@@ -1550,5 +1560,118 @@ mod tests {
         let arm = source.split_once("case 1:").unwrap().1;
         assert!(arm.trim_start().starts_with("goto L_4028;"), "{source}");
         assert!(source.contains("L_4028:"), "{source}");
+    }
+    #[test]
+    fn private_case_bodies_keep_shared_labels_and_edge_specific_copies() {
+        let mut words = WORDS[..11].to_vec();
+        words[2] = 0x54000148; // b.hi join
+        words[9] = 0x14000003; // case 0,2: b join
+        words.extend([0x14000001, 0xd65f03c0]); // case 1: b join; join: ret
+
+        let render = |words: &[u32], bytes: &[u8]| {
+            let g = build(words, bytes);
+            let join = &g.blocks[g.index[&0x4030]];
+            let mut names = vec![String::new(); g.uses.len()];
+            for phi in &join.phis {
+                if phi.reg == 0 {
+                    names[phi.id as usize] = "result".into();
+                    for &(p, id) in &phi.args {
+                        names[id as usize] = format!("v{:X}", g.blocks[p.unwrap()].start);
+                    }
+                }
+            }
+            let codes: Vec<_> = g
+                .blocks
+                .iter()
+                .map(|b| Code {
+                    body: vec![format!("work_{:X}();", b.start)],
+                    condition: (b.start == 0x4000).then(|| "outside()".into()),
+                    switch: b.switch.as_ref().map(|_| "selector()".into()),
+                    exit: b.edges.is_empty().then(|| "return finish();".into()),
+                    ..Code::default()
+                })
+                .collect();
+            structure(&g, &codes, &names)
+        };
+        let code = render(&words, &[0, 2, 0]);
+        let lines = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(lines.contains("case 0: case 2: work_4020(); result = v4020; break; case 1: work_4028(); result = v4028; break;"), "{code}");
+        assert_eq!(code.matches("work_4030();").count(), 1);
+        assert_eq!(code.matches("selector()").count(), 1);
+        assert!(!code.contains("goto"), "{code}");
+        let direct = render(&words, &[0, 2, 4]);
+        assert!(
+            direct
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("case 2: result = v400C; break;"),
+            "{direct}"
+        );
+
+        // An additional entrance to case 1 must leave that case reachable.
+        words[2] = WORDS[2];
+        let shared = render(&words, &[0, 2, 0]);
+        assert!(
+            shared.contains("goto L_4028;") && shared.contains("L_4028:"),
+            "{shared}"
+        );
+    }
+
+    #[test]
+    fn only_identical_low_word_guards_may_become_the_default() {
+        let mut words = WORDS[..11].to_vec();
+        words[2] = 0x54000148; // b.hi join
+        words[9] = 0x14000003;
+        words.extend([0x14000001, 0xd65f03c0]);
+        let render = |words: &[u32], side_effect: bool| {
+            let g = build(words, &[0, 2, 4]);
+            let mut names = vec![String::new(); g.uses.len()];
+            let join = &g.blocks[g.index[&0x4030]];
+            for phi in &join.phis {
+                if phi.reg == 0 {
+                    names[phi.id as usize] = "result".into();
+                    for &(p, id) in &phi.args {
+                        names[id as usize] = if p.is_some_and(|i| i < 2) {
+                            "original".into()
+                        } else {
+                            format!("v{:X}", g.blocks[p.unwrap()].start)
+                        };
+                    }
+                }
+            }
+            let codes: Vec<_> = g
+                .blocks
+                .iter()
+                .map(|b| Code {
+                    body: if side_effect && b.switch.is_some() {
+                        vec!["store();".into()]
+                    } else {
+                        vec![]
+                    },
+                    condition: (b.start == 0x4000).then(|| "outside()".into()),
+                    switch: b.switch.as_ref().map(|_| "selector()".into()),
+                    exit: b.edges.is_empty().then(|| "return finish();".into()),
+                    ..Code::default()
+                })
+                .collect();
+            structure(&g, &codes, &names)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let code = render(&words, false);
+        assert!(
+            code.contains("case 2: result = original; break; default: result = original; break;"),
+            "{code}"
+        );
+        assert!(!code.contains("outside()"));
+        let side = render(&words, true);
+        assert!(
+            side.contains("outside()") && side.contains("store(); switch"),
+            "{side}"
+        );
+        words[1] |= 1 << 31; // An unsigned 64-bit comparison does not test (uint)index.
+        assert!(render(&words, false).contains("outside()"));
     }
 }

@@ -76,8 +76,12 @@ pub(super) fn member(
     }
     let record = m.md.types.get(inner.definition? as usize)?;
     if record.bitfield & 3 != 1
-        || record.flags & 0x18 != 8
         || !crate::layout::closed_element(m, inner)
+        || record.flags & 0x18 != 8
+            && (!load
+                || unboxed
+                || bytes != 8
+                || crate::layout::reference_record(m, parent.ty, parent.width).is_none())
     {
         return None;
     }

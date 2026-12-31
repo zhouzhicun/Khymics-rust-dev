@@ -1,5 +1,6 @@
 //! Fold an exact leaf transfer of one instance field. Prove the complete
 //! register map before rendering anything, including tail padding.
+mod float;
 use super::*;
 use crate::layout::{complete_value, fields, indirect_size, pair_size, width};
 
@@ -180,15 +181,23 @@ fn reference_slot(m: &Model<'_>, ty: i32, depth: u8) -> Option<Option<i64>> {
     Some(slot)
 }
 
+enum Leaf {
+    Exact(i32),
+    Float,
+}
+
 fn path(
     m: &Model<'_>,
     mut ty: i32,
     mut offset: i64,
-    value: i32,
+    value: Leaf,
     size: i64,
     store: bool,
 ) -> Option<String> {
-    let expected = m.info(value as u32)?;
+    let expected = match value {
+        Leaf::Exact(ty) => Some(m.info(ty as u32)?),
+        Leaf::Float => None,
+    };
     let mut text = "this".to_owned();
     for depth in 0..4 {
         let owner = m.info(ty as u32)?;
@@ -207,21 +216,27 @@ fn path(
         let t = m.info(f.ty as u32)?;
         let exact = offset == f.offset
             && f.width == size
-            && t.kind == expected.kind
-            && t.data == expected.data;
-        // Only a matching nested leaf may be an enum. Its enclosing
-        // records still require a complete, sequential layout.
-        let enum_leaf = depth > 0
+            && !t.by_ref
+            && match expected {
+                Some(x) => {
+                    !x.by_ref
+                        && t.kind == x.kind
+                        && t.data == x.data
+                        && t.definition == x.definition
+                }
+                None => depth >= 2 && matches!((t.kind, size), (12, 4) | (13, 8)),
+            };
+        // Only a matching leaf can bypass the complete-record check.
+        // Every record containing it must have an exact sequential layout.
+        let scalar_leaf = depth > 0
             && size <= 8
             && exact
-            && !t.by_ref
-            && t.definition == expected.definition
-            && crate::infer::enum_storage(m, f.ty).is_some();
+            && (expected.is_none() || crate::infer::enum_storage(m, f.ty).is_some());
         if t.attributes & 0x50 != 0
             || store && t.attributes & 0x20 != 0
             || depth > 0 && t.attributes & 7 != 6
             || f.ty != field.type_index
-            || !enum_leaf && !complete_value(m, t, f.width)
+            || !scalar_leaf && !complete_value(m, t, f.width)
         {
             return None;
         }
@@ -314,6 +329,11 @@ impl Writer<'_> {
             return None;
         }
         let result = m.info(f.return_type as u32)?;
+        if ret.ins.word == 0xd65f03c0
+            && let Some(c) = self.float_transfer(ops, owner.byval_type)
+        {
+            return Some(c);
+        }
         if let [s] = ops {
             if ret.ins.word != 0xd65f03c0 || result.by_ref {
                 return None;
@@ -333,7 +353,7 @@ impl Writer<'_> {
             if off < 16 || off + sz > i64::from(m.boxed_size(f.declaring_type)?) {
                 return None;
             }
-            let member = path(m, owner.byval_type, off, ty, sz, arg.is_some())?;
+            let member = path(m, owner.byval_type, off, Leaf::Exact(ty), sz, arg.is_some())?;
             let mut code = Code::default();
             code.exit = Some(if let Some(label) = arg {
                 code.body.push(format!("{member} = {label};"));
@@ -376,7 +396,14 @@ impl Writer<'_> {
         if offset < 16 || offset + sz > i64::from(m.boxed_size(f.declaring_type)?) {
             return None;
         }
-        let member = path(m, owner.byval_type, offset, ty, sz, arg.is_some())?;
+        let member = path(
+            m,
+            owner.byval_type,
+            offset,
+            Leaf::Exact(ty),
+            sz,
+            arg.is_some(),
+        )?;
         let mut c = Code::default();
         let slot = if arg.is_some() {
             reference_slot(m, ty, 0)?

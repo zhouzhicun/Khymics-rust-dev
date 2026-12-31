@@ -384,7 +384,7 @@ impl<'a> Model<'a> {
                 {
                     receivers.push((addr, id as u32, arity));
                 }
-                if matches!(method.parameters.len(), 2 | 3)
+                if (2..=7).contains(&method.parameters.len())
                     && method.name == ".ctor"
                     && let Some(owner) = md.types.get(method.declaring_type as usize)
                     && owner.bitfield & 3 == 1

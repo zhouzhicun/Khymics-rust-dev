@@ -9,7 +9,7 @@ use crate::{
 };
 
 mod auto;
-pub(crate) use auto::indirect_prefix;
+pub(crate) use auto::{indirect_prefix, input_width, reference_record};
 mod closed;
 pub(crate) use closed::{ContextClass, context_type};
 mod invariant;
