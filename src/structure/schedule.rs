@@ -265,19 +265,7 @@ impl<'a> Candidate<'a> {
         // the budget earlier can invite longer, deeper alternatives.
         // Keep the same guarded exits and only expand more of them.
         if self.w.track_guards && self.w.labels.iter().any(|&n| n >= 2) {
-            let credit = self
-                .w
-                .codes
-                .iter()
-                .map(|c| {
-                    usize::from(c.area_copies)
-                        + if self.w.early_vectors {
-                            0
-                        } else {
-                            usize::from(c.vector_savings)
-                        }
-                })
-                .sum::<usize>();
+            let credit = self.w.final_credit;
             if credit != 0 {
                 let (bytes, plans) = self.w.compact_guards(self.w.cost().1, self.bytes + credit);
                 if plans.values().map(|p| p.copies).sum::<usize>()
@@ -404,26 +392,9 @@ impl Writer<'_> {
         if !self.track_guards || self.labels.iter().all(|&n| n < 2) {
             return (bytes, plans);
         }
-        // After collapsing a class test with a reload, its missing
-        // fast-edge assignment and branch no longer contribute to the
-        // layout savings. Allow one throw for each of the two eliminated edges of
-        // a reload diamond in the baseline. Retries use the actual limit.
+        // Bounded comparisons always use the current winner's size.
         let limit = if limit == 0 {
-            // Count only the fixed part of a removed indexed card mark,
-            // never the inferred address length, indentation or label.
-            let mark = "Native.il2cpp_codegen_write_barrier_dirty();".len();
-            self.codes.iter().fold(bytes, |n, c| {
-                // A shared metadata publication, like a class reload,
-                // removes both edges of a guarded call.
-                n + usize::from(c.reload_guard || c.shared_publication) * 2 * NULL_THROW.len()
-                    + usize::from(c.indexed_marks) * mark
-                    + usize::from(c.folded_bytes)
-                    + if self.early_vectors {
-                        usize::from(c.vector_savings)
-                    } else {
-                        0
-                    }
-            })
+            bytes + self.initial_credit
         } else {
             limit
         };

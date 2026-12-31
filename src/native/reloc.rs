@@ -51,6 +51,25 @@ impl Index {
     }
 }
 
+/// Bound a run of file-backed pointer starts using the same first
+/// matching PT_LOAD as Native::bytes_at. An earlier segment starting
+/// farther ahead can shadow this segment, even if that earlier segment
+/// has fewer than eight bytes remaining. Stop before its first byte.
+fn slot_window(segments: &[super::Segment<'_>], address: u64) -> std::ops::Range<u64> {
+    let mut end = u64::MAX;
+    for s in segments {
+        if address < s.start {
+            end = end.min(s.start);
+        } else if address - s.start < s.bytes.len() as u64 {
+            // PT_LOAD validation excludes wrapping ends and file sizes
+            // larger than memory sizes. The last eight bytes form a slot.
+            let file_end = s.start + s.bytes.len() as u64;
+            return address..end.min(file_end.saturating_sub(7));
+        }
+    }
+    0..0
+}
+
 const DT_RELR: u32 = 36;
 const DT_ANDROID_REL: u32 = 0x6000_000f;
 const DT_ANDROID_RELR: u32 = 0x6fff_e000;
@@ -168,6 +187,7 @@ impl Native<'_> {
                 }
             }
         };
+        let mut window = 0..0;
         let mut fixups = Vec::new();
         let mut record = |slot: u64, info: u64, addend: i64| {
             mark(slot, info);
@@ -189,9 +209,13 @@ impl Native<'_> {
                 }
                 _ => return,
             };
-            if self.bytes_at(slot, 8).is_some() {
-                fixups.push((slot, value));
+            if !window.contains(&slot) {
+                window = slot_window(&self.segments, slot);
+                if window.is_empty() {
+                    return;
+                }
             }
+            fixups.push((slot, value));
         };
         for (tag, size_tag) in [
             (elf::DT_RELA, elf::DT_RELASZ),
@@ -313,6 +337,42 @@ fn android_rela(bytes: &[u8], limit: usize, mut record: impl FnMut(u64, u64, i64
 #[cfg(test)]
 mod tests {
     use super::{Index, android_rela, order_fixups};
+
+    #[test]
+    fn slot_window_agrees_with_first_file_mapping_even_for_overlaps() {
+        use super::super::Segment;
+        let segment = |start, len| Segment {
+            start,
+            memory_end: start + 96,
+            offset: 0,
+            bytes: &[0u8; 64][..len],
+            flags: 0,
+        };
+        let segments = [
+            segment(28, 4),
+            segment(111, 0),
+            segment(64, 12),
+            segment(8, 64),
+            segment(69, 64),
+            segment(146, 16),
+        ];
+        let mut window = 0..0;
+        for addr in (0..200)
+            .chain((0..200).rev())
+            .chain([u64::MAX, 32, 31, 27, 28, 69, 64])
+        {
+            if !window.contains(&addr) {
+                window = super::slot_window(&segments, addr);
+            }
+            let expected = segments
+                .iter()
+                .find(|s| addr.wrapping_sub(s.start) < s.bytes.len() as u64)
+                .is_some_and(|s| addr - s.start + 8 <= s.bytes.len() as u64);
+            assert_eq!(window.contains(&addr), expected, "{addr} in {window:?}");
+        }
+        assert!(super::slot_window(&segments, 8).contains(&27));
+        assert!(!super::slot_window(&segments, 8).contains(&28));
+    }
 
     #[test]
     fn tail_merge_matches_full_sort_and_preserves_duplicate_ties() {

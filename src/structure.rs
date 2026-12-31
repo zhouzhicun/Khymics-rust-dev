@@ -226,7 +226,8 @@ struct Writer<'a> {
     cleanup: bool,
     style: Style,
     track_guards: bool,
-    early_vectors: bool,
+    initial_credit: usize,
+    final_credit: usize,
     out: String,
     marks: Vec<(usize, Mark)>,
     sizes: &'a [BodySize],
@@ -1402,46 +1403,61 @@ fn plain_return(exit: &str) -> bool {
             })
 }
 
+#[derive(Default, Clone, Copy)]
+struct GuardBudget {
+    early: usize,
+    late: usize,
+    vectors: usize,
+}
+impl GuardBudget {
+    fn include(&mut self, c: &Code) {
+        // A shared publication or reload removes a pair of edges. For
+        // an indexed barrier count only the helper, never its argument.
+        self.early += usize::from(c.reload_guard || c.shared_publication) * 2 * NULL_THROW.len()
+            + usize::from(c.indexed_marks) * "Native.il2cpp_codegen_write_barrier_dirty();".len()
+            + usize::from(c.folded_bytes);
+        self.late += usize::from(c.area_copies);
+        self.vectors += usize::from(c.vector_savings);
+    }
+    fn may_retry(self, track_guards: bool, n: usize) -> bool {
+        track_guards && self.vectors != 0 && (2..=MAX_RETRY_BLOCKS).contains(&n)
+    }
+    fn credits(self, early_vectors: bool) -> (usize, usize) {
+        if early_vectors {
+            (self.early + self.vectors, self.late)
+        } else {
+            (self.early, self.late + self.vectors)
+        }
+    }
+}
+// Both timings of the guard budget use the same graph and body text.
+// Only the mutable selections need private storage during a retry.
+struct LayoutInputs<'a> {
+    graph: &'a View<'a>,
+    codes: &'a [Code],
+    values: &'a Labels,
+    cleanup: bool,
+    defer: bool,
+    may_relocate: bool,
+    track_guards: bool,
+    conditions: usize,
+    mark_capacity: usize,
+    loop_ends: &'a [usize],
+    edges: Option<&'a edges::Plan>,
+    throws: &'a [usize],
+    sizes: &'a [BodySize],
+}
+fn prefer_vector_layout(late: &str, early: &str, saved: usize) -> bool {
+    early.matches("goto L_").count() < late.matches("goto L_").count()
+        && compact_body(late, early, saved)
+}
+
 fn render_layout(
     graph: &View<'_>,
     codes: &[Code],
     values: &Labels,
     cleanup: bool,
     defer: bool,
-) -> skip::Scheduled {
-    // Start by allowing expansion only after the layout is fixed.
-    // A pre-index array store can remove a whole call. Consider spending
-    // those same bytes during selection instead, but never allow the
-    // retry to duplicate unrelated regions or grow beyond the saving.
-    let late = render_with_vectors(graph, codes, values, cleanup, defer, false);
-    if graph.blocks.len() < 2
-        || graph.blocks.len() > MAX_RETRY_BLOCKS
-        || !codes.iter().any(|c| c.vector_savings != 0)
-        || !late.text.contains("goto L_")
-    {
-        return late;
-    }
-    let saved = codes.iter().map(|c| usize::from(c.vector_savings)).sum();
-    let early = render_with_vectors(graph, codes, values, cleanup, defer, true);
-    if prefer_vector_layout(&late.text, &early.text, saved) {
-        early
-    } else {
-        late
-    }
-}
-
-fn prefer_vector_layout(late: &str, early: &str, saved: usize) -> bool {
-    early.matches("goto L_").count() < late.matches("goto L_").count()
-        && compact_body(late, early, saved)
-}
-
-fn render_with_vectors(
-    graph: &View<'_>,
-    codes: &[Code],
-    values: &Labels,
-    cleanup: bool,
-    defer: bool,
-    early_vectors: bool,
 ) -> skip::Scheduled {
     // A single terminal block has no transfers, labels or scheduling
     // decisions. Avoid constructing a writer and all per-block vectors.
@@ -1465,7 +1481,9 @@ fn render_with_vectors(
     let mut track_guards = false;
     let mut conditions = 0;
     let mut bodies = 0;
+    let mut budget = GuardBudget::default();
     for (i, block) in graph.blocks.iter().enumerate() {
+        budget.include(&codes[i]);
         conditions += usize::from(codes[i].condition.is_some());
         bodies += usize::from(defer && !codes[i].body.is_empty());
         // Guard padding from other targets also contributes to the
@@ -1532,18 +1550,78 @@ fn render_with_vectors(
     // One label per block plus any deferred body and potential transfer.
     // Private and inlined blocks may emit fewer marks.
     let mark_capacity = n + bodies + if track_guards { conditions } else { 0 };
+    let input = LayoutInputs {
+        graph,
+        codes,
+        values,
+        cleanup,
+        defer,
+        may_relocate,
+        track_guards,
+        conditions,
+        mark_capacity,
+        loop_ends: &loop_ends,
+        edges: edges.as_ref(),
+        throws: &throws,
+        sizes: &sizes,
+    };
+    // Both uses of the vector credit require guard tracking. An
+    // ordinary branch cannot change which layout wins on its own.
+    if !budget.may_retry(track_guards, n) {
+        return select_layout(&input, inline, shared, budget.credits(false));
+    }
+    let late = select_layout(
+        &input,
+        inline.clone(),
+        shared.clone(),
+        budget.credits(false),
+    );
+    if !late.text.contains("goto L_") {
+        return late;
+    }
+    let early = select_layout(&input, inline, shared, budget.credits(true));
+    if prefer_vector_layout(&late.text, &early.text, budget.vectors) {
+        early
+    } else {
+        late
+    }
+}
+
+fn select_layout(
+    input: &LayoutInputs<'_>,
+    mut inline: Vec<bool>,
+    mut shared: Vec<usize>,
+    (initial_credit, final_credit): (usize, usize),
+) -> skip::Scheduled {
+    let LayoutInputs {
+        graph,
+        codes,
+        values,
+        cleanup,
+        defer,
+        may_relocate,
+        track_guards,
+        conditions,
+        mark_capacity,
+        loop_ends,
+        edges,
+        throws,
+        sizes,
+    } = *input;
+    let n = graph.blocks.len();
     let render = |inline, style, capacity: usize, extended, compact| {
         let mut writer = Writer {
             graph,
             codes,
             values,
-            loop_ends: &loop_ends,
-            edges: edges.as_ref(),
+            loop_ends,
+            edges,
             inline,
             cleanup,
             style,
             track_guards,
-            early_vectors,
+            initial_credit,
+            final_credit,
             out: String::with_capacity(if defer {
                 capacity.min(n * 64)
             } else {
@@ -1558,7 +1636,7 @@ fn render_with_vectors(
             labels: vec![0; n],
             stops: Vec::new(),
             marks: Vec::with_capacity(mark_capacity),
-            sizes: &sizes,
+            sizes,
             extra_bytes: 0,
             extra_lines: 0,
             embedded_labels: 0,
@@ -1590,7 +1668,7 @@ fn render_with_vectors(
     }
     if !throws.is_empty() {
         let mut subset = inline.clone();
-        for i in throws {
+        for &i in throws {
             subset[i] = true;
         }
         let guards = write(subset, Style::Returns, best.out.len());

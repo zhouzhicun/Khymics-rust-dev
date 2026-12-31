@@ -241,7 +241,11 @@ fn reverse_type_map_matches_relocated_and_raw_pointers() {
             expected.entry(p).or_insert(i as i32);
         }
     }
-    assert_eq!(n.type_indices(), expected);
+    let ids = n.type_indices();
+    assert_eq!(ids.len(), expected.len());
+    for (p, id) in &expected {
+        assert_eq!(ids.get(p), Some(id));
+    }
     assert_eq!(expected[&0x680], 0);
 }
 
@@ -609,4 +613,45 @@ fn method_rgctx_is_disjoint_from_type_ranges_and_class_entries() {
     assert_eq!(n.method_context_class("A.dll", 0x06000002, 0), None);
     assert_eq!(n.method_context_class("A.dll", 0x02000002, 0), None);
     assert_eq!(n.context_class("A.dll", 0x06000002, 1), None);
+}
+
+#[test]
+fn sparse_type_index_preserves_every_identity_and_first_alias() {
+    use super::type_index::TypeIndex;
+    for first in [8, 0x4200, 0x4700_0000, u64::MAX - 7] {
+        let mut ids = TypeIndex::new(8192);
+        let mut oracle = std::collections::HashMap::new();
+        let mut probes = vec![0, 1, u64::MAX - 1, u64::MAX, 0x1000, 0x1007];
+        for i in 0..8192i32 {
+            let d = i as u64;
+            let p = match i % 13 {
+                3 => first.wrapping_add(16 * d + 3),
+                4 => first.wrapping_sub(4096 * d),
+                5 => first.wrapping_add(4096 * d),
+                6 => u64::MAX,
+                7 => first,
+                _ => first.wrapping_add(8 * (d % 2048)),
+            };
+            ids.insert(p, i);
+            oracle.entry(p).or_insert(i);
+            probes.extend([p, p.wrapping_add(1), p.wrapping_sub(8)]);
+        }
+        for p in probes {
+            assert_eq!(ids.get(&p), oracle.get(&p));
+        }
+        assert_eq!(ids.len(), oracle.len());
+    }
+}
+
+#[test]
+fn reverse_type_index_uses_the_first_non_null_registration() {
+    let mut ids = super::type_index::TypeIndex::new(512);
+    let base = 0x100000000;
+    ids.insert(base, 7);
+    ids.insert(base + 8, 8);
+    ids.insert(base, 9);
+    assert_eq!(ids.get(&base), Some(&7));
+    assert_eq!(ids.get(&(base + 8)), Some(&8));
+    assert_eq!(ids.get(&(base + 1)), None);
+    assert_eq!(ids.len(), 2);
 }

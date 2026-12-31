@@ -9,6 +9,8 @@ use std::collections::HashMap;
 mod exception;
 pub use exception::{CatchType, ExceptionAction, ExceptionError, ExceptionSite, FunctionFrame};
 mod registration;
+mod type_index;
+pub(crate) use type_index::TypeIndex;
 mod reloc;
 mod relro;
 use registration::{Metadata, Module};

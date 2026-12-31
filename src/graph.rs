@@ -781,24 +781,36 @@ fn retain_live(blocks: &mut [Block], steps: &[Step], len: usize) -> Vec<u32> {
 
 fn retain_used_joins(blocks: &mut [Block], mut uses: Vec<u32>) -> Vec<u32> {
     let mut work = Vec::new();
-    let mut pending = HashMap::new();
+    // Only phis with zero ordinary uses need an index. Temporarily
+    // store their inverted ordinal in that otherwise unused count,
+    // keeping one optional pointer per pending join (no per-value map).
+    let mut pending = Vec::new();
     for p in blocks.iter().flat_map(|b| &b.phis) {
         if uses[p.id as usize] != 0 {
             work.push(p);
         } else {
-            pending.insert(p.id, p);
+            uses[p.id as usize] = !(pending.len() as u32);
+            pending.push(Some(p));
         }
     }
     while let Some(phi) = work.pop() {
         for &(_, arg) in &phi.args {
             let n = &mut uses[arg as usize];
-            if *n == 0
-                && let Some(&p) = pending.get(&arg)
+            // A large legitimate count can resemble a pending ordinal.
+            // Check the SSA identity and consume the slot exactly once.
+            if let Some(slot) = pending.get_mut(!*n as usize)
+                && let Some(p) = *slot
+                && p.id == arg
             {
+                *slot = None;
+                *n = 0;
                 work.push(p);
             }
             *n += 1;
         }
+    }
+    for p in pending.into_iter().flatten() {
+        uses[p.id as usize] = 0;
     }
     for block in blocks {
         block.phis.retain(|p| uses[p.id as usize] > 0)
@@ -876,6 +888,35 @@ mod tests {
         g.steps[0].inputs.clear();
         assert_eq!(retain_live(&mut g.blocks, &g.steps, 71), vec![0; 71]);
         assert!(g.blocks[0].phis.is_empty());
+    }
+
+    #[test]
+    fn indirect_phi_use_counts_are_disjoint_from_ordinary_counts() {
+        let mut g = graph(&[0xd65f03c0]);
+        let phi = |id: Id, a, b| Phi {
+            reg: 0,
+            id,
+            args: vec![(Some(0), a), (Some(0), b)],
+        };
+        // A plain use can have any count, even a value matching the
+        // complement of a pending ordinal. A duplicate edge activates a
+        // deferred definition once but contributes two distinct uses.
+        g.blocks[0].phis = vec![
+            phi(66, 1, 1),
+            phi(67, 3, 4),
+            phi(68, 69, 69),
+            phi(69, 66, 2),
+        ];
+        let mut counts = vec![0; 70];
+        counts[2] = u32::MAX - 1;
+        counts[68] = 1;
+        let uses = retain_used_joins(&mut g.blocks, counts);
+        assert_eq!(&uses[66..], &[1, 0, 1, 2]);
+        assert_eq!(&uses[1..5], &[2, u32::MAX, 0, 0]);
+        assert_eq!(
+            g.blocks[0].phis.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [66, 68, 69]
+        );
     }
 
     #[test]

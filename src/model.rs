@@ -174,7 +174,7 @@ impl GetterCache {
 // Metadata includes every registered type, even for a single-method
 // recovery. Allocate pages independently; recursive lookups only
 // take place after the page itself is initialized.
-const TYPE_PAGE: usize = 4096;
+const TYPE_PAGE: usize = 512;
 pub(crate) struct TypeCache<T> {
     len: usize,
     pages: Box<[OnceLock<Box<[T]>>]>,
@@ -213,7 +213,7 @@ pub struct Model<'a> {
     pair_sizes: TypeCache<OnceLock<Option<u8>>>,
     info_cache: TypeCache<OnceLock<Option<TypeInfo>>>,
     byref_types: OnceLock<HashMap<(u8, u64), i32>>,
-    pub(crate) type_ids: OnceLock<HashMap<u64, i32>>,
+    pub(crate) type_ids: OnceLock<crate::native::TypeIndex>,
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: TypeCache<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,

@@ -1160,7 +1160,8 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         cleanup: false,
         style: Style::Diamonds,
         track_guards: false,
-        early_vectors: false,
+        initial_credit: 0,
+        final_credit: 0,
         out: String::new(),
         marks: vec![],
         sizes: &[],
@@ -2003,4 +2004,36 @@ fn recovered_vector_savings_cannot_pay_for_a_deeper_or_longer_path() {
         saved
     ));
     assert!(!prefer_vector_layout(late, late, saved));
+}
+
+#[test]
+fn vector_credit_moves_only_when_a_throw_can_be_shared() {
+    let mut c = Code {
+        vector_savings: 43,
+        area_copies: 12,
+        folded_bytes: 23,
+        shared_publication: true,
+        reload_guard: true,
+        indexed_marks: 1,
+        ..Code::default()
+    };
+    let mut budget = GuardBudget::default();
+    budget.include(&c);
+    assert_eq!(
+        budget.early,
+        2 * NULL_THROW.len() + 23 + "Native.il2cpp_codegen_write_barrier_dirty();".len()
+    );
+    assert_eq!(budget.late, 12);
+    assert_eq!(budget.vectors, 43);
+    c = Code {
+        vector_savings: 43,
+        ..Code::default()
+    };
+    budget.include(&c);
+    assert_eq!(budget.credits(false), (budget.early, 98));
+    assert_eq!(budget.credits(true), (budget.early + 86, 12));
+    assert!(!budget.may_retry(false, 34));
+    assert!(budget.may_retry(true, MAX_RETRY_BLOCKS));
+    assert!(!budget.may_retry(true, MAX_RETRY_BLOCKS + 1));
+    assert!(!GuardBudget::default().may_retry(true, 5));
 }

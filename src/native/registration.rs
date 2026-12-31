@@ -412,11 +412,9 @@ impl Native<'_> {
             .collect()
     }
 
-    pub(crate) fn type_indices(&self) -> HashMap<u64, i32> {
-        let mut result = HashMap::with_capacity((self.type_count() as usize).min(256 * 1024));
-        self.type_pointers(|i, p| {
-            result.entry(p).or_insert(i);
-        });
+    pub(crate) fn type_indices(&self) -> super::TypeIndex {
+        let mut result = super::TypeIndex::new(self.type_count());
+        self.type_pointers(|i, p| result.insert(p, i));
         result
     }
 
