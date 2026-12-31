@@ -11,6 +11,7 @@ mod metadata;
 mod sites;
 
 pub(crate) use classes::guarded_initializers;
+pub(crate) use exceptions::{exception_wrapper, unwind_resume};
 pub(crate) use interface::interface_count_offset;
 
 use crate::native::Native;
@@ -107,7 +108,7 @@ fn api(name: &str) -> Option<Helper> {
     Some(Helper::new(name, args, returns))
 }
 
-fn page(pc: u64, word: u32) -> Option<u64> {
+pub(crate) fn page(pc: u64, word: u32) -> Option<u64> {
     let imm = ((word >> 5 & 0x7ffff) << 2) | (word >> 29 & 3);
     let delta = ((i64::from(imm) << 43) >> 43) << 12;
     (pc & !0xfff).checked_add_signed(delta)
@@ -117,7 +118,7 @@ fn word(native: &Native<'_>, pc: u64) -> Option<u32> {
     Some(u32::from_le_bytes(native.bytes_at(pc, 4)?.try_into().ok()?))
 }
 
-fn destination(pc: u64, w: u32, link: bool) -> Option<u64> {
+pub(crate) fn destination(pc: u64, w: u32, link: bool) -> Option<u64> {
     if w >> 26 != if link { 0b100101 } else { 0b000101 } {
         return None;
     }

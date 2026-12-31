@@ -690,7 +690,7 @@ fn staged(m: &Model<'_>, words: &[u32]) -> (Initializers, String) {
     let a = crate::infer::Analysis::new(&g, m, 0, &f);
     let mut init = Initializers::new();
     let text = Writer::new(m, &g, 0, f, a)
-        .render(Some(&mut init))
+        .render(Some(&mut init), None)
         .unwrap()
         .0;
     (init, text)

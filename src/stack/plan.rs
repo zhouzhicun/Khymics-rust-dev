@@ -49,6 +49,7 @@ pub(crate) struct Plan {
     pub(crate) typed: HashMap<usize, i32>,
     pub(crate) retired_links: Vec<Id>,
     pub(crate) reference_loads: HashSet<Id>,
+    pub(crate) borrowed_loads: HashMap<Id, i32>,
 }
 impl Plan {
     pub(crate) fn get(&self, pc: &u64) -> Option<&i64> {
@@ -653,10 +654,11 @@ impl Scan {
                         }
                         Action::Borrow(plan.locals)
                     } else if site.load(g) {
-                        if ty.is_some()
+                        if let Some(&ty) = ty
                             && let Some(id) = site.reg(g).and_then(|r| g.steps[site.i].written(r))
                         {
                             plan.reference_loads.insert(id);
+                            plan.borrowed_loads.insert(id, ty);
                         }
                         Action::Load(plan.locals)
                     } else if slot.view == b'w' {

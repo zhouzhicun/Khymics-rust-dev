@@ -146,6 +146,7 @@ fn main() -> Result<()> {
                 "name":model.label(id),"instructions":b.instructions,"blocks":b.blocks,"edges":b.edges,"phis":b.phis,
                 "invalid":b.invalid,"skipped_words":b.skipped_words,"unresolved_calls":b.unresolved_calls,
                 "opaque":b.opaque,"gotos":b.gotos,"native_references":b.source.matches("Native.").count(),
+                "exception_dispatches":b.exceptions.dispatches().len(),"exception_recovered":b.exceptions.recovered(),
                 "exception_edges":b.exceptions.edges().len(),"exception_diagnostic":b.exceptions.diagnostic(),
                 "load_ms":init.as_millis(),"method_us":body_us})
             );

@@ -41,7 +41,7 @@ impl Writer<'_> {
     pub(super) fn move_guard(
         &mut self,
         owner: usize,
-        guard: &str,
+        guard: Guard<'_>,
         yes: u64,
         no: u64,
         r: Region,
@@ -57,7 +57,7 @@ impl Writer<'_> {
             return None;
         }
         let d = r.depth;
-        line(&mut self.out, d, guard);
+        guard.emit(&mut self.out, d, None);
         line(&mut self.out, d, "{");
         copies(&mut self.out, d + 1, owner, at, g, self.values);
         statements(&mut self.out, d + 1, &self.codes[at]);

@@ -3,6 +3,7 @@ mod arithmetic;
 mod barrier;
 mod boolean;
 mod borrowed;
+mod catch;
 mod condition;
 mod constructors;
 mod cursors;
@@ -145,14 +146,17 @@ pub(crate) fn recover_member(
         None
     });
     graph.limit_unknown_inputs(model, &unresolved);
-    let (source, opaque, unresolved_calls) = if let Some(fields) = fields {
-        Writer::new(model, &graph, id, facts, analysis).render(Some(fields))?
-    } else {
-        render(model, &graph, id, facts, analysis)?
-    };
+    let mut exceptions =
+        crate::graph::exception::ExceptionGraph::build(&model.native, start, bytes, frame, &graph);
+    let handler = catch::recover(model, id, &graph, bytes, &exceptions);
+    let (source, opaque, unresolved_calls) =
+        Writer::new(model, &graph, id, facts, analysis).render(fields, handler.as_deref())?;
+    if handler.is_some()
+        && let crate::graph::exception::ExceptionGraph::Decoded { recovered, .. } = &mut exceptions
+    {
+        *recovered = true;
+    }
     let gotos = source.matches("goto L_").count();
-    let exceptions =
-        crate::graph::exception::ExceptionGraph::build(&model.native, start, frame, &graph);
     let mut ssa = String::new();
     if dump {
         ssa = graph.dump();
@@ -178,6 +182,7 @@ pub(crate) fn recover_member(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn render(
     model: &Model<'_>,
     g: &Graph,
@@ -185,7 +190,7 @@ pub(crate) fn render(
     facts: crate::usage::Facts,
     analysis: crate::infer::Analysis,
 ) -> Result<(String, usize, usize)> {
-    Writer::new(model, g, id, facts, analysis).render(None)
+    Writer::new(model, g, id, facts, analysis).render(None, None)
 }
 
 fn imm(text: &str) -> Option<i64> {
@@ -520,8 +525,13 @@ impl<'a> Writer<'a> {
             analysis,
         }
     }
-    fn render(mut self, fields: Option<&mut Initializers>) -> Result<(String, usize, usize)> {
-        if !self.facts.indexed_data.is_empty()
+    fn render(
+        mut self,
+        fields: Option<&mut Initializers>,
+        catch_return: Option<&str>,
+    ) -> Result<(String, usize, usize)> {
+        if catch_return.is_none()
+            && !self.facts.indexed_data.is_empty()
             && let Some(source) = self.guarded_word_table()
         {
             return Ok((source, 0, 0));
@@ -864,6 +874,7 @@ impl<'a> Writer<'a> {
         }
         self.array_interval(&mut codes);
         if let Some(fields) = fields
+            && catch_return.is_none()
             && !initialized
             && phis.is_empty()
             && let Some(plan) = self.pre_base_initializers(&codes)
@@ -872,7 +883,10 @@ impl<'a> Writer<'a> {
             *fields = plan;
             return Ok((source, self.opaque, self.calls));
         }
-        let body = projected(self.g, codes, &self.values, &self.lookup, &edge_values);
+        let mut body = projected(self.g, codes, &self.values, &self.lookup, &edge_values);
+        if let Some(result) = catch_return {
+            body = catch::wrap(&body, result);
+        }
         let source = format!(
             "{}{}\n{{\n{phis}{}{}\n}}\n",
             self.model.signature(self.id),
@@ -2318,7 +2332,9 @@ impl<'a> Writer<'a> {
                 }
                 continue;
             }
-            let field = self.managed_access(s, n, bytes);
+            let field = self
+                .managed_access(s, n, bytes)
+                .or_else(|| self.borrowed_load(s, n, bytes));
             if field.is_none()
                 && !load
                 && matches!(bytes, 4 | 8)
@@ -2716,7 +2732,9 @@ impl<'a> Writer<'a> {
                         .analysis
                         .ty(id)
                         .and_then(|ty| self.model.info(ty as u32));
-                    if t.is_some_and(|t| t.kind == 2 && !t.by_ref) {
+                    if t.is_some_and(|t| t.kind == 2 && !t.by_ref)
+                        || self.managed_bools.contains(&self.analysis.root(id))
+                    {
                         c.condition = Some(if op == "cbz" {
                             format!("!({})", self.arg(s, 0))
                         } else {

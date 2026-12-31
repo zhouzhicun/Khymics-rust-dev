@@ -3,10 +3,20 @@
 //! relocated sequence. Internal scopes, edge assignments and labels move
 //! as one unit. An open final sequence must remain last.
 use super::*;
+use std::num::NonZeroUsize;
 
 pub(super) struct Stop {
     end: usize,
     jump: Option<(usize, usize)>, // start of goto text and destination block
+}
+
+// Keep slices in their original coordinates until a rendering wins.
+// Each deleted top-level transfer occupies exactly one line.
+pub(super) struct Layout {
+    order: Vec<(usize, usize)>,
+    first: Vec<usize>,
+    pub(super) removed_bytes: usize,
+    pub(super) removed_lines: usize,
 }
 
 impl Writer<'_> {
@@ -14,7 +24,8 @@ impl Writer<'_> {
         self.labels[target] += 1;
         let start = self.out.len();
         let pc = self.graph.blocks[target].start;
-        line(&mut self.out, depth, &format!("goto L_{pc:X};"));
+        indent(&mut self.out, depth);
+        let _ = writeln!(self.out, "goto L_{pc:X};");
         if depth == 1 {
             self.stops.push(Stop {
                 end: self.out.len(),
@@ -53,8 +64,9 @@ impl Writer<'_> {
                 if pos >= self.stops[i].end {
                     break;
                 }
-                if pos == start(i) && i > 0 {
-                    targets[target] = Some(i);
+                if pos == start(i) {
+                    // Sequence zero is the entry and can never be appended.
+                    targets[target] = NonZeroUsize::new(i);
                 }
                 at += 1;
             }
@@ -67,10 +79,11 @@ impl Writer<'_> {
             if let Some((_, target)) = s.jump
                 && let Some(to) = targets[target]
             {
-                head[to] = false;
+                head[to.get()] = false;
             }
         }
-        let mut joined = false;
+        let mut removed_bytes = 0;
+        let mut removed_lines = 0;
         // Keep the real entry first, then any other chain heads, then
         // isolated cycles. Close a cycle with the original labelled edge.
         for mut i in (0..count).filter(|&i| head[i]).chain(0..count) {
@@ -79,34 +92,60 @@ impl Writer<'_> {
                 let s = &self.stops[i];
                 if let Some((cut, target)) = s.jump
                     && let Some(to) = targets[target]
-                    && !used[to]
+                    && !used[to.get()]
                 {
                     self.labels[target] -= 1;
                     order.push((i, cut));
-                    i = to;
-                    joined = true;
+                    i = to.get();
+                    removed_bytes += s.end - cut;
+                    removed_lines += 1;
                 } else {
                     order.push((i, s.end));
                     break;
                 }
             }
         }
-        if !joined {
-            return;
+        if removed_lines != 0 {
+            self.layout = Some(Layout {
+                order,
+                first,
+                removed_bytes,
+                removed_lines,
+            });
         }
-        let mut text = String::with_capacity(self.out.len());
-        let mut marks = Vec::with_capacity(self.marks.len());
-        for (i, end) in order.into_iter().chain([(count, self.out.len())]) {
-            let pos = start(i);
-            let limit = first.get(i + 1).copied().unwrap_or(self.marks.len());
-            for &(off, target) in &self.marks[first[i]..limit] {
-                // Marks on a removed jump now designate its continuation.
-                debug_assert!(off <= end);
-                marks.push((text.len() + (off - pos), target));
+    }
+
+    pub(super) fn finish(self, bytes: usize) -> String {
+        if self.layout.is_none() && bytes == self.out.len() {
+            return self.out;
+        }
+        let mut result = String::with_capacity(bytes);
+        let mut append = |mut at: usize, end: usize, marks: &[(usize, usize)]| {
+            for &(pos, index) in marks {
+                // A label at a removed jump now designates the continuation.
+                debug_assert!(pos <= end);
+                if self.labels[index] != 0 {
+                    result.push_str(&self.out[at..pos]);
+                    let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
+                    at = pos;
+                }
             }
-            text.push_str(&self.out[pos..end]);
+            result.push_str(&self.out[at..end]);
+        };
+        if let Some(plan) = self.layout {
+            for (i, end) in plan
+                .order
+                .into_iter()
+                .chain([(self.stops.len(), self.out.len())])
+            {
+                let start = if i == 0 { 0 } else { self.stops[i - 1].end };
+                let limit = plan.first.get(i + 1).copied().unwrap_or(self.marks.len());
+                append(start, end, &self.marks[plan.first[i]..limit]);
+            }
+        } else {
+            append(0, self.out.len(), &self.marks);
         }
-        self.out = text;
-        self.marks = marks;
+        debug_assert_eq!(result.len(), bytes);
+        result
     }
 }

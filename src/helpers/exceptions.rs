@@ -191,12 +191,38 @@ fn rethrow(n: &Native<'_>, b: &Body, known: &Known) -> Option<Helper> {
         return None;
     }
     let info = pointer(b.pc + 16, &b.ops[4..6], 1)?;
-    literal(
-        n,
-        n.pointer(info.checked_add(8)?)?,
-        "22Il2CppExceptionWrapper",
-    )
-    .then_some(Helper::new("il2cpp_codegen_rethrow", 1, false))
+    exception_wrapper(n, info).then_some(Helper::new("il2cpp_codegen_rethrow", 1, false))
+}
+
+pub(crate) fn exception_wrapper(n: &Native<'_>, info: u64) -> bool {
+    info.checked_add(8)
+        .and_then(|p| n.pointer(p))
+        .is_some_and(|a| literal(n, a, "22Il2CppExceptionWrapper"))
+}
+
+/// Static libunwind builds may not export _Unwind_Resume. Require an
+/// exact FDE and its own failure path, including both diagnostic strings
+/// passed to fprintf and the terminal call to the imported abort.
+/// Use only to validate a cleanup tail, never to infer general call effects.
+pub(crate) fn unwind_resume(n: &Native<'_>, known: &Known, target: u64) -> bool {
+    if let Some(h) = known.get(&target) {
+        return h.name == "_Unwind_Resume";
+    }
+    let Some(b) = Body::read(n, target, 96) else {
+        return false;
+    };
+    let Some(i) = b.ops.len().checked_sub(13) else {
+        return false;
+    };
+    let pc = b.pc + 4 * i as u64;
+    let tail = &b.ops[i..];
+    b.calls(n, i + 12, known, "abort")
+        && b.call(n, i + 9).is_some()
+        && b.call(n, i + 11).is_some()
+        && pointer(pc, &tail[..8], 1).is_some_and(|a| literal(n, a, "libunwind: %s - %s\n"))
+        && pointer(pc, &tail[..8], 2).is_some_and(|a| literal(n, a, "_Unwind_Resume"))
+        && pointer(pc, &tail[..8], 3)
+            .is_some_and(|a| literal(n, a, "_Unwind_Resume() can't return"))
 }
 
 fn named_call(n: &Native<'_>, b: &Body, known: &Known, factories: &HashSet<u64>) -> Option<Helper> {

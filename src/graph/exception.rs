@@ -1,12 +1,17 @@
 //! Exceptional transfers start at a particular call, not necessarily
 //! the end of a normal basic block. Keep them separate from register SSA:
 //! a landing pad takes the unwinder's inputs, not the call's normal result.
+mod dispatch;
+mod wrapper;
 use super::Graph;
 use crate::{
     arm64::Flow,
     native::{ExceptionError, ExceptionSite, FunctionFrame, Native},
 };
+pub(crate) use dispatch::Detached;
+pub use dispatch::Dispatch;
 use std::fmt::Write;
+pub(crate) use wrapper::Wrapper;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExceptionEdge {
@@ -24,6 +29,8 @@ pub enum ExceptionGraph {
     Decoded {
         sites: Vec<ExceptionSite>,
         edges: Vec<ExceptionEdge>,
+        dispatches: Vec<Dispatch>,
+        recovered: bool,
     },
 }
 
@@ -31,6 +38,7 @@ impl ExceptionGraph {
     pub(crate) fn build(
         image: &Native<'_>,
         start: u64,
+        bytes: &[u8],
         frame: Result<FunctionFrame, ExceptionError>,
         g: &Graph,
     ) -> Self {
@@ -42,7 +50,20 @@ impl ExceptionGraph {
         match image.frame_exception_sites(&frame) {
             Err(_) => Self::Malformed,
             Ok(None) => Self::NoTable,
-            Ok(Some(sites)) => Self::link(sites, g),
+            Ok(Some(sites)) => {
+                let mut graph = Self::link(sites, g);
+                if let Self::Decoded {
+                    sites,
+                    edges,
+                    dispatches,
+                    ..
+                } = &mut graph
+                    && !edges.is_empty()
+                {
+                    *dispatches = Detached::new(start, bytes, g).analyze(sites, edges);
+                }
+                graph
+            }
         }
     }
 
@@ -67,7 +88,12 @@ impl ExceptionGraph {
                 });
             }
         }
-        Self::Decoded { sites, edges }
+        Self::Decoded {
+            sites,
+            edges,
+            dispatches: Vec::new(),
+            recovered: false,
+        }
     }
 
     pub fn edges(&self) -> &[ExceptionEdge] {
@@ -77,11 +103,30 @@ impl ExceptionGraph {
         }
     }
 
+    pub fn dispatches(&self) -> &[Dispatch] {
+        match self {
+            Self::Decoded { dispatches, .. } => dispatches,
+            _ => &[],
+        }
+    }
+    pub fn recovered(&self) -> bool {
+        matches!(
+            self,
+            Self::Decoded {
+                recovered: true,
+                ..
+            }
+        )
+    }
     /// A normal-path rendering alone does not implement a local handler.
     pub fn diagnostic(&self) -> Option<String> {
         match self {
             Self::Malformed => Some("unreadable unwind or exception data".to_owned()),
-            Self::Decoded { edges, .. } if !edges.is_empty() => Some(format!(
+            Self::Decoded {
+                edges,
+                recovered: false,
+                ..
+            } if !edges.is_empty() => Some(format!(
                 "{} exceptional call edges pending handler recovery",
                 edges.len()
             )),
@@ -91,7 +136,12 @@ impl ExceptionGraph {
 
     pub(crate) fn append_to(&self, out: &mut String) {
         match self {
-            Self::Decoded { sites, edges } => {
+            Self::Decoded {
+                sites,
+                edges,
+                dispatches,
+                recovered,
+            } => {
                 for (i, s) in sites.iter().enumerate() {
                     let _ = write!(out, "// EH site {i} [0x{:X},0x{:X})", s.start, s.end);
                     if let Some(pad) = s.landing_pad {
@@ -110,6 +160,16 @@ impl ExceptionGraph {
                         "// EH call 0x{:X} -> 0x{:X} site {}",
                         e.call, e.landing_pad, e.site
                     );
+                }
+                for d in dispatches {
+                    let _ = writeln!(
+                        out,
+                        "// EH dispatch 0x{:X} branch 0x{:X} filter {} matched 0x{:X} unmatched 0x{:X}",
+                        d.landing_pad, d.branch, d.filter, d.matched, d.unmatched
+                    );
+                }
+                if *recovered {
+                    out.push_str("// EH managed catch recovered\n");
                 }
             }
             Self::Malformed => out.push_str("// EH unreadable unwind or exception data\n"),

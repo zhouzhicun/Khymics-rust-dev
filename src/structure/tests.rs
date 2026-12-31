@@ -622,3 +622,28 @@ fn reordered_sequences_do_not_assume_a_native_call_is_a_csharp_terminator() {
         "{text}"
     );
 }
+
+#[test]
+fn removed_jump_keeps_its_label_and_the_open_tail_stays_last() {
+    let (mut g, mut codes, values) = graph(&[&[2], &[3], &[1], &[2], &[]]);
+    for block in &mut g.blocks {
+        block.phis.clear();
+    }
+    // Block 2 consists solely of a removable jump. Block 3 still needs
+    // its label. Text containing label-like content is never a mark.
+    codes[0].body = vec!["Log(\"Δ goto L_2;\");".into()];
+    codes[2].body.clear();
+    codes[4].exit = None;
+    assert_eq!(
+        structure(&g, &codes, &values),
+        "    Log(\"Δ goto L_2;\");\nL_2:\n    B1;\n    B3;\n    goto L_2;\n    B4;\n"
+    );
+}
+
+#[test]
+fn single_terminal_and_self_loop_render_differently() {
+    let (g, codes, values) = graph(&[&[]]);
+    assert_eq!(structure(&g, &codes, &values), "    B0;\n    return;\n");
+    let (g, codes, values) = graph(&[&[0]]);
+    assert!(structure(&g, &codes, &values).contains("while (true)"));
+}

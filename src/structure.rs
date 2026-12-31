@@ -48,6 +48,27 @@ fn line(dst: &mut String, depth: usize, text: &str) {
     dst.push_str(text);
     dst.push('\n');
 }
+#[derive(Clone, Copy)]
+struct Guard<'a> {
+    cond: &'a str,
+    reverse: bool,
+}
+
+impl Guard<'_> {
+    fn emit(self, dst: &mut String, depth: usize, exit: Option<&str>) {
+        dst.reserve(depth * 4 + self.cond.len() + 9 + exit.map_or(0, |s| s.len() + 1));
+        indent(dst, depth);
+        dst.push_str(if self.reverse { "if (!(" } else { "if (" });
+        dst.push_str(self.cond);
+        dst.push_str(if self.reverse { "))" } else { ")" });
+        if let Some(exit) = exit {
+            dst.push(' ');
+            dst.push_str(exit);
+        }
+        dst.push('\n');
+    }
+}
+
 fn statements(dst: &mut String, depth: usize, code: &Code) {
     for s in &code.body {
         line(dst, depth, s)
@@ -152,6 +173,7 @@ struct Writer<'a> {
     marks: Vec<(usize, usize)>,
     labels: Vec<usize>,
     stops: Vec<schedule::Stop>,
+    layout: Option<schedule::Layout>,
 }
 
 impl Writer<'_> {
@@ -244,7 +266,11 @@ impl Writer<'_> {
                 then: Some(join),
                 ..r
             };
-            line(&mut self.out, d, &format!("if ({cond})"));
+            Guard {
+                cond,
+                reverse: false,
+            }
+            .emit(&mut self.out, d, None);
             self.arm(i, t, join, arms);
             line(&mut self.out, d, "else");
             self.arm(i, a, t, arms);
@@ -259,7 +285,11 @@ impl Writer<'_> {
         let arm = Region { then: Some(t), ..r };
         if reaches_join {
             let position = self.out.len();
-            line(&mut self.out, d, &format!("if ({cond})"));
+            Guard {
+                cond,
+                reverse: false,
+            }
+            .emit(&mut self.out, d, None);
             let body = self.out.len();
             copies(&mut self.out, d + 1, i, t, g, self.values);
             if self.out.len() != body {
@@ -269,7 +299,11 @@ impl Writer<'_> {
             }
             self.out.truncate(position);
         }
-        line(&mut self.out, d, &format!("if (!({cond}))"));
+        Guard {
+            cond,
+            reverse: true,
+        }
+        .emit(&mut self.out, d, None);
         self.arm(i, a, t, arm);
         if has_phis && !reaches_join {
             copies(&mut self.out, d, i, t, g, self.values);
@@ -568,11 +602,8 @@ impl Writer<'_> {
                 self.edge(i, g.blocks[i].edges[1], d, next, r.enclosing);
             } else if let Some(dispatch) = &g.blocks[i].switch {
                 let value = code.switch.as_deref().expect("missing jump table selector");
-                line(
-                    &mut self.out,
-                    d,
-                    &format!("switch (unchecked((uint)({value})))"),
-                );
+                indent(&mut self.out, d);
+                let _ = writeln!(self.out, "switch (unchecked((uint)({value})))");
                 line(&mut self.out, d, "{");
                 let contiguous = self.switch_arms(i, r);
                 let scattered = contiguous.is_none();
@@ -582,7 +613,8 @@ impl Writer<'_> {
                 // labels run exactly one set of copies per distinct edge.
                 for (pc, labels) in &dispatch.cases {
                     for case in labels {
-                        line(&mut self.out, d + 1, &format!("case {case}:"));
+                        indent(&mut self.out, d + 1);
+                        let _ = writeln!(self.out, "case {case}:");
                     }
                     // A break here exits the switch, never the enclosing loop.
                     let enclosing = r.enclosing.map(|l| Loop { after: None, ..l });
@@ -669,12 +701,13 @@ impl Writer<'_> {
                 // A back edge from the latch can fall through the closing
                 // brace. Test the exit first, keeping each set of copies local.
                 let reverse = next.is_some_and(|n| g.blocks[n].start == *taken);
-                let (yes, no, guard) = if reverse {
-                    (*fall, *taken, format!("if (!({cond}))"))
+                let guard = Guard { cond, reverse };
+                let (yes, no) = if reverse {
+                    (*fall, *taken)
                 } else {
-                    (*taken, *fall, format!("if ({cond})"))
+                    (*taken, *fall)
                 };
-                if self.relocate && self.move_guard(i, &guard, yes, no, r).is_some() {
+                if self.relocate && self.move_guard(i, guard, yes, no, r).is_some() {
                     i += 1;
                     continue;
                 }
@@ -687,12 +720,12 @@ impl Writer<'_> {
                     && self.codes[t].body.is_empty()
                     && g.blocks[t].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 {
-                    line(&mut self.out, d, &format!("{guard} {exit}"));
+                    guard.emit(&mut self.out, d, Some(exit));
                     self.edge(i, no, d, next, r.enclosing);
                     i += 1;
                     continue;
                 }
-                line(&mut self.out, d, &guard);
+                guard.emit(&mut self.out, d, None);
                 // A bare local transfer is one statement. Keep braces around
                 // copies, external tails, and moved terminals (possibly many
                 // statements even when their text occupies a single line).
@@ -718,7 +751,7 @@ impl Writer<'_> {
 
     fn cost(&self) -> (usize, usize) {
         // Use control-flow events, not substrings in arbitrary literals.
-        let mut bytes = self.out.len();
+        let mut bytes = self.out.len() - self.layout.as_ref().map_or(0, |p| p.removed_bytes);
         let mut jumps = 0;
         for (i, &n) in self.labels.iter().enumerate() {
             if n != 0 {
@@ -730,21 +763,10 @@ impl Writer<'_> {
         (jumps, bytes)
     }
 
-    fn finish(self) -> String {
-        if self.labels.iter().all(|&n| n == 0) {
-            return self.out;
-        }
-        let mut result = String::with_capacity(self.out.len());
-        let mut at = 0;
-        for (pos, index) in self.marks {
-            if self.labels[index] != 0 {
-                result.push_str(&self.out[at..pos]);
-                let _ = writeln!(result, "L_{:X}:", self.graph.blocks[index].start);
-                at = pos;
-            }
-        }
-        result.push_str(&self.out[at..]);
-        result
+    fn lines(&self) -> usize {
+        self.out.bytes().filter(|&b| b == b'\n').count()
+            - self.layout.as_ref().map_or(0, |p| p.removed_lines)
+            + self.labels.iter().filter(|&&n| n > 0).count()
     }
 }
 
@@ -832,12 +854,32 @@ fn bare_null_throw(code: &Code, b: &Block) -> bool {
 }
 
 fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
+    // A single terminal block has no transfers, labels or scheduling
+    // decisions. Avoid constructing a writer and all per-block vectors.
+    if let [b] = graph.blocks
+        && b.edges.is_empty()
+        && b.preds.is_empty()
+        && b.switch.is_none()
+        && !codes[0].metadata_guard
+        && !codes[0].class_guard
+    {
+        let mut out = String::new();
+        statements(&mut out, 1, &codes[0]);
+        return out;
+    }
     let n = graph.blocks.len();
     let mut loop_ends = vec![0; n];
     let mut inline = vec![false; n];
     let mut throws = Vec::new();
     let mut shared = Vec::new();
+    let mut may_relocate = false;
     for (i, block) in graph.blocks.iter().enumerate() {
+        // A private side path needs a non-adjacent forward predecessor
+        // and one successor. Compaction of an already-inline exit changes
+        // only guard text, never jumps or top-level sequence boundaries.
+        if block.edges.len() == 1 && matches!(block.preds.as_slice(), [p] if *p + 1 < i) {
+            may_relocate = true;
+        }
         // The last latch sets the interval. Check closure only when entering it.
         if let Some(last) = block.preds.iter().copied().max().filter(|&p| p >= i) {
             loop_ends[i] = last + 1;
@@ -878,7 +920,7 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
             inline[i] = private || (plain && block.preds.len() > 1);
         }
     }
-    let write = |inline, compact_returns, relocate| {
+    let write = |inline, compact_returns, relocate, capacity| {
         let mut writer = Writer {
             graph,
             codes,
@@ -887,7 +929,8 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
             inline,
             compact_returns,
             relocate,
-            out: String::new(),
+            out: String::with_capacity(capacity),
+            layout: None,
             labels: vec![0; n],
             stops: Vec::new(),
             marks: Vec::with_capacity(n),
@@ -903,7 +946,7 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
         );
         writer
     };
-    let mut best = write(inline.clone(), false, false);
+    let mut best = write(inline.clone(), false, false, n.saturating_mul(64));
     let (mut count, mut budget) = best.cost();
     if count == 0 {
         return best.out;
@@ -913,7 +956,7 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
         for i in throws {
             subset[i] = true;
         }
-        let guards = write(subset, true, false);
+        let guards = write(subset, true, false, best.out.len());
         let (jumps, bytes) = guards.cost();
         if bytes <= budget && jumps < count {
             best = guards;
@@ -925,35 +968,34 @@ fn render(graph: &View<'_>, codes: &[Code], values: &Labels) -> String {
         return best.out;
     }
     best.schedule();
-    let (count, _) = best.cost();
+    let (count, size) = best.cost();
     // A native no-return helper expressed as an ordinary C# call
     // lacks a syntactic terminator. Keep its following statement in
     // place even if the machine-level control flow cannot reach it.
     if count == 0
+        // Without new inlining or motion, a second layout cannot win
+        // the strict jump-count test, even if its text would be shorter.
+        || (!may_relocate && shared.is_empty())
         || codes.iter().any(|c| {
             c.exit
                 .as_deref()
                 .is_some_and(|s| s.ends_with("// does not return"))
         })
     {
-        return best.finish();
+        return best.finish(size);
     }
     for i in shared {
         inline[i] = true;
     }
-    let mut alt = write(inline, true, true);
+    let mut alt = write(inline, true, true, budget);
     alt.schedule();
     let (jumps, bytes) = alt.cost();
-    if bytes <= budget && jumps < count {
-        let lines = |w: &Writer<'_>| {
-            w.out.bytes().filter(|&b| b == b'\n').count()
-                + w.labels.iter().filter(|&&n| n > 0).count()
-        };
-        if lines(&alt) <= lines(&best) {
-            return alt.finish();
-        }
+    if bytes <= budget && jumps < count && alt.lines() <= best.lines() {
+        drop(best);
+        return alt.finish(bytes);
     }
-    best.finish()
+    drop(alt);
+    best.finish(size)
 }
 
 #[cfg(test)]

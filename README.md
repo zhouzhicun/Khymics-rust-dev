@@ -325,7 +325,9 @@ bin=./target/release/khymics
 ### 异常边和控制流结构化
 
 - [ELF 异常表](src/native/exception.rs)复用方法边界查询获得的 FDE，区分缺少精确帧、没有 LSDA、空表及无法解析的表。保留调用区间的空隙、无本地处理器的区间和有序动作链。无法解析的间接类型指针仍以槽地址表示。
-- [异常边](src/graph/exception.rs)从普通控制流中可达的直接和间接调用出发，按调用指令地址匹配半开区间，记录落地点与对应的表项。异常入口的寄存器由展开器提供，普通调用返回值不能充当异常入口值。--ssa 在普通图后追加 EH site 和 EH call 记录，单方法 JSON 的 exception_edges 给出边数。原有 edges、phis 和 skipped_words 延用普通图口径。导出清单的 diagnostic 给出待恢复的异常边数。当前尚未把这些落地点的处理逻辑生成为 try、catch 或 finally，因此相关方法即使没有 Native 辅助操作也标为 partial。
+- [异常边](src/graph/exception.rs)从普通控制流中可达的直接和间接调用出发，按调用指令地址匹配半开区间，记录落地点与对应的表项。异常入口的寄存器由展开器提供，普通调用返回值不能充当异常入口值。--ssa 在普通图后追加 EH site 和 EH call 记录，单方法 JSON 的 exception_edges 给出边数。原有 edges、phis 和 skipped_words 延用普通图口径。导出清单的 diagnostic 给出待恢复的异常边数。未处理的边仍使方法标为 partial。
+- [异常分派](src/graph/exception/dispatch.rs)独立跟踪 X0 中的异常对象和 W1 中的筛选号，识别局部跳转、寄存器复制和 EQ、NE 两种条件。每条路径最多检查 64 条指令，遇到普通图、循环、动作链冲突或无法解释的指令便停止。--ssa 的 EH dispatch 给出匹配和未匹配的去向。JSON 的 exception_dispatches 计入已解析的唯一入口数，exception_recovered 表示已生成覆盖全部受保护调用的处理逻辑。
+- [托管异常](src/graph/exception/wrapper.rs)核对包装类型、元数据类型槽、继承关系检查、重新抛出的对象和清理路径。[捕获后的返回值](src/emit/catch.rs)目前支持普通路径为单个基本块、共享同一处理器、返回引用的情形。每次调用前都必须保留同一参数，或在捕获后显式返回空引用。普通路径上的返回值不会传到异常入口。其他处理体和 finally 仍待恢复。
 - [顺序调整](src/structure/schedule.rs)仅在方法最外层的无条件跳转、返回或抛出语句之后切分。按真实后继连接完整片段，循环仍保留回边。没有明确终结语句的末段保持在最后。[单入口分支](src/structure/islands.rs)移动时分别保留进入与离开该块的并行赋值。为避免在 C# 语法上发生意外穿透，含未显式终结的不返回调用时不移动这类分支。比较候选时同时检查跳转数、长度和行数。
 - [结构体传值](src/stack/plan/forward.rs)核对大结构体返回和调用参数的类型、存储布局与栈区域，按 32 字节的成对向量传输检查完整覆盖、寄存器用途和每次写入的内存版本。只允许无别名且每段正确写回对应位置的复制，保留原调用顺序。
 

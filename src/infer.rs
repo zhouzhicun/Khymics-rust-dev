@@ -603,6 +603,29 @@ impl Analysis {
         matches!(index, Access::Index { .. }).then_some(index)
     }
 
+    // Array lengths are nonnegative in both the managed Int32 and Int64
+    // views. A same-width SCVTF or UCVTF reads those integer bits even when
+    // the load targets S/D. Require the original SSA definition and its
+    // sole use so arithmetic, bitcasts and wider lane reads stay opaque.
+    fn converted_length(&self, s: &Step, n: usize, bytes: i64) -> bool {
+        if s.ins.op != Op::Load {
+            return false;
+        }
+        let Some(operand) = s.ins.operands.get(n) else {
+            return false;
+        };
+        if !matches!(
+            (operand.as_bytes().first(), bytes),
+            (Some(b's'), 4) | (Some(b'd'), 8)
+        ) {
+            return false;
+        }
+        reg(operand)
+            .and_then(|r| s.written(r))
+            .and_then(|id| self.integer_conversions.get(&id))
+            .is_some_and(|&(_, size)| size == bytes)
+    }
+
     pub fn access(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Access> {
         if !self.embedded_receivers.is_empty()
             && bytes == 8
@@ -623,7 +646,9 @@ impl Analysis {
                 m.info(f.ty as u32)?
             }
             Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
-            Access::Length(_) => return (!fp).then_some(access),
+            Access::Length(_) => {
+                return (!fp || self.converted_length(s, n, bytes)).then_some(access);
+            }
         };
         // Register transfers across banks are bit reinterpretations, not
         // assignments of the declared managed type. Do not invent a cast.
@@ -1109,5 +1134,48 @@ impl Analysis {
         a.bind_invokers(g, m, method);
         a.track_static_joins(g, facts);
         a
+    }
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    fn converted(words: &[u32], bytes: i64) -> bool {
+        let data = words
+            .iter()
+            .copied()
+            .chain([0xd65f03c0])
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &data, |_| 0, 1 << 32).unwrap();
+        let mut a = Analysis::default();
+        a.track(&g);
+        a.converted_length(&g.steps[0], 0, bytes)
+    }
+
+    const LOAD_S: u32 = 0xbd401902; // ldr s2, [x8, #24]
+    const LOAD_D: u32 = 0xfd400d02; // ldr d2, [x8, #24]
+    const SIGNED: u32 = 0x5e21d840; // scvtf s0, s2
+    const UNSIGNED: u32 = 0x7e21d840; // ucvtf s0, s2
+
+    #[test]
+    fn scalar_length_conversion_observes_only_the_matching_integer_lane() {
+        assert!(converted(&[LOAD_S, SIGNED], 4));
+        assert!(converted(&[LOAD_S, UNSIGNED], 4));
+        assert!(converted(&[LOAD_D, SIGNED | 1 << 22], 8));
+        assert!(converted(&[LOAD_D, UNSIGNED | 1 << 22], 8));
+        assert!(!converted(&[LOAD_S, SIGNED | 1 << 22], 4));
+        assert!(!converted(&[LOAD_D, UNSIGNED], 8));
+        assert!(!converted(&[LOAD_S, SIGNED], 8));
+    }
+
+    #[test]
+    fn scalar_length_conversion_requires_one_consumer_of_this_definition() {
+        assert!(!converted(&[LOAD_S, 0x1e222840], 4)); // fadd s0, s2, s2
+        assert!(!converted(&[LOAD_S, SIGNED | 1, UNSIGNED], 4));
+        assert!(!converted(&[LOAD_S, LOAD_S, SIGNED], 4));
+        assert!(!converted(&[LOAD_S, SIGNED ^ 32], 4));
+        assert!(!converted(&[LOAD_S, 0x1e220040], 4)); // scvtf s0, w2
     }
 }
