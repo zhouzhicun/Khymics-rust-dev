@@ -504,50 +504,7 @@ fn mixed_record(m: &Model<'_>, t: TypeInfo, fields: &[Field], bytes: i64) -> Opt
     if !reference(m, m.info(c.ty as u32)?) {
         return None;
     }
-    let mut found = None;
-    for &(spec, pc) in m.layout_ctors.get(&owner)? {
-        let mid = m.native.method_spec(spec)? as usize;
-        let method = m.md.methods.get(mid)?;
-        if method.declaring_type != owner
-            || method.parameters.len() != 3
-            || method.flags & 0x2450 != 0
-            || m.info(method.return_type as u32)?.kind != 1
-        {
-            continue;
-        }
-        let actual = m.native.owner_arguments(spec, 3)?;
-        let matches = fields
-            .iter()
-            .zip(&method.parameters)
-            .enumerate()
-            .all(|(i, (f, p))| {
-                let check = || {
-                    let field = m.info(m.md.fields.get(f.number)?.type_index as u32)?;
-                    let param = m.info(p.type_index as u32)?;
-                    let var = m.md.generic_parameters.get(field.data as usize)?;
-                    let instantiated = m.info(f.ty as u32)?;
-                    let raw = m.native.type_at(*actual.get(i)?)?;
-                    Some(
-                        field.kind == 0x13
-                            && field.attributes & 0x50 == 0
-                            && var.owner as i32 == d.generic_container
-                            && usize::from(var.number) == i
-                            && !field.by_ref
-                            && !param.by_ref
-                            && field.kind == param.kind
-                            && field.data == param.data
-                            && !raw.by_ref
-                            && ((raw.kind == instantiated.kind && raw.data == instantiated.data)
-                                || (i == 2 && raw.kind == 0x1c)),
-                    )
-                };
-                check() == Some(true)
-            });
-        if matches && found.replace(pc).is_some_and(|prev| prev != pc) {
-            return None;
-        }
-    }
-    let pc = found?;
+    let pc = ordered_constructor(m, t, fields, Some(2))?;
     let code = m.native.bytes_at(pc, 16)?;
     mixed_stores(code, pc, [first, second], |to| {
         m.helpers
@@ -667,4 +624,306 @@ fn indirect_prefix_requires_exact_chunk_map_and_trailing_scalar() {
         bad[i] = w;
         assert!(!check(&bad, 40, true), "{w:x}");
     }
+}
+
+// Require each declared type variable in the same field and argument
+// position. A canonical Object is admissible only at a separately
+// proven reference slot. Conflicting MethodSpecs invalidate the proof.
+fn ordered_constructor(
+    m: &Model<'_>,
+    t: TypeInfo,
+    fields: &[Field],
+    shared: Option<usize>,
+) -> Option<u64> {
+    let owner = t.definition?;
+    let d = m.md.types.get(owner as usize)?;
+    let mut found = None;
+    for &(spec, pc) in m.layout_ctors.get(&owner)? {
+        let mid = m.native.method_spec(spec)? as usize;
+        let method = m.md.methods.get(mid)?;
+        if method.declaring_type != owner
+            || method.parameters.len() != fields.len()
+            || method.flags & 0x2450 != 0
+            || m.info(method.return_type as u32)?.kind != 1
+        {
+            continue;
+        }
+        let actual = m.native.owner_arguments(spec, fields.len() as u32)?;
+        let matches = fields
+            .iter()
+            .zip(&method.parameters)
+            .enumerate()
+            .all(|(i, (f, p))| {
+                let check = || {
+                    let field = m.info(m.md.fields.get(f.number)?.type_index as u32)?;
+                    let param = m.info(p.type_index as u32)?;
+                    let var = m.md.generic_parameters.get(field.data as usize)?;
+                    let instantiated = m.info(f.ty as u32)?;
+                    let raw = m.native.type_at(*actual.get(i)?)?;
+                    Some(
+                        field.kind == 0x13
+                            && field.attributes & 0x50 == 0
+                            && var.owner as i32 == d.generic_container
+                            && usize::from(var.number) == i
+                            && !field.by_ref
+                            && !param.by_ref
+                            && field.kind == param.kind
+                            && field.data == param.data
+                            && !raw.by_ref
+                            && ((raw.kind == instantiated.kind && raw.data == instantiated.data)
+                                || (Some(i) == shared && raw.kind == 0x1c)),
+                    )
+                };
+                check() == Some(true)
+            });
+        if matches && found.replace(pc).is_some_and(|prev| prev != pc) {
+            return None;
+        }
+    }
+    found
+}
+/// A field's offset in a closed auto-layout record cannot be derived
+/// from the metadata order alone. Require that every public scalar has
+/// one matching parameter and the exact native store at that offset.
+/// This verifies the slots, not the amount of tail padding.
+pub(crate) fn scalar_record(m: &Model<'_>, ty: i32, bytes: i64) -> Option<()> {
+    let t = m.info(ty as u32)?;
+    let d = m.md.types.get(t.definition? as usize)?;
+    if t.kind != 0x15
+        || t.by_ref
+        || d.bitfield & 3 != 1
+        || d.flags & 0x18 != 0
+        || !(2..=7).contains(&d.field_count)
+        || pack(d)? != 8
+        || !closed_element(m, t)
+    {
+        return None;
+    }
+    let members = fields(m, ty)?;
+    if members.len() != d.field_count as usize {
+        return None;
+    }
+    let args = arguments(m, t, d)?;
+    if !members.iter().map(|f| f.ty).eq(args) {
+        return None;
+    }
+    let mut kinds = [0u8; 7];
+    for (i, f) in members.iter().enumerate() {
+        let leaf = m.info(f.ty as u32)?;
+        let declared = m.md.fields.get(f.number)?;
+        let attr = m.info(declared.type_index as u32)?.attributes;
+        if f.is_static
+            || f.number != d.field_start as usize + i
+            || leaf.by_ref
+            || attr & 0x57 != 6
+            || declared.name.is_empty()
+            || crate::model::ident(&declared.name) != declared.name
+            || members[..i]
+                .iter()
+                .any(|prev| m.md.fields[prev.number].name == declared.name)
+        {
+            return None;
+        }
+        kinds[i] = leaf.kind;
+    }
+    let pc = ordered_constructor(m, t, members, None)?;
+    let limit = constructor_window(pc, members.len(), m.native.function_end(pc), |at| {
+        m.unregistered(at)
+    })?;
+    let code = m.native.bytes_at(pc, limit)?;
+    scalar_stores(code, members, &kinds[..members.len()], bytes).then_some(())
+}
+
+// Cap even the shortest straight-line witness at every known start
+// (including helpers and MethodSpecs) and the exclusive DWARF end.
+fn constructor_window(
+    pc: u64,
+    fields: usize,
+    end: Option<u64>,
+    unregistered: impl Fn(u64) -> bool,
+) -> Option<usize> {
+    if !pc.is_multiple_of(4)
+        || !(2..=7).contains(&fields)
+        || end.is_some_and(|p| p <= pc || !p.is_multiple_of(4))
+    {
+        return None;
+    }
+    for n in 1..=fields + 1 {
+        let at = pc.checked_add(n as u64 * 4)?;
+        if end == Some(at) || n == fields + 1 || !unregistered(at) {
+            return Some(4 * n);
+        }
+    }
+    None
+}
+
+/// Require a permutation of immediate STR/STP to X0 followed by RET.
+/// GPR and SIMD argument allocation advance independently under AAPCS64.
+fn scalar_stores(code: &[u8], fields: &[Field], kinds: &[u8], bytes: i64) -> bool {
+    if fields.len() != kinds.len() || !(2..=7).contains(&fields.len()) {
+        return false;
+    }
+    let Some(limit) = HEADER.checked_add(bytes) else {
+        return false;
+    };
+    let mut previous = HEADER;
+    let mut wanted = [(0u32, 0u32, 0i64); 7];
+    let (mut gpr, mut fp) = (1, 0);
+    for (i, (f, kind)) in fields.iter().zip(kinds).enumerate() {
+        let (op, width, reg) = match kind {
+            2 | 5 => (0x39000000, 1, &mut gpr),
+            8 | 9 => (0xb9000000, 4, &mut gpr),
+            10 | 11 => (0xf9000000, 8, &mut gpr),
+            12 => (0xbd000000, 4, &mut fp),
+            13 => (0xfd000000, 8, &mut fp),
+            _ => return false,
+        };
+        if f.width != width
+            || f.offset < previous
+            || f.offset % width != 0
+            || f.offset.checked_add(width).is_none_or(|end| end > limit)
+        {
+            return false;
+        }
+        previous = f.offset + width;
+        wanted[i] = (op, *reg, f.offset - HEADER);
+        *reg += 1;
+    }
+    let mut remaining = (1u8 << fields.len()) - 1;
+    for b in code.as_chunks::<4>().0 {
+        let w = u32::from_le_bytes(*b);
+        if w == 0xd65f03c0 {
+            return remaining == 0;
+        }
+        if w & 0x3e0 != 0 {
+            return false;
+        }
+        let opcode = w & 0xffc00000;
+        let (op, width, count) = match opcode {
+            0x39000000 => (opcode, 1, 1),
+            0xb9000000 | 0xbd000000 => (opcode, 4, 1),
+            0xf9000000 | 0xfd000000 => (opcode, 8, 1),
+            0x29000000 => (0xb9000000, 4, 2),
+            0xa9000000 => (0xf9000000, 8, 2),
+            0x2d000000 => (0xbd000000, 4, 2),
+            0x6d000000 => (0xfd000000, 8, 2),
+            _ => return false,
+        };
+        let offset = if count == 1 {
+            ((w >> 10) & 4095) as i64
+        } else {
+            ((w as i32) << 10 >> 25) as i64
+        };
+        for n in 0..count {
+            let register = if n == 0 { w & 31 } else { (w >> 10) & 31 };
+            let Some(i) = wanted
+                .iter()
+                .position(|&slot| slot == (op, register, width * (offset + n)))
+            else {
+                return false;
+            };
+            if remaining & (1 << i) == 0 {
+                return false;
+            }
+            remaining &= !(1 << i);
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_member_stores_require_exact_register_lane_and_all_fields() {
+        fn check(kinds: &[u8], offsets: &[i64], code: &[u32]) -> bool {
+            let fields: Vec<_> = offsets
+                .iter()
+                .zip(kinds)
+                .enumerate()
+                .map(|(number, (&offset, &kind))| Field {
+                    number,
+                    ty: number as i32,
+                    offset: HEADER + offset,
+                    width: match kind {
+                        2 => 1,
+                        10 | 13 => 8,
+                        _ => 4,
+                    },
+                    is_static: false,
+                })
+                .collect();
+            let bytes: Vec<_> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+            scalar_stores(&bytes, &fields, kinds, 32)
+        }
+        const RET: u32 = 0xd65f03c0;
+        let mixed = [0xb9000001, 0x2d008400, 0xb9000c02, RET];
+        let accepts = |code: &[u32]| check(&[8, 12, 12, 8], &[0, 4, 8, 12], code);
+        assert!(accepts(&mixed));
+        assert!(accepts(&[mixed[2], mixed[1], mixed[0], RET]));
+        for (index, replacement) in [
+            (0, 0xb9000021),
+            (0, 0xb9000002),
+            (0, 0xf9000001),
+            (0, 0xb9000c02),
+            (1, 0x2d008001),
+            (1, 0x29008400),
+            (1, 0x2d808400),
+            (1, 0x2d000400),
+            (1, 0xd503201f),
+            (2, RET),
+            (3, 0x14000001),
+        ] {
+            let mut bad = mixed;
+            bad[index] = replacement;
+            assert!(!accepts(&bad));
+        }
+        assert!(!accepts(&mixed[..3]));
+        assert!(!check(&[8, 12, 12, 8], &[0, 4, 12, 16], &mixed));
+        assert!(check(
+            &[2, 2, 12, 2, 12],
+            &[0, 1, 4, 8, 12],
+            &[
+                0x39000001, 0x39000402, 0xbd000400, 0x39002003, 0xbd000c01, RET
+            ]
+        ));
+        assert!(check(&[10, 10], &[0, 8], &[0xa9000801, RET]));
+        assert!(check(&[13, 13], &[0, 8], &[0x6d000400, RET]));
+        assert!(!check(&[8, 8], &[0, 4], &[0x29000801, 0x29000801, RET]));
+        assert!(!check(&[8, 8], &[0, 4], &[0x29000801, 0x94000000, RET]));
+    }
+}
+
+#[test]
+fn scalar_constructor_stays_inside_known_function_and_record() {
+    let pc = 0x1234_u64;
+    let window = |end, next| constructor_window(pc, 4, end, |p| p != next);
+    assert_eq!(window(Some(pc + 16), 0), Some(16));
+    assert_eq!(window(Some(pc + 16), pc + 8), Some(8));
+    assert_eq!(window(Some(pc + 8), pc + 12), Some(8));
+    assert_eq!(window(None, pc + 4), Some(4));
+    assert_eq!(window(None, 0), Some(20));
+    assert!(window(Some(pc - 4), 0).is_none());
+    assert!(window(Some(pc + 7), 0).is_none());
+    assert!(constructor_window(u64::MAX - 3, 4, None, |_| true).is_none());
+    let pair = [0x29000801u32, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let field = |offset| Field {
+        offset,
+        width: 4,
+        ty: 0,
+        number: 0,
+        is_static: false,
+    };
+    let check = |bytes, offset, limit| {
+        scalar_stores(&pair[..limit], &[field(16), field(offset)], &[8, 8], bytes)
+    };
+    assert!(check(8, 20, 8));
+    assert!(!check(7, 20, 8));
+    assert!(!check(8, 18, 8));
+    assert!(!check(8, 20, window(None, pc + 4).unwrap()));
+    assert!(!check(i64::MAX, 20, 8));
 }

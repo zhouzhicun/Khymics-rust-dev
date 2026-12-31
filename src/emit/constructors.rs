@@ -6,6 +6,7 @@ mod forwarded;
 mod initializers;
 mod inline;
 mod reference;
+mod spill;
 use super::*;
 use crate::metadata::MethodDef;
 use crate::stack::Action;
@@ -484,7 +485,7 @@ impl Writer<'_> {
         } else {
             // Preserve a verified no-arg initialization and its explicit
             // assignment when present. Otherwise test the full body of an
-            // exact reference overload before requiring a single int ctor.
+            // exact reference overload before requiring a single scalar ctor.
             if let Some(f) = self.reference_initializer(allocated, ty, owner, addr, s) {
                 return Some(f);
             }

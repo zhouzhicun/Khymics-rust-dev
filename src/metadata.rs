@@ -209,7 +209,7 @@ impl Cursor<'_> {
     }
 }
 
-const NAME_SLOTS: usize = 1024;
+const NAME_SLOTS: usize = 8192;
 
 struct Names<'a> {
     bytes: &'a [u8],
@@ -244,10 +244,19 @@ impl<'a> Names<'a> {
         {
             name
         } else {
-            let raw = std::ffi::CStr::from_bytes_until_nul(bytes)
-                .ok()
-                .context("unterminated metadata name")?;
-            let name = raw.to_str().context("invalid UTF-8 metadata name")?;
+            // Scan short identifiers in place. Keep the bulk search for
+            // long names and malformed heaps without a terminator.
+            let prefix = &bytes[..bytes.len().min(32)];
+            let raw = match prefix.iter().position(|&b| b == 0) {
+                Some(end) => &prefix[..end],
+                None => {
+                    let rest = std::ffi::CStr::from_bytes_until_nul(&bytes[prefix.len()..])
+                        .ok()
+                        .context("unterminated metadata name")?;
+                    &bytes[..prefix.len() + rest.to_bytes().len()]
+                }
+            };
+            let name = std::str::from_utf8(raw).context("invalid UTF-8 metadata name")?;
             *slot = Some(name);
             name
         };

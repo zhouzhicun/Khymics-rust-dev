@@ -14,15 +14,38 @@ pub(super) const SAVE_B: u32 = 0xa9bf7bf3;
 pub(super) const ALLOC: u32 = 0xd10083ff;
 pub(super) const SPILL: u32 = 0xa900fbff;
 
+/// Both scans inspect the instruction after BTI. Keep PACIASP visible
+/// to the wrapper verifier, which must prove a matching AUTIASP.
+#[derive(Clone, Copy)]
+pub(super) struct Entry<'a> {
+    pub pc: u64,
+    pub first: u32,
+    bytes: &'a [u8],
+}
+
+impl<'a> Entry<'a> {
+    pub fn read(n: &Native<'a>, start: u64) -> Option<Self> {
+        let at = |pc| {
+            let bytes = n.tail(pc)?;
+            let first = u32::from_le_bytes(*bytes.first_chunk()?);
+            Some(Self { pc, first, bytes })
+        };
+        let entry = at(start)?;
+        if matches!(entry.first, 0xd503245f | 0xd503249f | 0xd50324df) {
+            at(start.checked_add(4)?)
+        } else {
+            Some(entry)
+        }
+    }
+
+    fn body(self) -> Option<u64> {
+        self.pc
+            .checked_add(if self.first == 0xd503233f { 4 } else { 0 })
+    }
+}
+
 pub(super) fn head(n: &Native<'_>, start: u64) -> Option<u64> {
-    let mut p = start;
-    if matches!(word(n, p)?, 0xd503245f | 0xd503249f | 0xd50324df) {
-        p = p.checked_add(4)?;
-    }
-    if word(n, p)? == 0xd503233f {
-        p = p.checked_add(4)?;
-    }
-    Some(p)
+    Entry::read(n, start)?.body()
 }
 
 #[derive(Default)]
@@ -40,10 +63,17 @@ pub(super) struct Sites {
     pub generic_lookup: Vec<u64>,
 }
 impl Sites {
-    pub fn consider(&mut self, n: &Native<'_>, start: u64) {
-        let Some(p) = head(n, start) else { return };
-        let Some(bytes) = n.bytes_at(p, 12) else {
-            return;
+    pub fn consider(&mut self, n: &Native<'_>, start: u64, entry: Entry<'_>) {
+        let Some(p) = entry.body() else { return };
+        // A PAC prefix may end a segment. Resolve the body separately
+        // in that case, just as for the optional BTI above.
+        let bytes = if p == entry.pc {
+            entry.bytes
+        } else {
+            let Some(bytes) = n.bytes_at(p, 12) else {
+                return;
+            };
+            bytes
         };
         let Some(words) = bytes.as_chunks::<4>().0.first_chunk::<3>() else {
             return;
@@ -60,7 +90,7 @@ impl Sites {
             0xd100c3ff
                 if b & 0xffc003e0 == 0xa90003e0
                     && c & 0xffc003e0 == 0xa90003e0
-                    && word(n, p + 20) == Some(0xf9400275) =>
+                    && p.checked_add(20).and_then(|pc| word(n, pc)) == Some(0xf9400275) =>
             {
                 self.isinst.push(start)
             }

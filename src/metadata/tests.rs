@@ -315,3 +315,26 @@ fn raw_names_and_literals_are_borrowed_but_specializations_are_independent() {
     signature.parameters[0].name.to_mut().push('1');
     assert_eq!(signature.parameters[0].name, "arg1");
 }
+
+#[test]
+fn name_terminators_and_utf8_across_the_short_scan_boundary() {
+    for len in 28..=36 {
+        let name = format!("{}例", "a".repeat(len));
+        let mut heap = format!("{name}\0tail").into_bytes();
+        let mut names = Names::new(&heap, name.len());
+        assert_eq!(names.borrow(&mut Cursor(&[0; 4])).unwrap(), name);
+        assert_eq!(names.remaining, 0);
+        heap[name.len()] = b'x';
+        assert!(
+            Names::new(&heap, usize::MAX)
+                .borrow(&mut Cursor(&[0; 4]))
+                .is_err()
+        );
+        heap[len + 1] = 0;
+        assert!(
+            Names::new(&heap, usize::MAX)
+                .borrow(&mut Cursor(&[0; 4]))
+                .is_err()
+        );
+    }
+}

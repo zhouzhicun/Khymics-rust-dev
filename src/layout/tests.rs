@@ -1964,3 +1964,101 @@ fn auto_record_leaf_requires_registered_outer_layout_and_managed_storage() {
         input.elf[at] = old;
     }
 }
+
+#[test]
+fn nested_word_enum_load_requires_unique_underlying_type_and_exact_width() {
+    // Holder { Marker<Mode> record; }, Mode : int.
+    let mut input = ref_layout_fixture();
+    for (at, v) in [
+        (0x788, 0x80110000u64),
+        (0x798, 0x130006),
+        (0x550, 3),
+        (0x560, 3),
+        (0x800, 2),
+        (0x808, 0x80110000),
+        (0x848, 0x800),
+        (0x6e0, 16),
+    ] {
+        input.elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn enum_holder(input: &Inputs) -> Model<'_> {
+        let mut m = holder(input);
+        let mut mode = m.md.types[0].clone();
+        mode.name = "Mode".into();
+        mode.byval_type = 8;
+        mode.bitfield = 3;
+        mode.field_start = 3;
+        mode.field_count = 1;
+        mode.generic_container = -1;
+        m.md.types.push(mode);
+        m.fields.push(Default::default());
+        m.md.fields.push(FieldDef {
+            name: "value__".into(),
+            type_index: 3,
+            token: 0,
+        });
+        m
+    }
+    let mut m = enum_holder(&input);
+    assert_eq!(crate::infer::enum_storage(&m, 8), Some(3));
+    let test =
+        |m: &mut Model<'_>, ldr| access_source(m, 9, &[ldr, 0x7100081f, 0x1a9f17e0, 0xd65f03c0]);
+    let path = ".record.number";
+    let good = test(&mut m, 0xb9401400);
+    assert!(
+        good.contains(path) && good.contains("unchecked((int)"),
+        "{good}"
+    );
+    for bad in [0x79402800, 0xb9401000, 0xbd401400, 0xb900141f] {
+        assert!(!test(&mut m, bad).contains(path));
+    }
+    m.md.fields[3].name = "mask".into();
+    assert!(!test(&mut m, 0xb9401400).contains(path));
+    // LDRSW sign-extends W to X. An unsigned enum would widen to the
+    // wrong 64-bit value even if its low word happens to agree.
+    drop(m);
+    input.elf[0x7ba] = 9;
+    let mut m = enum_holder(&input);
+    assert!(!test(&mut m, 0xb9801400).contains(path));
+}
+
+#[test]
+fn unboxed_integer_array_load_checks_scale_offset_and_register_bank() {
+    let mut input = collection_input();
+    input.elf[0x788..0x790].copy_from_slice(&0x8011_0000u64.to_le_bytes());
+    input.elf[0x8e0..0x8e8].copy_from_slice(&0x7d0u64.to_le_bytes());
+    input.elf[0x798] = 6;
+    fn build(input: &Inputs) -> Model<'_> {
+        let mut m = model(input, &[2, 1]);
+        m.md.types[0].flags = 9;
+        m.md.fields[0].name = "Flag".into();
+        m.md.fields[1].name = "Word".into();
+        m
+    }
+    let mut m = build(&input);
+    // ADD X8,X0,X1,LSL #3 followed by LDR W0,[X8,#36].
+    let read = [0x8b010c08, 0xb9402500, 0xd65f03c0];
+    let text = access_source(&mut m, 10, &read);
+    assert!(text.contains("].Word"), "{text}");
+    assert!(access_source(&mut m, 10, &[0xb9402c00, 0xd65f03c0]).contains("[1].Word"));
+    for (add, load) in [
+        (0x8b010808, read[1]),
+        (read[0], 0xb9402100),
+        (read[0], 0xbd402500),
+        (read[0], 0xb9002500),
+        (read[0], 0x79404900),
+    ] {
+        let text = access_source(&mut m, 10, &[add, load, read[2]]);
+        assert!(!text.contains("].Word"), "{text}");
+    }
+    for flags in [1, 17, 8] {
+        m.md.types[0].flags = flags;
+        assert!(!access_source(&mut m, 10, &read).contains("].Word"));
+    }
+    m.md.types[0].flags = 9;
+    m.md.fields[0].name = "Word".into();
+    assert!(!access_source(&mut m, 10, &read).contains("].Word"));
+    drop(m);
+    input.elf[0x798] = 1;
+    assert!(!access_source(&mut build(&input), 10, &read).contains("].Word"));
+}

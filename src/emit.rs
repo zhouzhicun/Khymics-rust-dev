@@ -1747,14 +1747,14 @@ impl<'a> Writer<'a> {
         }
     }
     /// A new-expression represents exactly one allocation and one matching
-    /// constructor. Never move it across a write, read, call, or block edge.
+    /// constructor. Never move it across an observable effect or block edge.
     fn construct(&mut self, s: &Step, id: usize, c: &mut Code) -> bool {
         let Some((allocated, ty, lines)) = self.allocation.take() else {
             return false;
         };
         let method = &self.model.md.methods[id];
         if lines == 0
-            || c.body.len() != lines
+            || !(lines..=lines + 1).contains(&c.body.len())
             || method.name != ".ctor"
             || method.flags & 16 != 0
             || s.read(0).map(|i| self.analysis.root(i)) != Some(allocated)
@@ -1786,7 +1786,15 @@ impl<'a> Writer<'a> {
         {
             return false;
         }
-        if let constructors::Forward::Inline { argument, steps } = forward {
+        if c.body.len() != lines {
+            let Some(literal) = self.literal_spill(s, id, allocated, ty, &c.body[lines]) else {
+                return false;
+            };
+            if args != [literal] {
+                return false;
+            }
+            c.body.swap(lines - 1, lines);
+        } else if let constructors::Forward::Inline { argument, steps } = forward {
             self.constructor_steps = Some(steps);
             args.push(argument);
         } else if let constructors::Forward::Arguments(forwarded) = forward {
@@ -1797,7 +1805,8 @@ impl<'a> Writer<'a> {
             args = vec![group];
         }
         self.constructed.insert(allocated);
-        c.body[lines - 1] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
+        let last = c.body.len() - 1;
+        c.body[last] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
         true
     }
     fn math_operand(&self, s: &Step, fp: crate::helpers::libm::Math, r: Reg) -> Option<String> {
@@ -2243,7 +2252,8 @@ impl<'a> Writer<'a> {
                 && addr.is_some_and(|a| self.model.unique(a) == Some(id))
                 && let Some(line) = self.array_initializer(s, id, c)
             {
-                *c.body.last_mut().unwrap() = line;
+                let last = c.body.len() - 1;
+                c.body[last] = line;
                 return;
             }
             if m.name == ".ctor" && addr.is_some_and(|a| self.empty_base(s, a, id)) {

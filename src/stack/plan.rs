@@ -737,6 +737,25 @@ impl Scan {
                 }
             }
         }
+        // A full word of local data may occupy the high half of the next
+        // aligned unit. The contiguous scan cannot cross this gap. Try the
+        // complete unwind proof, never just the dead-reload fallback.
+        if private_only
+            && !boxes_only
+            && saved & (1 << 30) != 0
+            && self.highest_escape.is_none_or(|p| p < boundary)
+            && let Some(start) = boundary.checked_sub(16)
+            && self.slots.get(&start).is_some_and(|slot| {
+                !slot.blocked
+                    && slot.end == start + 8
+                    && slot.view == b'x'
+                    && matches!(self.preserved(g, slot), Some(19..=29))
+            })
+            && let Some((m, a)) = managed
+            && let Some(offsets) = frame.get_or_init(|| self.frame_offsets(g, m))
+        {
+            self.padded_saves(g, m, a, plan, offsets, facts);
+        }
         // Prove a separate private prefix even when the *upper* frame
         // contains a managed payload or an indirect result buffer.
         if private_only

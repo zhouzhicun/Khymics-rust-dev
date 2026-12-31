@@ -168,7 +168,9 @@ impl<'a> Native<'a> {
             .find(|s| va.wrapping_sub(s.start) < s.bytes.len() as u64)
     }
 
-    fn tail(&self, va: u64) -> Option<&'a [u8]> {
+    // File-backed remainder of this single load segment. Callers that
+    // move to a new VA must recheck its mapping before reading there.
+    pub(crate) fn tail(&self, va: u64) -> Option<&'a [u8]> {
         let s = self.segment(va)?;
         s.bytes.get((va - s.start) as usize..)
     }

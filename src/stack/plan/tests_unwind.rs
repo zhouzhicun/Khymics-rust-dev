@@ -494,3 +494,56 @@ fn lone_lr_and_payload_share_a_push_but_not_a_lifetime() {
     assert_eq!(check(push, payload, Some(0), Some(16), -16), Keep);
     assert_eq!(check(push, payload, Some(0), Some(8), -8), Keep);
 }
+
+#[test]
+fn an_isolated_frame_register_must_match_its_own_unwind_offset() {
+    // X29 may be used as an ordinary non-volatile register when CFA tracks SP.
+    let middle = [0xf9000bfd, CALL, 0xf9400bfd]; // x29 at -48 below LR at -32
+    let (_, p) = check(&middle, None, |a| a[10] = Some(-48));
+    for i in [4, 6] {
+        assert_eq!(p.action(PC + 4 * i, 0), Drop);
+    }
+    assert_eq!(p.action(PC + 12, 0), Keep);
+    for (reg, off) in [(9, -48), (10, -40), (10, -32)] {
+        let (_, q) = check(&middle, None, |a| a[reg] = Some(off));
+        assert_eq!(q.action(PC + 16, 0), Keep);
+    }
+    for middle in [
+        vec![0xf9000bfd, 0x910043e0, CALL, 0xf9400bfd], // passes &x29
+        vec![0xf9000bfd, 0xb90017e0, CALL, 0xf9400bfd], // partial overwrite
+        vec![0xf9000bfd, CALL, 0xf9400bfd, 0xaa1d03e0], // result of reload is used
+        vec![0xf9000bfd, CALL, 0xf9400bfc],             // mismatched register
+    ] {
+        let (_, q) = check(&middle, None, |a| a[10] = Some(-48));
+        assert_eq!(q.action(PC + 16, 0), Keep);
+    }
+}
+
+#[test]
+fn single_gpr_at_a_shared_alignment_unit_uses_only_its_own_word() {
+    // X24 at SP+16. SP+24 is a real application word, not padding.
+    let middle = [0xf9000bf8, 0xf9000fe0, CALL, 0xf9400fe0, 0xf9400bf8];
+    let (_, p) = check(&middle, None, |a| a[5] = Some(-48));
+    for i in [4, 8] {
+        assert_eq!(p.action(PC + 4 * i, 0), Drop);
+    }
+    for i in [5, 7] {
+        assert_eq!(p.action(PC + 4 * i, 0), Keep);
+    }
+    let (_, p) = check(&middle, Some(24), |a| a[5] = Some(-48));
+    assert_eq!(p.action(PC + 16, 0), Keep);
+    let (_, p) = check(&middle, None, |a| a[6] = Some(-48));
+    assert_eq!(p.action(PC + 16, 0), Keep);
+}
+
+#[test]
+fn shared_integer_cell_rejects_copied_addresses_and_moving_frames() {
+    for middle in [
+        vec![0xf9000bf8, PTR, COPY, CALL, 0xf9400bf8],
+        vec![0xf9000bf8, 0xd10043ff, CALL, 0x910043ff, 0xf9400bf8],
+        vec![0xf9000bf8, 0x910043e0, CALL, 0xf9400bf8],
+    ] {
+        let (_, p) = check(&middle, None, |a| a[5] = Some(-48));
+        assert_eq!(p.action(PC + 16, 0), Keep);
+    }
+}

@@ -80,23 +80,48 @@ pub(super) fn member(
         }
     }
     let record = m.md.types.get(inner.definition? as usize)?;
-    if record.bitfield & 3 != 1
-        || !crate::layout::closed_element(m, inner)
-        || record.flags & 0x18 != 8
-            && (!load
-                || unboxed
-                || bytes != 8
-                || crate::layout::reference_record(m, parent.ty, parent.width).is_none())
-    {
+    if record.bitfield & 3 != 1 || !crate::layout::closed_element(m, inner) {
         return None;
     }
+    // An auto-layout value requires a closed constructor witness. Its
+    // offsets are local to this instantiation, never an array stride.
+    let scalar = match record.flags & 0x18 {
+        8 => false,
+        0 if !unboxed
+            && start % bytes == 0
+            && crate::layout::scalar_record(m, parent.ty, parent.width).is_some() =>
+        {
+            true
+        }
+        0 if !unboxed && load && bytes == 8 => {
+            crate::layout::reference_record(m, parent.ty, parent.width)?;
+            false
+        }
+        _ => return None,
+    };
     let offset = start.checked_sub(parent.offset)?.checked_add(16)?;
     let leaf = container(fields(m, parent.ty)?, offset, bytes)?;
     let value = m.info(leaf.ty as u32)?;
+    if scalar {
+        let outer = m.md.fields.get(parent.number)?;
+        if (root != 0 && m.info(outer.type_index as u32)?.attributes & 7 != 6)
+            || crate::model::ident(&outer.name) != outer.name
+            || outer.name.is_empty()
+            || (!load && (root != 0 || value.kind != 8))
+        {
+            return None;
+        }
+    }
     if leaf.offset != offset
         || leaf.width != bytes
         || value.by_ref
         || !(matches!(value.kind, 2..=13)
+            || load
+                && bytes == 4
+                && value.kind == 0x11
+                && super::enum_storage(m, leaf.ty)
+                    .and_then(|ty| m.info(ty as u32))
+                    .is_some_and(|ty| matches!(ty.kind, 8 | 9))
             || reference(m, value) && crate::layout::closed_element(m, value))
     {
         return None;

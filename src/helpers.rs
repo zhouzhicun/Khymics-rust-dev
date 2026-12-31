@@ -171,11 +171,12 @@ impl Wrapper {
 }
 
 fn wrapper(native: &Native<'_>, start: u64) -> Option<Wrapper> {
-    let mut pc = start;
-    if matches!(word(native, pc)?, 0xd503245f | 0xd503249f | 0xd50324df) {
-        pc = pc.checked_add(4)?; // BTI
-    }
-    let first = word(native, pc)?;
+    wrapper_at(native, sites::Entry::read(native, start)?)
+}
+
+fn wrapper_at(native: &Native<'_>, entry: sites::Entry<'_>) -> Option<Wrapper> {
+    let mut pc = entry.pc;
+    let first = entry.first;
     let adapter = match first {
         // mov x0,x1; mov x1,x2
         0xaa0103e0 if word(native, pc.checked_add(4)?)? == 0xaa0203e1 => {
@@ -376,8 +377,11 @@ pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> 
         let Ok(start) = pointer.direct() else {
             continue;
         };
-        sites.consider(native, start);
-        if let Some(w) = wrapper(native, start)
+        let Some(entry) = sites::Entry::read(native, start) else {
+            continue;
+        };
+        sites.consider(native, start, entry);
+        if let Some(w) = wrapper_at(native, entry)
             && !anchors.contains_key(&start)
         {
             wrappers.push((start, w));
@@ -558,5 +562,56 @@ mod tests {
             Some(ARRAY32)
         );
         assert_eq!(narrowed.caller(api("il2cpp_value_box").unwrap()), None);
+    }
+
+    #[test]
+    fn landing_pads_preserve_the_site_and_require_a_balanced_signed_call() {
+        for bti in [0xd503245f, 0xd503249f, 0xd50324df] {
+            let mut bytes = crate::native::tests::example();
+            let code = [
+                bti,
+                0xd503233f,
+                sites::PUSH_LR,
+                0x94000005,
+                sites::POP_LR,
+                0xd50323bf,
+                sites::RET,
+            ];
+            for (i, op) in code.into_iter().enumerate() {
+                bytes[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&op.to_le_bytes());
+            }
+            let n = Native::read_image(&bytes).unwrap();
+            let mut candidates = sites::Sites::default();
+            candidates.consider(&n, 0x4100, sites::Entry::read(&n, 0x4100).unwrap());
+            assert_eq!(candidates.calls, [0x4100]);
+            let w = wrapper(&n, 0x4100).unwrap();
+            assert_eq!((w.target, w.end), (0x4120, 0x411c));
+            assert!(w.adapter == Adapter::BalancedCall);
+            bytes[0x114..0x118].copy_from_slice(&sites::RET.to_le_bytes());
+            let n = Native::read_image(&bytes).unwrap();
+            assert!(wrapper(&n, 0x4100).is_none());
+        }
+    }
+
+    #[test]
+    fn short_tail_jump_at_segment_end_is_not_a_three_word_site() {
+        let mut bytes = crate::native::tests::example();
+        bytes[0x1f8..0x1fc].copy_from_slice(&0xd503245fu32.to_le_bytes());
+        bytes[0x1fc..0x200].copy_from_slice(&0x17ffffffu32.to_le_bytes());
+        let n = Native::read_image(&bytes).unwrap();
+        let mut candidates = sites::Sites::default();
+        candidates.consider(&n, 0x41f8, sites::Entry::read(&n, 0x41f8).unwrap());
+        assert!(candidates.calls.is_empty());
+        assert_eq!(wrapper(&n, 0x41f8).unwrap().target, 0x41f8);
+        assert_eq!(wrapper(&n, 0x41fc).unwrap().end, 0x4200);
+        assert!(wrapper(&n, 0x4200).is_none());
+
+        // The matching prefix alone must not borrow its third word
+        // from an adjacent, unrelated range in the file.
+        bytes[0x1f8..0x1fc].copy_from_slice(&sites::PUSH_LR.to_le_bytes());
+        bytes[0x1fc..0x200].copy_from_slice(&0x97ffffffu32.to_le_bytes());
+        let n = Native::read_image(&bytes).unwrap();
+        candidates.consider(&n, 0x41f8, sites::Entry::read(&n, 0x41f8).unwrap());
+        assert!(candidates.calls.is_empty());
     }
 }

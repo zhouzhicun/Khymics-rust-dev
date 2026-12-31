@@ -321,6 +321,42 @@ impl Scan {
         }
     }
 
+    // A single fixed allocation followed by one balanced pop makes
+    // each caller-relative displacement stable for the whole save area.
+    fn fixed_frame(&self, g: &Graph) -> bool {
+        let [(pop, 0)] = self.pops.as_slice() else {
+            return false;
+        };
+        let entry = g.steps[0].ins.word;
+        self.pointer_slots.is_empty()
+            && self.returns == 1
+            && entry & 0xffc003ff == 0xd10003ff // SUB SP, SP, #imm
+            && self.call_sp == Some(-i64::from((entry >> 10) & 4095))
+            && g.steps[pop.i].ins.memory.is_none()
+            && g.steps.iter().enumerate().skip(1).all(|(i, s)| {
+                i == pop.i || s.written(SP).is_none()
+            })
+    }
+
+    pub(super) fn padded_saves(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        a: &Analysis,
+        plan: &mut Plan,
+        offsets: &[Option<i64>; 20],
+        facts: Option<&crate::usage::Facts>,
+    ) {
+        self.try_area(
+            g,
+            plan,
+            offsets,
+            Some(m),
+            &|t| indirect_prefix(m, t),
+            &|site| argument_bytes(g, m, site).or_else(|| managed_bytes(g, m, a, facts?, site)),
+        );
+    }
+
     pub(super) fn saved_area(
         &self,
         g: &Graph,
@@ -789,20 +825,29 @@ impl Scan {
                 return None;
             }
         } else {
-            // A lone LR or D-register spill may leave the high half of a
+            // A lone GPR or D-register spill may leave the high half of a
             // 16-byte allocation for an application slot. Never retire the gap.
             let mut boundary = 0;
             for &(start, slot, _) in &saves {
-                if slot.end != boundary
-                    && !((Some(start) == offsets[11] || slot.view == b'd')
-                        && start % 16 == 0
-                        && slot.end + 8 == boundary
-                        && slot
+                if slot.end != boundary {
+                    if start % 16 != 0
+                        || slot.end + 8 != boundary
+                        || !slot
                             .sites
                             .iter()
-                            .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1))))
-                {
-                    return None;
+                            .all(|s| layout(&g.steps[s.i].ins) == Some((8, 1)))
+                    {
+                        return None;
+                    }
+                    // An unpaired integer spill below LR is a second anchor.
+                    // Do not infer it across a split allocation, an escaped
+                    // pointer copy, or multiple epilogues.
+                    if Some(start) != offsets[11]
+                        && slot.view == b'x'
+                        && (start > offsets[11]? || !self.fixed_frame(g))
+                    {
+                        return None;
+                    }
                 }
                 boundary = start;
             }

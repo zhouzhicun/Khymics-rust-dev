@@ -484,6 +484,18 @@ bin=./target/release/khymics
 - [栈保存区](src/stack/plan.rs)复用装箱载荷的宽度、地址和覆盖范围证明，将对齐间隙与被调用者保存的寄存器分开。浮点栈实参只引用已经求值、位宽相符的标量。遇到部分覆盖或未知调用时，不用原来的值替代栈读取。
 - [局部异常处理](src/emit/catch/terminal.rs)按实际受保护的调用区间恢复委托空值检查、调用与共享返回。位于保护区外的前导调用仍可向外抛出异常。
 
+### 构造参数、值类型字段与独立的寄存器保存槽
+
+- [内联构造函数](src/emit/constructors/inline.rs)核对父类调用、字段偏移和写入宽度。布尔参数只接受 0 和 1，并要求构造函数与内联位置都写入同一个独占字节。保留可独立识别的元数据读取和后续静态发布。
+- [直接构造调用](src/emit/constructors/spill.rs)借鉴 xdec 的 `callsite_facts.cpp` 和 zword 的 `callee_reads.rs`，分别核对接收者、实参定义和返回后的寄存器用途。只读常量池中的浮点实参可以在构造前暂存到私有栈槽。将分配和构造合为 new 前，要求同一条完整的 FDE 覆盖这段指令且没有 LSDA，避免本地异常处理器观察到提前写入的值。
+- [泛型值类型布局](src/layout/auto.rs)按闭合实例检查构造函数的 STR、STP 和 RET。分别分配通用寄存器和浮点寄存器，每个标量字段都必须有唯一匹配的写入。读取止于已知的函数边界。该证据只用于[对象中的嵌套字段](src/infer/nested.rs)。[数组元素](src/infer/elements.rs)中的整数读取仍要求独立验证的顺序布局和元素步长。
+- [栈帧分析](src/stack/plan/unwind.rs)参考 xdec 的 `stack_escape.cpp`、zword 的 `stack_arguments.rs` 和 C# 版的 `StackArgumentBinding.cs`。16 字节单元的低 8 字节可用于保存 X19 到 X29，高 8 字节仍可存放应用数据。跨过这段间隔时要求固定帧、单一返回点、调用点的展开规则一致，并核对实际保存和读取。只消除已证明属于寄存器保存区的访问。
+
+### 函数入口与索引构建
+
+- [入口扫描](src/helpers/sites.rs)让辅助函数和跳板识别共享 BTI 后的指令视图。跳板验证仍需核对 PACIASP 与 AUTIASP 配对。段末的单条跳转可以独立识别，读取三条指令的候选必须有完整的文件映射。
+- [地址索引](src/model.rs)在现有工作线程池中并行构建。共享地址的定义保留声明顺序，边界集合还包含未选作代表的泛型实例。[元数据名称](src/metadata.rs)先在前 32 字节查找终止符，长名称继续从余下部分查找。每个名称仍需通过 UTF-8 校验，每次引用都计入展开上限。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。每次比较整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

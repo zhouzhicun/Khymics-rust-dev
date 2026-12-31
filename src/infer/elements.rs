@@ -188,26 +188,32 @@ impl Analysis {
     }
 }
 
-/// Recover one reference inside an unboxed vector element. Only loads are
-/// eligible. A write may require an explicit GC barrier and must never
-/// target a boxed copy of the record.
-pub(super) fn reference_slot(
+/// Recover one reference or 32-bit integer in an unboxed vector element.
+/// Only loads are eligible. A write may require an explicit GC barrier
+/// and must never target a boxed copy of the record.
+pub(super) fn record_slot(
     m: &Model<'_>,
     address: u64,
     elem: TypeInfo,
     a: Origin,
     stride: i64,
+    bytes: i64,
 ) -> Option<Access> {
     if elem.by_ref
+        || !matches!(bytes, 4 | 8)
+        || stride <= bytes
         || !crate::layout::closed_element(m, elem)
-        || stride % 8 != 0
+        || stride % bytes != 0
         || a.index
             .is_some_and(|(_, shift, _)| 1i64.checked_shl(shift.into()) != Some(stride))
     {
         return None;
     }
     let record = m.md.types.get(elem.definition? as usize)?;
-    if record.bitfield & 3 != 1 || record.field_count > 1024 || record.flags & 7 != 1 {
+    if record.bitfield & 3 != 1
+        || record.field_count > 1024
+        || !(record.flags & 7 == 1 || bytes == 4 && record.flags & 7 == 2)
+    {
         return None;
     }
     let ty = if elem.kind == 0x11 {
@@ -222,18 +228,23 @@ pub(super) fn reference_slot(
         return None;
     }
     match record.flags & 0x18 {
-        0 => crate::layout::reference_record(m, ty, stride)?,
+        0 if bytes == 8 => crate::layout::reference_record(m, ty, stride)?,
         8 if crate::layout::complete_value(m, elem, stride) => (),
         _ => return None,
     }
     let payload = a.offset.checked_sub(32)?;
     let start = 16 + payload % stride;
-    let field = super::nested::container(fields(m, ty)?, start, 8)?;
+    let field = super::nested::container(fields(m, ty)?, start, bytes)?;
     let declared = m.md.fields.get(field.number)?;
     let leaf = m.info(field.ty as u32)?;
     if field.offset != start
-        || field.width != 8
-        || !reference(m, leaf)
+        || field.width != bytes
+        || leaf.by_ref
+        || !match bytes {
+            4 => matches!(leaf.kind, 8 | 9),
+            8 => reference(m, leaf),
+            _ => false,
+        }
         || !crate::layout::closed_element(m, leaf)
         || m.info(declared.type_index as u32)?.attributes & 0x57 != 6
         || crate::model::ident(&declared.name) != declared.name

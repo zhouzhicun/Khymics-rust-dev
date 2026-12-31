@@ -1039,3 +1039,202 @@ fn scheduled_capture_read_needs_a_proven_receiver_and_unpublished_destination() 
         );
     }
 }
+
+fn bool_data(body: &[u32]) -> Inputs {
+    let mut data = extended(body);
+    data.elf[0x818..0x820].copy_from_slice(&0x020000u64.to_le_bytes());
+    data
+}
+
+#[test]
+fn inline_bool_requires_a_canonical_literal_and_the_exact_byte_store() {
+    let mut ctor = INT_CTOR;
+    ctor[6] = 0x39004293; // strb w19,[x20,#16]
+    let data = bool_data(&ctor);
+    let m = with_int(&data);
+    let mut site = ZERO_SITE;
+    site[7] = 0x3900427f; // strb wzr,[x19,#16]
+    let check = |words: &[u32], want: Option<&str>| {
+        let text = source(&m, words, true);
+        if let Some(value) = want {
+            assert!(
+                text.contains(&format!(" = new Example({value});"))
+                    && !text.contains(".Field =")
+                    && !text.contains("Native.Constructor")
+                    && !text.contains("Native.Allocate"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("Native.Allocate") && text.contains("Native.Constructor"),
+                "{text}"
+            );
+        }
+    };
+    check(&site, Some("false"));
+    site[6] = 0x52800029; // mov w9,#1
+    site[7] = 0x39004269; // strb w9,[x19,#16]
+    check(&site, Some("true"));
+    for (i, word) in [
+        (6, 0x52800049),
+        (6, 0x52802029),
+        (7, 0x39004669),
+        (7, 0xb9001269),
+        (7, 0x39004289),
+    ] {
+        let mut bad = site;
+        bad[i] = word;
+        check(&bad, None);
+    }
+    for barrier in [0xf9400288, 0xf9000293, 0xb4000053, 0x9400002a] {
+        let mut bad = site.to_vec();
+        bad.insert(6, barrier);
+        check(&bad, None);
+    }
+    for word in [0x39004693, 0xb9001293, 0x3900429f] {
+        let mut bad = ctor;
+        bad[6] = word;
+        let data = bool_data(&bad);
+        assert!(source(&with_int(&data), &site, true).contains("Native.Constructor"));
+    }
+    let byte = extended(&ctor);
+    assert!(source(&with_int(&byte), &site, true).contains("Native.Constructor"));
+}
+
+#[test]
+fn inline_bool_crosses_a_fixed_class_slot_only_after_a_proven_empty_base() {
+    let mut ctor = INT_CTOR;
+    ctor[6] = 0x39004293;
+    let run = |fixed: bool, empty: bool| {
+        let mut data = bool_data(&ctor);
+        let leaf: u32 = if empty { 0xd65f03c0 } else { 0xf900001f };
+        data.elf[0x1c0..0x1c4].copy_from_slice(&leaf.to_le_bytes());
+        let m = with_int(&data);
+        let mut site = ZERO_SITE.to_vec();
+        site[7] = 0x3900427f;
+        site.insert(6, 0xf9400288);
+        let code: Vec<_> = site.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0x4100, &code, |t| m.call_mask(t), 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.classes.insert(g.steps[1].written(0).unwrap(), 16);
+        let result = g.steps[6].written(8).unwrap();
+        f.classes.insert(result, 16);
+        if fixed {
+            f.class_slots.insert(result, 0x4000);
+        }
+        let a = crate::infer::Analysis::new(&g, &m, 0, &f);
+        crate::emit::render(&m, &g, 0, f, a).unwrap().0
+    };
+    let text = run(true, true);
+    assert!(text.contains("new Example(false)"), "{text}");
+    assert!(run(false, true).contains("Native.Constructor"));
+    assert!(run(true, false).contains("Native.Constructor"));
+}
+
+#[test]
+fn direct_ctor_preserves_a_private_float_literal_spill() {
+    // Save LR, load class, allocate, materialize .75f from a fixed pool,
+    // save the argument in a private slot and reload it after the ctor.
+    let code = [
+        0xf81f0ffeu32,
+        0xf9400000,
+        0x9400001f,
+        0x90000008,
+        0xaa0003f3,
+        0xbd400100,
+        0xbd000be0,
+        0x94000029,
+        0xbd400be1,
+        0xbd001261,
+        0xf84107fe,
+        0xd65f03c0,
+    ];
+    let render = |words: &[u32], fixed: bool, span: u8, lsda: bool| {
+        let mut data = image(THUNK);
+        data.elf[0x818..0x820].copy_from_slice(&0x0c0000u64.to_le_bytes());
+        if span != 0 {
+            // One FDE starting at the exact synthetic entry. A zero
+            // PC-relative LSDA field means no local exception table.
+            let b = &mut data.elf;
+            b[56] = 4;
+            let header = [
+                u64::from(object::elf::PT_GNU_EH_FRAME) | (4u64 << 32),
+                0x160,
+                0x4160,
+                0,
+                20,
+                20,
+                4,
+            ];
+            for (dst, w) in b[232..288].as_chunks_mut::<8>().0.iter_mut().zip(header) {
+                *dst = w.to_le_bytes();
+            }
+            b[0x160..0x174].copy_from_slice(&[
+                1, 0x1b, 3, 0x3b, 0x1c, 0, 0, 0, 1, 0, 0, 0, 0xa0, 255, 255, 255, 0x34, 0, 0, 0,
+            ]);
+            b[0x180..0x194].copy_from_slice(&[
+                16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 0x78, 30, 2, 0x1b, 0x1b, 0,
+            ]);
+            b[0x194..0x1ac].copy_from_slice(&[
+                20, 0, 0, 0, 24, 0, 0, 0, 0x64, 255, 255, 255, span, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0,
+                0,
+            ]);
+            if lsda {
+                b[0x1a5..0x1a9].copy_from_slice(&(-0x85i32).to_le_bytes());
+            }
+        }
+        let mut m = with_int(&data);
+        if span != 0 {
+            let frame = m.native.function_frame(0x4100).unwrap();
+            assert_eq!(
+                (frame.start, frame.end, frame.has_lsda()),
+                (0x4100, 0x4100 + u64::from(span), lsda)
+            );
+        }
+
+        m.md.methods[1] = m.md.methods[0].clone();
+        m.md.methods[0].name = "Make".into();
+        m.md.methods[0].parameters.clear();
+        m.md.types[0].method_count = 2;
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let g = Graph::build(0x4100, &bytes, |t| m.call_mask(t), 0).unwrap();
+        let mut f = crate::usage::Facts::default();
+        f.classes.insert(g.steps[1].written(0).unwrap(), 16);
+        if fixed {
+            let arg = g.steps[5].written(V0).unwrap();
+            f.literals.literal(arg, 0.75f32.to_bits() as u128);
+            f.derefs.insert(arg, "0.75F".into());
+        }
+        let a = crate::infer::Analysis::new(&g, &m, 0, &f);
+        crate::emit::render(&m, &g, 0, f, a).unwrap().0
+    };
+    let run = |words: &[u32], fixed| render(words, fixed, 48, false);
+    let text = run(&code, true);
+    for (span, table) in [(0, false), (28, false), (48, true)] {
+        assert!(
+            render(&code, true, span, table).contains("Native.Constructor"),
+            "{span} {table}"
+        );
+    }
+    assert!(
+        text.contains(" = new Example(0.75F);")
+            && text.contains("__stack0 = 0.75F;")
+            && text.find("__stack0 = ") < text.find(" = new Example(")
+            && !text.contains("Native.Constructor"),
+        "{text}"
+    );
+    assert!(run(&code, false).contains("Native.Constructor"));
+    for (i, w) in [
+        (4, 0xf9000280),
+        (4, 0xf9400288),
+        (6, 0xbd000260),
+        (6, 0xbd000be1),
+        (6, 0xfd0007e0),
+        (4, 0xaa1403e0),
+    ] {
+        let mut bad = code;
+        bad[i] = w;
+        let text = run(&bad, true);
+        assert!(text.contains("Native.Constructor"), "{i} {w:x} {text}");
+    }
+}

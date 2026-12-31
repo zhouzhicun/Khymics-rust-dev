@@ -1,5 +1,5 @@
 //! Compare an inlined parent call and ordered field assignments with the complete
-//! body of a concrete int constructor. Never infer an initializer from the
+//! body of a concrete scalar constructor. Never infer an initializer from the
 //! object name, the field name, or the mere presence of a zero store.
 use super::*;
 
@@ -17,9 +17,42 @@ struct Initializer {
     computed: Option<(u64, u32)>,
 }
 
-fn constructor_body(m: &Model<'_>, id: usize, parent: u64) -> Option<Initializer> {
+// The field, the callee store and the inlined store must all agree
+// on width. In particular STRB truncation does not normalize a bool.
+#[derive(Clone, Copy)]
+struct Scalar {
+    kind: u8,
+    opcode: u32,
+    width: u32,
+}
+
+impl Scalar {
+    fn from_kind(kind: u8) -> Option<Self> {
+        let (opcode, width) = match kind {
+            2 => (0x3900_0000, 1), // Boolean, STRB
+            8 => (0xb900_0000, 4), // Int32, STR
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            opcode,
+            width,
+        })
+    }
+
+    fn argument(self, n: i32) -> Option<String> {
+        match (self.kind, n) {
+            (2, 0) => Some("false".into()),
+            (2, 1) => Some("true".into()),
+            (8, _) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+}
+
+fn constructor_body(m: &Model<'_>, id: usize, parent: u64, scalar: Scalar) -> Option<Initializer> {
     let (pc, bytes) = m.body(id, 13).ok()?;
-    if m.unique(pc) != Some(id) || !matches!(bytes.len(), 40 | 52) {
+    if m.unique(pc) != Some(id) || !(bytes.len() == 40 || scalar.kind == 8 && bytes.len() == 52) {
         return None;
     }
     let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
@@ -35,7 +68,7 @@ fn constructor_body(m: &Model<'_>, id: usize, parent: u64) -> Option<Initializer
         || save & !0x7c1f != 0xa90103e0
         || restore != save | 0x00400000
         || crate::arm64::decode(call, pc + 20).flow != Flow::Call(parent)
-        || store & 0xffc00000 != 0xb9000000
+        || store & 0xffc00000 != scalar.opcode
     {
         return None;
     }
@@ -82,7 +115,7 @@ fn constructor_body(m: &Model<'_>, id: usize, parent: u64) -> Option<Initializer
         None
     };
     Some(Initializer {
-        field: ((store >> 10) & 0xfff) * 4,
+        field: ((store >> 10) & 0xfff) * scalar.width,
         computed,
     })
 }
@@ -187,18 +220,22 @@ impl Writer<'_> {
             return None;
         };
         let info = m.info(param.type_index as u32)?;
-        if info.kind != 8 || info.by_ref {
+        let scalar = Scalar::from_kind(info.kind)?;
+        if info.by_ref {
             return None;
         }
-        let init = constructor_body(m, id, parent)?;
+        let init = constructor_body(m, id, parent, scalar)?;
+        let width = i64::from(scalar.width);
         let members = crate::layout::fields(m, ty)?;
-        if m.typedef(ctor.declaring_type).flags & 0x10 != 0 {
+        if m.typedef(ctor.declaring_type).flags & 0x10 != 0
+            || members.iter().any(|f| !f.is_static && f.width <= 0)
+        {
             return None;
         }
         let check = |offset: u32| {
             let mut overlaps = members.iter().filter(|f| {
                 !f.is_static
-                    && f.offset < i64::from(offset) + 4
+                    && f.offset < i64::from(offset) + width
                     && f.offset + f.width > i64::from(offset)
             });
             let field = overlaps.next()?;
@@ -206,8 +243,8 @@ impl Writer<'_> {
             (offset >= 16
                 && overlaps.next().is_none()
                 && field.offset == i64::from(offset)
-                && field.width == 4
-                && t.kind == 8
+                && field.width == width
+                && t.kind == scalar.kind
                 && !t.by_ref)
                 .then_some(())
         };
@@ -222,7 +259,7 @@ impl Writer<'_> {
             let w = s.ins.word;
             let base = ((w >> 5) & 31) as Reg;
             if base == 31
-                || w & !0x3ff != (0xb9000000 | (offset / 4) << 10)
+                || w & !0x3ff != (scalar.opcode | (offset / scalar.width) << 10)
                 || self.analysis.root(s.read(base)?) != allocated
             {
                 return None;
@@ -234,7 +271,8 @@ impl Writer<'_> {
         let mut literal = None;
         let mut clear = false;
         // Before the first store allow only moves, a single immediate
-        // definition of the argument and the private context setup.
+        // definition of the argument, the private context setup and
+        // at most one proven, independent metadata read.
         for (index, s) in self.g.steps.iter().enumerate().skip(self.at + 1).take(6) {
             if self.g.index.contains_key(&s.ins.pc) {
                 return None;
@@ -251,6 +289,21 @@ impl Writer<'_> {
                 let id = s.written((word & 31) as Reg)?;
                 let n = (((word >> 5) & 0xffff) << ((word >> 21 & 1) * 16)) as i32;
                 literal = Some((id, if word >> 30 == 0 { !n } else { n }));
+                continue;
+            }
+            // The scheduler may fetch the type for a subsequent static
+            // publication here. Preserve this LDR. It is a plain fixed-slot
+            // read, never a resolution call or a read through the fresh
+            // receiver. Only cross it for a private store after a proven
+            // empty base. Never move the optional computed call across it.
+            if index == self.at + 1
+                && init.computed.is_none()
+                && word & 0xffc0_0000 == 0xf940_0000
+                && s.read(MEM) == self.g.steps[self.at].written(MEM)
+                && s.written((word & 31) as Reg)
+                    .is_some_and(|v| self.facts.class_slots.contains_key(&v))
+                && empty_chain(m, m.unique(parent)?, parent).is_some()
+            {
                 continue;
             }
             let source = store(s, init.field)?;
@@ -322,7 +375,7 @@ impl Writer<'_> {
                 }
             }
             return Some(Forward::Inline {
-                argument: argument.to_string(),
+                argument: scalar.argument(argument)?,
                 steps,
             });
         }

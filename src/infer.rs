@@ -491,8 +491,12 @@ impl Analysis {
                         return None;
                     }
                     let stride = width(m, elem)?;
-                    if load && bytes == 8 && stride > bytes && matches!(elem.kind, 0x11 | 0x15) {
-                        return elements::reference_slot(m, info.data, elem, a, stride);
+                    if load
+                        && matches!(bytes, 4 | 8)
+                        && stride > bytes
+                        && matches!(elem.kind, 0x11 | 0x15)
+                    {
+                        return elements::record_slot(m, info.data, elem, a, stride, bytes);
                     }
                     if stride != bytes || (a.offset - 32) % bytes != 0 {
                         return None;
@@ -674,10 +678,26 @@ impl Analysis {
             Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f) => {
                 m.info(f.ty as u32)?
             }
+            Access::Index {
+                member: Some(_),
+                element: Some(ty),
+                ..
+            } => m.info(ty as u32)?,
             Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
             Access::Length(_) => {
                 return (!fp || self.converted_length(s, n, bytes)).then_some(access);
             }
+        };
+        // A nested enum retains its managed identity. The instruction
+        // must use its physical bank, width and extension semantics.
+        let info = if info.kind == 0x11
+            && load
+            && bytes == 4
+            && let Access::Nested(_, _, f) = access
+        {
+            m.info(enum_storage(m, f.ty)? as u32)?
+        } else {
+            info
         };
         // Register transfers across banks are bit reinterpretations, not
         // assignments of the declared managed type. Do not invent a cast.

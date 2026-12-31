@@ -76,6 +76,64 @@ impl std::ops::Deref for AddressMethods {
     }
 }
 
+// Build both indexes from the final entry points. The lookup must preserve
+// definition order for aliases. The upper bound must also include generic
+// bodies that were not selected as representatives of their definition.
+fn address_indexes(
+    addresses: &[Option<u64>],
+    specializations: &HashMap<u64, usize>,
+    parallel: bool,
+) -> (HashMap<u64, AddressMethods>, Vec<u64>) {
+    let count = addresses.iter().flatten().count();
+    let by_address = || {
+        let mut map = HashMap::<u64, AddressMethods>::with_capacity(count);
+        for (id, &address) in addresses.iter().enumerate() {
+            if let Some(addr) = address {
+                map.entry(addr)
+                    .and_modify(|ids| ids.push(id))
+                    .or_insert(AddressMethods::Single(id));
+            }
+        }
+        map
+    };
+    let bounds = || {
+        let mut entries = Vec::with_capacity(count + specializations.len());
+        entries.extend(addresses.iter().flatten().copied());
+        entries.extend(specializations.keys().copied());
+        entries.sort_unstable();
+        entries.dedup();
+        // Retain only a compact index when many definitions fold together.
+        if entries.len() < entries.capacity() / 2 {
+            entries.shrink_to_fit();
+        }
+        entries
+    };
+    if parallel {
+        rayon::join(by_address, bounds)
+    } else {
+        (by_address(), bounds())
+    }
+}
+
+#[test]
+fn shared_and_specialized_bodies_constrain_both_address_indexes() {
+    let addresses = [Some(0x180), None, Some(0x100), Some(0x180), Some(0x180)];
+    let specs = HashMap::from([(0x140, 0), (0x180, 2), (0x120, usize::MAX)]);
+    let verify = |parallel| {
+        let (map, bounds) = address_indexes(&addresses, &specs, parallel);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&0x180].as_slice(), [0, 3, 4]);
+        assert_eq!(map[&0x100].as_slice(), [2]);
+        assert_eq!(bounds, [0x100, 0x120, 0x140, 0x180]);
+    };
+    verify(false);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| verify(true));
+}
+
 // One immutable image and one lifting convention per cache. Keep a small
 // number of complete short bodies, never a slot per registered MethodSpec.
 // Callers still prove their own join edges, operand uses and live outputs.
@@ -536,21 +594,7 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        let mut address_map =
-            HashMap::<u64, AddressMethods>::with_capacity(addresses.iter().flatten().count());
-        for (id, &address) in addresses.iter().enumerate() {
-            if let Some(addr) = address {
-                address_map
-                    .entry(addr)
-                    .and_modify(|ids| ids.push(id))
-                    .or_insert(AddressMethods::Single(id));
-            }
-        }
-        let mut boundaries = Vec::with_capacity(address_map.len() + specializations.len());
-        boundaries.extend(address_map.keys().copied());
-        boundaries.extend(specializations.keys().copied());
-        boundaries.sort_unstable();
-        boundaries.dedup();
+        let (address_map, boundaries) = address_indexes(&addresses, &specializations, parallel);
         helpers.retain(|addr, _| {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
