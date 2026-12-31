@@ -1,4 +1,4 @@
-//! A box of a complete, unmodified by-value argument. The managed box
+//! A box of a complete by-value argument or a captured scalar field. The managed box
 //! stays at the call, even if its result is unused. Preserve other writes.
 use super::*;
 use crate::graph::V0;
@@ -33,7 +33,109 @@ fn origin(g: &Graph, site: Site, view: u8) -> Option<Reg> {
     (v == Id::from(r)).then_some(r)
 }
 
+// Use only fixed-width primitive classes resolved from the runtime table.
+// The kind distinguishes equal-width types with different boxed identities.
+pub(super) fn primitive(name: &str) -> Option<(u8, i64, u8)> {
+    Some(match name {
+        "Boolean" => (2, 1, b'w'),
+        "Char" => (3, 2, b'w'),
+        "SByte" => (4, 1, b'w'),
+        "Byte" => (5, 1, b'w'),
+        "Int16" => (6, 2, b'w'),
+        "UInt16" => (7, 2, b'w'),
+        "Int32" => (8, 4, b'w'),
+        "UInt32" => (9, 4, b'w'),
+        "Int64" => (10, 8, b'x'),
+        "UInt64" => (11, 8, b'x'),
+        "Single" => (12, 4, b's'),
+        "Double" => (13, 8, b'd'),
+        _ => return None,
+    })
+}
+
 impl Scan {
+    fn primitive_box(
+        &self,
+        g: &Graph,
+        m: &Model<'_>,
+        a: &Analysis,
+        id: usize,
+        name: &str,
+    ) -> Option<(Site, BoxValue)> {
+        let &(site, start) = self.arguments.first()?;
+        let (kind, width, view) = primitive(name)?;
+        let slot = self.slots.get(&start)?;
+        let [store] = slot.sites.as_slice() else {
+            return None;
+        };
+        let s = &g.steps[store.i];
+        let mem = s.ins.memory.as_ref()?;
+        if slot.end != start.checked_add(width)?
+            || start % width != 0
+            || slot.view != view
+            || store.block != site.block
+            || store.i >= site.i
+            || store.load(g)
+            || layout(&s.ins) != Some((width, 1))
+            || mem.base != "sp"
+            || mem.writeback
+            || mem.index.is_some()
+        {
+            return None;
+        }
+        // A STRB/STRH from W is deliberately blocked for general slot
+        // forwarding. For boxing the complete narrow primitive, independently
+        // prove isolation before accepting that exact truncation.
+        if slot.blocked
+            && (width >= 4
+                || self
+                    .slots
+                    .iter()
+                    .any(|(&off, other)| off != start && off < slot.end && start < other.end))
+        {
+            return None;
+        }
+        let f = m.md.methods.get(id)?;
+        let exact = |ty: i32| {
+            m.info(ty as u32).is_some_and(|t| {
+                !t.by_ref && t.kind == kind && crate::layout::width(m, t) == Some(width)
+            })
+        };
+        if let Some(r) = origin(g, *store, view) {
+            if !crate::specialize::register_call(m, f) || !(r < 8 || (V0..V0 + 8).contains(&r)) {
+                return None;
+            }
+            let (_, name, ty) = m.params(f).into_iter().find(|(p, _, _)| *p == r)?;
+            return (name != "this" && exact(ty)).then_some((*store, BoxValue::Parameter(name)));
+        }
+        // Read the existing SSA snapshot. Re-reading this.field at the call
+        // could move an exception or observe a subsequent field mutation.
+        let r = store.reg(g)?;
+        let value = s.read(r)?;
+        if f.flags & 16 != 0 || g.uses[value as usize] != 1 {
+            return None;
+        }
+        let load = g.steps[g.blocks[site.block].ops.start..store.i]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|step| step.written(r) == Some(value))?;
+        let mem = load.ins.memory.as_ref()?;
+        if mem.base != "x0"
+            || load.read(0) != Some(0)
+            || mem.index.is_some()
+            || mem.writeback
+            || layout(&load.ins) != Some((width, 1))
+            || load.ins.operands.first()?.as_bytes().first() != Some(&view)
+        {
+            return None;
+        }
+        let crate::infer::Access::Member(0, field) = a.access(m, load, 0, width)? else {
+            return None;
+        };
+        exact(field.ty).then_some((*store, BoxValue::Snapshot(value, field.ty)))
+    }
+
     fn box_lanes(
         &self,
         g: &Graph,
@@ -79,6 +181,7 @@ impl Scan {
         g: &Graph,
         plan: &mut Plan,
         m: &Model<'_>,
+        a: &Analysis,
         id: usize,
         facts: &crate::usage::Facts,
     ) -> Option<()> {
@@ -106,13 +209,24 @@ impl Scan {
         }
         let class = call.read(0)?;
         let addr = call.read(1)?;
-        let &ty = facts.classes.get(&class)?;
-        let t = m.info(ty as u32)?;
-        if t.by_ref
-            || g.uses[class as usize] != 1
+        if g.uses[class as usize] != 1
             || g.uses[addr as usize] != 1
             || !self.addresses.contains_key(&addr)
         {
+            return None;
+        }
+        if let Some(&(_, base, name)) = facts.default_classes.iter().find(|&&(v, ..)| v == class) {
+            let (store, source) = self.primitive_box(g, m, a, id, name)?;
+            plan.actions
+                .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
+            plan.silent.insert(addr);
+            plan.boxed_argument = Some((call.ins.pc, source));
+            plan.boxed_loads = [Some(class), base.filter(|&v| g.uses[v as usize] == 1)];
+            return Some(());
+        }
+        let &ty = facts.classes.get(&class)?;
+        let t = m.info(ty as u32)?;
+        if t.by_ref {
             return None;
         }
         let bytes = crate::layout::width(m, t)?;
@@ -153,7 +267,7 @@ impl Scan {
                 .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
         }
         plan.silent.insert(addr);
-        plan.boxed_argument = Some((call.ins.pc, name));
+        plan.boxed_argument = Some((call.ins.pc, BoxValue::Parameter(name)));
         Some(())
     }
 }
@@ -242,6 +356,82 @@ mod tests {
         ] {
             assert!(p.boxed_argument.is_none());
             assert_eq!(p.action(0x1004, 0), Action::Keep);
+        }
+    }
+
+    #[test]
+    fn runtime_class_needs_exact_scalar_width_and_an_exclusive_slot() {
+        fn plan(kind: u64, name: &'static str, store: u32, extra: u32) -> Plan {
+            let mut elf = crate::native::tests::example();
+            elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+            elf[0x688..0x690].copy_from_slice(&(kind << 16).to_le_bytes());
+            let data = Inputs {
+                elf,
+                metadata: crate::metadata::tests::fixture(31, 4),
+            };
+            let mut m = Model::load(&data).unwrap();
+            let f = &mut m.md.methods[0];
+            f.flags = 16;
+            f.generic_container = -1;
+            f.return_type = 0;
+            f.parameters[0].type_index = 0;
+            m.helpers
+                .insert(0x1098, Helper::new("il2cpp_value_box", 2, true));
+            let words = [
+                0xd10083ff, store, 0xf9400048, 0xf9400100, extra, 0x910023e1, 0x94000020,
+                0x910083ff, 0xd65f03c0,
+            ];
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 3, 1).unwrap();
+            let mut facts = Facts::default();
+            facts.default_classes.push((
+                g.steps[3].written(0).unwrap(),
+                g.steps[2].written(8),
+                name,
+            ));
+            Plan::for_method(
+                &g,
+                |_| Some(0),
+                Some((&m, &Analysis::default())),
+                Some(&facts),
+                Some(0),
+            )
+        }
+        let nop = 0xd503201f;
+        let word = 0xb9000be0;
+        let byte = 0x390023e0;
+        for (kind, name, store) in [
+            (8, "Int32", word),
+            (2, "Boolean", byte),
+            (10, "Int64", 0xf90007e0),
+            (12, "Single", 0xbd000be0),
+        ] {
+            let p = plan(kind, name, store, nop);
+            assert!(p.boxed_argument.is_some(), "{name}");
+            assert_eq!(p.action(0x1004, 0), Action::Drop);
+            assert!(matches!(p.boxed_loads, [Some(_), Some(_)]));
+        }
+        let shared = plan(8, "Int32", word, 0xaa0803e2); // mov x2,x8
+        assert!(matches!(shared.boxed_loads, [Some(_), None]));
+        for rejected in [
+            plan(8, "Int32", word, 0xaa0003e2), // class also used by MOV
+            plan(8, "Int32", word, 0xb9400be3), // readback
+            plan(8, "UInt32", word, nop),
+            plan(0x2008, "Int32", word, nop), // ref int
+            plan(8, "Single", word, nop),
+            plan(8, "Int64", word, nop),
+            plan(2, "Boolean", word, nop),
+            plan(8, "Int32", byte, nop),
+            plan(2, "Boolean", byte, 0xb80073e2), // unaligned STUR W2,[SP,#7]
+            plan(2, "Byte", byte, nop),
+            plan(8, "Object", word, nop),
+        ] {
+            assert!(rejected.boxed_argument.is_none());
+            assert_eq!(rejected.action(0x1004, 0), Action::Keep);
+            assert_eq!(rejected.boxed_loads, [None, None]);
         }
     }
 }

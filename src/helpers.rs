@@ -423,9 +423,69 @@ fn propagate(n: &Native<'_>, wrappers: &mut Vec<(u64, Wrapper)>, known: &mut sit
     changed
 }
 
+// The dynamic API supplies layout evidence independently of managed call
+// binding. A duplicated or absent symbol cannot establish a field offset.
+pub(crate) fn layout_getters(elf: &[u8], n: &Native<'_>) -> (Option<u64>, Option<i64>) {
+    let Ok(file) = object::File::parse(elf) else {
+        return (None, None);
+    };
+    let mut corlib = None;
+    let mut element = None;
+    for s in file.dynamic_symbols() {
+        if s.kind() != SymbolKind::Text || s.is_undefined() || !s.is_global() {
+            continue;
+        }
+        let slot = match s.name().ok() {
+            Some("il2cpp_get_corlib") => &mut corlib,
+            Some("il2cpp_class_get_element_class") => &mut element,
+            _ => continue,
+        };
+        *slot = Some(if slot.is_some() { 0 } else { s.address() });
+    }
+    let offset = element
+        .filter(|&pc| pc != 0)
+        .and_then(|pc| element_offset(pc, |p| n.is_executable(p).then(|| word(n, p)).flatten()));
+    (corlib.filter(|&pc| pc != 0), offset)
+}
+
+fn element_offset(mut pc: u64, read: impl Fn(u64) -> Option<u32>) -> Option<i64> {
+    for _ in 0..6 {
+        let w = read(pc)?;
+        if let Some(next) = destination(pc, w, false) {
+            pc = next;
+            continue;
+        }
+        if matches!(w, 0xd503201f | 0xd503245f | 0xd503249f | 0xd50324df) {
+            pc = pc.checked_add(4)?;
+            continue;
+        }
+        // LDR X0, [X0, #offset]; RET
+        let offset = i64::from((w >> 10) & 0xfff) * 8;
+        return (w & 0xffc0_03ff == 0xf940_0000
+            && offset != 0
+            && read(pc.checked_add(4)?)? == 0xd65f_03c0)
+            .then_some(offset);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_element_offset_requires_an_exact_pointer_getter() {
+        let getter = |words: &[u32]| element_offset(0, |pc| words.get((pc / 4) as usize).copied());
+        let load = 0xf9402000;
+        let ret = 0xd65f03c0;
+        assert_eq!(getter(&[0x14000002, 0, 0xd503245f, load, ret]), Some(64));
+        assert_eq!(getter(&[0xf9401000, ret]), Some(32));
+        for op in [0xb9402000, 0xf9402001, 0xf9402020, 0xf9400000, 0x14000000] {
+            assert_eq!(getter(&[op, ret]), None);
+        }
+        assert_eq!(getter(&[load]), None);
+        assert_eq!(getter(&[load, 0xd503201f, ret]), None);
+    }
 
     fn thunk(adapter: Adapter) -> Wrapper {
         Wrapper {

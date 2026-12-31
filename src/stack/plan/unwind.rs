@@ -71,9 +71,13 @@ fn managed_bytes(
         if h.name != "il2cpp_value_box" || site.n != 1 || h.args != 2 || !h.returns {
             return None;
         }
-        // Only a fixed metadata load provides the boxed type. The store
-        // width near the call is not evidence of the payload extent.
-        let t = m.info(*facts.classes.get(&s.read(0)?)? as u32)?;
+        // Both fixed metadata slots and verified runtime primitive classes
+        // specify the payload extent. Never infer it from a neighboring store.
+        let class = s.read(0)?;
+        if let Some(&(_, _, name)) = facts.default_classes.iter().find(|&&(id, ..)| id == class) {
+            return boxing::primitive(name).map(|(_, width, _)| width);
+        }
+        let t = m.info(*facts.classes.get(&class)? as u32)?;
         if t.by_ref
             || !crate::layout::closed_element(m, t)
             || !matches!(t.kind, 2..=13 | 0x18 | 0x19)
@@ -982,4 +986,43 @@ fn a_throw_must_be_terminal_and_must_not_consume_the_hidden_result() {
     assert!(accepted(&model, true, 0));
     assert!(!accepted(&model, false, 0));
     assert!(!accepted(&model, true, 1 << 8));
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_box_extent_uses_only_the_class_of_the_actual_call() {
+    use crate::{helpers::Helper, input::Inputs, usage::Facts};
+    let mut elf = crate::native::tests::example();
+    elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+    let data = Inputs {
+        elf,
+        metadata: crate::metadata::tests::fixture(31, 4),
+    };
+    let mut m = Model::load(&data).unwrap();
+    m.helpers
+        .insert(0x1100, Helper::new("il2cpp_value_box", 2, true));
+    // An adjacent one-byte store provides no upper bound for the box.
+    let bytes = [0xf9400040u32, 0x390023e3, 0x9400003e, 0xd65f03c0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let g = Graph::build(0x1000, &bytes, |_| 3, 1).unwrap();
+    let class = g.steps[0].written(0).unwrap();
+    let extent = |id, name, n| {
+        let mut facts = Facts::default();
+        facts.default_classes.push((id, None, name));
+        managed_bytes(
+            &g,
+            &m,
+            &Analysis::default(),
+            &facts,
+            Site { block: 0, i: 2, n },
+        )
+    };
+    for (name, size) in [("Byte", 1), ("Char", 2), ("UInt32", 4), ("Double", 8)] {
+        assert_eq!(extent(class, name, 1), Some(size));
+    }
+    assert_eq!(extent(class, "Object", 1), None);
+    assert_eq!(extent(class, "Byte", 0), None);
+    assert_eq!(extent(2, "Byte", 1), None);
 }

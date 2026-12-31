@@ -866,3 +866,31 @@ fn shared_return_conversion_reads_one_local_after_each_copy() {
     }
     assert!(!plain_return("return unchecked((UserDefined)(p3));"));
 }
+
+#[test]
+fn retrying_shared_guards_keeps_moved_side_effects_once() {
+    // A cold block flows back to the guard's continuation. Its assignment
+    // must survive in every layout, even if another candidate moved it.
+    for range in 4..=14 {
+        let n = 3 + range;
+        let mut edges = vec![vec![n + 2, 1]];
+        edges.extend((1..=n).map(|i| vec![i + 1, if i <= 3 { n + 3 } else { n + 4 }]));
+        edges.extend([vec![], vec![1], vec![], vec![]]);
+        let (mut g, mut codes, values) =
+            graph(&edges.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        for b in &mut g.blocks {
+            b.phis.clear();
+        }
+        for (j, exception) in [(n + 3, NULL_THROW), (n + 4, RANGE_THROW)] {
+            codes[j].exit = Some(exception.into());
+            codes[j].body.clear();
+        }
+        let text = structure(&g, &codes, &values);
+        for i in 0..=n + 2 {
+            assert_eq!(text.matches(&format!("B{i};")).count(), 1, "{text}");
+        }
+        for i in 0..=n {
+            assert_eq!(text.matches(&format!("C{i})")).count(), 1, "{text}");
+        }
+    }
+}

@@ -1,6 +1,6 @@
-//! Shared generic value-type methods can have unregistered copies at BL.
+//! Shared generic methods can have unregistered copies at BL.
 //! Require the exact registered body plus a fixed, local MethodSpec operand.
-//! The receiver and the final byref both refer to the current unboxed value.
+//! For shared byref calls, the receiver and the final byref both refer to the current unboxed value.
 use super::*;
 
 pub(crate) struct Borrows {
@@ -77,6 +77,9 @@ fn same_code(a: u64, b: u64, left: &[u8], right: &[u8]) -> bool {
 
 fn duplicate(m: &Model<'_>, id: usize, target: u64) -> Option<bool> {
     let registered = m.addresses.get(id).copied()??;
+    registered_copy(m, id, registered, target)
+}
+fn registered_copy(m: &Model<'_>, id: usize, registered: u64, target: u64) -> Option<bool> {
     if m.unique(registered) != Some(id)
         || m.address_map.contains_key(&target)
         || m.unique(target).is_some()
@@ -148,7 +151,83 @@ fn types(m: &Model<'_>, id: usize, spec: u32, caller: i32) -> Option<[i32; 2]> {
     (types[1] == caller).then_some(types)
 }
 
+// For a parameterless static method, the hidden MethodInfo is in X0.
+// It must be the actual full-width load in this block and memory version.
+fn local_static_info(prior: &[Step], call: &Step, meta: Id) -> bool {
+    for p in prior.iter().rev().take(16) {
+        if p.ins.flow != Flow::Next || p.ins.op == Op::Opaque || p.written(SP).is_some() {
+            return false;
+        }
+        if let Some(id) = p.written(0) {
+            return id == meta
+                && p.ins.word & 0xffc0_001f == 0xf940_0000
+                && p.read(crate::graph::MEM).is_some()
+                && p.read(crate::graph::MEM) == call.read(crate::graph::MEM);
+        }
+    }
+    false
+}
+
 impl Analysis {
+    pub(super) fn bind_static_copies(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
+        if facts.fixed_specs.is_empty() {
+            return;
+        }
+        let mut checked = HashMap::new();
+        for block in &g.blocks {
+            let steps = &g.steps[block.ops.clone()];
+            for (i, step) in steps.iter().enumerate().skip(1) {
+                let Flow::Call(target) = step.ins.flow else {
+                    continue;
+                };
+                let Some(meta) = step.read(0) else { continue };
+                if !facts.fixed_specs.contains(&meta)
+                    || g.uses[meta as usize] != 1
+                    || step.ins.word >> 26 != 0x25
+                    || self.calls.contains_key(&step.ins.pc)
+                    || !local_static_info(&steps[..i], step, meta)
+                {
+                    continue;
+                }
+                let Some(&spec) = facts.specs.get(&meta) else {
+                    continue;
+                };
+                let Some(source) = m.static_source(spec, target) else {
+                    continue;
+                };
+                let Some(&mid) = facts.methods.get(&meta) else {
+                    continue;
+                };
+                if m.typedef(m.md.methods[mid].declaring_type)
+                    .generic_container
+                    != -1
+                    || !*checked
+                        .entry((source, target, mid))
+                        .or_insert_with(|| registered_copy(m, mid, source, target) == Some(true))
+                {
+                    continue;
+                }
+                let Some((id, sig, suffix)) = crate::specialize::resolve_with(m, spec, true) else {
+                    continue;
+                };
+                if id != mid
+                    || m.param_mask(&sig) != 0
+                    || m.result_mask(&sig) != 1
+                    || !m
+                        .info(sig.return_type as u32)
+                        .is_some_and(|ty| !ty.by_ref && reference(m, ty))
+                    || step.outputs.iter().any(|&(reg, id)| {
+                        reg != 0 && reg != crate::graph::MEM && g.uses[id as usize] != 0
+                    })
+                {
+                    continue;
+                }
+                self.calls.insert(step.ins.pc, mid);
+                self.specialized.insert(step.ins.pc, (sig, suffix));
+            }
+        }
+    }
+
     pub(super) fn bind_shared_refs(
         &mut self,
         g: &Graph,
@@ -253,6 +332,29 @@ mod tests {
         input::Inputs,
         metadata::{GenericContainer, GenericParameter},
     };
+    #[test]
+    fn static_info_requires_an_unmodified_local_pointer() {
+        let accepts = |words: &[u32]| {
+            let code: Vec<_> = words
+                .iter()
+                .copied()
+                .chain([0x94000100, 0xd65f03c0])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let g = Graph::build(0x1000, &code, |_| 1, 0).unwrap();
+            let call = &g.steps[words.len()];
+            local_static_info(&g.steps[..words.len()], call, call.read(0).unwrap())
+        };
+        let load = 0xf9400020; // LDR X0,[X1]
+        assert!(accepts(&[load]));
+        assert!(accepts(&[load, 0xaa0303e2])); // MOV X2,X3
+        assert!(!accepts(&[]));
+        assert!(!accepts(&[0xb9400020])); // LDR W0,[X1]
+        assert!(!accepts(&[load, 0xf9000023])); // STR X3,[X1]
+        assert!(!accepts(&[load, 0xaa0203e0])); // MOV X0,X2
+        assert!(!accepts(&[load, 0x94000100])); // BL
+    }
+
     #[test]
     fn copies_require_identical_targets_and_registers() {
         let bytes = |words: [u32; 4]| {

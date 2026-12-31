@@ -887,7 +887,12 @@ impl Analysis {
                         continue;
                     }
                     let target = if let Flow::Call(a) = s.ins.flow {
-                        m.unique(a)
+                        m.unique(a).or_else(|| {
+                            self.calls
+                                .get(&s.ins.pc)
+                                .copied()
+                                .filter(|_| self.specialized.contains_key(&s.ins.pc))
+                        })
                     } else {
                         self.calls.get(&s.ins.pc).copied()
                     };
@@ -1119,6 +1124,7 @@ impl Analysis {
         }
         a.track(g);
         a.track_offsets(g);
+        a.bind_static_copies(g, m, facts);
         a.constructed_results(g, m, facts);
         if g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect) {
             a.returned_references = stack::returned_references(g, m);

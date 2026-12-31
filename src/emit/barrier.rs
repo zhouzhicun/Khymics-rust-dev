@@ -76,9 +76,22 @@ impl Writer<'_> {
     // Recover the actual element from the registered SZARRAY, including
     // its by-reference flag and any constructed generic arguments.
     pub(super) fn reference_array_store(&self, s: &Step, n: usize) -> bool {
-        let Some(Access::Index { base, .. }) = self.analysis.access(self.model, s, n, 8) else {
+        self.analysis
+            .access(self.model, s, n, 8)
+            .is_some_and(|location| self.reference_slot(location))
+    }
+
+    pub(super) fn reference_slot(&self, location: Access) -> bool {
+        let Access::Index {
+            base, member: None, ..
+        } = location
+        else {
             return false;
         };
+        self.reference_array(base)
+    }
+
+    pub(super) fn reference_array(&self, base: Id) -> bool {
         self.analysis
             .ty(base)
             .and_then(|i| self.model.info(i as u32))
@@ -769,12 +782,14 @@ mod tests {
             let run = |seq: &[u32], element| transfer(seq, Some(element), tail, false);
             let text = run(&data, 0x1c0000);
             assert!(
-                text.contains("arg[0] = this;") && !text.contains(DIRTY.name),
+                text.contains("((object[])(object)(arg))[0] = (object)(this);")
+                    && !text.contains(DIRTY.name),
                 "{text}"
             );
             let clear = run(&[0xf900103f, data[1]], 0x1c0000);
             assert!(
-                clear.contains("arg[0] = null;") && !clear.contains(DIRTY.name),
+                clear.contains("((object[])(object)(arg))[0] = null;")
+                    && !clear.contains(DIRTY.name),
                 "{clear}"
             );
             for element in [0x0a0000, 0x201c0000, 0x130000] {

@@ -4,7 +4,6 @@ use crate::{
     helpers::{destination, page},
     native::Native,
 };
-use object::{Object, ObjectSymbol, SymbolKind};
 
 pub(crate) struct Table {
     pub(super) base: u64,
@@ -12,18 +11,7 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    pub(crate) fn find(elf: &[u8], native: &Native<'_>, version: u32) -> Option<Self> {
-        let file = object::File::parse(elf).ok()?;
-        let mut exports = file.dynamic_symbols().filter(|s| {
-            s.kind() == SymbolKind::Text
-                && !s.is_undefined()
-                && s.is_global()
-                && s.name().ok() == Some("il2cpp_get_corlib")
-        });
-        let start = exports.next()?.address();
-        if start == 0 || exports.next().is_some() {
-            return None;
-        }
+    pub(crate) fn find(start: u64, native: &Native<'_>, version: u32) -> Option<Self> {
         let base = locate(
             start,
             |pc| {

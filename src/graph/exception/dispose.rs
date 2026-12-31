@@ -15,6 +15,8 @@ pub(crate) struct Dispose {
     pub link: u32,
     pub continuation: u64,
     pub forwarded: Option<u64>,
+    /// Saved register and its bool value when MoveNext returns false.
+    pub exhausted: Option<(u32, bool)>,
     /// A callee-saved register proven to point at the MethodInfo slot
     /// throughout the protected subgraph. Some pads instead reload it.
     pub slot_reg: Option<u32>,
@@ -215,15 +217,43 @@ impl Wrapper<'_> {
         }
         pc += 4;
         let test = word(pc)?;
-        let join = cbz_target(pc, test, obj)?;
-        if (join != expected.continuation && Some(join) != expected.forwarded)
-            || move_to_x0(word(pc + 4)?)? != obj
-            || self.site(pc + 8)?.landing_pad.is_some()
-        {
+        let rethrow = if let Some(join) = cbz_target(pc, test, obj) {
+            if join != expected.continuation && Some(join) != expected.forwarded {
+                return None;
+            }
+            pc + 4
+        } else {
+            if !exhausted_join(
+                pc,
+                [test, word(pc + 4)?, word(pc + 8)?],
+                obj,
+                expected.exhausted?,
+                expected.continuation,
+            ) {
+                return None;
+            }
+            pc + 12
+        };
+        if move_to_x0(word(rethrow)?)? != obj || self.site(rethrow + 4)?.landing_pad.is_some() {
             return None;
         }
-        self.call(pc + 8, RETHROW)
+        self.call(rethrow + 4, RETHROW)
     }
+}
+
+// CBNZ Xexception, rethrow; MOV Wresult, #1 (or WZR); B normal.
+// Only the null sentinel may skip rethrow. Its value must reproduce the
+// exhausted MoveNext exit and rejoin immediately after normal Dispose.
+fn exhausted_join(
+    pc: u64,
+    [test, set, branch]: [u32; 3],
+    obj: u32,
+    (reg, one): (u32, bool),
+    continuation: u64,
+) -> bool {
+    test == 0xb5000060 | obj
+        && set == (if one { 0x52800020 } else { 0x2a1f03e0 }) | reg
+        && destination(pc + 8, branch, false) == Some(continuation)
 }
 
 fn cbz_target(pc: u64, w: u32, obj: u32) -> Option<u64> {
@@ -267,5 +297,31 @@ mod tests {
         assert!(!from_stack(0xf9400be0, 0xf94003e0, 0, 8));
         assert!(!from_stack(0xf9400be0, 0xf94003e0, 0, 17));
         assert!(!from_stack(0xf9400be0, 0xf94003e0, 1, 16));
+    }
+
+    #[test]
+    fn null_arm_must_reproduce_the_exhausted_result_and_exact_join() {
+        let check = |ops, one| exhausted_join(0x2040, ops, 20, (19, one), 0x2000);
+        let yes = [0xb5000074, 0x52800033, 0x17ffffee];
+        let no = [0xb5000074, 0x2a1f03f3, 0x17ffffee];
+        assert!(check(yes, true));
+        assert!(check(no, false));
+        assert!(!check(yes, false));
+        assert!(!check(no, true));
+        for (i, bit) in [
+            (0, 0),
+            (0, 5),
+            (0, 24),
+            (0, 31),
+            (1, 0),
+            (1, 5),
+            (1, 31),
+            (2, 0),
+            (2, 31),
+        ] {
+            let mut bad = yes;
+            bad[i] ^= 1 << bit;
+            assert!(!check(bad, true));
+        }
     }
 }

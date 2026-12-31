@@ -863,7 +863,8 @@ impl Writer<'_> {
                     && let Some(exit) = self.codes[t].exit.as_deref()
                     && (exit == NULL_THROW
                         || self.style >= Style::Returns && exit == "return;"
-                        || self.style >= Style::Relocate && exit == RANGE_THROW)
+                        || self.style >= Style::Relocate
+                            && matches!(exit, RANGE_THROW | ARRAY_THROW))
                     && self.codes[t].body.is_empty()
                     && g.blocks[t].phis.iter().all(|p| p.reg == crate::graph::MEM)
                 {
@@ -1025,6 +1026,7 @@ pub(crate) fn projected(
 }
 
 const RANGE_THROW: &str = "throw new System.IndexOutOfRangeException();";
+const ARRAY_THROW: &str = "throw new global::System.ArrayTypeMismatchException();";
 const NULL_THROW: &str = "throw new System.NullReferenceException();";
 fn bare_null_throw(code: &Code, b: &Block) -> bool {
     code.exit.as_deref() == Some(NULL_THROW)
@@ -1246,7 +1248,7 @@ fn render_layout(
             }
         }
     }
-    // Only one additional render. Give preference to low fanout
+    // Give preference to low fanout
     // exceptions. The saved label and shared exit usually pay for two
     // throws. A further copy costs roughly three saved indents on short
     // transfers. This heuristic chooses a subset, not the winning layout.
@@ -1256,14 +1258,25 @@ fn render_layout(
     }
     let mut credit = count / 3;
     shared.sort_unstable_by_key(|&i| (graph.blocks[i].preds.len(), i));
-    for i in shared {
+    let mut next_throw = None;
+    for (rank, i) in shared.into_iter().enumerate() {
         let cost = graph.blocks[i].preds.len().saturating_sub(2);
         if cost > credit {
+            if rank > 0 && n <= MAX_LOOP {
+                next_throw = Some(i);
+            }
             break;
         }
         inline[i] = true;
         credit -= cost;
     }
+    // Rendering marks moved blocks as inline. Snapshot only the original
+    // selections so a later layout cannot inherit those mutations.
+    let expanded = next_throw.map(|i| {
+        let mut expanded = inline.clone();
+        expanded[i] = true;
+        expanded
+    });
     let mut alt = write(inline, Style::Tight, baseline_bytes);
     alt.schedule();
     let (jumps, bytes) = alt.cost();
@@ -1284,6 +1297,24 @@ fn render_layout(
         return best.finish(actual);
     }
     drop(best);
+    // Once short transfers and cheap guards have paid for themselves,
+    // try one more shared exit under the same original size limit.
+    // Never trade more lines or deeper nesting for the extra guards.
+    if let Some(expanded) = expanded
+        && jumps > 0
+        && bytes < actual
+    {
+        let mut more = write(expanded, Style::Tight, actual);
+        more.schedule();
+        let (left, size) = more.cost();
+        if left < jumps
+            && size <= actual
+            && more.lines() <= alt.lines()
+            && more.indentation() <= alt.indentation()
+        {
+            return more.finish(size);
+        }
+    }
     alt.finish(bytes)
 }
 

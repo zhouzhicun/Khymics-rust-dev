@@ -109,6 +109,11 @@ impl Writer<'_> {
                     _ => None,
                 }),
             slot_reg: preserved_slot(g, e, &region),
+            exhausted: self
+                .model
+                .info(self.model.md.methods[self.id].return_type as u32)
+                .filter(|t| !t.by_ref && t.kind == 2)
+                .and_then(|_| exhausted(g, e.next, e.dispose, e.dispose_block)),
         };
         let code = Detached::new(g.steps.first()?.ins.pc, bytes, g);
         Wrapper {
@@ -119,5 +124,97 @@ impl Writer<'_> {
         .disposes(&d, &expected)?;
         let dispose = format!("__enumerator{}.Dispose();", e.current);
         region.fold(g, codes, &self.values, edge_values, &self.lookup, &dispose)
+    }
+}
+
+// Match a boolean return across Dispose. Promotion has proved that
+// MoveNext returns bool and its false edge branches to this exit. Trace
+// the actual saved value through SSA so a merge or clobber fails closed.
+fn exhausted(g: &Graph, next: usize, dispose: usize, block: usize) -> Option<(u32, bool)> {
+    let tail = g.steps.get(dispose + 1..g.blocks[block].ops.end)?;
+    let [mask, rest @ .., ret] = tail else {
+        return None;
+    };
+    let w = mask.ins.word;
+    let reg = (w >> 5) & 31;
+    if !(19..=28).contains(&reg)
+        || w != 0x12000000 | reg << 5
+        || mask.ins.pc != g.steps[dispose].ins.pc + 4
+        || ret.ins.word != 0xd65f03c0
+    {
+        return None;
+    }
+    // From the join to RET permit only frame teardown. In particular,
+    // no additional live register may affect the observable result.
+    for s in rest {
+        let w = s.ins.word;
+        let pair = matches!(w & 0xffc003e0, 0xa94003e0 | 0xa8c003e0)
+            && (19..=30).contains(&(w & 31))
+            && (19..=30).contains(&((w >> 10) & 31))
+            && w & 31 != (w >> 10) & 31;
+        if !pair && w & 0xffc003ff != 0x910003ff {
+            return None;
+        }
+    }
+    let result = g.steps[next].written(0)?;
+    let mut value = mask.read(reg as u8)?;
+    let mut inverted = false;
+    for op in g.steps.get(next + 1..dispose)?.iter().rev() {
+        if !op.outputs.iter().any(|&(_, id)| id == value) {
+            continue;
+        }
+        let w = op.ins.word;
+        let src = if w & 0xffe0ffe0 == 0x2a0003e0 {
+            (w >> 16) & 31
+        } else if !inverted && w & 0xfffffc00 == 0x52000000 {
+            inverted = true;
+            (w >> 5) & 31
+        } else {
+            return None;
+        };
+        value = op.read(src as u8)?;
+        if value == result {
+            return Some((reg, inverted));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_value_is_from_move_next_and_only_used_as_bool_return() {
+        let check = |words: &[u32]| {
+            let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let g = Graph::build(0x1000, &bytes, |_| 1, 1).unwrap();
+            exhausted(&g, 0, 3, 0)
+        };
+        // BL MoveNext; MOV W21,W0; EOR W19,W21,1; BL Dispose;
+        // AND W0,W19,1; LDP X20,X19,[SP,#64]; ADD SP,SP,80; RET.
+        let words = [
+            0x94000080, 0x2a0003f5, 0x520002b3, 0x94000080, 0x12000260, 0xa9444ff4, 0x910143ff,
+            0xd65f03c0,
+        ];
+        assert_eq!(check(&words), Some((19, true)));
+        let mut copy = words;
+        copy[2] = 0x2a1503f3;
+        assert_eq!(check(&copy), Some((19, false)));
+        for (i, w) in [
+            (1, 0x2a0103f5),
+            (1, 0x94000081),
+            (2, 0x520006b3),
+            (2, 0x520002b4),
+            (4, 0x12000660),
+            (5, 0xa9444ff0),
+            (5, 0xa9444ff3),
+            (5, 0xf90003f3),
+            (6, 0x52800000),
+        ] {
+            let mut bad = words;
+            bad[i] = w;
+            assert_eq!(check(&bad), None, "perturbation {w:x}");
+        }
     }
 }

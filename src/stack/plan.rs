@@ -38,10 +38,16 @@ pub(crate) enum Action {
     },
 }
 
+pub(crate) enum BoxValue {
+    Parameter(String),
+    Snapshot(Id, i32),
+}
+
 #[derive(Default)]
 pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
-    pub(crate) boxed_argument: Option<(u64, String)>,
+    pub(crate) boxed_argument: Option<(u64, BoxValue)>,
+    pub(crate) boxed_loads: [Option<Id>; 2],
     pub(crate) arguments: HashMap<(u64, usize), String>,
     actions: HashMap<(u64, usize), Action>,
     silent: HashSet<Id>,
@@ -426,8 +432,8 @@ impl Scan {
             return;
         }
         self.mark_overlaps();
-        if let (Some(id), Some((m, _)), Some(facts)) = (id, managed, facts) {
-            self.boxed_argument(g, plan, m, id, facts);
+        if let (Some(id), Some((m, a)), Some(facts)) = (id, managed, facts) {
+            self.boxed_argument(g, plan, m, a, id, facts);
         }
         if !self.slots.is_empty()
             && let Some((m, a)) = managed

@@ -1,5 +1,6 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 mod arithmetic;
+mod array_check;
 mod arrays;
 mod barrier;
 mod boolean;
@@ -469,6 +470,7 @@ impl<'a> Writer<'a> {
             Some(&facts),
             Some(id),
         );
+        consumed.extend(stack.boxed_loads.into_iter().flatten());
         for &id in &stack.retired_links {
             values[id as usize].clear();
         }
@@ -613,6 +615,7 @@ impl<'a> Writer<'a> {
             };
             let class_head = class_init.heads.contains(&index);
             let scan = self.lookup.redirect.contains_key(&index);
+            let array_test = self.array_test(b);
             let mut cleared_until = 0;
             for i in b.ops.clone() {
                 if i < cleared_until {
@@ -814,7 +817,11 @@ impl<'a> Writer<'a> {
                 {
                     continue;
                 }
-                if let Some(ty) = class_init.defaults.get(&i) {
+                if let Some(array) = array_test
+                    && i + 2 == b.ops.end
+                {
+                    self.test_element(op, array, &mut c);
+                } else if let Some(ty) = class_init.defaults.get(&i) {
                     c.body.push(format!("System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(global::System.{ty}).TypeHandle);"));
                 } else if let Some(&entry) = class_init.guarded.get(&i) {
                     self.call(op, Some(entry), &mut c);
@@ -1093,7 +1100,14 @@ impl<'a> Writer<'a> {
                     || (expr.len() > 26 && (self.g.uses[i] > 1 || self.repeated.contains(&id))))
         {
             let symbol = ident_of(r, id);
-            self.decls.push_str("    dynamic ");
+            // Keep primitive snapshots unboxed until the actual helper call.
+            if let Some((_, crate::stack::BoxValue::Snapshot(src, ty))) = &self.stack.boxed_argument
+                && *src == id
+            {
+                let _ = write!(self.decls, "    {} ", self.model.ty(*ty));
+            } else {
+                self.decls.push_str("    dynamic ");
+            }
             self.decls.push_str(&symbol);
             self.decls.push_str(";\n");
             let mut statement = String::with_capacity(symbol.len() + expr.len() + 4);
@@ -1629,9 +1643,20 @@ impl<'a> Writer<'a> {
 
     fn helper(&self, s: &Step, addr: u64) -> Option<(String, bool, i32)> {
         let helper = self.model.helpers.get(&addr)?;
+        if *helper == array_check::MISMATCH {
+            return Some((
+                "new global::System.ArrayTypeMismatchException()".into(),
+                true,
+                -1,
+            ));
+        }
         if let Some((pc, label)) = &self.stack.boxed_argument
             && *pc == s.ins.pc
         {
+            let label = match label {
+                crate::stack::BoxValue::Parameter(name) => name,
+                crate::stack::BoxValue::Snapshot(id, _) => &self.values[*id as usize],
+            };
             return Some((format!("(object){label}"), true, -1));
         }
         if helper.math.is_some() {
@@ -1860,6 +1885,12 @@ impl<'a> Writer<'a> {
         }
         if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
             if ret {
+                if addr.and_then(|pc| self.model.helpers.get(&pc)) == Some(&array_check::MISMATCH)
+                    && let Some(out) = self.private_exception()
+                {
+                    self.values[out as usize] = inv;
+                    return;
+                }
                 self.assign(s, 0, inv, true, c);
                 if ty >= 0
                     && addr
@@ -2068,6 +2099,14 @@ impl<'a> Writer<'a> {
         Some((name, leaf.ty))
     }
     fn render_access(&self, access: crate::infer::Access, bytes: i64) -> Option<(String, i32)> {
+        self.render_place(access, bytes, false)
+    }
+    fn render_place(
+        &self,
+        access: crate::infer::Access,
+        bytes: i64,
+        reference: bool,
+    ) -> Option<(String, i32)> {
         use crate::infer::Access;
         let value = |id: Id| {
             self.values
@@ -2135,7 +2174,14 @@ impl<'a> Writer<'a> {
                 } else {
                     delta.to_string()
                 };
-                (format!("{}[{index}]", value(base)?), element.unwrap_or(-1))
+                // A dynamic array assignment can unbox a value and then
+                // box it again, losing object identity. Use the covariant
+                // reference view and keep the RHS statically object too.
+                let mut array = value(base)?;
+                if reference {
+                    array = format!("((object[])(object)({array}))");
+                }
+                (format!("{array}[{index}]"), element.unwrap_or(-1))
             }
         })
     }
@@ -2387,6 +2433,21 @@ impl<'a> Writer<'a> {
                 }
                 continue;
             }
+            if !load
+                && bytes == 8
+                && let Some(access) = self.analysis.access(self.model, s, n, bytes)
+                && self.reference_slot(access)
+                && let Some((slot, _)) = self.render_place(access, bytes, true)
+            {
+                let value = self.arg(s, n);
+                let object = if value == "0" || value == "null" {
+                    "null".into()
+                } else {
+                    format!("(object)({value})")
+                };
+                c.body.push(format!("{slot} = {object};"));
+                continue;
+            }
             let field = self
                 .managed_access(s, n, bytes)
                 .or_else(|| self.borrowed_load(s, n, bytes));
@@ -2468,7 +2529,6 @@ impl<'a> Writer<'a> {
                     let literal = match (val.as_str(), info) {
                         ("0", Some(t)) if crate::infer::reference(self.model, t) => "null",
                         ("0", Some(t)) if self.analysis.shared_variable(self.model, t) => "default",
-                        ("0", None) if bytes == 8 && self.reference_array_store(s, n) => "null",
                         ("0", Some(t)) if t.kind == 2 && !t.by_ref => "false",
                         ("1", Some(t)) if t.kind == 2 && !t.by_ref => "true",
                         _ => &val,

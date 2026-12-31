@@ -21,6 +21,11 @@ temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
 component = r'@?(?!\d)\w+(?:\.@?(?!\d)\w+)*'
 tuple_local = re.compile(r'^[ \t]*\(' + component + r'(?:, ' + component +
                          r'){1,3}\) (__[xv]\d+_\d+);$', re.M)
+# A field loaded for boxing can be a primitive snapshot. Match only a
+# complete declaration, never a return statement or a use in a cast.
+primitive_local = re.compile(
+    r'^[ \t]*(?:bool|char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double)'
+    r'[ \t]+(__[xv]\d+_\d+);$', re.M)
 # Managed ref/out stack locals and byref-like results have explicit types.
 typed_local = re.compile(
     r'^[ \t]*(?!(?:dynamic|return|throw|goto|yield)\b)'
@@ -43,6 +48,7 @@ for r in rows:
     if set(targets) != set(labels) or len(labels) != len(set(labels)) or len(targets) != int(r['gotos']):
         issues.append([key, "labels"])
     decls = re.findall(r'dynamic (' + temp + ')', code)
+    decls.extend(primitive_local.findall(code))
     if "__stack" in code or "__result_" in code:
         decls.extend(typed_local.findall(code))
     if ") __" in code:

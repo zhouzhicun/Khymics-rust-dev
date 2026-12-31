@@ -95,11 +95,13 @@ pub struct Model<'a> {
     callback_names: HashMap<u32, OnceLock<Vec<bool>>>,
     pub(crate) layout_ctors: HashMap<u32, Vec<(u32, u64)>>,
     specializations: HashMap<u64, usize>,
+    static_sources: HashMap<u32, u64>,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
     pub disable_jump_tables: bool,
     pub(crate) interface_count_offset: Option<i64>,
     pub(crate) defaults: Option<crate::usage::defaults::Table>,
+    pub(crate) element_class_offset: Option<i64>,
     pub(crate) class_init_offset: Option<i64>,
     pub(crate) guarded_initializers: HashMap<(u64, u32), u64>,
     pub(crate) helpers: HashMap<u64, crate::helpers::Helper>,
@@ -368,6 +370,7 @@ impl<'a> Model<'a> {
                 addresses.push(lookup(m.token));
             }
         }
+        let mut static_sources = HashMap::new();
         let mut specializations = HashMap::new();
         let mut layout_ctors = HashMap::<u32, Vec<(u32, u64)>>::new();
         // Keep the receiver layout specific to the selected entry point.
@@ -405,6 +408,18 @@ impl<'a> Model<'a> {
                         .entry(method.declaring_type)
                         .or_default()
                         .push((spec, addr));
+                }
+                // A method definition may have many different native bodies.
+                // Keep the address for this exact MethodSpec only. Conflicting
+                // registrations cannot serve as a source for clone matching.
+                if method.flags & 16 != 0
+                    && method.generic_container >= 0
+                    && method.parameters.is_empty()
+                {
+                    let source = static_sources.entry(spec).or_insert(addr);
+                    if *source != addr {
+                        *source = 0;
+                    }
                 }
                 let existing = specializations.entry(addr).or_insert(id);
                 if *existing != id {
@@ -448,7 +463,9 @@ impl<'a> Model<'a> {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
         let interface_count_offset = crate::helpers::interface_count_offset(&native, &helpers);
-        let defaults = crate::usage::defaults::Table::find(elf, &native, md.version);
+        let (corlib, element_class_offset) = crate::helpers::layout_getters(elf, &native);
+        let defaults =
+            corlib.and_then(|pc| crate::usage::defaults::Table::find(pc, &native, md.version));
         let class_init_offset = crate::helpers::class_init_offset(&native, &helpers);
         let guarded_initializers = crate::helpers::guarded_initializers(&native, &helpers);
         Ok(Self {
@@ -483,11 +500,13 @@ impl<'a> Model<'a> {
             fully_shared_methods,
             reference_owners,
             specializations,
+            static_sources,
             helpers,
             keep_fallthrough: false,
             disable_jump_tables: false,
             interface_count_offset,
             defaults,
+            element_class_offset,
             class_init_offset,
             guarded_initializers,
         })
@@ -559,6 +578,14 @@ impl<'a> Model<'a> {
     pub fn image(&self, id: usize) -> &str {
         let m = &self.md.methods[id];
         &self.md.images[self.image_of_type[m.declaring_type as usize]].name
+    }
+    pub(crate) fn static_source(&self, spec: u32, target: u64) -> Option<u64> {
+        let &registered = self.static_sources.get(&spec)?;
+        (registered != 0
+            && !self.address_map.contains_key(&target)
+            && !self.specializations.contains_key(&target)
+            && !self.helpers.contains_key(&target))
+        .then_some(registered)
     }
     pub fn unique(&self, addr: u64) -> Option<usize> {
         match (
@@ -1142,6 +1169,23 @@ impl<'a> Model<'a> {
 mod abi_tests {
     use super::*;
     use crate::metadata::{FieldDef, Parameter};
+
+    #[test]
+    fn static_copy_source_excludes_ambiguous_and_registered_addresses() {
+        let pair = input(4, 24);
+        let mut m = Model::load(&pair).unwrap();
+        let addr = 0x4010;
+        m.static_sources.insert(11, 0x5000);
+        m.static_sources.insert(12, 0);
+        assert_eq!(m.static_source(11, addr), Some(0x5000));
+        assert_eq!(m.static_source(12, addr), None);
+        assert_eq!(m.static_source(13, addr), None);
+        m.specializations.insert(addr, usize::MAX);
+        assert_eq!(m.static_source(11, addr), None);
+        m.specializations.remove(&addr);
+        m.address_map.insert(addr, AddressMethods::Single(1));
+        assert_eq!(m.static_source(11, addr), None);
+    }
 
     #[test]
     fn inline_address_is_unique_until_an_alias_conflicts() {
