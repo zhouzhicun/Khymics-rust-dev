@@ -42,6 +42,15 @@ struct Unwind<'a> {
     bases: BaseAddresses,
 }
 
+/// Empty storage handed from a completed image to the next input in the
+/// same batch slot. No raw or indexed view of a previous image escapes.
+#[derive(Default)]
+pub(crate) struct RelocationBuffer(Vec<(u64, u64)>);
+impl RelocationBuffer {
+    // Limit idle storage independently of the number of loader entries.
+    const MAX_ENTRIES: usize = (32 << 20) / size_of::<(u64, u64)>();
+}
+
 pub struct Native<'a> {
     segments: Vec<Segment<'a>>,
     sections: &'a [elf::SectionHeader64<Le>],
@@ -69,6 +78,18 @@ impl<'a> Native<'a> {
     }
 
     pub(crate) fn read_image(data: &'a [u8]) -> Result<Self> {
+        Self::read_image_with_buffer(data, RelocationBuffer::default())
+    }
+
+    pub(crate) fn into_relocation_buffer(mut self) -> RelocationBuffer {
+        if self.relocations.capacity() > RelocationBuffer::MAX_ENTRIES {
+            return RelocationBuffer::default();
+        }
+        self.relocations.clear();
+        RelocationBuffer(self.relocations)
+    }
+
+    pub(crate) fn read_image_with_buffer(data: &'a [u8], buffer: RelocationBuffer) -> Result<Self> {
         let elf = elf::FileHeader64::<Le>::parse(data).context("invalid ELF64 header")?;
         ensure!(
             elf.is_little_endian() && elf.e_machine(Le) == elf::EM_AARCH64,
@@ -147,7 +168,7 @@ impl<'a> Native<'a> {
                 }
             }
         }
-        image.read_relocations(&dynamic, data.len())?;
+        image.read_relocations(&dynamic, data.len(), buffer)?;
         image.unwind = unwind_header.and_then(|(va, hdr)| {
             let bases = BaseAddresses::default().set_text(text).set_eh_frame_hdr(va);
             let header = EhFrameHdr::new(hdr, gimli::LittleEndian)

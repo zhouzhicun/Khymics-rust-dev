@@ -4,7 +4,7 @@ use crate::{
     graph::{Reg, V0, bit},
     input::Inputs,
     metadata::{Metadata, MethodDef, TypeDef},
-    native::{ExceptionError, FunctionFrame, Native, TypeInfo},
+    native::{ExceptionError, FunctionFrame, Native, RelocationBuffer, TypeInfo},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::HashMap, sync::OnceLock};
@@ -457,18 +457,28 @@ pub fn user_image(name: &str) -> bool {
 }
 impl<'a> Model<'a> {
     pub fn load(pair: &'a Inputs) -> Result<Self> {
-        Self::from_slices(&pair.elf, &pair.metadata)
+        Self::from_slices(&pair.elf, &pair.metadata, RelocationBuffer::default())
     }
 
-    pub(crate) fn from_slices(elf: &'a [u8], metadata: &'a [u8]) -> Result<Self> {
+    pub(crate) fn from_slices(
+        elf: &'a [u8],
+        metadata: &'a [u8],
+        buffer: RelocationBuffer,
+    ) -> Result<Self> {
         // Only borrow capacity inside the caller's worker pool. A standalone
         // load should neither start the global pool nor ignore a -j 1 limit.
         let parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
         let (md, image) = if parallel {
-            let (md, image) = rayon::join(|| Metadata::parse(metadata), || Native::read_image(elf));
+            let (md, image) = rayon::join(
+                || Metadata::parse(metadata),
+                || Native::read_image_with_buffer(elf, buffer),
+            );
             (md?, image?)
         } else {
-            (Metadata::parse(metadata)?, Native::read_image(elf)?)
+            (
+                Metadata::parse(metadata)?,
+                Native::read_image_with_buffer(elf, buffer)?,
+            )
         };
         let images = md.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
         let native = image.register(&images)?;

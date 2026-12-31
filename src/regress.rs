@@ -4,6 +4,7 @@ use crate::{
     export::{Batch, Row, Status, prepare},
     input::Inputs,
     model::Model,
+    native::RelocationBuffer,
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -295,7 +296,7 @@ fn batches(workers: usize, sizes: &[Option<u64>]) -> Vec<Plan> {
     plans
 }
 
-fn read_pair<'a>(dir: &Path, buf: &'a mut [u8]) -> Result<Model<'a>> {
+fn read_pair<'a>(dir: &Path, buf: &'a mut [u8], spare: &mut RelocationBuffer) -> Result<Model<'a>> {
     // The corpus may contain symlinks. Check the opened files, and only
     // parse after both exact reads, so a short input never sees old bytes.
     let path = dir.join("libil2cpp.so");
@@ -316,7 +317,7 @@ fn read_pair<'a>(dir: &Path, buf: &'a mut [u8]) -> Result<Model<'a>> {
         .with_context(|| path.display().to_string())?;
     ensure!(!left.is_empty(), "no arm64-v8a/libil2cpp.so found");
     ensure!(!right.is_empty(), "no global-metadata.dat found");
-    Model::from_slices(left, right)
+    Model::from_slices(left, right, std::mem::take(spare))
 }
 
 struct Report<'a> {
@@ -325,7 +326,7 @@ struct Report<'a> {
     seconds: f64,
 }
 fn evaluate<'a>(
-    scratch: &mut [u8],
+    (scratch, spare): (&mut [u8], &mut RelocationBuffer),
     dir: &Path,
     raw: &'a str,
     folder: &Path,
@@ -355,17 +356,22 @@ fn evaluate<'a>(
     let results = (|| -> Result<_> {
         fs::create_dir(folder)?;
         let pair;
-        let mut model = if scratch.is_empty() {
+        let buffered = !scratch.is_empty();
+        let mut model = if !buffered {
             pair = Inputs::open(
                 &dir.join("libil2cpp.so"),
                 Some(&dir.join("global-metadata.dat")),
             )?;
             Model::load(&pair)?
         } else {
-            read_pair(dir, scratch)?
+            read_pair(dir, scratch, spare)?
         };
         (model.keep_fallthrough, model.disable_jump_tables) = flags;
-        Ok(replay(&model, &targets, folder, gate, limit))
+        let rows = replay(&model, &targets, folder, gate, limit);
+        if buffered {
+            *spare = model.native.into_relocation_buffer();
+        }
+        Ok(rows)
     })()
     .unwrap_or_else(|err| {
         targets
@@ -443,6 +449,9 @@ pub fn regress_with_options(
         let plans = batches(workers, &sizes);
         let capacity = plans.iter().map(|p| p.total).max().unwrap_or_default();
         let mut buf = Vec::new();
+        // Each input slot owns its allocation, even when Rayon moves
+        // the next pair to different workers. Drop both at a window end.
+        let mut buffers = [RelocationBuffer::default(), RelocationBuffer::default()];
         let mut reports: Vec<_> = (0..jobs.len()).map(|_| None).collect();
         for Plan {
             indices,
@@ -462,7 +471,15 @@ pub fn regress_with_options(
             } else {
                 buf[..total].split_at_mut(first)
             };
-            let slots = [left, right];
+            let [a, b] = &mut buffers;
+            let mut slots = [(left, a), (right, b)];
+            // Also release an idle partner on single inputs, empty
+            // slots, oversize inputs and allocation fallback.
+            for (slice, spare) in &mut slots {
+                if slice.is_empty() {
+                    **spare = RelocationBuffer::default();
+                }
+            }
             let chunk = &indices[..count];
             let ready: Vec<_> = pool.install(|| {
                 chunk
@@ -702,18 +719,22 @@ mod tests {
         fs::write(&path, &md)?;
         let mut buf = vec![0xaa; elf.len() + md.len() + 1];
         // The second package can begin at an unaligned byte offset.
-        let model = read_pair(&root, &mut buf[1..])?;
+        let mut spare = RelocationBuffer::default();
+        let model = read_pair(&root, &mut buf[1..], &mut spare)?;
         assert_eq!(model.addresses[0], Some(0x4100));
-        drop(model);
+        spare = model.native.into_relocation_buffer();
         assert_eq!(buf[0], 0xaa);
         let slot = &mut buf[1..];
         fs::write(&path, &md[..md.len() - 1])?;
-        assert!(read_pair(&root, slot).is_err());
+        assert!(read_pair(&root, slot, &mut spare).is_err());
         fs::write(&path, vec![0; md.len()])?;
-        assert!(read_pair(&root, slot).is_err());
+        assert!(read_pair(&root, slot, &mut spare).is_err());
         fs::write(&path, &md)?;
-        assert!(read_pair(&root, &mut slot[..elf.len() - 1]).is_err());
-        assert_eq!(read_pair(&root, slot)?.addresses[0], Some(0x4100));
+        assert!(read_pair(&root, &mut slot[..elf.len() - 1], &mut spare).is_err());
+        assert_eq!(
+            read_pair(&root, slot, &mut spare)?.addresses[0],
+            Some(0x4100)
+        );
         fs::remove_dir_all(&root)?;
         Ok(())
     }

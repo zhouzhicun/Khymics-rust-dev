@@ -126,6 +126,7 @@ impl Native<'_> {
         &mut self,
         dynamic: &HashMap<u32, u64>,
         file_len: usize,
+        buffer: super::RelocationBuffer,
     ) -> Result<()> {
         // Unsupported REL/RELR tables (including Android packed variants)
         // leave the address space usable, but withhold immutable literals.
@@ -188,7 +189,8 @@ impl Native<'_> {
             }
         };
         let mut window = 0..0;
-        let mut fixups = Vec::new();
+        let mut fixups = buffer.0;
+        debug_assert!(fixups.is_empty());
         let mut record = |slot: u64, info: u64, addend: i64| {
             mark(slot, info);
             let value = match info as u32 {

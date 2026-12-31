@@ -655,3 +655,47 @@ fn reverse_type_index_uses_the_first_non_null_registration() {
     assert_eq!(ids.get(&(base + 1)), None);
     assert_eq!(ids.len(), 2);
 }
+
+#[test]
+fn relocation_buffer_reuses_storage_but_not_previous_fixups() {
+    let a = example();
+    let mut b = example();
+    write(&mut b, 0x218, &[0]);
+    write(&mut b, 0x4a0, &[0x4110]);
+    let mut c = example();
+    write(&mut c, 0x250, &[0x4120]);
+    let mut invalid = example();
+    write(&mut invalid, 0x218, &[23]);
+
+    let first = Native::read_image(&a).unwrap();
+    let ptr = first.relocations.as_ptr();
+    let mut buffer = first.into_relocation_buffer();
+    for (image, value) in [(&b, 0x4110), (&c, 0x4120), (&a, 0x4100), (&b, 0x4110)] {
+        assert!(buffer.0.is_empty());
+        let fresh = Native::read_image(image).unwrap();
+        let reused = Native::read_image_with_buffer(image, buffer).unwrap();
+        assert_eq!(reused.relocations.as_ptr(), ptr);
+        assert_eq!(reused.relocations, fresh.relocations);
+        assert_eq!(reused.pointer(0x4a0), Some(value));
+        buffer = reused.into_relocation_buffer();
+    }
+    assert!(Native::read_image_with_buffer(&invalid, std::mem::take(&mut buffer)).is_err());
+    assert_eq!(
+        Native::read_image_with_buffer(&c, buffer)
+            .unwrap()
+            .pointer(0x4a0),
+        Some(0x4120)
+    );
+}
+
+#[test]
+fn relocation_buffer_limit_applies_to_capacity_even_when_empty() {
+    let image = example();
+    let limit = super::RelocationBuffer::MAX_ENTRIES;
+    for n in [limit, limit + 1] {
+        let mut native = Native::read_image(&image).unwrap();
+        native.relocations = Vec::with_capacity(n);
+        let buf = native.into_relocation_buffer();
+        assert_eq!(buf.0.capacity(), if n == limit { n } else { 0 });
+    }
+}
