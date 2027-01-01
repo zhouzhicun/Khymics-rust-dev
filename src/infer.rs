@@ -30,6 +30,7 @@ mod static_value;
 pub(crate) use static_value::StaticGetters;
 mod span;
 use crate::layout::{fields, width};
+use crate::semantic::array::cursor::CheckedIndex;
 use crate::{
     arm64::{Flow, Op},
     graph::{Graph, Id, SP, Step, reg},
@@ -185,12 +186,14 @@ pub(crate) struct DelegateJoin {
 }
 #[derive(Default)]
 pub(crate) struct Analysis {
+    pub(crate) dimensions: crate::semantic::array::dimensions::Dimensions,
     pub delegate_joins: Vec<DelegateJoin>,
     pub virtual_joins: HashMap<u64, VirtualJoin>,
     pub(crate) enumeration: Option<Box<enumeration::Enumeration>>,
     tags: Vec<Tag>,
     nullable_casts: HashMap<Id, i32>,
     offsets: HashMap<(Id, u8), Id>,
+    guarded_subscripts: HashMap<u64, CheckedIndex>,
     returned_references: HashMap<Id, i32>,
     reference_spills: HashMap<Id, Id>,
     pub(crate) spilled_values: std::collections::HashSet<Id>,
@@ -316,6 +319,16 @@ impl Analysis {
                 mem.shift,
                 mem.extend.as_deref(),
             )?;
+            if bytes == 8
+                && n == 0
+                && a.offset == 0
+                && matches!(a.index, Some((_, 3, None)))
+                && let Some(&CheckedIndex::Unbiased(counter)) =
+                    self.guarded_subscripts.get(&s.ins.pc)
+            {
+                a.offset = 32;
+                a.index = Some((counter, 3, None));
+            }
         }
         Some(a)
     }
@@ -734,6 +747,26 @@ impl Analysis {
     }
 
     pub fn access(&self, m: &Model<'_>, s: &Step, n: usize, bytes: i64) -> Option<Access> {
+        if n == 0
+            && bytes == 4
+            && s.ins.op == Op::Load
+            && let Some(&CheckedIndex::Last { base, length }) =
+                self.guarded_subscripts.get(&s.ins.pc)
+        {
+            let base = self.root(base);
+            let addr = self.array_element_address(m, base)?;
+            let elem = m.native.type_at(addr)?;
+            if !elem.by_ref && matches!(elem.kind, 8 | 9) {
+                return Some(Access::Index {
+                    base,
+                    subscript: Some(length),
+                    extend: Some(true),
+                    delta: -1,
+                    element: crate::layout::array_element(m, addr, elem),
+                    member: None,
+                });
+            }
+        }
         if !self.embedded_receivers.is_empty()
             && bytes == 8
             && n == 0
@@ -1270,6 +1303,7 @@ impl Analysis {
         }
         a.track(g);
         a.track_offsets(g);
+        a.guarded_subscripts = crate::semantic::array::cursor::checked_subscripts(g);
         a.has_registered_static = facts.fixed_specs.iter().any(|id| {
             facts
                 .specs
@@ -1299,6 +1333,7 @@ impl Analysis {
         a.bind_invokers(g, m, method);
         a.bind_static_accessors(g, m, method);
         a.track_static_joins(g, m, facts);
+        a.dimensions = crate::semantic::array::dimensions::Dimensions::build(g, m, &a);
         a
     }
 }

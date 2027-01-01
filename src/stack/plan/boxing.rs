@@ -1,9 +1,11 @@
 //! A box of a complete by-value argument or a captured scalar field. The managed box
 //! stays at the call, even if its result is unused. Preserve other writes.
 mod expressions;
+mod records;
 use super::*;
 use crate::graph::V0;
 use crate::semantic::Primitive;
+pub(super) use expressions::outgoing_limit;
 
 // Only move through full scalar copies of exactly the transferred width.
 // Distinct lanes must reach the stores in byte order, not instruction order.

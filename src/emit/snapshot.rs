@@ -340,6 +340,35 @@ impl Writer<'_> {
         let s = self.g.steps.get(index)?;
         let mem = s.ins.memory.as_ref()?;
         let (bytes, count) = crate::stack::layout(&s.ins)?;
+        if t.kind == 0x1d
+            && !mem.writeback
+            && !mem.post_index
+            && mem.index.is_none()
+            && reg(&mem.base) == Some(r)
+        {
+            let root = self.analysis.root(s.read(r)?);
+            let source = m.info(self.analysis.ty(root)? as u32)?;
+            if source.kind != t.kind || source.data != t.data || source.by_ref {
+                return None;
+            }
+            // Each part of a validated capture belongs to the same
+            // array read, including the continuations with no standalone
+            // expression. Never infer a reference from an arbitrary span.
+            if s.ins.op == Op::Load
+                && (self.stack.captures.contains_key(&index)
+                    || count == 1
+                        && matches!(self.analysis.access(m,s,0,bytes),
+                        Some(crate::infer::Access::Length(base)) if base == root))
+            {
+                return Some(());
+            }
+            return (0..count)
+                .all(|n| {
+                    matches!(self.analysis.scalar_path(m,s,n,bytes,None),
+                    Some(crate::infer::ScalarPath::Array{base,..}) if base == root)
+                })
+                .then_some(());
+        }
         if t.kind == 0x15
             && s.ins.op == Op::Load
             && bytes == 4

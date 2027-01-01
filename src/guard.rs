@@ -70,6 +70,8 @@ struct Interior<'a> {
     ones: std::cell::OnceCell<std::collections::HashSet<Id>>,
     pages: std::cell::OnceCell<std::collections::HashMap<Id, u64>>,
     classes: &'a class::Initializers,
+    statics: Option<i64>,
+    demand: std::cell::OnceCell<crate::semantic::preservation::Demand>,
     independent: &'a dyn Fn(&Step) -> bool,
 }
 
@@ -80,8 +82,9 @@ struct Interior<'a> {
 fn private_reload<'a>(
     g: &Graph,
     facts: &Facts,
-    classes: &class::Initializers,
+    proof: &Interior<'_>,
     index: usize,
+    area: Option<&Step>,
     body: &'a [Step],
 ) -> Option<&'a [Step]> {
     let mut regs = g.blocks[index + 2].phis.iter().filter(|p| p.reg != MEM);
@@ -92,9 +95,26 @@ fn private_reload<'a>(
     let (value, base, 0) = class::pointer(read)? else {
         return None;
     };
+    let classes = proof.classes;
+    // The static storage pointer may be rematerialized *after* flag
+    // publication. Account for the link from the reloaded class to the
+    // exact ABI slot. No access to a mutable field is dropped here.
+    let joined = if let Some(area) = area {
+        let (id, class, off) = class::pointer(area)?;
+        if class != value
+            || Some(off) != proof.statics
+            || !classes.consumed.contains(&id)
+            || single_use(g, area)? != id
+        {
+            return None;
+        }
+        id
+    } else {
+        value
+    };
     if regs.next().is_some()
         || phi.args.len() != 2
-        || !phi.args.contains(&(Some(index + 1), value))
+        || !phi.args.contains(&(Some(index + 1), joined))
         || !phi.args.iter().any(|(p, _)| *p == Some(index))
         || !classes.consumed.contains(&phi.id)
         || !classes.consumed.contains(&value)
@@ -178,7 +198,9 @@ pub(crate) fn interior(
     let proof = Interior {
         ones: Default::default(),
         pages: Default::default(),
+        demand: Default::default(),
         classes,
+        statics: crate::infer::statics_offset(m.md.version),
         independent: &|s| {
             // The static storage of a managed class cannot alias a BSS
             // guard. Retain its store in the head in the original order.
@@ -242,13 +264,6 @@ fn recognize_at(
         || init.preds != [index]
         || init.edges != [join.start]
         || !init.phis.is_empty()
-        || index == 0
-            && join.phis.iter().any(|p| {
-                p.reg != MEM
-                    && p.args
-                        .iter()
-                        .any(|a| a.0 == Some(index) || a.0 == Some(index + 1))
-            })
     {
         return None;
     }
@@ -304,6 +319,14 @@ fn recognize_at(
     if body.last()?.ins.flow == Flow::Jump(join.start) {
         body = &body[..body.len() - 1];
     }
+    let has_merge = join.phis.iter().any(|p| p.reg != MEM);
+    let area = if has_merge && class::pointer(body.last()?).is_some() {
+        let (area, rest) = body.split_last()?;
+        body = rest;
+        Some(area)
+    } else {
+        None
+    };
     let (value, prefix_calls) =
         publication::pending(g, body, addr, va, index > 0 && interior.is_some())?;
     let (one, earlier) = prefix_calls.split_last()?;
@@ -325,8 +348,22 @@ fn recognize_at(
         }
         prefix_calls
     };
-    let calls = if index > 0 && join.phis.iter().any(|p| p.reg != MEM) {
-        private_reload(g, facts, interior?.classes, index, calls)?
+    let mut transfers = None;
+    let calls = if has_merge
+        && area.is_none()
+        && join
+            .phis
+            .iter()
+            .all(|p| p.reg == MEM || (crate::graph::V0..crate::graph::V0 + 32).contains(&p.reg))
+    {
+        let local = std::cell::OnceCell::new();
+        let demand = interior
+            .map_or(&local, |proof| &proof.demand)
+            .get_or_init(|| crate::semantic::preservation::Demand::new(g, stack));
+        transfers = Some(demand.transfers(g, stack, index, calls)?);
+        calls
+    } else if has_merge {
+        private_reload(g, facts, interior?, index, area, calls)?
     } else {
         calls
     };
@@ -336,6 +373,9 @@ fn recognize_at(
     let mut count = 0;
     for s in calls {
         let i = &s.ins;
+        if transfers.as_ref().is_some_and(|skip| skip.contains(&i.pc)) {
+            continue;
+        }
         if let Flow::Call(target) = i.flow {
             let arg = s.read(0)?;
             if !matches!(
@@ -538,7 +578,9 @@ mod tests {
         let proof = Interior {
             ones: Default::default(),
             pages: Default::default(),
+            demand: Default::default(),
             classes: c,
+            statics: Some(184),
             independent: &|s| store && s.ins.mnemonic == "str",
         };
         recognize_at(
@@ -684,5 +726,65 @@ mod tests {
         f.fixed_slot_addresses.insert(addr);
         g.steps[10].ins.memory.as_mut().unwrap().offset = 8;
         assert!(nested(&g, &f, &c, false).is_none());
+    }
+
+    #[test]
+    fn publication_only_discards_a_closed_static_storage_reload() {
+        let seq = [
+            WORDS[0], 0xf9400293, 0xf9400260, 0xf9405c00, // area = (*slot)->static_fields
+            0xb4000041, 0xd65f03c0, WORDS[1], 0xaa1e03f5, 0x370000e8, 0xaa1303e0, WORDS[6],
+            0xf9400260, WORDS[7], WORDS[8], 0xf9405c00, 0xaa1503fe, 0xb9400008, 0xd65f03c0,
+        ];
+        let (mut g, mut f) = fixture(&seq, 1 << 8);
+        let addr = g.steps[1].written(19).unwrap();
+        let slow = g.steps[11].written(0).unwrap();
+        let area = g.steps[14].written(0).unwrap();
+        let merged = g.blocks[4].phis.iter().find(|p| p.reg == 0).unwrap().id;
+        f.fixed_slot_addresses.insert(addr);
+        f.slots.insert(addr, "class".into());
+        for v in [g.steps[2].written(0).unwrap(), slow] {
+            f.class_slots.insert(v, 0x7000);
+            f.derefs.insert(v, "class".into());
+        }
+        let mut c = class::Initializers::default();
+        c.consumed.extend([slow, merged]);
+        c.retired_phis.push(merged);
+        assert!(nested(&g, &f, &c, false).is_none());
+        c.consumed.insert(area);
+        assert!(nested(&g, &f, &c, false).is_some(), "{}", g.dump());
+        g.uses[area as usize] += 1;
+        assert!(nested(&g, &f, &c, false).is_none());
+        g.uses[area as usize] -= 1;
+        g.steps[14].ins.memory.as_mut().unwrap().offset = 192;
+        assert!(nested(&g, &f, &c, false).is_none());
+    }
+
+    #[test]
+    fn publication_must_preserve_the_live_lanes_on_every_edge() {
+        let detect = |save, restore, consumer| {
+            let seq = [
+                0xd10043ff, 0x1e2c1002, WORDS[0], WORDS[1], WORDS[2], 0x37000108, WORDS[4],
+                WORDS[5], save, WORDS[6], restore, WORDS[7], WORDS[8], consumer, WORDS[9],
+                0x910043ff, WORDS[10],
+            ];
+            let (g, f) = fixture(&seq, 1 << 32);
+            let stack = crate::stack::Plan::new(&g, |_| Some(0));
+            recognize(&g, &f, &stack, |_| Some(INIT)).is_some()
+        };
+        let save = 0x4ea21c48; // mov v8.16b,v2.16b
+        let restore = 0x4ea81d02;
+        let scalar = 0x1e214040; // fneg s0,s2
+        let wide = 0x4ea21c40;
+        assert!(detect(save, restore, scalar));
+        assert!(!detect(save, restore, wide));
+        assert!(!detect(save, 0x4ea91d22, scalar)); // restores from v9
+        assert!(!detect(0x4ea11c28, restore, scalar)); // saves v1
+        assert!(!detect(0x4ea21c50, 0x4eb01e02, scalar)); // volatile v16
+        let spill = 0xbd0003e2; // str s2,[sp]
+        let load = 0xbd4003e2;
+        assert!(detect(spill, load, scalar));
+        assert!(!detect(spill, load, wide));
+        assert!(!detect(spill, 0xbd4007e2, scalar)); // different slot
+        assert!(!detect(spill, 0xfd4003e2, scalar)); // overlapping double
     }
 }

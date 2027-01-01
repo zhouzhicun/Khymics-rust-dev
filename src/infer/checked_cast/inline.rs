@@ -91,7 +91,7 @@ pub(super) fn private(g: &Graph, skip: &[usize], join: usize, head: usize) -> Op
     Some(())
 }
 
-fn zero_arm(g: &Graph, b: usize, to: u64) -> Option<Id> {
+pub(super) fn zero_arm(g: &Graph, b: usize, to: u64) -> Option<Id> {
     let block = &g.blocks[b];
     if block.edges != [to] {
         return None;
@@ -106,6 +106,58 @@ fn zero_arm(g: &Graph, b: usize, to: u64) -> Option<Id> {
         0xaa1f_03e0 | 0x2a1f_03e0 | 0x5280_0000 | 0xd280_0000
     )
     .then(|| output(op))?
+}
+
+pub(super) struct Depth<'a> {
+    pub class: Id,
+    pub prefix: Vec<&'a Step>,
+    pub fail: usize,
+    pub memory: Id,
+}
+
+pub(super) fn hierarchy_depth<'a>(
+    g: &'a Graph,
+    m: &Model<'_>,
+    prev: usize,
+    b: usize,
+    ops: &[Step],
+) -> Option<Depth<'a>> {
+    let tail = &g.blocks[b];
+    let depth = &g.blocks[prev];
+    let early = &g.steps[depth.ops.clone()];
+    let mem = ops[0].read(MEM)?;
+    let [setup @ .., compare, branch] = early else {
+        return None;
+    };
+    if !(4..=6).contains(&setup.len()) {
+        return None;
+    }
+    // A scheduler may load the object's depth before it finishes
+    // materializing TypeInfo. Follow the comparison's SSA inputs.
+    let a = op_id(compare, 0)?;
+    let b = op_id(compare, 1)?;
+    if a == b {
+        return None;
+    }
+    let actual = setup.iter().find(|s| output(s) == Some(a))?;
+    let required = setup.iter().find(|s| output(s) == Some(b))?;
+    let class = hierarchy_reads(m.md.version, [actual, required, compare, branch], ops, mem)?;
+    let prefix = setup
+        .iter()
+        .filter(|s| output(s) != Some(a) && output(s) != Some(b))
+        .collect::<Vec<_>>();
+    let [a, z] = depth.edges[..] else { return None };
+    let failed = match early.last()?.ins.mnemonic.as_str() {
+        "b.hs" if a == tail.start => z,
+        "b.lo" if z == tail.start => a,
+        _ => return None,
+    };
+    Some(Depth {
+        class,
+        prefix,
+        fail: *g.index.get(&failed)?,
+        memory: mem,
+    })
 }
 
 impl Analysis {
@@ -150,38 +202,15 @@ impl Analysis {
         let [prev] = tail.preds[..] else { return None };
         let (start, class, prefix, fail, mem) =
             if ops.len() == 5 && ops[1].ins.word & 0xffe0_fc00 == 0x8b00_0c00 {
-                let depth = &g.blocks[prev];
-                let early = &g.steps[depth.ops.clone()];
-                let mem = ops[0].read(MEM)?;
-                let [setup @ .., compare, branch] = early else {
-                    return None;
-                };
-                if !(4..=6).contains(&setup.len()) {
-                    return None;
-                }
-                // A scheduler may load the object's depth before it finishes
-                // materializing TypeInfo. Follow the comparison's SSA inputs.
-                let a = op_id(compare, 0)?;
-                let b = op_id(compare, 1)?;
-                if a == b {
-                    return None;
-                }
-                let actual = setup.iter().find(|s| output(s) == Some(a))?;
-                let required = setup.iter().find(|s| output(s) == Some(b))?;
-                let class =
-                    hierarchy_reads(m.md.version, [actual, required, compare, branch], ops, mem)?;
-                let prefix = setup
-                    .iter()
-                    .filter(|s| output(s) != Some(a) && output(s) != Some(b))
-                    .collect::<Vec<_>>();
-                let [a, z] = depth.edges[..] else { return None };
-                let failed = match early.last()?.ins.mnemonic.as_str() {
-                    "b.hs" if a == tail.start => z,
-                    "b.lo" if z == tail.start => a,
-                    _ => return None,
-                };
+                let depth = hierarchy_depth(g, m, prev, b, ops)?;
                 skip.push(prev);
-                (prev, class, prefix, Some(*g.index.get(&failed)?), mem)
+                (
+                    prev,
+                    depth.class,
+                    depth.prefix,
+                    Some(depth.fail),
+                    depth.memory,
+                )
             } else {
                 // A class-pointer comparison represents 'is'/'as' only for
                 // a sealed reference type with no generic variance.

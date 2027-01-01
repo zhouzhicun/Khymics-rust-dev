@@ -1,8 +1,10 @@
 //! Byte locations shared by address inference, frame analysis and typed
 //! consumers. Equality requires the exact SSA base and index expression.
 //! Different SSA pointers alone never prove disjointness.
+mod versions;
 use crate::arm64::{Flow, Op};
 use crate::graph::{Graph, Id, MEM, SP, Step};
+pub(crate) use versions::{CallMemory, Versions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Address {
@@ -45,6 +47,31 @@ pub(crate) struct Place {
     pub(crate) end: i64,
 }
 impl Address {
+    /// The writeback output is an address, distinct from the value
+    /// loaded by this instruction. Never consume or reorder the load.
+    pub(crate) fn derived(step: &Step, output: crate::graph::Reg) -> Option<Self> {
+        let w = step.ins.word;
+        let base = ((w >> 5) & 31) as u8;
+        if base == SP {
+            return None;
+        }
+        let source = Self::plain(step.read(base)?);
+        let delta = if w & 0xffc0_0000 == 0x9100_0000 && w & 31 == u32::from(output) {
+            i64::from((w >> 10) & 4095)
+        } else if matches!(w & 0xffe0_0c00, 0xf840_0c00 | 0xb840_0c00)
+            && base == output
+            && w & 31 != u32::from(base)
+        {
+            let mem = step.ins.memory.as_ref()?;
+            if !mem.writeback || mem.post_index || mem.index.is_some() {
+                return None;
+            }
+            mem.offset
+        } else {
+            return None;
+        };
+        source.plus(delta)
+    }
     pub(crate) fn frame(offset: i64) -> Self {
         Self {
             offset,
@@ -65,38 +92,6 @@ impl Place {
         self.address.root == other.address.root
             && self.address.index == other.address.index
             && (self.end <= other.address.offset || other.end <= self.address.offset)
-    }
-    /// Project the block's incoming MEM chain onto this interval. Skip
-    /// only stores known to write entirely separate bytes. Never cross
-    /// a call, an unclassified write, a join or a partial overwrite.
-    pub(crate) fn reaching_store(
-        self,
-        g: &Graph,
-        ops: std::ops::Range<usize>,
-        mut version: Id,
-        resolve: impl Fn(&Step) -> Option<Address>,
-    ) -> Option<usize> {
-        let start = ops.start;
-        for (i, s) in g.steps.get(ops)?.iter().enumerate().rev().take(128) {
-            if s.ins.flow != Flow::Next {
-                return None;
-            }
-            let Some(out) = s.written(MEM) else { continue };
-            if out != version || s.ins.op != Op::Store {
-                return None;
-            }
-            let base = resolve(s)?;
-            let (width, count) = crate::stack::layout(&s.ins)?;
-            let write = base.lane(width.checked_mul(i64::try_from(count).ok()?)?, 0)?;
-            if write == self {
-                return Some(start + i);
-            }
-            if !write.disjoint(self) {
-                return None;
-            }
-            version = s.read(MEM)?;
-        }
-        None
     }
 }
 
@@ -126,13 +121,19 @@ mod tests {
             let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
             let g = Graph::build(0, &bytes, |_| 0, 1).unwrap();
             let end = version.unwrap_or_else(|| g.steps[2].read(MEM).unwrap());
-            Address::frame(8)
-                .lane(4, 0)
-                .unwrap()
-                .reaching_store(&g, 0..2, end, |s| {
+            let vs = Versions::build(
+                &g,
+                |s| {
                     let mem = s.ins.memory.as_ref()?;
                     (mem.base == "sp").then(|| Address::frame(mem.offset))
-                })
+                },
+                |_, _| None,
+            );
+            let ids = vs.definitions(Address::frame(8).lane(4, 0)?, end)?;
+            match ids.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            }
         };
         assert_eq!(run(0xb9000fe0, None), Some(0));
         assert_eq!(run(0xb9000be0, None), Some(1));

@@ -375,6 +375,14 @@ pub(crate) fn resolve(m: &Model<'_>, spec: u32) -> Option<(usize, MethodDef<'sta
 }
 
 fn method_arguments(m: &Model<'_>, spec: u32) -> Option<(u32, Vec<i32>)> {
+    method_arguments_with_vectors(m, spec, false)
+}
+
+fn method_arguments_with_vectors(
+    m: &Model<'_>,
+    spec: u32,
+    vectors: bool,
+) -> Option<(u32, Vec<i32>)> {
     let id = m.native.method_spec(spec)?;
     let original = m.md.methods.get(id as usize)?;
     let owner = u32::try_from(original.generic_container).ok()?;
@@ -394,8 +402,41 @@ fn method_arguments(m: &Model<'_>, spec: u32) -> Option<(u32, Vec<i32>)> {
     let mut args = Vec::with_capacity(addresses.len());
     for address in addresses {
         let index = *ids.get(&address)?;
-        if !supported(m, index, m.info(index as u32)?, false) {
-            return None;
+        let t = m.info(index as u32)?;
+        if !supported(m, index, t, false) {
+            // The ABI passes a vector reference, not its elements. A
+            // large struct can be T in T[] without being an ABI-safe T.
+            // Only admit a single such variable behind a closed vector
+            // result, with no direct or by-ref variable arguments.
+            let def = m.md.types.get(t.definition? as usize)?;
+            let ret = m.info(original.return_type as u32)?;
+            if !vectors
+                || t.kind != 0x11
+                || t.by_ref
+                || def.bitfield & 3 != 1
+                || def.generic_container != -1
+                || m.closed_type(index).is_none()
+                || matches!(
+                    def.name.as_str(),
+                    "__Il2CppFullySharedGenericType" | "__Il2CppFullySharedGenericStructType"
+                )
+                || c.parameter_count != 1
+                || ret.by_ref
+                || ret.kind != 0x1d
+                || argument(
+                    m.native.type_at(ret.data)?,
+                    owner,
+                    c,
+                    &m.md.generic_parameters,
+                    &[index],
+                ) != Some(index)
+                || original.parameters.iter().any(|p| {
+                    m.info(p.type_index as u32)
+                        .is_none_or(|x| x.by_ref || matches!(x.kind, 0x13 | 0x1e))
+                })
+            {
+                return None;
+            }
         }
         args.push(index);
     }
@@ -572,7 +613,7 @@ pub(crate) fn resolve_with(
     spec: u32,
     wrappers: bool,
 ) -> Option<(usize, MethodDef<'static>, String)> {
-    let (id, args) = method_arguments(m, spec)?;
+    let (id, args) = method_arguments_with_vectors(m, spec, wrappers)?;
     let original = m.md.methods.get(id as usize)?;
     let owner = original.generic_container as u32;
     let c = m.md.generic_containers.get(owner as usize)?;
@@ -951,5 +992,37 @@ mod tests {
         assert!(resolve(&m, 0).is_none());
         m.md.methods[0].return_type = 1;
         assert!(resolve(&m, 0).is_some());
+    }
+    #[test]
+    fn vector_of_record_does_not_pass_the_record_by_value() {
+        // Closed record, T[], T, and Record[]. There is no direct-call
+        // proof for T by value and none is required for an array pointer.
+        let mut input = method_spec_input(0x680, 0x1d0000);
+        for (at, bits) in [(0x690, 0x6a0u64), (0x6b0, 0x680), (0x6e0, 60)] {
+            input.elf[at..at + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+        let mut m = generic_model(&input);
+        m.md.types[0].bitfield = 1;
+        m.md.types[0].field_count = 0;
+        m.md.types[0].flags = 9;
+        m.md.methods[0].parameters[0].type_index = 1;
+        m.md.methods[0].return_type = 1;
+        assert!(resolve(&m, 0).is_none());
+        let (_, sig, _) = resolve_with(&m, 0, true).expect("T[] is a reference at both ends");
+        assert_eq!((sig.parameters[0].type_index, sig.return_type), (3, 3));
+        m.md.methods[0].parameters[0].type_index = 2;
+        assert!(
+            resolve_with(&m, 0, true).is_none(),
+            "unsafe promotion of a record parameter"
+        );
+        m.md.methods[0].parameters[0].type_index = 1;
+        m.md.methods[0].return_type = 2;
+        assert!(
+            resolve_with(&m, 0, true).is_none(),
+            "unsafe promotion of a record result"
+        );
+        m.md.methods[0].return_type = 1;
+        m.md.generic_parameters[0].owner = 1;
+        assert!(resolve_with(&m, 0, true).is_none());
     }
 }

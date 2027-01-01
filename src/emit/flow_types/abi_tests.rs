@@ -307,3 +307,19 @@ fn separate_boxes_keep_the_aggregate_and_float_abi() {
         assert_eq!(p.action(0x400c, 0), crate::stack::Action::Keep);
     }
 }
+
+#[test]
+fn scalar_array_fields_require_a_matching_return_view() {
+    let mut data = arrays();
+    // Point the array descriptor at the sequential pair of Single fields.
+    data.elf[0x7c0..0x7c8].copy_from_slice(&0x780u64.to_le_bytes());
+    data.elf[0x7a8..0x7b0].copy_from_slice(&0x0d0000u64.to_le_bytes());
+    for (return_type, expected) in [(1, "float"), (2, "dynamic")] {
+        let m = model(&data, &[4], return_type);
+        let (g, _) = analyze(&m, &[0xbd402400, RET]); // ldr s0,[x0,#36]
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let src = crate::emit::render(&m, &g, 0, facts, a).unwrap().0;
+        assert!(src.contains(&format!("    {expected} __v0_")), "{src}");
+    }
+}

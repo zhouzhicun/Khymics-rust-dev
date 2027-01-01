@@ -5,7 +5,7 @@ use super::*;
 use crate::graph::{FLAGS, MEM};
 use crate::semantic::memory::Address;
 
-struct Sources<'g> {
+pub(super) struct Sources<'g> {
     g: &'g Graph,
     writers: Vec<u32>,
     joins: HashMap<Id, &'g crate::graph::Phi>,
@@ -13,7 +13,7 @@ struct Sources<'g> {
 }
 
 impl<'g> Sources<'g> {
-    fn build(g: &'g Graph, m: &Model<'_>, caller: usize) -> Option<Self> {
+    pub(super) fn build(g: &'g Graph, m: &Model<'_>, caller: usize) -> Option<Self> {
         let f = m.md.methods.get(caller)?;
         let mut inputs = [0; 40];
         if crate::specialize::register_call(m, f) {
@@ -70,7 +70,7 @@ impl<'g> Sources<'g> {
 
     // Only full-width, numeric views. A W or S store by itself is not
     // evidence that a value produced by an X or D load is the right type.
-    fn scalar(
+    pub(super) fn scalar(
         &self,
         m: &Model<'_>,
         a: &Analysis,
@@ -119,6 +119,17 @@ impl<'g> Sources<'g> {
                 let mid = m.unique(pc)?;
                 let md = m.md.methods.get(mid)?;
                 let r = if view == b'w' || view == b'x' { 0 } else { V0 };
+                // A projected lane of a concrete HFA return has a
+                // scalar type, independent of the aggregate's name.
+                if matches!(view, b's' | b'd')
+                    && let Some((bits, n)) = m.hfa(md.return_type)
+                    && matches!((bits, kind), (32, 12) | (64, 13))
+                    && m.return_mask(mid) == ((1u128 << n) - 1) << V0
+                    && (V0..V0 + n).any(|lane| step.written(lane) == Some(id))
+                    && m.hfa_members(md.return_type).is_some()
+                {
+                    continue;
+                }
                 if step.written(r) != Some(id)
                     || m.return_mask(mid) != 1u128 << r
                     || !typed(md.return_type)
@@ -346,7 +357,12 @@ fn box_class(
 // Keep the outgoing argument area separate from any borrowed scalar.
 // Include the trailing MethodInfo pointer even when it has no SSA use.
 // Do not approximate the footprint of a split or spilled aggregate.
-fn outgoing_limit(g: &Graph, i: usize, m: &Model<'_>, a: &Analysis) -> Option<i64> {
+pub(in crate::stack::plan) fn outgoing_limit(
+    g: &Graph,
+    i: usize,
+    m: &Model<'_>,
+    a: &Analysis,
+) -> Option<i64> {
     let call = &g.steps[i];
     if borrow::register_only(call, m, a) {
         return Some(0);
@@ -400,7 +416,7 @@ struct BoxSite {
     slot: i64,
     base: Option<Id>,
     copies: std::ops::Range<usize>,
-    store: u64,
+    stores: Vec<u64>,
     label: &'static str,
     call: u64,
     result: Id,
@@ -425,13 +441,14 @@ impl Scan {
         {
             return None;
         }
-        let mut limit = i64::MIN;
+        let mut limit = self.stable_frame(g)?;
         for &i in &self.unbounded {
             let bytes = outgoing_limit(g, i, m, a)?;
             if bytes != 0 {
                 limit = limit.max(self.call_sp?.checked_add(bytes)?);
             }
         }
+        let versions = self.versions(g, p, m, a, facts);
         let mut sources = None;
         let mut claimed = HashSet::new();
         let mut ranges = HashSet::new();
@@ -469,59 +486,56 @@ impl Scan {
                 || slot.view != view
                 || start % width != 0
                 || start.checked_add(width)? != slot.end
-                || slot.sites.len() > self.arguments.len()
+                || slot.sites.len() > 128
             {
                 return None;
             }
             let region = Address::frame(start).lane(width, 0)?;
-            let writer =
-                region.reaching_store(g, g.blocks[site.block].ops.start..site.i, memory, |s| {
-                    Some(Address::frame(*p.get(&s.ins.pc)?))
-                })?;
-            let store = slot
-                .sites
-                .iter()
-                .copied()
-                .find(|s| s.block == site.block && s.i == writer)?;
-            let step = &g.steps[store.i];
-            let mem = step.ins.memory.as_ref()?;
-            if !matches!(step.ins.mnemonic.as_str(), "str" | "stur")
-                || mem.base != "sp"
-                || mem.index.is_some()
-                || mem.post_index
-                || mem.writeback
-                || layout(&step.ins) != Some((width, 1))
-                || p.action(step.ins.pc, 0) != Action::Keep
-                || !claimed.insert(store.i)
-            {
-                return None;
-            }
-            if !matches!(step.ins.operands[0].as_str(), "xzr" | "wzr") {
-                let value = step.read(store.reg(g)?)?;
-                if sources.is_none() {
-                    sources = Some(Sources::build(g, m, caller)?);
-                }
-                if sources
-                    .as_ref()?
-                    .scalar(m, a, value, kind, view, Some(facts))
-                    .is_none()
+            let writers = versions.definitions(region, memory)?;
+            let mut stores = Vec::with_capacity(writers.len());
+            for writer in writers {
+                let store = slot.sites.iter().copied().find(|s| s.i == writer)?;
+                let step = &g.steps[store.i];
+                let mem = step.ins.memory.as_ref()?;
+                if !matches!(step.ins.mnemonic.as_str(), "str" | "stur")
+                    || mem.base != "sp"
+                    || mem.index.is_some()
+                    || mem.post_index
+                    || mem.writeback
+                    || layout(&step.ins) != Some((width, 1))
+                    || p.action(step.ins.pc, 0) != Action::Keep
+                    || !claimed.insert(store.i)
                 {
-                    // Never isolate a conflicting declared parameter type.
-                    // Its copies may feed several disjoint locations.
-                    if origin(g, store, view).is_some() {
-                        return None;
-                    }
-                    // This helper still consumes a known, disjoint extent.
-                    // Leave every version of that location in memory.
-                    keep.insert(start);
+                    return None;
                 }
+                if !matches!(step.ins.operands[0].as_str(), "xzr" | "wzr") {
+                    let value = step.read(store.reg(g)?)?;
+                    if sources.is_none() {
+                        sources = Some(Sources::build(g, m, caller)?);
+                    }
+                    if sources
+                        .as_ref()?
+                        .scalar(m, a, value, kind, view, Some(facts))
+                        .is_none()
+                    {
+                        // Never isolate a conflicting declared parameter type.
+                        // Its copies may feed several disjoint locations.
+                        if origin(g, store, view).is_some() {
+                            return None;
+                        }
+                        // This helper still consumes a known, disjoint extent.
+                        // Leave every version of that location in memory.
+                        keep.insert(start);
+                    }
+                }
+                stores.push(step.ins.pc);
             }
             ranges.insert(start);
             pending.push(BoxSite {
                 slot: start,
                 base,
                 copies: begin..copied.len(),
-                store: step.ins.pc,
+                stores,
                 label,
                 call: call.ins.pc,
                 result: call.written(0)?,
@@ -548,12 +562,17 @@ impl Scan {
                 *bases.entry(v).or_default() += 1;
             }
             p.boxed_loads.extend_from_slice(&copied[site.copies]);
-            p.actions
-                .insert((site.store, 0), Action::BoxInput(site.label));
+            let first = site.stores[0];
+            for store in site.stores {
+                p.actions.insert((store, 0), Action::BoxInput(site.label));
+                if store != first {
+                    p.box_joins.insert(store, first);
+                }
+            }
             p.silent.insert(site.addr);
             p.boxed_arguments.insert(
                 site.call,
-                BoxValue::Parameter(format!("__result_{:X}", site.store)),
+                BoxValue::Parameter(format!("__result_{first:X}")),
             );
             p.reference_loads.insert(site.result);
             p.boxed_loads.push(site.class);
@@ -997,6 +1016,69 @@ mod tests {
         assert!(anchored(&nodes, &[(1, 2), (2, 3), (3, 2)]));
         assert!(!anchored(&nodes, &[(2, 3), (3, 2)]));
         assert!(!anchored(&nodes, &[(1, 2), (3, 3)]));
+    }
+
+    #[test]
+    fn a_box_join_needs_a_whole_typed_store_on_each_edge() {
+        let data = box_fixture();
+        let (mut m, _) = box_model(&data);
+        m.helpers
+            .insert(0x1100, Helper::new("il2cpp_value_box", 2, true));
+        let check = |words: [u32; 11], window| {
+            let code = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &code, |pc| if pc == 0x1100 { 3 } else { 0 }, 1).unwrap();
+            let mut facts = Facts::default();
+            let class = g.steps[6].written(0).unwrap();
+            facts.classes.insert(class, 0);
+            facts.class_slots.insert(class, 0x700);
+            Plan::for_method(
+                &g,
+                |pc| if pc == 0x1100 { Some(0) } else { window },
+                Some((&m, &Analysis::default())),
+                Some(&facts),
+                Some(0),
+            )
+        };
+        // add sp and a later sub sp change allocation identity,
+        // even if both blocks have the same incoming memory version.
+        let recycled = check(
+            [
+                0xd10083ff, 0xb9000be0, 0x910083ff, 0xb4000042, 0xd503201f, 0xd10083ff, 0xf9400260,
+                0x910023e1, 0x94000038, 0x910083ff, 0xd65f03c0,
+            ],
+            Some(0),
+        );
+        assert!(recycled.boxed_arguments.is_empty());
+        let run = |other, after, window| {
+            // Save either the input or an explicit zero. A register-only
+            // call cannot see this private word, a stack argument can.
+            check(
+                [
+                    0xd10083ff, 0xb4000062, 0xb9000be0, 0x14000002, other, after, 0xf9400260,
+                    0x910023e1, 0x94000038, 0x910083ff, 0xd65f03c0,
+                ],
+                window,
+            )
+        };
+        let zero = 0xb9000bff;
+        let nop = 0xd503201f;
+        let call = 0x94000080;
+        for plan in [run(zero, nop, None), run(zero, call, Some(0))] {
+            assert_eq!(plan.boxed_arguments.len(), 1);
+            assert_eq!(plan.action(0x1008, 0), Action::BoxInput("int"));
+            assert_eq!(plan.action(0x1010, 0), Action::BoxInput("int"));
+        }
+        for plan in [
+            run(nop, nop, None),
+            run(0x390023e0, nop, None),
+            run(zero, call, None),
+            run(zero, call, Some(16)),
+        ] {
+            assert!(plan.boxed_arguments.is_empty());
+        }
     }
 
     #[test]

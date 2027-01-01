@@ -1,4 +1,4 @@
-//! Convert a family of checked unbox edges atomically. IL2CPP may route
+//! Convert independently proven unbox edges. IL2CPP may route
 //! several unrelated values to one invalid-cast helper, using phis for
 //! the object and class. Those phis are private only when *every* edge
 //! proves the same kind of failure and the handler has no other effects.
@@ -168,69 +168,17 @@ struct Check {
 
 fn arm(w: &Writer<'_>, fail: usize, head: usize) -> Option<Check> {
     let g = w.g;
-    let bad = &g.blocks[fail];
-    let raise = &g.steps[bad.ops.start];
-    let pre = &g.blocks[head];
-    let [error, next] = pre.edges[..] else {
-        return None;
-    };
-    if error != bad.start || next == error || pre.ops.len() < 6 {
-        return None;
-    }
-    let idx = *g.index.get(&next)?;
-    let good = &g.blocks[idx];
-    if good.preds.as_slice() != [head] || idx == 0 || !good.phis.is_empty() {
-        return None;
-    }
-    let call = &g.steps[good.ops.start];
-    let Flow::Call(target) = call.ins.flow else {
-        return None;
-    };
+    let proof = crate::semantic::unbox::GuardedUnbox::prove(g, fail, head)?;
+    let (obj, ty, at, target) = (proof.object, proof.class, proof.call, proof.target);
     let h = w.model.helpers.get(&target)?;
     if h.name != "il2cpp_object_unbox" || h.args != 1 || !h.returns {
         return None;
     }
-    let obj = call.read(0)?;
-    let ops = &g.steps[pre.ops.clone()];
-    let ty = crate::infer::unbox_guard(ops, obj, call.read(MEM)?)?;
-    let edge = |r| -> Option<Id> {
-        let id = raise.read(r)?;
-        if let Some(phi) = bad.phis.iter().find(|p| p.id == id) {
-            return Some(phi.args.iter().find(|p| p.0 == Some(head))?.1);
-        }
-        Some(id)
-    };
-    if edge(0)? != obj || edge(1)? != ty {
-        return None;
-    }
-    // Never turn a null dereference into InvalidCastException.
-    let [entry] = pre.preds[..] else { return None };
-    let entry = &g.blocks[entry];
-    let cbz = &g.steps[entry.ops.end - 1];
-    if cbz.ins.word & 0xff00001f != 0xb4000000
-        || cbz.read(0)? != obj
-        || entry.edges.len() != 2
-        || entry.edges[1] != pre.start
-        || entry.edges[0] == pre.start
-        || pre
-            .ops
-            .clone()
-            .take(pre.ops.len() - 6)
-            .any(|i| g.steps[i].written(MEM).is_some())
-    {
-        return None;
-    }
-    let start = pre.ops.end - 6;
-    for (n, count) in [1, 2, 1, 1, 1].into_iter().enumerate() {
-        let [(_, id)] = g.steps[start + n].outputs[..] else {
-            return None;
-        };
-        if g.uses[id as usize] != count {
-            return None;
-        }
-    }
     let t = w.fixed_class(ty)?;
     let info = w.model.info(t as u32)?;
+    if info.by_ref {
+        return None;
+    }
     // Enum and integer element classes may coincide. Only accept
     // non-generic, non-enum records and floating point primitives.
     match info.kind {
@@ -244,12 +192,49 @@ fn arm(w: &Writer<'_>, fail: usize, head: usize) -> Option<Check> {
         _ => return None,
     }
     Some(Check {
-        branch: pre.ops.end - 1,
+        branch: proof.branch,
         object: obj,
         name: w.model.closed_type(t)?,
-        record: record(w, good.ops.start, t).map(|(store, dst)| (good.ops.start, store, dst)),
-        scalar: scalar_use(g, good.ops.start, info.kind).map(|i| (good.ops.start, i)),
+        record: record(w, at, t).map(|(store, dst)| (at, store, dst)),
+        scalar: scalar_use(g, at, info.kind).map(|i| (at, i)),
     })
+}
+
+// A mixed failure block must retain the original raise helper, its class
+// arguments and all phis. The caller may retire failure phis only if
+// every incoming edge belongs to this plan.
+fn schedule(
+    actions: &mut HashMap<usize, Action>,
+    fail: usize,
+    edges: usize,
+    checks: Vec<Check>,
+) -> bool {
+    let private = !checks.is_empty() && checks.len() == edges;
+    if private {
+        actions.insert(fail, Action::Fail);
+    }
+    for c in checks {
+        for j in c.branch - 5..c.branch {
+            // The second load supplies the expected class to the failure edge.
+            if private || j != c.branch - 4 {
+                actions.insert(j, Action::Skip);
+            }
+        }
+        if let Some((call, store, target)) = c.record {
+            actions.insert(call, Action::Skip);
+            actions.insert(target.at, Action::Capture(c.object, c.name.clone()));
+            if let Some(tail) = target.fields.get(2) {
+                actions.insert(target.at + 1, Action::Last(target.at, tail.clone()));
+            }
+            actions.insert(store, Action::Write(target));
+        }
+        if let Some((call, load)) = c.scalar {
+            actions.insert(call, Action::Skip);
+            actions.insert(load, Action::Read(c.object, c.name.clone()));
+        }
+        actions.insert(c.branch, Action::Test(c.object, c.name));
+    }
+    private
 }
 
 impl Plan {
@@ -283,37 +268,13 @@ impl Plan {
             }) {
                 continue;
             }
-            let Some(checks) = b
-                .preds
-                .iter()
-                .map(|&pred| arm(w, i, pred))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            for p in &b.phis {
-                if p.reg != MEM {
-                    w.values[p.id as usize].clear();
-                }
-            }
-            actions.insert(b.ops.start, Action::Fail);
-            for c in checks {
-                for j in c.branch - 5..c.branch {
-                    actions.insert(j, Action::Skip);
-                }
-                if let Some((call, store, target)) = c.record {
-                    actions.insert(call, Action::Skip);
-                    actions.insert(target.at, Action::Capture(c.object, c.name.clone()));
-                    if let Some(tail) = target.fields.get(2) {
-                        actions.insert(target.at + 1, Action::Last(target.at, tail.clone()));
+            let checks: Vec<_> = b.preds.iter().filter_map(|&pred| arm(w, i, pred)).collect();
+            if schedule(&mut actions, b.ops.start, b.preds.len(), checks) {
+                for p in &b.phis {
+                    if p.reg != MEM {
+                        w.values[p.id as usize].clear();
                     }
-                    actions.insert(store, Action::Write(target));
                 }
-                if let Some((call, load)) = c.scalar {
-                    actions.insert(call, Action::Skip);
-                    actions.insert(load, Action::Read(c.object, c.name.clone()));
-                }
-                actions.insert(c.branch, Action::Test(c.object, c.name));
             }
         }
         if !actions.is_empty() {
@@ -399,6 +360,29 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_failure_edges_keep_class_argument_and_raise_helper() {
+        let typed = || Check {
+            branch: 10,
+            object: 3,
+            name: "float".into(),
+            scalar: Some((12, 13)),
+            record: None,
+        };
+        let mut actions = HashMap::new();
+        assert!(!schedule(&mut actions, 21, 2, vec![typed()]));
+        assert!(matches!(actions.get(&10), Some(Action::Test(3, _))));
+        assert!(matches!(actions.get(&13), Some(Action::Read(3, _))));
+        assert!(!actions.contains_key(&6)); // expected class is still consumed
+        assert!(!actions.contains_key(&21)); // shared helper
+        assert!(!actions.contains_key(&11)); // intervening calculation
+        assert!(matches!(actions.get(&5), Some(Action::Skip)));
+        actions.clear();
+        assert!(schedule(&mut actions, 21, 1, vec![typed()]));
+        assert!(matches!(actions.get(&6), Some(Action::Skip)));
+        assert!(matches!(actions.get(&21), Some(Action::Fail)));
+    }
+
     #[test]
     fn a_box_pointer_is_not_a_value_and_must_not_escape() {
         let read = |extra: u32, load: u32| {

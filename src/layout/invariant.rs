@@ -9,11 +9,20 @@ fn possible_reference<'a>(
     if t.kind != 0x13 || t.by_ref {
         return None;
     }
-    let owner = u32::try_from(d.generic_container).ok()?;
+    variable(m, d.generic_container, t)
+}
+
+fn variable<'a>(
+    m: &'a Model<'_>,
+    container: i32,
+    t: TypeInfo,
+) -> Option<&'a crate::metadata::GenericParameter> {
+    let owner = u32::try_from(container).ok()?;
     let c = m.md.generic_containers.get(owner as usize)?;
     let index = u32::try_from(t.data).ok()?;
     let p = m.md.generic_parameters.get(index as usize)?;
-    if p.owner != owner
+    if c.is_method != (t.kind == 0x1e)
+        || p.owner != owner
         || u32::from(p.number) >= c.parameter_count
         || c.parameter_start.checked_add(u32::from(p.number))? != index
         || p.flags & 8 != 0
@@ -27,7 +36,17 @@ fn possible_reference<'a>(
 /// permitted instantiation must be a reference. An interface constraint
 /// alone still admits unboxed value types.
 fn variable_is_reference(m: &Model<'_>, d: &TypeDef, t: TypeInfo) -> Option<bool> {
-    let p = possible_reference(m, d, t)?;
+    reference_constraint(m, possible_reference(m, d, t)?)
+}
+
+pub(crate) fn method_reference(m: &Model<'_>, container: i32, t: TypeInfo) -> Option<bool> {
+    if t.kind != 0x1e || t.by_ref {
+        return None;
+    }
+    reference_constraint(m, variable(m, container, t)?)
+}
+
+fn reference_constraint(m: &Model<'_>, p: &crate::metadata::GenericParameter) -> Option<bool> {
     if p.flags & 4 != 0 {
         return Some(true);
     }

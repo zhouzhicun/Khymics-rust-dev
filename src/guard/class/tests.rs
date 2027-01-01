@@ -1114,3 +1114,86 @@ fn distant_join_accepts_only_identical_register_inputs_on_the_guard_edges() {
     *v = 2;
     assert!(!plan(&g, &[(1, 0)], HashMap::new()).heads.contains(&1));
 }
+
+#[test]
+fn constructor_keeps_its_call_while_projecting_a_private_scalar_round_trip() {
+    for (saved, load, consumer, expected) in [
+        (0x4ea21c48, 0x4ea81d02, 0x1e214040, true),
+        (0x4ea21c48, 0x4ea91d22, 0x1e214040, false),
+        (0x4ea21c48, 0x4ea81d02, 0x4ea21c40, false),
+        (0x4ea21c48, 0xb9000002, 0x1e214040, false),
+    ] {
+        let ops = [
+            0xf9400000u32,
+            0xb940e008,
+            0x35000088,
+            saved,
+            0x94000030,
+            load,
+            consumer,
+            0xaa1303fe,
+            0xd65f03c0,
+        ];
+        let code: Vec<_> = ops.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0, &code, |_| 1, 1 << 32).unwrap();
+        let mut f = Facts::default();
+        let class = g.steps[0].written(0).unwrap();
+        f.classes.insert(class, 1);
+        let mut addresses = Addresses::collect(&g, &f, HashMap::new(), None);
+        let stack = crate::stack::Plan::new(&g, |_| Some(0));
+        addresses.account_preserved(&g, &stack, |_| true);
+        let a = recognize(
+            &g,
+            &f,
+            addresses,
+            Some(224),
+            |_| true,
+            (|_| Some(1), |_: &Step, _| None),
+            |_, _| false,
+        );
+        assert_eq!(a.heads.contains(&0), expected, "{}", g.dump());
+        assert_eq!(a.loads.contains(&1), expected);
+        assert!(!a.loads.contains(&4));
+    }
+}
+
+#[test]
+fn constructor_rematerialization_requires_identical_bits_and_a_dead_spill() {
+    for (immediate, next, expected) in [
+        (0x1e249001, 0xbd0003e0, true),
+        (0x1e249001, 0xbd4003e0, false),
+        (0x1e2c1001, 0xbd0003e0, false),
+    ] {
+        let ops = [
+            0xd10043ff,
+            0x1e2c1002,
+            0x1e249001,
+            0xf9400000u32,
+            0xb940e008,
+            0x350000a8,
+            0xbd0003e2,
+            0x94000030,
+            0xbd4003e2,
+            immediate,
+            0x1e222820,
+            next,
+            0xbd4003e0,
+            0x1e214000,
+            0x910043ff,
+            0xaa1303fe,
+            0xd65f03c0,
+        ];
+        let code: Vec<_> = ops.into_iter().flat_map(u32::to_le_bytes).collect();
+        let g = Graph::build(0, &code, |_| 1, 1 << 32).unwrap();
+        let stack = crate::stack::Plan::new(&g, |_| Some(0));
+        let demand = crate::semantic::preservation::Demand::new(&g, &stack);
+        assert_eq!(
+            demand
+                .transfers(&g, &stack, 0, &g.steps[g.blocks[1].ops.clone()])
+                .is_some(),
+            expected,
+            "{}",
+            g.dump()
+        );
+    }
+}

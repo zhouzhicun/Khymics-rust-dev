@@ -615,6 +615,9 @@ impl<'a> Writer<'a> {
         for &id in &stack.retired_links {
             values[id as usize].clear();
         }
+        // SaveWord stores the low 32 bits after an explicit conversion.
+        // The storage is unsigned. Consumers choose their own signedness.
+        let words = stack.word_locals();
         for n in 0..stack.locals() {
             let ty = stack.typed.get(&n).map(|&ty| {
                 model
@@ -627,9 +630,15 @@ impl<'a> Writer<'a> {
             let ty = ty
                 .as_deref()
                 .or_else(|| stack.scalar_slots.get(&n).copied())
+                .or_else(|| words.contains(&n).then_some("uint"))
                 .unwrap_or("dynamic");
             let ty = ty.strip_prefix("ref ").unwrap_or(ty);
-            let _ = writeln!(decls, "    {ty} __stack{n};");
+            let initial = if stack.box_fields.contains_key(&n) {
+                " = default"
+            } else {
+                ""
+            };
+            let _ = writeln!(decls, "    {ty} __stack{n}{initial};");
         }
         // Three uses amortize the ref-return helper declaration.
         let slot_helper = if analysis.predicates.len()
@@ -791,7 +800,12 @@ impl<'a> Writer<'a> {
             &self.analysis,
             self.id,
             addresses,
-            (&inline.removed, guard.is_some(), &self.metadata),
+            (
+                &inline.removed,
+                guard.is_some(),
+                &self.metadata,
+                &self.stack,
+            ),
         );
         class_init.heads.extend(inline.heads);
         class_init.retired_phis.extend(inline.phis);
@@ -800,7 +814,7 @@ impl<'a> Writer<'a> {
             self.analysis
                 .consumed_delegate(self.g, self.runtime_entry()),
         );
-        let checked = self.analysis.project_casts(
+        let mut checked = self.analysis.project_casts(
             self.g,
             self.model,
             &self.facts,
@@ -808,6 +822,19 @@ impl<'a> Writer<'a> {
             &mut self.lookup,
             self.id,
         );
+        if exception
+            .as_ref()
+            .is_none_or(|(_, eh)| eh.edges().is_empty())
+        {
+            self.analysis.project_shared_tests(
+                self.g,
+                self.model,
+                &self.facts,
+                &mut self.lookup,
+                self.id,
+                &mut checked,
+            );
+        }
         self.atomic_types = self
             .analysis
             .atomic_types(self.g, self.model, self.id, &checked);
@@ -929,6 +956,10 @@ impl<'a> Writer<'a> {
                     && let Some(cast) = checked.get(&i)
                 {
                     use crate::infer::CastDestination;
+                    if matches!(cast.destination, CastDestination::HierarchySkip) {
+                        cleared_until = b.ops.end;
+                        continue;
+                    }
                     let value = &self.values[cast.value as usize];
                     if let CastDestination::Merge(phi) = cast.destination {
                         let dst = &self.values[phi as usize];
@@ -951,6 +982,22 @@ impl<'a> Writer<'a> {
                         .model
                         .closed_type(cast.ty)
                         .unwrap_or_else(|| format!("global::{prefix}{}", bare(&d.name)));
+                    if let CastDestination::Hierarchy { positive, selected } = cast.destination {
+                        let not = if positive { "" } else { "not " };
+                        c.condition = Some(if let Some(id) = selected {
+                            let local = ident_of(0, id);
+                            let _ = writeln!(self.decls, "    {name} {local};");
+                            c.body
+                                .push(format!("{local} = (object)({value}) as {name};"));
+                            let test = if positive { "is not null" } else { "is null" };
+                            self.values[id as usize] = local.clone();
+                            format!("{local} {test}")
+                        } else {
+                            format!("(object)({value}) is {not}{name}")
+                        });
+                        cleared_until = b.ops.end;
+                        continue;
+                    }
                     if let CastDestination::As(id) | CastDestination::Is(id) = cast.destination {
                         let dst = &self.values[id as usize];
                         let op = if matches!(cast.destination, CastDestination::As(_)) {
@@ -1023,6 +1070,26 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 self.at = i;
+                if self.dimension(&self.g.steps[i], &mut c).is_some() {
+                    continue;
+                }
+                if let Some(read) = self.stack.captures.get(&i) {
+                    if let Some(&(k, array, index)) = read.as_ref() {
+                        let ty = self.model.source_type(self.stack.typed[&k]);
+                        let v = guarded(&self.values[array as usize]);
+                        let element = if let Some((id, _)) =
+                            self.analysis
+                                .dimensions
+                                .column(self.g.steps[i].ins.pc, array, index)
+                        {
+                            rectangular::first_row(id, index)
+                        } else {
+                            format!("(({ty}[])(object){v})[{index}]")
+                        };
+                        c.body.push(format!("__stack{k} = {element};"));
+                    }
+                    continue;
+                }
                 if unboxes.emit(&mut self, i, &mut c)
                     || places.emit(&mut self, i, &mut c)
                     || arrays.emit(&mut self, i, &mut c)
@@ -2974,6 +3041,23 @@ impl<'a> Writer<'a> {
     }
     fn managed_access(&self, s: &Step, n: usize, bytes: i64) -> Option<(String, i32)> {
         if let Some(access) = self.analysis.access(self.model, s, n, bytes) {
+            if s.ins.op == Op::Load
+                && n == 0
+                && let crate::infer::Access::Static(t, f) = access
+                && let Some(property) = self
+                    .model
+                    .static_getters
+                    .scalar(self.model, self.id, t, f, s)
+            {
+                return Some((
+                    format!(
+                        "{}.{}",
+                        self.model.ty(t),
+                        self.model.md.properties[property].name
+                    ),
+                    f.ty,
+                ));
+            }
             if s.ins.op == Op::Store
                 && let crate::infer::Access::Nested(root, outer, leaf) = access
                 && let Some(place) = self.nested_store(root, outer, leaf)
@@ -3142,7 +3226,9 @@ impl<'a> Writer<'a> {
                         Some(false) => format!("(uint)({expr})"),
                         None => expr,
                     };
-                    if delta != 0 {
+                    if delta < 0 {
+                        format!("{expr} - {}", delta.unsigned_abs())
+                    } else if delta != 0 {
                         format!("{expr} + {delta}")
                     } else {
                         expr
@@ -3495,12 +3581,26 @@ impl<'a> Writer<'a> {
                         ));
                         continue;
                     }
+                    Action::BoxPart(k, member) => {
+                        let field = &self.stack.box_fields[&k][member];
+                        let ty = if ins.operands[n].starts_with('s') {
+                            "float"
+                        } else {
+                            "double"
+                        };
+                        c.body
+                            .push(format!("__stack{k}.{field} = ({ty})({});", self.arg(s, n)));
+                        continue;
+                    }
                     Action::BoxInput(ty) => {
                         // Keep the conversion at the spill and box only at
                         // the following helper. In particular, never repeat
                         // a dynamic expression at a second call site.
-                        let local = format!("__result_{:X}", ins.pc);
-                        let _ = writeln!(self.decls, "    {ty} {local};");
+                        let first = self.stack.box_joins.get(&ins.pc).copied().unwrap_or(ins.pc);
+                        let local = format!("__result_{first:X}");
+                        if first == ins.pc {
+                            let _ = writeln!(self.decls, "    {ty} {local};");
+                        }
                         c.body
                             .push(format!("{local} = unchecked(({ty})({}));", self.arg(s, n)));
                         continue;

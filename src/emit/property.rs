@@ -4,41 +4,8 @@ use super::*;
 use crate::infer::Field;
 use crate::metadata::{MethodDef, PropertyDef, TypeDef};
 
-fn properties<'a>(model: &'a Model<'_>, d: &TypeDef) -> Option<&'a [PropertyDef]> {
-    let start = d.property_start as usize;
-    model
-        .md
-        .properties
-        .get(start..start + d.property_count as usize)
-}
-
-fn property(method: &MethodDef<'_>, index: usize, props: &[PropertyDef]) -> Option<(bool, String)> {
-    if method.flags & 0x817 != 0x806 || method.generic_container != -1 {
-        return None;
-    }
-    property_row(method, index, props)
-}
-
-fn property_row(
-    method: &MethodDef<'_>,
-    index: usize,
-    props: &[PropertyDef],
-) -> Option<(bool, String)> {
-    let (set, name) = if let Some(name) = method.name.strip_prefix("get_") {
-        (false, name)
-    } else {
-        (true, method.name.strip_prefix("set_")?)
-    };
-    let index = i32::try_from(index).ok()?;
-    if name.is_empty()
-        || !props
-            .iter()
-            .any(|p| p.name == name && (if set { p.set } else { p.get }) == index)
-    {
-        return None;
-    }
-    Some((set, ident(name)))
-}
+pub(super) use crate::semantic::accessors::property_lanes;
+use crate::semantic::accessors::{properties, property, property_row};
 
 // A final virtual method (e.g. an implicit interface implementation)
 // cannot dispatch to an override. Ordinary virtual calls need slot proof.
@@ -76,140 +43,6 @@ pub(super) fn writable_lanes(m: &Model<'_>, ty: i32, scalar_lanes: bool) -> Opti
         }
         property_lanes(m, ty, true)
     })
-}
-
-pub(super) fn property_lanes(m: &Model<'_>, ty: i32, write: bool) -> Option<Vec<String>> {
-    let (bits, count) = m.hfa(ty)?;
-    let t = m.info(ty as u32)?;
-    let owner = t.definition?;
-    let d = m.md.types.get(owner as usize)?;
-    let bytes = bits / 8;
-    if t.kind != 0x11
-        || d.flags & 0x1f != 9
-        || d.generic_container != -1
-        || d.property_count < u32::from(count)
-        || d.property_count > 128
-        || d.field_count > 128
-        || m.boxed_size(owner)? != 16 + u32::from(bytes * count)
-    {
-        return None;
-    }
-    // Neither a getter nor a setter should trigger strict type
-    // initialization. An initializer must additionally bypass user code.
-    let methods =
-        m.md.methods
-            .get(d.method_start as usize..d.method_start.checked_add(d.method_count)? as usize)?;
-    if methods.iter().any(|f| match f.name.as_ref() {
-        ".ctor" => write && f.parameters.is_empty(),
-        ".cctor" => d.flags & 0x0010_0000 == 0 || f.flags & 16 == 0 || !f.parameters.is_empty(),
-        _ => false,
-    }) {
-        return None;
-    }
-    let kind = if bits == 32 { 12 } else { 13 };
-    let mut n = 0u8;
-    for i in 0..d.field_count {
-        let f = m.md.fields.get(d.field_start.checked_add(i)? as usize)?;
-        let ft = m.info(f.type_index as u32)?;
-        if ft.attributes & 0x50 != 0 {
-            continue;
-        }
-        if ft.by_ref
-            || ft.kind != kind
-            || write && ft.attributes & 0x20 != 0
-            || n >= count
-            || m.native.field_offset(owner, i)? != 16 + i32::from(bytes * n)
-        {
-            return None;
-        }
-        n += 1;
-    }
-    if n != count {
-        return None;
-    }
-    let props = properties(m, d)?;
-    let mut lanes = vec![None; usize::from(count)];
-    for p in props {
-        let Ok(g) = u32::try_from(p.get) else {
-            continue;
-        };
-        if g >= d.method_count {
-            continue;
-        }
-        let id = d.method_start.checked_add(g)? as usize;
-        let f = m.md.methods.get(id)?;
-        if f.declaring_type != owner
-            || f.flags & 0x440 != 0
-            || f.impl_flags & 0x20 != 0
-            || !f.parameters.is_empty()
-        {
-            continue;
-        }
-        let Some((false, name)) = property(f, g as usize, props) else {
-            continue;
-        };
-        if name != p.name || props.iter().filter(|q| q.name == p.name).count() != 1 {
-            continue;
-        }
-        let ret = m.info(f.return_type as u32)?;
-        if ret.by_ref || ret.kind != kind {
-            continue;
-        }
-        let Some(pc) = m.addresses.get(id).copied().flatten() else {
-            continue;
-        };
-        let Some(code) = m.native.bytes_at(pc, 8) else {
-            continue;
-        };
-        let load = u32::from_le_bytes(code.get(..4)?.try_into().ok()?);
-        let expected = if bits == 32 { 0xbd40_0000 } else { 0xfd40_0000 };
-        if load & !0x003f_fc00 != expected || code[4..] != 0xd65f_03c0u32.to_le_bytes() {
-            continue;
-        }
-        if write {
-            let Ok(set) = u32::try_from(p.set) else {
-                continue;
-            };
-            if set >= d.method_count {
-                continue;
-            }
-            let setter = d.method_start.checked_add(set)? as usize;
-            let method = m.md.methods.get(setter)?;
-            let [param] = method.parameters.as_slice() else {
-                continue;
-            };
-            let arg = m.info(param.type_index as u32)?;
-            let ret = m.info(method.return_type as u32)?;
-            if method.declaring_type != owner
-                || method.flags & 0x440 != 0
-                || method.impl_flags & 0x20 != 0
-                || arg.by_ref
-                || arg.kind != kind
-                || ret.kind != 1
-                || ret.by_ref
-                || property(method, set as usize, props) != Some((true, name.clone()))
-            {
-                continue;
-            }
-            let Some(pc) = m.addresses.get(setter).copied().flatten() else {
-                continue;
-            };
-            // Same base, offset, precision and lane register as the
-            // getter, differing only in the direction of the transfer.
-            let store = load & !(1 << 22);
-            let body = (u64::from(store) | 0xd65f_03c0_0000_0000).to_le_bytes();
-            if m.native.bytes_at(pc, 8) != Some(&body[..]) {
-                continue;
-            }
-        }
-        if let Some(slot) = lanes.get_mut(((load >> 10) & 4095) as usize) {
-            slot.get_or_insert(name);
-            if lanes.iter().all(Option::is_some) {
-                break;
-            }
-        }
-    }
-    lanes.into_iter().collect()
 }
 
 pub(super) fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
@@ -638,6 +471,36 @@ impl Writer<'_> {
             }
         } else if m.flags & 16 != 0 {
             exact::public_type(d)?
+        } else if info.kind == 0x11
+            && !set
+            && args.is_empty()
+            && self.g.steps.get(self.at)?.ins.pc == s.ins.pc
+            && let Some(place) = crate::semantic::array::Receiver::prove(
+                model,
+                self.g,
+                &self.analysis,
+                &self.argument_types,
+                self.at,
+                m.declaring_type,
+            )
+        {
+            let value = |id: Id| {
+                self.values
+                    .get(id as usize)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| guarded(v))
+            };
+            let base = value(place.base)?;
+            let index = match place.index {
+                Some((id, sign)) => format!(
+                    "unchecked(({})({}))",
+                    if sign { "int" } else { "uint" },
+                    value(id)?
+                ),
+                None => "0".to_owned(),
+            };
+            let owner = exact::public_type(d)?;
+            format!("(({owner}[])(object){base})[{index}]")
         } else if info.kind == 0x11
             && (matches!(
                 self.stack.action(s.ins.pc, 0),
@@ -1111,6 +974,14 @@ mod tests {
         assert!(m.hfa_members(0).is_none());
         assert_eq!(readable_lanes(&m, 0).unwrap(), ["Front", "Back"]);
         assert!(m.writable_hfa_members(0, true).is_none());
+        let access = |m: &Model<'_>, off, size, write| {
+            crate::semantic::accessors::lane(m, 0, off, size, write)
+        };
+        assert_eq!(access(&m, 20, 4, false).as_deref(), Some("Back"));
+        assert_eq!(access(&m, 18, 4, false), None);
+        assert_eq!(access(&m, 16, 8, false), None);
+        assert_eq!(access(&m, 20, 4, true), None);
+        assert_eq!(access(&m, 12, 4, false), None);
         for bad in [
             None,
             Some(0x4100),
@@ -1142,6 +1013,7 @@ mod tests {
         }
         m.addresses.extend([Some(0x4130), Some(0x4138)]);
         assert_eq!(writable_lanes(&m, 0, true).unwrap(), ["Front", "Back"]);
+        assert_eq!(access(&m, 16, 4, true).as_deref(), Some("Front"));
         assert!(writable_lanes(&m, 0, false).is_none());
         for bad in [None, Some(0x4130), Some(0x4108), Some(0x4140), Some(0x4148)] {
             m.addresses[3] = bad;

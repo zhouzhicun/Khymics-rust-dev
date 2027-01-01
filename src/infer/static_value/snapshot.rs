@@ -151,9 +151,35 @@ fn scalar_consumers(a: &Analysis, g: &Graph, m: &Model<'_>, method: usize) -> Ha
             Flow::CallIndirect | Flow::JumpIndirect => {}
             _ => continue,
         }
-        let Some((sig, _)) = a.specialized.get(&s.ins.pc) else {
+        // A spill later in the signature does not invalidate earlier HFA
+        // registers. Conversely, an open argument that might occupy FP
+        // lanes invalidates every subsequent position in the signature.
+        let specialized = a.specialized.get(&s.ins.pc).map(|(sig, _)| sig);
+        let direct = match s.ins.flow {
+            Flow::Call(pc) | Flow::Jump(pc) if !m.helpers.contains_key(&pc) => m.unique(pc),
+            _ => None,
+        };
+        let bound = direct
+            .or_else(|| a.calls.get(&s.ins.pc).copied())
+            .and_then(|i| m.md.methods.get(i));
+        let Some(sig) = specialized.or(bound) else {
             continue;
         };
+        if specialized.is_none()
+            && !sig.parameters.iter().all(|p| {
+                let ty = p.type_index;
+                m.info(ty as u32).is_some_and(|t| {
+                    t.by_ref
+                        || reference(m, t)
+                        || matches!(t.kind, 2..=13 | 0x18 | 0x19)
+                        || m.hfa(ty).is_some()
+                        || crate::layout::method_reference(m, sig.generic_container, t)
+                            == Some(true)
+                })
+            })
+        {
+            continue;
+        }
         m.layout(sig, |i, r| {
             let ty = sig.parameters[i].type_index;
             if !(V0..V0 + 8).contains(&r) || m.info(ty as u32).is_none_or(|v| v.by_ref) {

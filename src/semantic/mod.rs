@@ -1,10 +1,16 @@
 //! Typed operations over the refined SSA graph. A call's class operand
 //! is part of the operation, not an expression that needs a C# local.
 //! Keep machine identities so unclaimed uses and effects stay observable.
+pub(crate) mod accessors;
+pub(crate) mod aggregate;
+pub(crate) mod array;
 mod class_call;
 pub(crate) use class_call::{ClassCall, ClassOp, Metadata};
 pub(crate) mod memory;
+pub(crate) mod preservation;
 mod primitive;
+pub(crate) mod transfer;
+pub(crate) mod unbox;
 pub(crate) use primitive::Primitive;
 
 use crate::graph::{Id, Reg, Step, V0};

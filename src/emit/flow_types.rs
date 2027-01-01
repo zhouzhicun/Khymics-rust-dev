@@ -281,7 +281,16 @@ impl MemoryTypes<'_, '_> {
                     m.native.type_at(a.array_element_address(m, base)?)?
                 }
                 None => {
-                    m.info(a.static_leaf(m, s, n, bytes, self.caller, self.facts)?.2.ty as u32)?
+                    // A validated array projection constrains both the loaded
+                    // lane and a producer written back through that lane.
+                    if operand.starts_with(['s', 'd'])
+                        && let Some(crate::infer::ScalarPath::Array { field, .. }) =
+                            a.scalar_path(m, s, n, bytes, None)
+                    {
+                        m.info(field.ty as u32)?
+                    } else {
+                        m.info(a.static_leaf(m, s, n, bytes, self.caller, self.facts)?.2.ty as u32)?
+                    }
                 }
                 _ => return None,
             }

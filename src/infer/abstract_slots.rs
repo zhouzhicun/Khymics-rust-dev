@@ -1194,6 +1194,9 @@ mod tests {
             input.elf[0x6ba] = 2;
         }
         let mut m = hierarchy(&input);
+        if !boolean {
+            m.md.methods[0].return_type = 0;
+        }
         m.md.types[0].declaring_type = -1;
         m.md.types[0].flags = if sealed { 0x101 } else { 1 };
         let data = words
@@ -1226,12 +1229,95 @@ mod tests {
         let stack = stack::Plan::new(&g, |_| Some(0));
         let mut plan = lookup::LookupPlan::default();
         let mut casts = a.project_casts(&g, &m, &facts, &stack, &mut plan, 0);
+        a.project_shared_tests(&g, &m, &facts, &mut plan, 0, &mut casts);
+        if !plan.fallthrough.is_empty() {
+            assert!(plan.redirect.is_empty());
+            assert!(plan.skip.iter().all(|x| !*x));
+            assert!(plan.fallthrough[1]); // remove only the redundant null edge
+            return casts
+                .into_values()
+                .find(|v| matches!(v.destination, CastDestination::Hierarchy { .. }))
+                .map(|v| v.destination);
+        }
         let result = casts.remove(&0)?;
         assert_eq!(plan.redirect.get(&0), Some(&(g.blocks.len() - 1)));
         if let CastDestination::As(phi) = result.destination {
             assert_eq!(a.ty(phi), Some(0));
         }
         Some(result.destination)
+    }
+
+    #[test]
+    fn shared_hierarchy_retains_the_unrelated_null_path_and_both_comparison_results() {
+        // cbz x2,fail; cbz x0,fail; ... b.hs,table; fail: mov x0,xzr; ret;
+        // table: ... cmp; csel x0,x0,xzr,eq; b ret
+        let seq = [
+            0xb4000102, 0xb40000e0, 0xf9400009, 0xf9400028, 0x3944c12b, 0x3944c10a, 0x6b0a017f,
+            0x54000062, 0xaa1f03e0, 0xd65f03c0, 0xf9406529, 0x8b0a0d29, 0xf85f8129, 0xeb08013f,
+            0x9a9f0000, 0x17fffffa,
+        ];
+        let check = |words: &[u32]| {
+            matches!(
+                projection(words, false, false, true),
+                Some(CastDestination::Hierarchy {
+                    positive: true,
+                    selected: Some(_)
+                })
+            )
+        };
+        assert!(check(&seq));
+        for (i, op) in [
+            (1, 0x340000e0),
+            (1, 0xb4000100),
+            (2, 0xf9400029),
+            (4, 0x3944bd2b),
+            (7, 0x54000063),
+            (8, 0xaa0103e0),
+            (10, 0xf9406129),
+            (11, 0x8b0b0d29),
+            (12, 0xf85f0129),
+            (13, 0xeb01013f),
+            (14, 0x9a9f0020),
+            (14, 0x9a9f1000),
+        ] {
+            let mut bad = seq;
+            bad[i] = op;
+            assert!(!check(&bad), "{i}: {op:x}");
+        }
+        let mut branch = seq[..14].to_vec();
+        // b.ne fail; mov w0,#1; b ret
+        branch.extend([0x54ffff41, 0x52800020, 0x17fffff9]);
+        let test = |words: &[u32]| {
+            matches!(
+                projection(words, false, true, true),
+                Some(CastDestination::Hierarchy {
+                    positive: true,
+                    selected: None
+                })
+            )
+        };
+        assert!(test(&branch));
+        for (i, op) in [(14, 0x54ffff40), (14, 0x54ffff61), (15, 0xaa0903e0)] {
+            let mut bad = branch.clone();
+            bad[i] = op;
+            assert!(!test(&bad), "{i}: {op:x}");
+        }
+        assert!(projection(&branch, false, true, false).is_none());
+        assert!(projection(&seq, false, true, true).is_none()); // incompatible method result
+
+        // A B.LO instead of B.HS reverses the test. Success now falls through.
+        let mut lower = vec![0xb40001e2, 0xb40001c0];
+        lower.extend_from_slice(&seq[2..7]);
+        lower.push(0x54000103);
+        lower.extend_from_slice(&seq[10..14]);
+        lower.extend([0x54000061, 0x52800020, 0x14000002, 0xaa1f03e0, 0xd65f03c0]);
+        assert!(matches!(
+            projection(&lower, false, true, true),
+            Some(CastDestination::Hierarchy {
+                positive: false,
+                selected: None
+            })
+        ));
     }
 
     #[test]

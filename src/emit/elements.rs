@@ -14,7 +14,16 @@ impl Writer<'_> {
             self.scalar_text(s, n, bytes, None)?
         };
         if s.ins.op == Op::Load {
-            self.assign(s, reg(s.ins.operands.get(n)?)?, text, true, c);
+            // A scalar array path has already identified a full floating
+            // field or its verified accessor. Keep the load at this PC.
+            let operand = s.ins.operands.get(n)?;
+            let r = reg(operand)?;
+            let known = match bytes {
+                4 if operand.starts_with('s') => self.local_type(s, r, 12, Some((operand, bytes))),
+                8 if operand.starts_with('d') => self.local_type(s, r, 13, Some((operand, bytes))),
+                _ => None,
+            };
+            self.assign_value(s, r, text, Some(known.unwrap_or("dynamic")), c);
         } else {
             c.body.push(text);
         }
@@ -44,6 +53,8 @@ impl Writer<'_> {
                 base,
                 ty,
                 field,
+                property,
+                shape,
                 index,
                 delta,
             } => {
@@ -72,11 +83,17 @@ impl Writer<'_> {
                 };
                 // Both the array and the index must be statically typed. A
                 // dynamic index can box the element and lose a field write.
-                let field_name = &m.md.fields.get(field.number)?.name;
-                format!(
-                    "(({name}[])(object){})[{subscript}].{field_name}",
-                    value(base)?
-                )
+                let field_name = property
+                    .as_deref()
+                    .unwrap_or(&m.md.fields.get(field.number)?.name);
+                if let Some(id) = shape {
+                    format!("{}.{field_name}", super::rectangular::first_row(id, delta))
+                } else {
+                    format!(
+                        "(({name}[])(object){})[{subscript}].{field_name}",
+                        value(base)?
+                    )
+                }
             }
         };
         if s.ins.op == Op::Load {
@@ -243,73 +260,20 @@ impl Writer<'_> {
     /// Fold a signed/unsigned 32-bit index times an exact element stride
     /// only if every use of the address can be rendered at its original PC.
     pub(super) fn scaled_array(&mut self, op: &Step, rest: &[Step]) -> Option<()> {
-        let narrow = match op.ins.word & 0xffe08000 {
-            0x9b200000 => Some(true),
-            0x9ba00000 => Some(false),
-            0x9b000000 => None,
-            _ => return None,
-        };
         let r = reg(op.ins.operands.first()?)?;
         let dst = op.written(r)?;
         let remaining = self.g.uses[dst as usize];
         if !(1..=8).contains(&remaining) {
             return None;
         }
-        let source = |n: usize| op.read(reg(op.ins.operands.get(n)?)?);
-        let base = self.analysis.root(source(3)?);
-        let info = self.model.info(self.analysis.ty(base)? as u32)?;
-        if info.kind != 0x1d || info.by_ref {
-            return None;
-        }
-        let stride = crate::layout::width(self.model, self.model.native.type_at(info.data)?)?;
-        let constant = |id| {
-            self.g.steps[..self.at]
-                .iter()
-                .rev()
-                .take(128)
-                .find(|step| step.outputs.iter().any(|&(_, out)| out == id))
-                .is_some_and(|s| {
-                    s.ins.word & 0x7fe00000 == 0x52800000
-                        && i64::from((s.ins.word >> 5) & 65535) == stride
-                })
-        };
-        let (x, y) = (source(1)?, source(2)?);
-        let idx = if constant(y) {
-            x
-        } else if constant(x) {
-            y
-        } else {
-            return None;
-        };
-        // MADD X consumes the high word too. Require the actual defining
-        // instruction to prove the W->X extension, even across blocks.
-        let (idx, signed) = if let Some(sign) = narrow {
-            (idx, sign)
-        } else {
-            let def = self.g.steps[..self.at]
-                .iter()
-                .rev()
-                .take(128)
-                .find(|s| s.outputs.iter().any(|&(_, out)| out == idx))?;
-            let extended = extended_index(def, idx)?;
-            // Extension proves the register width, not that a managed
-            // boolean, reference, or floating value can be cast to an index.
-            let src = self.analysis.root(extended.0);
-            if let Some(ty) = self
-                .argument_types
-                .get(src as usize)
-                .copied()
-                .flatten()
-                .or_else(|| self.analysis.ty(src))
-            {
-                let source = self.model.info(ty as u32)?;
-                if source.by_ref || !matches!(source.kind, 3..=11) {
-                    return None;
-                }
-            }
-            extended
-        };
-        let product = Some((base, idx, signed, stride));
+        let p = crate::semantic::array::Product::prove(
+            self.model,
+            self.g,
+            &self.analysis,
+            &self.argument_types,
+            self.at,
+        )?;
+        let product = Some((p.base, p.index, p.signed, p.stride));
         let mut plan = Vec::new();
         let mut seen = 0;
         for s in rest.iter().take(48) {
@@ -337,52 +301,5 @@ impl Writer<'_> {
             }
         }
         None
-    }
-}
-
-// SXTW and MOV Wd,Wn are the signed and zero-extended variants of a
-// 32-bit subscript. A shift, a 64-bit move, or another definition fails.
-fn extended_index(def: &Step, dst: Id) -> Option<(Id, bool)> {
-    let w = def.ins.word;
-    let r = (w & 31) as Reg;
-    if r == 31 || def.written(r)? != dst {
-        return None;
-    }
-    let (src, signed) = if w & 0xffff_fc00 == 0x9340_7c00 {
-        ((w >> 5) & 31, true)
-    } else if w & 0xffe0_ffe0 == 0x2a00_03e0 {
-        ((w >> 16) & 31, false)
-    } else {
-        return None;
-    };
-    if src == 31 {
-        return None;
-    }
-    Some((def.read(src as Reg)?, signed))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn full_register_index_needs_exact_extension_and_ssa_definition() {
-        for (word, expected) in [
-            (0x93407d4au32, Some((10, true))),
-            (0x2a1403e8, Some((20, false))),
-            (0xaa1403e8, None), // unproven upper word
-            (0x2a1407e8, None), // shifted
-            (0x9340794a, None), // 31-bit extraction
-            (0x2a1f03e8, None),
-        ] {
-            let bytes = [word, 0xd65f03c0]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>();
-            let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
-            let d = &g.steps[0];
-            let id = d.written((word & 31) as Reg).unwrap();
-            assert_eq!(extended_index(d, id), expected);
-            assert_eq!(extended_index(d, id + 1), None);
-        }
     }
 }

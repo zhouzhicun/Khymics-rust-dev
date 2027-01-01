@@ -137,9 +137,6 @@ impl Writer<'_> {
         {
             return None;
         }
-        let declared =
-            m.md.fields
-                .get(d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize)?;
         let resolve = |i| {
             let offset = if mem.index.is_some() {
                 i64::try_from(self.constants.stored_bits(select, i)?).ok()?
@@ -151,21 +148,32 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                // Only an exact ADD Xd, Xn, #imm from the receiver.
-                // Using the SSA identity rules out aliases and phis.
                 let p = self.g.steps[..self.at]
                     .iter()
                     .rev()
-                    .take(32)
+                    .take(64)
                     .find(|p| p.written(input) == Some(source))?;
-                if p.ins.word & 0xffc0_0000 != 0x9100_0000
-                    || self.analysis.root(p.read(((p.ins.word >> 5) & 31) as u8)?) != 0
-                {
+                let address = crate::semantic::memory::Address::derived(p, input)?;
+                if self.analysis.root(address.root) != 0 {
                     return None;
                 }
-                i64::from((p.ins.word >> 10) & 4095).checked_add(mem.offset)?
+                address.plus(mem.offset)?.offset
             };
-            let (f, nested) = self.analysis.selected_field(m, offset, bytes)?;
+            let (d, f, nested) =
+                if let Some((f, nested)) = self.analysis.selected_field(m, offset, bytes) {
+                    (d, f, nested)
+                } else {
+                    let p = crate::semantic::memory::Address::plain(0)
+                        .plus(offset)?
+                        .lane(bytes, 0)?;
+                    let (owner, f) = crate::semantic::aggregate::inherited_reference(m, ty, p)?;
+                    let d = m.md.types.get(m.info(owner as u32)?.definition? as usize)?;
+                    (d, f, None)
+                };
+            let declared = m
+                .md
+                .fields
+                .get(d.field_start as usize..d.field_start.checked_add(d.field_count)? as usize)?;
             let field = declared.get(f.number.checked_sub(d.field_start as usize)?)?;
             if field.type_index != f.ty || m.info(f.ty as u32)?.attributes & 0x50 != 0 {
                 return None;
@@ -358,6 +366,21 @@ mod tests {
             bad[4] = word;
             let text = example(&bad, 8, 1, 20);
             assert!(!text.contains("? this.b : this.a"), "{text}");
+        }
+    }
+
+    #[test]
+    fn updated_address_is_distinct_from_the_loaded_field() {
+        // mov x9,x0; ldr w2,[x9,#20]!; add x8,x0,#16; cmp w1,#0
+        let words = [
+            0xaa0003e9, 0xb8414d22, 0x91004008, 0x7100003f, 0x9a880128, 0xb9400100, 0xd65f03c0,
+        ];
+        let good = example(&words, 8, 1, 20);
+        assert!(good.contains("? this.b : this.a"), "{good}");
+        for op in [0xb8414d29, 0xb8414922, 0xb8415d22, 0xb9401522] {
+            let mut bad = words;
+            bad[1] = op;
+            assert!(!example(&bad, 8, 1, 20).contains("? this.b : this.a"));
         }
     }
 

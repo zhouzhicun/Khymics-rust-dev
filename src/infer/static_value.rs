@@ -1,6 +1,7 @@
-//! Inlined public accessors of private, readonly, flat floating-point values.
+//! Inlined public getters of private static scalars and readonly floating-point aggregates.
 //! A compatible signature alone does not authorize a private field read.
 mod outlined;
+mod scalar;
 mod snapshot;
 use super::*;
 use crate::guard::class::pointer;
@@ -19,15 +20,15 @@ struct Getter {
 pub(crate) struct StaticGetters(OnceLock<HashMap<u32, OnceLock<Vec<Getter>>>>);
 
 impl StaticGetters {
-    fn lookup(&self, m: &Model<'_>, owner: u32, slot: u64, offset: i64) -> Option<usize> {
+    fn entries(&self, m: &Model<'_>, owner: u32) -> Option<&[Getter]> {
         let index = self.0.get_or_init(|| {
             m.md.types
                 .iter()
                 .enumerate()
                 .filter(|(_, d)| {
                     d.property_count != 0
-                        && d.bitfield & 3 == 1
-                        && d.flags & 0x10003f == 0x100009
+                        && ((d.bitfield & 3 == 1 && d.flags & 0x10003f == 0x100009)
+                            || scalar::owner(d))
                         && d.generic_container == -1
                 })
                 .map(|(i, _)| (i as u32, OnceLock::new()))
@@ -35,7 +36,9 @@ impl StaticGetters {
         });
         let entries = index.get(&owner)?.get_or_init(|| {
             let d = m.typedef(owner);
-            if d.property_count > 256 || m.hfa_members(d.byval_type).is_none() {
+            if d.property_count > 256
+                || (!scalar::owner(d) && m.hfa_members(d.byval_type).is_none())
+            {
                 return Vec::new();
             }
             let start = d.property_start as usize;
@@ -43,7 +46,11 @@ impl StaticGetters {
                 .filter_map(|p| getter(m, owner, p))
                 .collect()
         });
-        let mut matches = entries
+        Some(entries)
+    }
+    fn lookup(&self, m: &Model<'_>, owner: u32, slot: u64, offset: i64) -> Option<usize> {
+        let mut matches = self
+            .entries(m, owner)?
             .iter()
             .filter(|e| e.slot == slot && e.offset == offset);
         let property = matches.next()?.property;
@@ -56,7 +63,7 @@ fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
     let p = m.md.properties.get(property)?;
     if p.get < 0
         || p.get as u32 >= d.method_count
-        || p.set >= 0
+        || p.set >= 0 && !scalar::owner(d)
         || p.name.is_empty()
         || crate::model::ident(&p.name) != p.name
     {
@@ -66,6 +73,7 @@ fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
     let f = m.md.methods.get(id)?;
     if f.declaring_type != owner
         || f.flags & 0xc57 != 0x816
+        || f.impl_flags & 0x20 != 0
         || f.generic_container != -1
         || !f.parameters.is_empty()
         || f.name.strip_prefix("get_") != Some(&p.name)
@@ -73,7 +81,9 @@ fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
         return None;
     }
     let result = m.info(f.return_type as u32)?;
-    if result.kind != 0x11 || result.definition != Some(owner) || result.by_ref {
+    if result.by_ref
+        || (!scalar::owner(d) && (result.kind != 0x11 || result.definition != Some(owner)))
+    {
         return None;
     }
     let data = m.body_with_frame(id, 24).ok()?;
@@ -86,11 +96,20 @@ fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
     {
         return None;
     }
-    let (bits, lanes) = m.hfa(f.return_type)?;
-    if !(2..=4).contains(&lanes) || !matches!(bits, 32 | 64) {
-        return None;
-    }
-    let g = Graph::build(start, bytes, |_| 1, ((1 << lanes) - 1) << 32).ok()?;
+    let (shape, returns) = if scalar::owner(d) {
+        let (_, reg) = scalar::shape(result.kind)?;
+        (GetterShape::Scalar(result.kind), 1u128 << reg)
+    } else {
+        let (bits, lanes) = m.hfa(f.return_type)?;
+        if !(2..=4).contains(&lanes) || !matches!(bits, 32 | 64) {
+            return None;
+        }
+        (
+            GetterShape::Aggregate(bits, lanes),
+            ((1 << lanes) - 1) << 32,
+        )
+    };
+    let g = Graph::build(start, bytes, |_| 1, returns).ok()?;
     if g.steps.len() * 4 != bytes.len()
         || g.steps
             .iter()
@@ -103,7 +122,7 @@ fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
     if crate::guard::detect(&g, m, &facts, &crate::stack::Plan::default())?.count != 1 {
         return None;
     }
-    let (klass, offset) = body(&g, statics_offset(m.md.version)?, bits, lanes, |addr| {
+    let (klass, offset) = body(&g, statics_offset(m.md.version)?, shape, |addr| {
         m.native.bss_flag(addr)
     })?;
     if facts.classes.get(&klass) != Some(&d.byval_type) {
@@ -117,14 +136,18 @@ fn getter(m: &Model<'_>, owner: u32, property: usize) -> Option<Getter> {
     })
 }
 
+enum GetterShape {
+    Scalar(u8),
+    Aggregate(u8, u8),
+}
+
 // Account for every instruction, including callee-saved registers and
 // both paths of the single metadata publication. The call must initialize
 // the very slot that is later dereferenced, not another slot of the same type.
 fn body(
     g: &Graph,
     storage: i64,
-    bits: u8,
-    lanes: u8,
+    shape: GetterShape,
     bss: impl Fn(u64) -> bool,
 ) -> Option<(Id, i64)> {
     let [entry, init, join] = g.blocks.as_slice() else {
@@ -186,7 +209,14 @@ fn body(
     {
         return None;
     }
-    Some((klass, result(values, more, ptr, bits, lanes)?))
+    let off = match shape {
+        GetterShape::Scalar(kind) if more.is_empty() && scalar::returns(values, kind) => {
+            scalar::offset(values, ptr, scalar::shape(kind)?.0)?
+        }
+        GetterShape::Scalar(_) => return None,
+        GetterShape::Aggregate(bits, lanes) => result(values, more, ptr, bits, lanes)?,
+    };
+    Some((klass, off))
 }
 
 fn result(values: &Step, more: &[Step], ptr: Id, bits: u8, lanes: u8) -> Option<i64> {

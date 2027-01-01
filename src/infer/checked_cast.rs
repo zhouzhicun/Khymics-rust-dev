@@ -2,6 +2,7 @@
 //! A separate rendering pass replaces private checks with managed casts.
 mod inline;
 mod instance;
+mod shared;
 use super::*;
 use crate::graph::MEM;
 
@@ -395,6 +396,11 @@ pub(crate) enum Destination {
     TailReceiver,
     Merge(Id),
     Guard,
+    Hierarchy {
+        positive: bool,
+        selected: Option<Id>,
+    },
+    HierarchySkip,
     As(Id),
     Is(Id),
 }

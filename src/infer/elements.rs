@@ -8,6 +8,8 @@ pub(crate) enum ScalarPath {
         base: Id,
         ty: i32,
         field: Field,
+        property: Option<String>,
+        shape: Option<Id>,
         index: Option<(Id, Option<bool>)>,
         delta: i64,
     },
@@ -95,15 +97,21 @@ impl Analysis {
         }
         let integer_bits = s.ins.op == Op::Store
             && (bytes == 4 && op.starts_with('w') || bytes == 8 && op.starts_with('x'));
-        if t.kind != 0x1d
-            || a.offset < 32
+        let address = match t.kind {
+            0x1d => t.data,
+            0x14 if product.is_none() && a.index.is_none() => {
+                self.dimensions.column(s.ins.pc, base, 0)?.1
+            }
+            _ => return None,
+        };
+        if a.offset < 32
             || !(integer_bits
                 || bytes == 4 && op.starts_with('s')
                 || bytes == 8 && op.starts_with('d'))
         {
             return None;
         }
-        let elem = m.native.type_at(t.data)?;
+        let elem = m.native.type_at(address)?;
         if elem.by_ref
             || !matches!(elem.kind, 0x11 | 0x15)
             || !crate::layout::closed_element(m, elem)
@@ -180,16 +188,34 @@ impl Analysis {
         let leaf = m.info(field.ty as u32)?;
         if field.offset != 16 + offset
             || field.width != bytes
-            || attr & 7 != 6
             || s.ins.op == Op::Store && attr & 0x20 != 0
             || leaf.by_ref
             || !matches!((leaf.kind, bytes), (12, 4) | (13, 8))
-            || declared.name.is_empty()
-            || crate::model::ident(&declared.name) != declared.name
         {
             return None;
         }
+        let property = if attr & 7 == 6
+            && !declared.name.is_empty()
+            && crate::model::ident(&declared.name) == declared.name
+        {
+            None
+        } else {
+            Some(crate::semantic::accessors::lane(
+                m,
+                ty,
+                field.offset,
+                bytes,
+                s.ins.op == Op::Store,
+            )?)
+        };
+        let shape = if t.kind == 0x14 {
+            Some(self.dimensions.column(s.ins.pc, base, payload / stride)?.0)
+        } else {
+            None
+        };
         Some(ScalarPath::Array {
+            shape,
+            property,
             base,
             ty,
             field,

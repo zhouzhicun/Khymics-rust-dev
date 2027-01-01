@@ -87,6 +87,12 @@ pub(super) fn managed_bytes(
             return None;
         }
         let width = crate::layout::width(m, t)?;
+        if t.kind == 0x11
+            && matches!(width, 12 | 16 | 24 | 32)
+            && crate::layout::complete_value(m, t, width)
+        {
+            return Some(width);
+        }
         return matches!(width, 1 | 2 | 4 | 8).then_some(width);
     }
     let id = m.unique(target)?;

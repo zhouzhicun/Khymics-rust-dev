@@ -2268,3 +2268,27 @@ fn a_whole_word_record_accounts_for_its_only_card_mark() {
         assert!(s.contains(DIRTY), "{s}");
     }
 }
+
+#[test]
+fn method_variables_need_their_own_reference_constraint_for_fp_placement() {
+    let input = ref_layout_fixture();
+    let mut m = generic_class(&input);
+    let t = TypeInfo {
+        kind: 0x1e,
+        ..m.info(1).unwrap()
+    };
+    assert_ne!(method_reference(&m, 0, t), Some(true)); // class slot
+    m.md.generic_containers[0].is_method = true;
+    assert_eq!(method_reference(&m, 0, t), Some(true));
+    assert_ne!(method_reference(&m, 1, t), Some(true));
+    assert_ne!(
+        method_reference(&m, 0, TypeInfo { kind: 0x13, ..t }),
+        Some(true)
+    );
+    m.md.types[1].flags |= 0x20;
+    assert_ne!(method_reference(&m, 0, t), Some(true)); // interface alone
+    m.md.generic_parameters[0].flags = 4;
+    assert_eq!(method_reference(&m, 0, t), Some(true));
+    m.md.generic_parameters[0].flags |= 8;
+    assert_ne!(method_reference(&m, 0, t), Some(true));
+}

@@ -206,6 +206,40 @@ fn record_name(m: &Model<'_>, ty: i32) -> Option<String> {
 }
 
 impl Writer<'_> {
+    // Register contents may be overwritten after the load. Materialize
+    // each complete record at the load PC, write only at the store PC.
+    fn field_record_copy(&mut self, load: &Step, store: &Step, id: Id, c: &mut Code) -> Option<()> {
+        let m = self.model;
+        let src = self.analysis.span(m, load, 0, 16)?;
+        let dst = self.analysis.span(m, store, 0, 16)?;
+        crate::semantic::aggregate::record_copy(m, &src, &dst)?;
+        let mut writes = Vec::new();
+        let mut reads = Vec::new();
+        for (i, (a, b)) in src.fields.iter().zip(&dst.fields).enumerate() {
+            let (from, ty) = self.record_member(a, false)?;
+            let (to, _) = self.record_member(b, true)?;
+            let name = m.closed_type(ty)?;
+            let local = format!("__record{id}_{i}");
+            reads.push((name, local.clone(), from));
+            writes.push(format!("this.{to} = {local};"));
+        }
+        if self.field_copies.contains_key(&(store.ins.pc, 0)) {
+            return None;
+        }
+        for (name, local, from) in reads {
+            let _ = writeln!(self.decls, "    {name} {local};");
+            c.body.push(format!("{local} = this.{from};"));
+        }
+        self.field_copies.insert(
+            (store.ins.pc, 0),
+            FieldCopy {
+                text: writes.join(" "),
+                record: None,
+            },
+        );
+        Some(())
+    }
+
     // A single Q store can also initialize a complete unboxed array
     // element. Require registered identity, exact stride and field order.
     // No reference is inferred from the vector register itself.
@@ -288,6 +322,7 @@ impl Writer<'_> {
             let from = self.stack.get(&ins.pc);
             let to = self.stack.get(&store.ins.pc);
             let value = match (from, to) {
+                (None, None) => return self.field_record_copy(load, store, id, c),
                 (None, Some(_)) => {
                     let (field, _) = self.whole_record(load, 16, false)?;
                     format!("this.{field}")

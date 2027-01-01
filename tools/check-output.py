@@ -15,7 +15,7 @@ seen = set()
 # Delimiters inside strings, UTF-16 character literals and line comments
 # are data. Consume one complete character escape, never a bare quote.
 strings = re.compile(r"""(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\(?:['"\\0abfnrtv]|u[0-9a-fA-F]{4}))'|//[^\r\n]*)""")
-temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
+temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+|shape\d+)\b'
 # A snapshot has two to four primitive or named enum components.
 # Check the declaration syntax here. Type identity requires metadata.
 component = r'@?(?!\d)\w+(?:\.@?(?!\d)\w+)*'
@@ -72,7 +72,7 @@ def snapshots(code):
 # Managed ref/out stack locals and byref-like results have explicit types.
 typed_local = re.compile(
     r'^[ \t]*(?!(?:dynamic|return|throw|goto|yield)\b)'
-    r'(?:global::)?[\w@.]+(?:<[\w@.<> ,\[\]]+>)?(?:\[,*\])*[ \t]+(__(?:stack\d+|result_[0-9A-F]+));$', re.M)
+    r'(?:global::)?[\w@.]+(?:<[\w@.<> ,\[\]]+>)?(?:\[,*\])*[ \t]+(__(?:stack\d+|shape\d+|result_[0-9A-F]+))(?: = default)?;$', re.M)
 for r in rows:
     key = r['package'], r['method_index']
     if key in seen:
@@ -93,7 +93,7 @@ for r in rows:
         issues.append([key, "labels"])
     decls = re.findall(r'dynamic (' + temp + ')', code)
     decls.extend(snapshots(code))
-    if "__stack" in code or "__result_" in code:
+    if "__stack" in code or "__shape" in code or "__result_" in code:
         decls.extend(typed_local.findall(code))
     if ") __" in code:
         decls.extend(tuple_local.findall(code))

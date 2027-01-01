@@ -40,8 +40,47 @@ fn cover(mask: u64, start: i64, bytes: i64, width: i64) -> Option<u64> {
 }
 
 impl Writer<'_> {
+    fn clear_out_value(&self, ops: &[Step]) -> Option<(usize, String)> {
+        let first = ops.first()?;
+        let base = first.read(reg(&first.ins.memory.as_ref()?.base)?)?;
+        let input = self.analysis.root(base);
+        if input > 7 || self.constants.stored_bits(first, 0)? != 0 {
+            return None;
+        }
+        let m = self.model;
+        let (_, name, ty) = m
+            .params(&m.md.methods[self.id])
+            .into_iter()
+            .find(|(r, _, _)| u32::from(*r) == input)?;
+        let param = m.info(ty as u32)?;
+        if param.attributes & 3 != 2 || param.kind != 0x11 {
+            return None;
+        }
+        let t = m.info(crate::layout::referenced_struct(m, param)? as u32)?;
+        let width = crate::layout::width(m, t)?;
+        if !crate::layout::complete_value(m, t, width) {
+            return None;
+        }
+        let count = crate::semantic::aggregate::zero_fill(ops, base, width, |s, n| {
+            self.constants.stored_bits(s, n) == Some(0)
+        })?;
+        if count < 2
+            || ops[..count].iter().enumerate().any(|(i, s)| {
+                self.stack.get(&s.ins.pc).is_some()
+                    || self
+                        .constructor_steps
+                        .is_some_and(|steps| steps.contains(&(self.at + i)))
+            })
+        {
+            return None;
+        }
+        Some((count, format!("{name} = default;")))
+    }
     pub(in crate::emit) fn clear_record(&self, ops: &[Step]) -> Option<(usize, String)> {
         let first = ops.first()?;
+        if let Some(stmt) = self.clear_out_value(ops) {
+            return Some(stmt);
+        }
         let len = zero_store(first)?;
         zero_store(ops.get(1)?)?;
         let m = self.model;

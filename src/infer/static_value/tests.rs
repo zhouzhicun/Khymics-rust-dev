@@ -1,5 +1,39 @@
 use super::*;
 
+fn body(
+    g: &Graph,
+    storage: i64,
+    bits: u8,
+    lanes: u8,
+    bss: impl Fn(u64) -> bool,
+) -> Option<(Id, i64)> {
+    super::body(g, storage, GetterShape::Aggregate(bits, lanes), bss)
+}
+
+#[test]
+fn scalar_getter_requires_exact_abi_result_and_no_other_operations() {
+    for (kind, load, expected) in [
+        (8, 0xb9403140, true),  // ldr w0,[x10,#48]
+        (10, 0xf9401940, true), // ldr x0,[x10,#48]
+        (12, 0xbd403140, true),
+        (13, 0xfd401940, true),
+        (8, 0xbd403140, false), // float ABI
+        (8, 0xb9403141, false), // wrong destination
+        (8, 0xb9403160, false), // class, not storage
+        (8, 0xb9003140, false), // store
+        (8, 0xf9401940, false), // wrong width
+    ] {
+        let mut words = code(2, 32);
+        words[15] = load;
+        let check = |words: &[u32]| {
+            super::body(&graph(words), 176, GetterShape::Scalar(kind), |_| true).map(|r| r.1)
+        };
+        assert_eq!(check(&words), expected.then_some(48));
+        words.insert(16, 0x94000020);
+        assert!(check(&words).is_none());
+    }
+}
+
 fn code(lanes: u8, bits: u8) -> Vec<u32> {
     // x21 and x22 hold a slot pointer and a publication flag page.
     let mut words = vec![

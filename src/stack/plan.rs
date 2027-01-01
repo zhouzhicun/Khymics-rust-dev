@@ -1,5 +1,6 @@
 mod borrow;
 mod boxing;
+mod call_memory;
 mod closed;
 mod constructor;
 mod dynamic;
@@ -36,6 +37,7 @@ pub(crate) enum Action {
     SaveWord(usize),
     BoxInput(&'static str),
     SaveScalar(usize),
+    BoxPart(usize, usize),
     MathCall,
     MathLoad {
         pc: u64,
@@ -65,6 +67,9 @@ pub(crate) struct Plan {
     slots: HashMap<u64, i64>,
     pub(crate) scalar_input: Option<Id>,
     pub(crate) record: Option<HashMap<usize, RecordOp>>,
+    pub(crate) captures: HashMap<usize, Option<(usize, Id, i64)>>,
+    pub(crate) box_fields: HashMap<usize, Vec<String>>,
+    pub(crate) box_joins: HashMap<u64, u64>,
     pub(crate) boxed_arguments: HashMap<u64, BoxValue>,
     pub(crate) boxed_types: HashMap<Id, i32>,
     pub(crate) boxed_loads: Vec<Id>,
@@ -82,6 +87,15 @@ pub(crate) struct Plan {
     pub(crate) borrowed_loads: HashMap<Id, i32>,
 }
 impl Plan {
+    pub(crate) fn word_locals(&self) -> HashSet<usize> {
+        self.actions
+            .values()
+            .filter_map(|a| match a {
+                Action::SaveWord(k) => Some(*k),
+                _ => None,
+            })
+            .collect()
+    }
     pub(crate) fn get(&self, pc: &u64) -> Option<&i64> {
         self.slots.get(pc)
     }
@@ -556,7 +570,8 @@ impl Scan {
             && self.boxed_argument(g, plan, m, a, id, facts).is_none()
             && (!facts.default_classes.is_empty() || !facts.class_slots.is_empty())
         {
-            self.boxed_expressions(g, plan, m, a, id, facts);
+            self.boxed_expressions(g, plan, m, a, id, facts)
+                .or_else(|| self.boxed_records(g, plan, m, a, id, facts));
         }
         if !self.slots.is_empty()
             && let Some((m, a)) = managed
@@ -787,7 +802,7 @@ impl Scan {
             for (&start, slot) in self.slots.iter().rev() {
                 let extra = slot.end > end;
                 if extra
-                    && (!matches!(slot.view, b's' | b'd')
+                    && (!matches!(slot.view, b's' | b'd' | b'w')
                         || !exclusions
                             .as_ref()
                             .is_some_and(|frame| frame.disjoint(start, slot.end))

@@ -57,7 +57,40 @@ fn lengths(raw: u128) -> Option<[String; 2]> {
     ])
 }
 
+// The native index is a physical offset. A non-zero lower bound
+// must be added to obtain the corresponding managed subscript.
+pub(super) fn first_row(id: Id, column: i64) -> String {
+    let v = format!("__shape{id}");
+    let delta = if column == 0 {
+        String::new()
+    } else {
+        format!(" + {column}")
+    };
+    format!("{v}[{v}.GetLowerBound(0), {v}.GetLowerBound(1){delta}]")
+}
 impl Writer<'_> {
+    pub(super) fn dimension(&mut self, s: &Step, c: &mut Code) -> Option<()> {
+        use crate::semantic::array::dimensions::Dimension;
+        match *self.analysis.dimensions.ops.get(&s.ins.pc)? {
+            Dimension::Bounds { array, shape, ty } => {
+                let name = self.model.source_type(ty);
+                let v = guarded(self.values.get(array as usize)?);
+                let _ = writeln!(self.decls, "    {name}[,] __shape{shape};");
+                c.body.push(format!("__shape{shape} = ({name}[,])(object){v} ?? throw new System.NullReferenceException();"));
+            }
+            Dimension::Length { shape, axis } => {
+                self.assign_value(
+                    s,
+                    (s.ins.word & 31) as Reg,
+                    format!("__shape{shape}.GetLength({axis})"),
+                    Some("int"),
+                    c,
+                );
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn write_dimensions(&mut self, s: &Step, c: &mut Code) -> Option<()> {
         let call = self.g.steps.get(self.at + 1)?;
         let Flow::Call(addr) = call.ins.flow else {

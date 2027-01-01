@@ -33,7 +33,12 @@ pub(crate) fn initializers(
     analysis: &Analysis,
     method: usize,
     addresses: HashMap<Id, u32>,
-    (folded, has_entry_guard, metadata): (&HashSet<u64>, bool, &crate::semantic::Metadata),
+    (folded, has_entry_guard, metadata, stack): (
+        &HashSet<u64>,
+        bool,
+        &crate::semantic::Metadata,
+        &crate::stack::Plan,
+    ),
 ) -> Initializers {
     let caller = m.md.methods[method].declaring_type;
     let known = |pc| {
@@ -48,6 +53,7 @@ pub(crate) fn initializers(
         crate::infer::statics_offset(m.md.version),
     );
     origins.account_types(metadata.implicit_types());
+    origins.account_preserved(g, stack, known);
     let mut plan = recognize(
         g,
         facts,
@@ -327,6 +333,7 @@ struct Slot {
 #[derive(Default, Clone)]
 struct Addresses {
     has_back_edge: bool,
+    preserved: HashMap<usize, usize>,
     cyclic: HashSet<Id>,
     // A class or storage address can have several kinds of uses: an
     // ordinary field access, a barrier, a guard, or an incoming phi edge.
@@ -412,6 +419,50 @@ impl Addresses {
             }
         }
         a
+    }
+    // Project only the flag test. The emitted arm still executes the
+    // idempotent class initializer and propagates any thrown exception.
+    fn account_preserved(
+        &mut self,
+        g: &Graph,
+        stack: &crate::stack::Plan,
+        known: impl Fn(u64) -> bool,
+    ) {
+        if self.classes.is_empty() {
+            return;
+        }
+        let demand = std::cell::OnceCell::new();
+        for (index, blocks) in g.blocks.windows(3).enumerate() {
+            let [head, arm, join] = blocks else {
+                unreachable!()
+            };
+            if !(3..=32).contains(&arm.ops.len())
+                || head.edges != [join.start, arm.start]
+                || arm.edges != [join.start]
+                || arm.preds != [index]
+                || !join.phis.iter().any(|p| p.reg != MEM)
+                || !join.phis.iter().all(|p| {
+                    p.reg == MEM || (crate::graph::V0..crate::graph::V0 + 32).contains(&p.reg)
+                })
+            {
+                continue;
+            }
+            let steps = &g.steps[arm.ops.clone()];
+            let Some(call) = arm
+                .ops
+                .clone()
+                .find(|&j| matches!(g.steps[j].ins.flow,Flow::Call(pc) if known(pc)))
+            else {
+                continue;
+            };
+            if let Some(transfers) = demand
+                .get_or_init(|| crate::semantic::preservation::Demand::new(g, stack))
+                .transfers(g, stack, index, steps)
+                && transfers.len() + 1 == steps.len()
+            {
+                self.preserved.insert(index, call);
+            }
+        }
     }
     // Each typed call consumes exactly one descriptor use. Only a
     // proven canonical slot may disappear. An object header can imply
@@ -882,7 +933,7 @@ fn scan(
             || arm.edges.last() != Some(&target)
             || arm.preds != [i]
             || !arm.phis.is_empty()
-            || !(1..=6).contains(&arm.ops.len())
+            || !(1..=6).contains(&arm.ops.len()) && !a.preserved.contains_key(&i)
             || head.ops.is_empty()
             || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(target)
             || distant
@@ -910,7 +961,11 @@ fn scan(
         let Some(slot) = a.classes.get(&klass).copied().or(cycle) else {
             continue;
         };
-        let mut ops = &g.steps[arm.ops.clone()];
+        let mut ops = if let Some(&call) = a.preserved.get(&i) {
+            &g.steps[call..=call]
+        } else {
+            &g.steps[arm.ops.clone()]
+        };
         if let [copy, rest @ ..] = ops
             && copy.ins.mnemonic == "mov"
         {
@@ -938,6 +993,8 @@ fn scan(
             if cycle.is_some() || !matches!(reload, [b] if b.ins.flow == Flow::Jump(target)) {
                 continue;
             }
+        } else if cycle.is_none() && a.preserved.contains_key(&i) {
+            proof.expanded_arms.insert(i);
         } else if cycle.is_none()
             && arm.edges == [join.start]
             && a.private_reloads(g, i, slot, reload)

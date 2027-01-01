@@ -55,7 +55,17 @@ impl Writer<'_> {
         if off < 16 || off.checked_add(width)? > i64::from(m.boxed_size(f.declaring_type)?) {
             return None;
         }
-        let target = path(m, owner, off, Leaf::Exact(ty), width, store)?;
+        let target = path(m, owner, off, Leaf::Exact(ty), width, store).or_else(|| {
+            let place = crate::semantic::memory::Address::plain(0)
+                .plus(off)?
+                .lane(width, 0)?;
+            let (parent, field) =
+                crate::semantic::aggregate::inherited_record(m, owner, place, store)?;
+            if field.offset != off || field.width != width {
+                return None;
+            }
+            path(m, parent, off, Leaf::Exact(ty), width, store)
+        })?;
         let mut c = Code::default();
         c.exit = Some(if store {
             let (V0, label, _) = m.params(f).pop()? else {

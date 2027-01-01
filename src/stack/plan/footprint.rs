@@ -45,7 +45,7 @@ impl Footprint {
 
 // A known direct call can overflow the SIMD bank while leaving argument
 // registers free. A generic owner needs a concrete receiver to resolve VAR.
-fn window(m: &Model<'_>, a: &Analysis, s: &Step) -> Option<i64> {
+pub(super) fn window(m: &Model<'_>, a: &Analysis, s: &Step) -> Option<i64> {
     if let Some(width) = staged::window(m, s, a).or_else(|| packets::window(m, a, s)) {
         return Some(width);
     }
@@ -79,7 +79,7 @@ fn window(m: &Model<'_>, a: &Analysis, s: &Step) -> Option<i64> {
 // Caller copies of large structs, X8 return buffers and mutable receivers
 // remain in memory. All three need the actual unboxed width, never pointer
 // width or the distance to the next spill.
-fn record(m: &Model<'_>, s: &Step, site: Site) -> Option<i64> {
+pub(super) fn record(m: &Model<'_>, s: &Step, site: Site) -> Option<i64> {
     let Flow::Call(target) = s.ins.flow else {
         return None;
     };
@@ -136,51 +136,27 @@ impl Scan {
         a: &Analysis,
         facts: Option<&crate::usage::Facts>,
     ) -> Option<Footprint> {
-        if self.invalid
-            || self.indexed
-            || !self.pointer_slots.is_empty()
-            || self.arguments.len() > 512
-            || self.unbounded.len() > 1024
-            || !self.slots.values().any(|slot| {
-                !slot.blocked && slot.sites.len() > 1 && matches!(slot.view, b's' | b'd')
-            })
-            || self.pops.iter().any(|(s, _)| {
-                !terminal(g, s.block)
-                    || g.steps[s.i + 1..g.blocks[s.block].ops.end]
-                        .iter()
-                        .any(|step| matches!(step.ins.flow, Flow::Call(_) | Flow::CallIndirect))
-            })
-            || g.steps
-                .iter()
-                .any(|s| matches!(s.ins.op, Op::Atomic | Op::Opaque))
+        if !self.slots.values().any(|slot| {
+            !slot.blocked && slot.sites.len() > 1 && matches!(slot.view, b's' | b'd' | b'w')
+        }) || g
+            .steps
+            .iter()
+            .any(|s| matches!(s.ins.op, Op::Atomic | Op::Opaque))
         {
             return None;
         }
         let sp = self.call_sp?;
-        if sp >= 0 || sp % 16 != 0 {
-            return None;
-        }
         let mut out = Footprint {
             sp,
             ranges: Vec::new(),
         };
-        let mut bytes = self.outgoing_end.unwrap_or(sp).checked_sub(sp)?;
-        for &i in &self.unbounded {
-            bytes = bytes.max(window(m, a, &g.steps[i])?)
-        }
-        if bytes != 0 {
-            out.reserve(sp, bytes)?;
-        }
-        for &(site, offset) in &self.arguments {
-            let s = &g.steps[site.i];
-            let size = unwind::argument_bytes(g, m, site)
-                .or_else(|| unwind::managed_bytes(g, m, a, facts?, site))
-                .or_else(|| {
-                    (!a.specialized.contains_key(&s.ins.pc))
-                        .then(|| record(m, s, site))
-                        .flatten()
-                })?;
-            out.reserve(offset, size)?;
+        for effect in self.frame_calls(g, m, a, facts)?.values() {
+            for access in effect.accesses() {
+                out.reserve(
+                    access.address.offset,
+                    access.end.checked_sub(access.address.offset)?,
+                )?;
+            }
         }
         out.normalize();
         Some(out)

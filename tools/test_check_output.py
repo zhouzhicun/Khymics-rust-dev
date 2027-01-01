@@ -28,6 +28,14 @@ class CheckOutputTests(unittest.TestCase):
             self.assertEqual(result.returncode, int(bool(expected)), result.stderr)
             self.assertEqual([issue[1] for issue in json.loads(result.stdout)["issues"]], expected)
 
+    def test_aggregate_initialization_and_rectangular_bounds(self):
+        init="    global::Value __stack0 = default;\n"
+        array="    global::Value[,] __shape76;\n"
+        body="    __stack0.x = __shape76[0, 1].x;"
+        self.check(init+array+body, [])
+        for decl in [init, array, init+array+init, array+init+array, init.replace(" = default", " == default")+array]:
+            self.check(decl+body, ["temp declarations"])
+
     def test_indented_labels_in_try(self):
         body = "try {\n    goto L_AF;\n    L_AF: return;\n} catch { throw; }"
         self.check(body, [], gotos=1)

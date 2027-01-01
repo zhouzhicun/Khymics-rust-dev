@@ -61,7 +61,17 @@ pub(super) fn member(
     if start < 16 || !matches!(bytes, 1 | 2 | 4 | 8) {
         return None;
     }
-    let parent = container(fields(m, ty)?, start, bytes)?;
+    let (parent, inherited) = match container(fields(m, ty)?, start, bytes) {
+        Some(parent) => (parent, false),
+        None if !unboxed && root == 0 => {
+            let place = crate::semantic::memory::Address::plain(root)
+                .plus(start)?
+                .lane(bytes, 0)?;
+            let (_, f) = crate::semantic::aggregate::inherited_record(m, ty, place, !load)?;
+            (f, true)
+        }
+        _ => return None,
+    };
     if bytes >= parent.width || !crate::layout::closed_element(m, object) {
         return None;
     }
@@ -102,6 +112,13 @@ pub(super) fn member(
     let offset = start.checked_sub(parent.offset)?.checked_add(16)?;
     let leaf = container(fields(m, parent.ty)?, offset, bytes)?;
     let value = m.info(leaf.ty as u32)?;
+    if inherited
+        && (value.attributes & 0x57 != 6
+            || !matches!(value.kind, 12 | 13)
+            || m.writable_hfa_members(parent.ty, true).is_none())
+    {
+        return None;
+    }
     if scalar {
         let outer = m.md.fields.get(parent.number)?;
         if (root != 0 && m.info(outer.type_index as u32)?.attributes & 7 != 6)
