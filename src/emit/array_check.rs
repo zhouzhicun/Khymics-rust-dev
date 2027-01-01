@@ -164,7 +164,7 @@ impl Writer<'_> {
         );
         let result = s.written(0).expect("verified isinst result");
         self.managed_bools.insert(result);
-        self.assign(s, 0, text, true, c);
+        self.assign_value(s, 0, text, Some("bool"), c);
     }
 }
 

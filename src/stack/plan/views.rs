@@ -203,12 +203,7 @@ struct CopyEdge {
 }
 
 fn scalar_copy(step: &crate::graph::Step, views: &[View]) -> Option<CopyEdge> {
-    let w = step.ins.word;
-    if w & 0xffe0_fc00 != 0x4ea0_1c00 || (w >> 5) & 31 != (w >> 16) & 31 {
-        return None;
-    }
-    let src = step.read(V0 + ((w >> 5) & 31) as u8)?;
-    let output = step.written(V0 + (w & 31) as u8)?;
+    let (output, src) = crate::semantic::vector_copy(step)?;
     matches!(views[src as usize].produced, b's' | b'd').then_some(CopyEdge {
         output,
         input: (None, src),

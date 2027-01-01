@@ -126,6 +126,14 @@ impl<'g> Sources<'g> {
                 }
                 continue;
             }
+            if matches!(view, b's' | b'd')
+                && let Some((dst, src)) = crate::semantic::vector_copy(step)
+                && dst == id
+            {
+                edges.push((src, id));
+                todo.push(src);
+                continue;
+            }
             let dst = ins.operands.first()?;
             // AArch64 loads the native-size array length into X, then
             // stores its low word for System.Int32. Only a proven array
@@ -291,19 +299,14 @@ fn anchored(nodes: &HashSet<Id>, edges: &[(Id, Id)]) -> bool {
 // the previous X0 holds the scalar. Only retire an unshared chain of
 // full-width copies. Every other use keeps both the class and its load.
 fn box_class(
+    m: &Model<'_>,
     g: &Graph,
     site: Site,
     mut id: Id,
     facts: &crate::usage::Facts,
     removed: &mut Vec<Id>,
-) -> Option<(Option<Id>, &'static str)> {
-    let lookup = |v| {
-        facts
-            .default_classes
-            .iter()
-            .find(|&&(x, ..)| x == v)
-            .map(|&(_, base, ty)| (base, ty))
-    };
+) -> Option<(Option<Id>, Primitive)> {
+    let lookup = |v| Primitive::descriptor(m, facts, v);
     if let Some(found) = lookup(id) {
         return Some(found);
     }
@@ -441,8 +444,14 @@ impl Scan {
             }
             let begin = copied.len();
             let (class, addr) = self.box_inputs(g, m, site)?;
-            let (base, name) = box_class(g, site, class, facts, &mut copied)?;
-            let (kind, width, view) = primitive(name)?;
+            let (
+                base,
+                Primitive {
+                    kind,
+                    width,
+                    bank: view,
+                },
+            ) = box_class(m, g, site, class, facts, &mut copied)?;
             let label = match kind {
                 8 => "int",
                 9 => "uint",
@@ -590,7 +599,11 @@ impl Scan {
         let width = unwind::argument_bytes(g, m, site)?;
         let md = m.md.methods.get(m.unique(target)?)?;
         let d = m.md.types.get(md.declaring_type as usize)?;
-        let (kind, size, view) = primitive(&d.name)?;
+        let Primitive {
+            kind,
+            width: size,
+            bank: view,
+        } = Primitive::runtime(&d.name)?;
         let ty = d.byval_type;
         if width != size
             || kind == 2 // A byte-sized Boolean is not a numeric conversion.
@@ -745,6 +758,60 @@ mod tests {
         let other = m.md.methods.len();
         m.md.methods.push(large);
         (m, other)
+    }
+
+    #[test]
+    fn a_metadata_box_requires_an_exact_slot_and_an_unmodified_scalar_lane() {
+        let mut data = box_fixture();
+        data.elf[0x688..0x690].copy_from_slice(&0x000c_0000_u64.to_le_bytes());
+        let (mut m, _) = box_model(&data);
+        m.helpers
+            .insert(0x109c, Helper::new("il2cpp_value_box", 2, true));
+        let prove = |copy, store, fixed, conflict| {
+            let words = [
+                0xd10083ff, copy, // SUB SP; preserve S0 in V8
+                0x34000041, 0xd503201f, // join after a conditional
+                0xf9400040, 0x910033e1, // class, address SP+12
+                store, 0x94000020, 0x910083ff, 0xd65f03c0,
+            ];
+            let code = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &code, |_| 3, 1).unwrap();
+            let mut facts = crate::usage::Facts::default();
+            let class = g.steps[4].written(0).unwrap();
+            facts.classes.insert(class, 0);
+            if fixed {
+                facts.class_slots.insert(class, 0x8000);
+            }
+            if conflict {
+                facts.default_classes.push((class, None, "Int32"));
+            }
+            Plan::for_method(
+                &g,
+                |_| Some(0),
+                Some((&m, &Analysis::default())),
+                Some(&facts),
+                Some(0),
+            )
+        };
+        let copy = 0x4ea01c08;
+        let store = 0xbd000fe8;
+        let p = prove(copy, store, true, false);
+        assert_eq!(p.boxed_arguments.len(), 1);
+        assert_eq!(p.action(0x1018, 0), Action::BoxInput("float"));
+        for p in [
+            prove(copy, store, false, false),
+            prove(copy, store, true, true),
+            prove(copy, 0xb9000fe8, true, false), // integer register
+            prove(0x0ea01c08, store, true, false), // only .8B
+            prove(0x4ea11c08, store, true, false), // ORR of distinct sources
+            prove(0x4ea11c28, store, true, false), // unknown V1 input
+        ] {
+            assert!(p.boxed_arguments.is_empty());
+            assert_eq!(p.action(0x1018, 0), Action::Keep);
+        }
     }
 
     #[test]

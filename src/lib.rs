@@ -16,6 +16,7 @@ pub mod model;
 mod named;
 pub mod native;
 pub mod regress;
+mod semantic;
 mod specialize;
 mod stack;
 mod structure;

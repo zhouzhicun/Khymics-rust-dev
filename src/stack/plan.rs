@@ -550,7 +550,7 @@ impl Scan {
         }
         if let (Some(id), Some((m, a)), Some(facts)) = (id, managed, facts)
             && self.boxed_argument(g, plan, m, a, id, facts).is_none()
-            && !facts.default_classes.is_empty()
+            && (!facts.default_classes.is_empty() || !facts.class_slots.is_empty())
         {
             self.boxed_expressions(g, plan, m, a, id, facts);
         }

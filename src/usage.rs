@@ -85,6 +85,8 @@ pub(crate) struct Facts {
     // Dereferenced Il2CppType* tokens only. Slot addresses and class pointers differ.
     pub type_handles: HashSet<Id>,
     // String publication is keyed by the slot VA, never by text equality.
+    // Values loaded from string slots. A slot address itself is not a string.
+    pub literal_values: HashSet<Id>,
     pub literal_slots: HashMap<Id, u64>,
     pub selected_strings: HashSet<Id>,
     pub derefs: HashMap<Id, String>,
@@ -502,6 +504,11 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
                 }
                 4 if (addr.fixed || addr.via_relro) && s.ins.word & 0xffc0_0000 == 0xf940_0000 => {
                     f.fixed_fields.insert(dst, idx);
+                }
+                5 if (addr.fixed || addr.via_relro)
+                    && model.md.literal(idx).is_some_and(|v| v.len() <= 256) =>
+                {
+                    f.literal_values.insert(dst);
                 }
                 6 => {
                     if let Some(method) = model.native.method_spec(idx) {

@@ -74,8 +74,8 @@ pub(super) fn managed_bytes(
         // Both fixed metadata slots and verified runtime primitive classes
         // specify the payload extent. Never infer it from a neighboring store.
         let class = s.read(0)?;
-        if let Some(&(_, _, name)) = facts.default_classes.iter().find(|&&(id, ..)| id == class) {
-            return boxing::primitive(name).map(|(_, width, _)| width);
+        if let Some((_, primitive)) = crate::semantic::Primitive::descriptor(m, facts, class) {
+            return Some(primitive.width);
         }
         let t = m.info(*facts.classes.get(&class)? as u32)?;
         if t.by_ref

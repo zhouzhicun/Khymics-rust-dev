@@ -636,10 +636,59 @@ impl Writer<'_> {
                 .is_some_and(|t| !t.by_ref && t.kind == 2)
     }
 
+    // A non-shifted W-register logical instruction on two managed Boolean
+    // snapshots can keep its predicate for a single low-bit branch. The
+    // operation is eager: the original code has read both operands already.
+    fn boolean_branch(&self, s: &Step) -> bool {
+        if !matches!(s.ins.mnemonic.as_str(), "and" | "orr" | "eor")
+            || s.ins.word & 0x80c0_fc00 != 0
+        {
+            return false;
+        }
+        let [dst, lhs, rhs] = s.ins.operands.as_slice() else {
+            return false;
+        };
+        if ![lhs, rhs].iter().all(|v| {
+            v.starts_with('w')
+                && reg(v)
+                    .and_then(|r| s.read(r))
+                    .is_some_and(|id| self.managed_bool(id))
+        }) {
+            return false;
+        }
+        let Some(r) = reg(dst).filter(|&r| r < crate::graph::SP) else {
+            return false;
+        };
+        let Some(id) = s.written(r) else { return false };
+        if self.g.uses[id as usize] != 1 {
+            return false;
+        }
+        let b = self.g.blocks.partition_point(|b| b.start <= s.ins.pc);
+        let Some(end) = b
+            .checked_sub(1)
+            .and_then(|b| self.g.blocks[b].ops.clone().last())
+            .map(|j| &self.g.steps[j])
+        else {
+            return false;
+        };
+        end.read(r) == Some(id)
+            && end.ins.operands.first().is_some_and(|v| v.starts_with('w'))
+            && match end.ins.mnemonic.as_str() {
+                "tbz" | "tbnz" => end.ins.operands.get(1).and_then(|v| imm(v)) == Some(0),
+                "cbz" | "cbnz" => true,
+                _ => false,
+            }
+    }
+
     // Keep the physical integer for arbitrary users. A proven Boolean
     // consumer may reuse its predicate, or test the saved word if assign()
     // has already materialized it. Never expand a saved expression twice.
     pub(super) fn assign_bit(&mut self, s: &Step, r: Reg, dst: Id, expr: String, c: &mut Code) {
+        if self.boolean_branch(s) {
+            self.managed_bools.insert(dst);
+            self.assign(s, r, expr, false, c);
+            return;
+        }
         self.assign(s, r, format!("({expr} ? 1 : 0)"), false, c);
         let value = &self.values[dst as usize];
         if !value.is_empty() {
@@ -689,6 +738,12 @@ impl Writer<'_> {
     // AND #1 and unshifted BIC on canonical bits also have an exact
     // Boolean interpretation. Retain an integer value for all other uses.
     pub(super) fn boolean_mask(&self, s: &Step) -> Option<String> {
+        if self.boolean_branch(s) {
+            return self.returned_logic(s);
+        }
+        if s.ins.mnemonic == "orr" {
+            return None;
+        }
         let [_, x, y] = s.ins.operands.as_slice() else {
             return None;
         };
@@ -968,7 +1023,7 @@ pub(super) fn long_product(op: &str, a: &str, b: &str, acc: impl FnOnce() -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::Inputs;
+    use crate::{infer::Analysis, input::Inputs, usage::Facts};
     #[test]
     fn unsigned_slices_respect_the_source_width_and_the_signed_mask_limit() {
         let extract = |word, kind| {
@@ -1049,6 +1104,68 @@ mod tests {
             elf,
             metadata: crate::metadata::tests::fixture(31, 4),
         }
+    }
+
+    #[test]
+    fn branch_logic_requires_managed_booleans_and_a_single_bit_test() {
+        let pair = scalar_example();
+        let check = |right: i32, op: u32, other: u32, branch: u32, expected: bool| {
+            let mut m = Model::load(&pair).unwrap();
+            let f = &mut m.md.methods[0];
+            f.flags = 0x16;
+            f.generic_container = -1;
+            f.parameters = [("left", 0), ("right", right)]
+                .into_iter()
+                .map(|(name, type_index)| crate::metadata::Parameter {
+                    name: name.into(),
+                    token: 0,
+                    type_index,
+                })
+                .collect();
+            f.return_type = 2;
+            let bytes: Vec<_> = [
+                op, other, branch, 0x52800020, 0xd65f03c0, 0x52800000, 0xd65f03c0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+            let g = Graph::build(0x1000, &bytes, |_| 0, m.return_mask(0)).unwrap();
+            let facts = Facts::default();
+            let a = Analysis::new(&g, &m, 0, &facts);
+            let w = Writer::new(&m, &g, 0, facts, a);
+            assert_eq!(
+                w.boolean_branch(&g.steps[0]),
+                expected,
+                "{op:#x} {branch:#x}"
+            );
+            if expected {
+                let facts = Facts::default();
+                let a = Analysis::new(&g, &m, 0, &facts);
+                let body = crate::emit::render(&m, &g, 0, facts, a).unwrap().0;
+                let symbol = match op {
+                    0x0a010008 => "&",
+                    0x2a010008 => "|",
+                    _ => "^",
+                };
+                assert!(
+                    body.contains(&format!("(left) {symbol} (right)")) && !body.contains("ulong"),
+                    "{body}"
+                );
+            }
+        };
+        let nop = 0xd503201f;
+        let and = 0x0a010008; // AND W8,W0,W1
+        let tbz = 0x36000068;
+        for op in [and, 0x2a010008, 0x4a010008] {
+            for branch in [tbz, 0x37000068, 0x34000068, 0x35000068] {
+                check(0, op, nop, branch, true);
+            }
+        }
+        check(2, and, nop, tbz, false); // integer operand
+        check(0, and, nop, 0x36080068, false); // bit 1
+        check(0, and, 0x2a0803e9, tbz, false); // second user
+        check(0, 0x0a010408, nop, tbz, false); // shifted
+        check(0, 0x32000008, nop, tbz, false); // ORR #1
     }
 
     #[test]
@@ -1227,14 +1344,25 @@ impl Writer<'_> {
                         .iter()
                         .take(n)
                         .position(|x| reg(x) == Some(r))?;
-                    matches!(self.analysis.access(self.model,op,i,bytes)?,crate::infer::Access::Member(_,f) if same(f.ty))
+                    if let crate::stack::Action::BoxInput(expected) =
+                        self.stack.action(op.ins.pc, i)
+                    {
+                        // The proof of the stack store and the proof of the
+                        // load must agree before the temporary stays unboxed.
+                        expected == name
+                            && snapshot(kind, r, Some((&op.ins.operands[i], bytes))) == Some(name)
+                    } else {
+                        matches!(self.analysis.access(self.model,op,i,bytes)?,crate::infer::Access::Member(_,f) if same(f.ty))
+                    }
                 }
                 _ => match op.ins.mnemonic.as_str() {
                     "cbz" | "cbnz" => matches!(kind, 2 | 8..=11),
                     "tbz" | "tbnz" => {
                         kind == 2 && op.ins.operands.get(1).and_then(|s| imm(s)) == Some(0)
                     }
-                    "and" | "eor" if kind == 2 && self.managed_bool(id) => discrete::bit_reader(op),
+                    "and" | "orr" | "eor" if kind == 2 && self.managed_bool(id) => {
+                        discrete::bit_reader(op) || self.boolean_branch(op)
+                    }
                     "mvn" if kind == 2 && self.managed_bool(id) => {
                         accumulator::inversion(self.g, self.at + 1 + offset, id).is_some()
                     }
@@ -1286,5 +1414,46 @@ impl Writer<'_> {
         }
         (kind == 2 && self.managed_bool(id) && discrete::joined_reads(self.g, self.at, id, r, left))
             .then_some(name)
+    }
+}
+
+// Array length is a managed property rather than a metadata field. Its
+// width comes from the access plan, not the receiving register's name.
+// In particular, loading raw bits into a SIMD lane does not make that
+// lane an Int32, even if a conversion later consumes those bits.
+impl Writer<'_> {
+    pub(super) fn array_local(
+        &self,
+        s: &Step,
+        n: usize,
+        bytes: i64,
+        r: Reg,
+    ) -> Option<&'static str> {
+        use crate::infer::Access;
+        let operand = s.ins.operands.get(n)?.as_str();
+        let kind = match self.analysis.access(self.model, s, n, bytes)? {
+            Access::Length(_) => match bytes {
+                4 => 8,
+                8 => 10,
+                _ => return None,
+            },
+            // Primitive arrays may have a registered element address but
+            // no type-table index. Require a whole element in the right bank.
+            Access::Index {
+                base, member: None, ..
+            } => {
+                let addr = self.analysis.array_element_address(self.model, base)?;
+                let t = self.model.native.type_at(addr)?;
+                if t.by_ref
+                    || !matches!(t.kind, 12 | 13)
+                    || crate::layout::width(self.model, t) != Some(bytes)
+                {
+                    return None;
+                }
+                t.kind
+            }
+            _ => return None,
+        };
+        self.local_type(s, r, kind, Some((operand, bytes)))
     }
 }

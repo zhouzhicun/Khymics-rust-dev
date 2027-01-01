@@ -156,3 +156,99 @@ fn conversion_separates_source_and_destination_width() {
     assert_eq!(types.name(g.steps[0].written(V0).unwrap()), Some("double"));
     assert_eq!(types.name(g.steps[1].written(V0).unwrap()), Some("float"));
 }
+
+fn arrays() -> Inputs {
+    let mut data = fixture(20);
+    // Slot 4 describes Int32[], pointing at the exact Int32 in slot 3.
+    data.elf[0x7c0..0x7c8].copy_from_slice(&0x7b0u64.to_le_bytes());
+    data.elf[0x7c8..0x7d0].copy_from_slice(&0x1d0000u64.to_le_bytes());
+    data.elf[0x7a8..0x7b0].copy_from_slice(&0x0a0000u64.to_le_bytes());
+    data
+}
+
+#[test]
+fn array_length_is_a_typed_load_before_arithmetic_without_phis() {
+    let data = arrays();
+    // LDR W8,[X0,#24]; ADD W0,W8,#1; RET
+    for (source, load, expected) in [
+        (4, 0xb9401808, Some("int")),
+        (4, 0xb9401408, None), // not the length
+        (4, 0xf9400c08, None), // LongLength is not an int
+        (4, 0xbd401808, None), // LDR S8 cannot type a GP reader
+        (3, 0xb9401808, None), // scalar is not an array
+    ] {
+        let m = model(&data, &[source], 3);
+        let (g, types) = analyze(&m, &[load, 0x11000500, RET]);
+        assert_eq!(
+            types.name(g.steps[1].written(0).unwrap()),
+            expected,
+            "{source} {load:x}"
+        );
+    }
+}
+
+#[test]
+fn length_declaration_requires_matching_return_width() {
+    let data = arrays();
+    for (load, result, declaration) in [
+        (0xb9401800, 3, "int"),
+        (0xf9400c00, 2, "long"),
+        (0xf9400c00, 3, "dynamic"),
+    ] {
+        let m = model(&data, &[4], result);
+        let (g, _) = analyze(&m, &[load, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let src = crate::emit::render(&m, &g, 0, facts, a).unwrap().0;
+        assert!(src.contains(&format!("    {declaration} __x0_")), "{src}");
+    }
+}
+
+#[test]
+fn inline_copy_to_incompatible_return_blocks_narrowing_before_a_merge() {
+    // A value sent through an inlined MOV to a noninteger return site
+    // cannot become Int32 merely because one predecessor is a length.
+    let mut data = arrays();
+    // Slot 1 now names a Boolean result, distinct from the integer register ABI.
+    data.elf[0x798..0x7a0].copy_from_slice(&0x20000u64.to_le_bytes());
+    let m = model(&data, &[4], 1);
+    let (g, types) = analyze(
+        &m,
+        &[
+            0xb9401808, // LDR W8,[X0,#24]
+            0x34000068, // CBZ W8,other
+            0x2a0803e9, // MOV W9,W8
+            0x14000002, // B join
+            0x52800009, // other: MOV W9,#0
+            0x2a0903e0, // join: MOV W0,W9
+            RET,
+        ],
+    );
+    let phi = g
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .find(|p| p.reg == 9)
+        .unwrap();
+    assert_eq!(types.name(phi.id), None);
+    assert_eq!(types.name(g.steps[0].written(8).unwrap()), None);
+}
+
+#[test]
+fn floating_array_loads_use_the_registered_element_and_return_view() {
+    for (element, load, result, name) in [
+        (12u64, 0xbd402000u32, 1, "float"), // LDR S0,[X0,#32]
+        (13, 0xfd401000, 2, "double"),      // LDR D0,[X0,#32]
+        (12, 0xbd402000, 2, "dynamic"),     // S0 read as D0
+    ] {
+        let mut data = arrays();
+        data.elf[0x7b8..0x7c0].copy_from_slice(&(element << 16).to_le_bytes());
+        data.elf[0x7a8..0x7b0].copy_from_slice(&0x0d0000u64.to_le_bytes());
+        let m = model(&data, &[4], result);
+        let (g, _) = analyze(&m, &[load, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let src = crate::emit::render(&m, &g, 0, facts, a).unwrap().0;
+        assert!(src.contains(&format!("    {name} __v0_")), "{src}");
+    }
+}

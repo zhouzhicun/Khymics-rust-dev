@@ -104,3 +104,82 @@ impl Writer<'_> {
         Some(())
     }
 }
+
+// A method shared by multiple closed classes may have no unique MethodSpec.
+// An exact SSA receiver still fixes its class variables. This only refines a
+// unique direct binding and never changes the argument or result register bank.
+impl Writer<'_> {
+    pub(in crate::emit) fn closed_member(
+        &self,
+        site: &Step,
+        mid: usize,
+    ) -> Option<(TypeInfo, crate::metadata::MethodDef<'static>)> {
+        let m = self.model;
+        let f = m.md.methods.get(mid)?;
+        let d = m.md.types.get(f.declaring_type as usize)?;
+        if d.generic_container == -1
+            || d.flags & 0x20 != 0
+            || f.flags & 0x417 != 6
+            || f.flags & 0x60 == 0x40
+            || f.generic_container != -1
+            || f.name.starts_with('.')
+            || self.analysis.specialized.contains_key(&site.ins.pc)
+            || !super::joins::unique_signature(m, mid)
+        {
+            return None;
+        }
+        let (Flow::Call(pc) | Flow::Jump(pc)) = site.ins.flow else {
+            return None;
+        };
+        if m.unique(pc) != Some(mid)
+            || m.helpers.contains_key(&pc)
+            || self
+                .analysis
+                .calls
+                .get(&site.ins.pc)
+                .is_some_and(|&id| id != mid)
+            || matches!(site.ins.flow, Flow::Jump(_)) && self.g.index.contains_key(&pc)
+        {
+            return None;
+        }
+        let receiver = site.read(0)?;
+        let ty = self.analysis.ty(receiver)?;
+        let t = m.info(ty as u32)?;
+        if t.kind != 0x15
+            || t.by_ref
+            || t.definition != Some(f.declaring_type)
+            || !crate::infer::reference(m, t)
+            || !crate::layout::closed_element(m, t)
+        {
+            return None;
+        }
+        let closed = crate::specialize::class_signature(m, ty, mid)?;
+        // One X register can also hold a byref or a packed struct. Masks
+        // alone do not prove that a variable is passed as a reference value.
+        let direct = |open: i32, concrete: i32| {
+            m.info(open as u32)
+                .zip(m.info(concrete as u32))
+                .is_some_and(|(a, b)| {
+                    !a.by_ref
+                        && !b.by_ref
+                        && (open == concrete || a.kind == 0x13 && crate::infer::reference(m, b))
+                })
+        };
+        if !direct(f.return_type, closed.return_type)
+            || !f
+                .parameters
+                .iter()
+                .zip(&closed.parameters)
+                .all(|(a, b)| direct(a.type_index, b.type_index))
+            || m.param_mask(f) != m.param_mask(&closed)
+            || m.result_mask(f) != m.result_mask(&closed)
+            || !m
+                .abi_inputs(f)
+                .zip(m.abi_inputs(&closed))
+                .all(|((a, _, _), (b, _, _))| a == b && site.read(a).is_some())
+        {
+            return None;
+        }
+        Some((t, closed))
+    }
+}

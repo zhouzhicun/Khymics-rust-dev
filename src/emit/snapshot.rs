@@ -54,6 +54,15 @@ impl Writer<'_> {
         if f.flags & 7 == 6 || (f.flags & 7 != 0 && f.declaring_type == caller.declaring_type) {
             return true;
         }
+        // Internal visibility requires an actual shared image, not two
+        // unmapped definitions with the same sentinel.
+        if f.flags & 7 == 3
+            && let Some(&i) = m.image_of_type.get(caller.declaring_type as usize)
+            && m.md.images.get(i).is_some()
+            && m.image_of_type.get(f.declaring_type as usize) == Some(&i)
+        {
+            return true;
+        }
         if !matches!(f.flags & 7, 4 | 5)
             || (caller.flags | f.flags) & 16 != 0
             || !use_site.read(0).is_some_and(|v| self.analysis.root(v) == 0)
@@ -138,11 +147,54 @@ impl Writer<'_> {
         };
         let f = m.md.methods.get(id)?;
         let owner = m.typedef(f.declaring_type);
+        if owner.generic_container != -1
+            && let Some((receiver, closed)) = self.closed_member(use_site, id)
+            && (f.flags & 0x800 == 0 || self.closed_property(id, &closed).is_some())
+        {
+            let (_, is_self, ty) = m.abi_inputs(&closed).find(|&(p, _, _)| p == r)?;
+            let expected = if is_self {
+                receiver
+            } else {
+                m.info(ty as u32)?
+            };
+            return (!t.by_ref
+                && !expected.by_ref
+                && expected.kind == t.kind
+                && expected.data == t.data)
+                .then_some(());
+        }
         if r == 0 && self.specialized_receiver(use_site, id, t).is_some() {
             return Some(());
         }
         if r == 0 && t.kind == 0x1d && arrays::runtime(m, id).is_some() {
             return Some(());
+        }
+        // A specialized static invocation supplies a formal for each ABI
+        // argument. Only the exact closed reference type may propagate back.
+        if f.flags & 0x817 == 0x16
+            && matches!(use_site.ins.flow, Flow::Call(_) | Flow::Jump(_))
+            && f.generic_container >= 0
+            && owner.generic_container == -1
+            && let Some((closed, suffix)) = self.analysis.specialized.get(&use_site.ins.pc)
+            && !suffix.is_empty()
+            && f.name == closed.name
+            && f.declaring_type == closed.declaring_type
+            && f.parameters.len() == closed.parameters.len()
+            && f.parameters
+                .iter()
+                .all(|p| m.info(p.type_index as u32).is_some_and(|t| !t.by_ref))
+            && joins::unique_signature(m, id)
+            && crate::specialize::register_call(m, closed)
+        {
+            let (_, _, ty) = m
+                .abi_inputs(closed)
+                .find(|&(p, owner, _)| p == r && !owner)?;
+            let expected = m.info(ty as u32)?;
+            return (!t.by_ref
+                && !expected.by_ref
+                && expected.kind == t.kind
+                && expected.data == t.data)
+                .then_some(());
         }
         if f.generic_container != -1
             || owner.generic_container != -1
@@ -174,7 +226,7 @@ impl Writer<'_> {
                 return None;
             }
             if t.definition == Some(f.declaring_type)
-                && (f.flags & 0x40 == 0
+                && (f.flags & 0x60 != 0x40
                     || matches!(use_site.ins.flow, Flow::CallIndirect | Flow::JumpIndirect))
             {
                 return Some(());

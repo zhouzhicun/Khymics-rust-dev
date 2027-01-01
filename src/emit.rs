@@ -403,6 +403,7 @@ fn vector_uses(
 }
 
 struct Writer<'a> {
+    metadata: crate::semantic::Metadata,
     format_copy: Option<Box<format_copy::Plan>>,
     records: indirect_record::Plan,
     model: &'a Model<'a>,
@@ -650,7 +651,9 @@ impl<'a> Writer<'a> {
         let mut outgoing = std::collections::HashSet::new();
         let repeated = vector_uses(g, &stack, &mut outgoing, &mut consumed);
         let format_copy = format_copy::Plan::prove(g, model, &analysis, &facts).map(Box::new);
+        let metadata = crate::semantic::Metadata::lower(g, model, &analysis, &stack);
         let mut w = Self {
+            metadata,
             format_copy,
             records: Default::default(),
             model,
@@ -781,7 +784,7 @@ impl<'a> Writer<'a> {
             &self.analysis,
             self.id,
             addresses,
-            (&inline.removed, guard.is_some()),
+            (&inline.removed, guard.is_some(), &self.metadata),
         );
         class_init.heads.extend(inline.heads);
         class_init.retired_phis.extend(inline.phis);
@@ -2311,58 +2314,46 @@ impl<'a> Writer<'a> {
         if let Some(expr) = self.runtime(s, *helper, &args) {
             return Some((expr, helper.returns, -1));
         }
-        if helper.name == "il2cpp_codegen_isinst"
-            && let Some(t) = s.read(1).and_then(|v| self.analysis.class(v))
-            && self
-                .model
-                .info(t as u32)
-                .is_some_and(|i| crate::infer::reference(self.model, i))
+        use crate::semantic::{ClassCall, ClassOp};
+        // A reconstructed wrapper may have a different address from the
+        // original call. Rebind it instead of using a stale PC entry.
+        if let Some(call) = self
+            .metadata
+            .call(s, addr)
+            .or_else(|| ClassCall::bind(self.model, &self.analysis, s, addr))
         {
-            return Some((
-                format!("({} as {})", args[0], self.model.source_type(t)),
-                true,
-                t,
-            ));
-        }
-        let klass = s.read(0).and_then(|v| self.analysis.class(v));
-        if let Some(t) = klass {
+            let t = call.ty;
             let ty = self.model.source_type(t);
-            if matches!(
-                helper.name,
-                "il2cpp_runtime_class_init" | "il2cpp_codegen_runtime_class_init_guarded"
-            ) {
-                let ty = self
-                    .model
-                    .info(t as u32)
-                    .filter(|info| matches!(info.kind, 0x11 | 0x12))
-                    .and_then(|info| self.model.md.types.get(info.definition? as usize))
-                    .and_then(exact::external_type)
-                    .unwrap_or(ty);
-                return Some((
-                    format!(
-                        "System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({ty}).TypeHandle)"
-                    ),
-                    false,
-                    -1,
-                ));
-            }
-            if matches!(
-                helper.name,
-                "il2cpp_array_new_specific" | "il2cpp_codegen_array_new_specific_u32"
-            ) && let Some(element) = ty.strip_suffix("[]")
-            {
-                let length = if helper.name.ends_with("_u32") {
-                    format!("(uint)({})", args[1])
-                } else {
-                    args[1].clone()
-                };
-                let (base, ranks) = arrays::allocation_parts(element);
-                return Some((format!("new {base}[{length}]{ranks}"), true, t));
-            }
-            if helper.name == "il2cpp_object_new" {
-                // Allocation does not run a constructor.
-                return Some((format!("Native.Allocate<{ty}>()"), true, t));
-            }
+            return Some(match call.op {
+                ClassOp::IsInstance => (format!("({} as {ty})", args[0]), true, t),
+                ClassOp::Initialize => {
+                    let ty = self
+                        .model
+                        .info(t as u32)
+                        .filter(|info| matches!(info.kind, 0x11 | 0x12))
+                        .and_then(|info| self.model.md.types.get(info.definition? as usize))
+                        .and_then(exact::external_type)
+                        .unwrap_or(ty);
+                    (
+                        format!(
+                            "System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof({ty}).TypeHandle)"
+                        ),
+                        false,
+                        -1,
+                    )
+                }
+                ClassOp::NewArray { narrow } => {
+                    let length = if narrow {
+                        format!("(uint)({})", args[1])
+                    } else {
+                        args[1].clone()
+                    };
+                    let (base, ranks) = arrays::allocation_parts(ty.strip_suffix("[]")?);
+                    (format!("new {base}[{length}]{ranks}"), true, t)
+                }
+                // Allocation is distinct from running the managed constructor.
+                ClassOp::Allocate => (format!("Native.Allocate<{ty}>()"), true, t),
+            });
         }
         Some((
             format!("Native.{}({})", helper.name, args.join(", ")),
@@ -2660,6 +2651,25 @@ impl<'a> Writer<'a> {
                     && let Some(out) = self.private_exception()
                 {
                     self.values[out as usize] = inv;
+                    return;
+                }
+                // A proven value_box creates an object at this call. Keep its
+                // static result type for overload resolution, even for a null
+                // consumer or a primitive whose conversions would otherwise bind.
+                if self.stack.boxed_arguments.contains_key(&s.ins.pc) {
+                    self.assign_value(s, 0, inv, Some("object"), c);
+                    return;
+                }
+                if let Some(call) = addr.and_then(|pc| self.metadata.call(s, pc))
+                    && matches!(call.op, crate::semantic::ClassOp::NewArray { .. })
+                    && ty == call.ty
+                    && self
+                        .model
+                        .info(ty as u32)
+                        .and_then(|t| self.model.native.type_at(t.data))
+                        .is_some_and(|t| !t.by_ref && t.kind == 0x1c)
+                {
+                    self.assign_value(s, 0, inv, Some("object[]"), c);
                     return;
                 }
                 let delegate = if ty >= 0
@@ -3307,21 +3317,12 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 if let Some(value) = self.facts.derefs.get(&id) {
-                    // The adjacent allocation consumes its class descriptor
-                    // as a type. Do not materialize a second, dead TypeInfo
-                    // call just because a closed generic name is long.
-                    if r == 0
-                        && self.g.uses[id as usize] == 1
+                    // A private metadata read may feed a typed operation
+                    // across intervening instructions. Preserve the raw value
+                    // for any fallback that still needs the descriptor.
+                    if self.g.uses[id as usize] == 1
                         && self.facts.class_slots.contains_key(&id)
-                        && self.facts.classes.contains_key(&id)
-                        && let Some(next) = self.g.steps.get(self.at + 1)
-                        && next.read(0) == Some(id)
-                        && let Flow::Call(target) = next.ins.flow
-                        && self
-                            .model
-                            .helpers
-                            .get(&target)
-                            .is_some_and(|h| h.name == "il2cpp_object_new")
+                        && self.metadata.private_class(id)
                     {
                         self.values[id as usize] = value.clone();
                     } else {
@@ -3588,9 +3589,11 @@ impl<'a> Writer<'a> {
                         _ => text,
                     };
                     if let Some(r) = ins.operands.get(n).and_then(|o| reg(o)) {
-                        let known = info.and_then(|t| {
-                            self.local_type(s, r, t.kind, Some((&ins.operands[n], bytes)))
-                        });
+                        let known = info
+                            .and_then(|t| {
+                                self.local_type(s, r, t.kind, Some((&ins.operands[n], bytes)))
+                            })
+                            .or_else(|| self.array_local(s, n, bytes, r));
                         let reference = self.reference_snapshot(s, r, ty);
                         if reference.is_some()
                             && let Some(id) = s.written(r)
@@ -4165,6 +4168,7 @@ impl<'a> Writer<'a> {
                     }
                     if ins.operands[0].starts_with('x')
                         && (self.analysis.inferred_vector(id)
+                            || self.metadata.reference(&self.facts, self.analysis.root(id))
                             || self
                                 .analysis
                                 .equality_tails
@@ -4304,7 +4308,7 @@ impl<'a> Writer<'a> {
                 self.assign(s, r, expr, false, c);
                 return;
             }
-            if matches!(op, "and" | "bic" | "eor")
+            if matches!(op, "and" | "bic" | "eor" | "orr")
                 && r < crate::graph::SP
                 && let Some(dst) = s.written(r)
                 && let Some(expr) = self.boolean_mask(s)

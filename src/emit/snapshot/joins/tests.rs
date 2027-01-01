@@ -209,3 +209,143 @@ fn interface_return_needs_metadata_and_does_not_change_call_conversions() {
     m.md.types[0].flags &= !0x20;
     assert!(!returns_as(&m, t, dst));
 }
+
+#[test]
+fn closed_receiver_must_prove_binding_abi_and_the_real_property_row() {
+    use crate::metadata::{GenericContainer, GenericParameter, PropertyDef};
+    let mut data = input();
+    // Slots 0,1,2,3,4 model string, int, List<T>, List<string> and !0.
+    for (offset, value) in [
+        (0x7b0, 0x830u64),
+        (0x7b8, 0x150000),
+        (0x7c0, 0),
+        (0x7c8, 0x130000),
+        (0x830, 0x7a0),
+        (0x838, 0x848),
+        (0x848, 1),
+        (0x850, 0x858),
+        (0x858, 0x780),
+    ] {
+        data.elf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut m = model(&data);
+    m.md.images[0].name = "mscorlib.dll".into();
+    let d = &mut m.md.types[0];
+    d.namespace = "System.Collections.Generic".into();
+    d.name = "List`1".into();
+    d.generic_container = 0;
+    d.method_start = 1;
+    d.method_count = 1;
+    d.property_start = 0;
+    d.property_count = 1;
+    m.md.generic_containers = vec![GenericContainer {
+        owner: 0,
+        is_method: false,
+        parameter_start: 0,
+        parameter_count: 1,
+    }];
+    m.md.generic_parameters = vec![GenericParameter {
+        owner: 0,
+        number: 0,
+        name: "T".into(),
+        flags: 0,
+        constraint_start: 0,
+        constraint_count: 0,
+    }];
+    m.md.properties = vec![PropertyDef {
+        name: "Item".into(),
+        get: 0,
+        set: -1,
+        attributes: 0,
+        token: 0x17000001,
+    }];
+    m.md.methods[0].parameters = vec![parameter(3), parameter(1)];
+    let mut f = m.md.methods[0].clone();
+    f.name = "get_Item".into();
+    f.flags = 0x9e6;
+    f.parameters = vec![parameter(1)];
+    f.return_type = 4;
+    m.md.methods.push(f.clone());
+    m.address_map.insert(0x4100, AddressMethods::Single(1));
+    m.addresses.push(Some(0x4100));
+    let test = |m: &Model<'_>| {
+        let g = graph(m, &[0x94000040, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, m, 0, &facts);
+        let w = Writer::new(m, &g, 0, facts, a);
+        let s = &g.steps[0];
+        let t = m.info(3).unwrap();
+        (
+            w.typed_consumer(s, 0, t).is_some(),
+            w.accessor(s, 1, "items", &["index".into()]),
+        )
+    };
+    assert_eq!(
+        test(&m),
+        (true, Some("items[unchecked((int)(index))]".into()))
+    );
+    m.md.properties[0].get = 1;
+    assert_eq!(test(&m), (false, None));
+    m.md.properties[0].get = 0;
+    m.md.generic_parameters[0].owner = 1;
+    assert_eq!(test(&m), (false, None));
+    m.md.generic_parameters[0].owner = 0;
+    m.md.methods[1].flags &= !0x20;
+    assert_eq!(test(&m), (false, None));
+    m.md.methods[1].flags |= 0x20;
+    m.md.methods.push(f);
+    m.md.types[0].method_count = 2;
+    assert_eq!(test(&m), (false, None));
+}
+
+#[test]
+fn static_generic_argument_requires_an_unambiguous_closed_specialization() {
+    let input = input();
+    let mut m = model(&input);
+    let mut f = m.md.methods[0].clone();
+    f.name = "Read".into();
+    f.parameters = vec![parameter(0)];
+    f.generic_container = 0;
+    m.md.types[0].method_count = 2;
+    m.md.methods.push(f.clone());
+    m.address_map.insert(0x4100, AddressMethods::Single(1));
+    m.addresses.push(Some(0x4100));
+    let check = |m: &Model<'_>, ty: i32, suffix: &str| {
+        let g = graph(m, &[0x94000040, RET]);
+        let facts = Facts::default();
+        let mut a = Analysis::new(&g, m, 0, &facts);
+        let mut resolved = m.md.methods[1].owned_signature();
+        resolved.generic_container = -1;
+        resolved.parameters[0].type_index = ty;
+        a.specialized
+            .insert(g.steps[0].ins.pc, (resolved, suffix.to_owned()));
+        Writer::new(m, &g, 0, facts, a)
+            .typed_consumer(&g.steps[0], 0, m.info(0).unwrap())
+            .is_some()
+    };
+    assert!(check(&m, 0, "<string>"));
+    assert!(!check(&m, 3, "<object>"));
+    assert!(!check(&m, 0, ""));
+    m.md.methods[1].parameters[0].type_index = 4;
+    assert!(!check(&m, 0, "<string>"));
+    m.md.methods[1].parameters[0].type_index = 0;
+    m.md.methods.push(f);
+    m.md.types[0].method_count = 3;
+    assert!(!check(&m, 0, "<string>"));
+}
+
+#[test]
+fn object_store_join_needs_reference_evidence_on_every_non_null_edge() {
+    let accepts = |args: &[(Option<usize>, Id)]| {
+        object_join(args, |id| match id {
+            0 => Some(false),
+            1 | 2 => Some(true),
+            _ => None,
+        })
+    };
+    assert!(accepts(&[(Some(2), 0), (Some(4), 1)]));
+    assert!(accepts(&[(Some(2), 1), (Some(4), 2)]));
+    assert!(!accepts(&[(Some(2), 0), (Some(4), 0)]));
+    assert!(!accepts(&[(Some(2), 1), (Some(4), 3)]));
+    assert!(!accepts(&[(None, 1), (Some(4), 2)]));
+}

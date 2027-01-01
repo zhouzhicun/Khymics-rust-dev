@@ -33,7 +33,7 @@ pub(crate) fn initializers(
     analysis: &Analysis,
     method: usize,
     addresses: HashMap<Id, u32>,
-    (folded, has_entry_guard): (&HashSet<u64>, bool),
+    (folded, has_entry_guard, metadata): (&HashSet<u64>, bool, &crate::semantic::Metadata),
 ) -> Initializers {
     let caller = m.md.methods[method].declaring_type;
     let known = |pc| {
@@ -41,15 +41,17 @@ pub(crate) fn initializers(
             .get(&pc)
             .is_some_and(|h| h.name == "il2cpp_runtime_class_init" && h.args == 1 && !h.returns)
     };
+    let mut origins = Addresses::collect(
+        g,
+        facts,
+        addresses,
+        crate::infer::statics_offset(m.md.version),
+    );
+    origins.account_types(metadata.implicit_types());
     let mut plan = recognize(
         g,
         facts,
-        Addresses::collect(
-            g,
-            facts,
-            addresses,
-            crate::infer::statics_offset(m.md.version),
-        ),
+        origins,
         m.class_init_offset,
         known,
         (
@@ -410,6 +412,19 @@ impl Addresses {
             }
         }
         a
+    }
+    // Each typed call consumes exactly one descriptor use. Only a
+    // proven canonical slot may disappear. An object header can imply
+    // the same class tag but its load can throw, so it remains live.
+    fn account_types(&mut self, readers: impl IntoIterator<Item = (Id, i32)>) {
+        for (id, ty) in readers {
+            if let Some(slot) = self.classes.get(&id)
+                && slot.ty == ty
+                && matches!(slot.location, Location::Fixed(_))
+            {
+                self.cover(id, 1);
+            }
+        }
     }
     fn area_slot(&self, id: Id) -> Option<Slot> {
         self.storage

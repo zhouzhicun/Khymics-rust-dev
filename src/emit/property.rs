@@ -775,7 +775,9 @@ impl Writer<'_> {
                     _ => None,
                 };
             }
-            return self.direct_accessor(s, id, receiver, args);
+            return self
+                .direct_accessor(s, id, receiver, args)
+                .or_else(|| self.closed_accessor(s, id, receiver, args));
         }
         if !self.analysis.current_tails.is_empty()
             && s.read(0).is_some_and(|id| self.analysis.root(id) == 0)
@@ -937,6 +939,105 @@ impl Writer<'_> {
             return None;
         }
         Some(())
+    }
+}
+
+impl Writer<'_> {
+    // Only the registered core collections below are known to expose
+    // Item as the default property. A row alone proves a named property,
+    // but does not prove that an arbitrary Item is an indexer.
+    pub(super) fn closed_property(
+        &self,
+        id: usize,
+        closed: &MethodDef<'_>,
+    ) -> Option<(bool, String)> {
+        let m = self.model;
+        let f = m.md.methods.get(id)?;
+        let d = m.md.types.get(f.declaring_type as usize)?;
+        let offset = id.checked_sub(d.method_start as usize)?;
+        if offset >= d.method_count as usize {
+            return None;
+        }
+        let (set, name) = property(f, offset, properties(m, d)?)?;
+        let ret = m.info(closed.return_type as u32)?;
+        if ret.by_ref
+            || (ret.kind == 1) != set
+            || !closed
+                .parameters
+                .iter()
+                .all(|p| m.info(p.type_index as u32).is_some_and(|t| !t.by_ref))
+        {
+            return None;
+        }
+        if closed.parameters.len() == usize::from(set) {
+            return Some((set, name));
+        }
+        if name != "Item"
+            || !collection(m, id, d)
+            || closed.parameters.len() != 1 + usize::from(set)
+        {
+            return None;
+        }
+        let key = m.info(closed.parameters[0].type_index as u32)?;
+        if !(key.kind == 8 || d.name == "Dictionary`2" && key.kind == 14) {
+            return None;
+        }
+        let value = if set {
+            m.info(closed.parameters[1].type_index as u32)?
+        } else {
+            ret
+        };
+        crate::infer::reference(m, value).then_some((set, name))
+    }
+
+    fn closed_accessor(
+        &self,
+        s: &Step,
+        id: usize,
+        receiver: &str,
+        args: &[String],
+    ) -> Option<String> {
+        if self.model.md.methods.get(id)?.flags & 0x800 == 0 {
+            return None;
+        }
+        let (declared, closed) = self.closed_member(s, id)?;
+        if self.result_name(declared).is_none()
+            || args.len() != closed.parameters.len()
+            || receiver.is_empty()
+        {
+            return None;
+        }
+        let (set, name) = self.closed_property(id, &closed)?;
+        let discard = if !set
+            && matches!(s.ins.flow, Flow::Jump(_))
+            && self.model.return_mask(self.id) == 0
+        {
+            "_ = "
+        } else {
+            ""
+        };
+        if args.len() == usize::from(set) {
+            return Some(if set {
+                format!("{receiver}.{name} = {}", args[0])
+            } else {
+                format!("{discard}{receiver}.{name}")
+            });
+        }
+        let key = if self
+            .model
+            .info(closed.parameters[0].type_index as u32)?
+            .kind
+            == 8
+        {
+            format!("unchecked((int)({}))", args[0])
+        } else {
+            format!("(string)({})", args[0])
+        };
+        Some(if set {
+            format!("{receiver}[{key}] = {}", args[1])
+        } else {
+            format!("{discard}{receiver}[{key}]")
+        })
     }
 }
 

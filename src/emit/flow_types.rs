@@ -7,6 +7,8 @@ use crate::{
     infer::{Access, Analysis},
 };
 
+mod words;
+
 const CONFLICT: u8 = 1;
 const INT: u8 = 8;
 const SINGLE: u8 = 12;
@@ -28,9 +30,10 @@ struct Node {
     kind: u8,
     anchor: bool,
     defined: bool,
+    word: words::Word,
 }
 
-struct Classes(Vec<Node>);
+struct Classes(Vec<Node>, words::Edges);
 impl Classes {
     fn new(len: usize) -> Self {
         Self(
@@ -40,6 +43,7 @@ impl Classes {
                     ..Default::default()
                 })
                 .collect(),
+            words::Edges::default(),
         )
     }
     fn root(&mut self, mut id: Id) -> usize {
@@ -54,6 +58,10 @@ impl Classes {
         }
     }
     fn constrain(&mut self, id: Id, kind: u8, anchor: bool) {
+        self.0[id as usize].word.read(kind);
+        self.propose(id, kind, anchor);
+    }
+    fn propose(&mut self, id: Id, kind: u8, anchor: bool) {
         let i = self.root(id);
         let x = &mut self.0[i];
         x.kind = meet(x.kind, kind);
@@ -61,9 +69,11 @@ impl Classes {
     }
     fn define(&mut self, id: Id, kind: u8, anchor: bool) {
         self.0[id as usize].defined = true;
-        self.constrain(id, kind, anchor);
+        self.0[id as usize].word.define(kind, anchor);
+        self.propose(id, kind, anchor);
     }
     fn link(&mut self, x: Id, y: Id) {
+        self.1.add(&mut self.0[y as usize].word, x);
         let (mut i, mut j) = (self.root(x), self.root(y));
         if i == j {
             return;
@@ -86,15 +96,15 @@ impl Classes {
                 self.0[p].kind = CONFLICT;
             }
         }
-        Types(
-            (0..self.0.len())
-                .map(|i| {
-                    let p = self.root(i as Id);
-                    let n = self.0[p];
-                    if n.anchor { n.kind } else { 0 }
-                })
-                .collect(),
-        )
+        let mut kinds = (0..self.0.len())
+            .map(|i| {
+                let p = self.root(i as Id);
+                let n = self.0[p];
+                if n.anchor { n.kind } else { 0 }
+            })
+            .collect::<Vec<_>>();
+        self.1.recover(&mut self.0, &mut kinds);
+        Types(kinds)
     }
 }
 
@@ -151,15 +161,6 @@ fn scalar_expression(step: &Step) -> Option<(Id, u8)> {
         }
     }
     Some((step.written(reg(dest)?)?, kind))
-}
-
-fn vector_copy(s: &Step) -> Option<(Id, Id)> {
-    let word = s.ins.word;
-    let src = ((word >> 5) & 31) as Reg;
-    if word & 0xffe0fc00 != 0x4ea01c00 || (word >> 16) & 31 != u32::from(src) {
-        return None;
-    }
-    Some((s.written(V0 + (word & 31) as Reg)?, s.read(V0 + src)?))
 }
 
 // An HFA uses consecutive scalar registers. Keep the components
@@ -262,6 +263,12 @@ impl MemoryTypes<'_, '_> {
                 Some(Access::Member(_, f) | Access::Static(_, f) | Access::Nested(_, _, f)) => {
                     m.info(f.ty as u32)?
                 }
+                // Array.Length is Int32 and has no field TypeIndex.
+                Some(Access::Length(_))
+                    if s.ins.op == Op::Load && bytes == 4 && operand.starts_with('w') =>
+                {
+                    return Some((r, INT));
+                }
                 Some(Access::Index {
                     member: Some(_),
                     element: Some(ty),
@@ -321,11 +328,9 @@ pub(super) fn plan(
             .iter()
             .any(|b| b.phis.iter().any(|p| p.reg < FLAGS))
             && !(g.steps.len() <= 1024
-                && g.steps.iter().any(|s| {
-                    s.ins.op == Op::Float
-                        || (s.ins.op == Op::Load
-                            && s.outputs.iter().any(|&(r, _)| (V0..FLAGS).contains(&r)))
-                }))
+                && g.steps
+                    .iter()
+                    .any(|s| matches!(s.ins.op, Op::Float | Op::Load)))
     {
         return Types::default();
     }
@@ -359,7 +364,7 @@ pub(super) fn plan(
         // MOV Vd.16B,Vn.16B copies every lane. It supplies no type on
         // its own, so a conflicting D/S use or a missing producer still
         // invalidates the entire equivalence class.
-        if let Some((dst, src)) = vector_copy(s) {
+        if let Some((dst, src)) = crate::semantic::vector_copy(s) {
             classes.define(dst, 0, false);
             classes.link(dst, src);
             continue;
@@ -443,6 +448,15 @@ pub(super) fn plan(
             } else {
                 let k = match op {
                     "cmp" | "cmn" | "cbz" | "cbnz" if a.len() == 2 && a[0].starts_with('w') => INT,
+                    "sxtw" | "scvtf" if a.len() == 2 && a[1].starts_with('w') => INT,
+                    "lsl"
+                        if a.len() == 3
+                            && a[0].starts_with('w')
+                            && a[2].starts_with('w')
+                            && reg(&a[2]) == Some(r) =>
+                    {
+                        INT
+                    }
                     "fcmp" | "fcmpe" if a.len() == 2 => channel(&a[0]),
                     "fcvt" | "fcvtzs" | "fcvtzu"
                         if a.len() == 2 && matches!(channel(&a[1]), SINGLE | DOUBLE) =>

@@ -998,3 +998,47 @@ fn scheduled_static_pair_requires_a_proven_area_and_preserves_the_pair() {
         assert!(!p.consumed.contains(&g.steps[1].written(8).unwrap()));
     }
 }
+
+#[test]
+fn typed_call_uses_one_fixed_descriptor_without_hiding_other_reads() {
+    for (slot, ty, other, extra, expected) in [
+        (Some(100), 7, 100, 0xd503201f, true),
+        (Some(100), 8, 100, 0xd503201f, false), // same slot, conflicting type
+        (Some(100), 7, 200, 0xd503201f, false), // different slot at the join
+        (None, 7, 100, 0xd503201f, false),      // relative pointer
+        (Some(100), 7, 100, 0xaa0003f4, false), // observable MOV
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x35000068, 0x94000030, 0xf9400280, 0xf9405c08, 0xf9400109,
+            extra, 0x94000030, 0xaa1303fe, 0xd65f03c0,
+        ]);
+        let mut f = Facts::default();
+        for (i, at) in [(0, slot), (4, slot.map(|_| other))] {
+            let id = g.steps[i].written(0).unwrap();
+            f.classes.insert(id, 7);
+            if let Some(va) = at {
+                f.class_slots.insert(id, va);
+            }
+        }
+        let uses = HashMap::from([(g.steps[5].written(8).unwrap(), 1)]);
+        let mut origins = Addresses::collect(&g, &f, uses, Some(184));
+        let class = g.steps[8].read(0).unwrap();
+        origins.account_types([(class, ty)]);
+        let p = recognize(
+            &g,
+            &f,
+            origins,
+            Some(224),
+            |_| true,
+            (|_| Some(7), |_: &Step, _| None),
+            |_, _| false,
+        );
+        assert_eq!(
+            p.heads.contains(&0),
+            expected,
+            "{slot:?} {ty} {other} {}",
+            g.dump()
+        );
+        assert_eq!(p.retired_phis.contains(&class), expected);
+    }
+}

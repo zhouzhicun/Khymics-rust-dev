@@ -3,6 +3,7 @@
 mod expressions;
 use super::*;
 use crate::graph::V0;
+use crate::semantic::Primitive;
 
 // Only move through full scalar copies of exactly the transferred width.
 // Distinct lanes must reach the stores in byte order, not instruction order.
@@ -34,26 +35,6 @@ pub(super) fn origin(g: &Graph, site: Site, view: u8) -> Option<Reg> {
     (v == Id::from(r)).then_some(r)
 }
 
-// Use only fixed-width primitive classes resolved from the runtime table.
-// The kind distinguishes equal-width types with different boxed identities.
-pub(super) fn primitive(name: &str) -> Option<(u8, i64, u8)> {
-    Some(match name {
-        "Boolean" => (2, 1, b'w'),
-        "Char" => (3, 2, b'w'),
-        "SByte" => (4, 1, b'w'),
-        "Byte" => (5, 1, b'w'),
-        "Int16" => (6, 2, b'w'),
-        "UInt16" => (7, 2, b'w'),
-        "Int32" => (8, 4, b'w'),
-        "UInt32" => (9, 4, b'w'),
-        "Int64" => (10, 8, b'x'),
-        "UInt64" => (11, 8, b'x'),
-        "Single" => (12, 4, b's'),
-        "Double" => (13, 8, b'd'),
-        _ => return None,
-    })
-}
-
 impl Scan {
     fn primitive_box(
         &self,
@@ -61,10 +42,14 @@ impl Scan {
         m: &Model<'_>,
         a: &Analysis,
         id: usize,
-        name: &str,
+        primitive: Primitive,
         (site, start): (Site, i64),
     ) -> Option<(Site, BoxValue)> {
-        let (kind, width, view) = primitive(name)?;
+        let Primitive {
+            kind,
+            width,
+            bank: view,
+        } = primitive;
         let slot = self.slots.get(&start)?;
         let [store] = slot.sites.as_slice() else {
             return None;
@@ -231,11 +216,15 @@ impl Scan {
         };
         if let &[(site, start)] = self.arguments.as_slice() {
             let (class, addr) = self.box_inputs(g, m, site)?;
-            let Some(&(_, base, name)) = facts.default_classes.iter().find(|&&(v, ..)| v == class)
-            else {
+            let Some((base, primitive)) = Primitive::descriptor(m, facts, class) else {
                 return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
             };
-            let (store, source) = self.primitive_box(g, m, a, id, name, (site, start))?;
+            let Some((store, source)) = self.primitive_box(g, m, a, id, primitive, (site, start))
+            else {
+                // A nominally identical parameter may still have a stack
+                // representation (e.g. an STP lane) outside the scalar plan.
+                return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
+            };
             commit(g.steps[site.i].ins.pc, store, source, class, addr);
             if let Some(v) = base
                 && g.uses[v as usize] == 1
@@ -244,7 +233,7 @@ impl Scan {
             }
             return Some(());
         }
-        if facts.default_classes.is_empty() {
+        if facts.default_classes.is_empty() && facts.class_slots.is_empty() {
             return None;
         }
         // Prove every escaped pointer a private, fully consumed argument.
@@ -255,11 +244,11 @@ impl Scan {
         let mut bases = HashMap::<Id, u32>::new();
         for &(site, start) in &self.arguments {
             let (class, addr) = self.box_inputs(g, m, site)?;
-            let &(_, base, name) = facts.default_classes.iter().find(|&&(v, ..)| v == class)?;
+            let (base, primitive) = Primitive::descriptor(m, facts, class)?;
             if !slots.insert(start) {
                 return None;
             }
-            let (store, source) = self.primitive_box(g, m, a, id, name, (site, start))?;
+            let (store, source) = self.primitive_box(g, m, a, id, primitive, (site, start))?;
             if let Some(base) = base {
                 *bases.entry(base).or_default() += 1;
             }

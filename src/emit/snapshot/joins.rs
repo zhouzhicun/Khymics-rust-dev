@@ -6,6 +6,20 @@ use super::*;
 use crate::{graph::SP, infer::Access, structure::EdgeValues};
 use std::collections::{HashMap, HashSet};
 
+// Some(true) is a reference, Some(false) is a proven null on that edge.
+// No type may be inferred from a set of zero bits alone.
+fn object_join(args: &[(Option<usize>, Id)], kind: impl Fn(Id) -> Option<bool>) -> bool {
+    let mut has_ref = false;
+    for &(pred, src) in args {
+        let Some(known) = kind(src) else { return false };
+        if pred.is_none() {
+            return false;
+        }
+        has_ref |= known;
+    }
+    has_ref
+}
+
 struct Groups(Vec<Id>);
 impl Groups {
     fn root(&mut self, mut id: Id) -> Id {
@@ -249,6 +263,44 @@ impl Writer<'_> {
                 }
             } else if let Some(id) = zero(s) {
                 zeros.insert(id);
+            }
+        }
+        // A single managed array store accepts an object. Its value can
+        // merge a literal, a proven box and null without a common TypeDef.
+        // The proof cannot be used to type an overloaded call or a field.
+        if !self.facts.literal_values.is_empty() || !self.stack.boxed_arguments.is_empty() {
+            let stores: HashSet<_> = g
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    if s.ins.op != Op::Store || crate::stack::layout(&s.ins) != Some((8, 1)) {
+                        return None;
+                    }
+                    let src = s
+                        .ins
+                        .operands
+                        .first()?
+                        .strip_prefix('x')?
+                        .parse::<Reg>()
+                        .ok()?;
+                    let value = s.read(src)?;
+                    (src < SP && g.uses[value as usize] == 1 && self.reference_array_store(s, 0))
+                        .then_some(value)
+                })
+                .collect();
+            for p in g.blocks.iter().flat_map(|b| &b.phis) {
+                if stores.contains(&p.id)
+                    && object_join(&p.args, |v| {
+                        let root = self.analysis.root(v);
+                        if zeros.contains(&root) {
+                            Some(false)
+                        } else {
+                            self.metadata.reference(&self.facts, root).then_some(true)
+                        }
+                    })
+                {
+                    self.reference_joins.insert(p.id, "object".to_owned());
+                }
             }
         }
         let mut pending = Vec::new();
