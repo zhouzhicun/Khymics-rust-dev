@@ -15,6 +15,7 @@ use std::{
 };
 
 mod bases;
+mod delegates;
 mod enums;
 mod properties;
 
@@ -87,7 +88,7 @@ const MANIFEST: [&str; 22] = [
     "skipped_words",
     "native_references",
 ];
-const COVERAGE: [&str; 20] = [
+const COVERAGE: [&str; 21] = [
     "image",
     "types",
     "fields",
@@ -108,6 +109,7 @@ const COVERAGE: [&str; 20] = [
     "invalid",
     "skipped_words",
     "native_references",
+    "runtime_delegate",
 ];
 
 #[derive(Default, Debug)]
@@ -117,6 +119,7 @@ struct Counts {
     methods: usize,
     addressed: usize,
     emitted: usize,
+    runtime_delegate: usize,
     partial: usize,
     no_address: usize,
     over_limit: usize,
@@ -135,6 +138,7 @@ struct Counts {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Status {
+    RuntimeDelegate,
     Emitted,
     Partial,
     Missing,
@@ -166,6 +170,7 @@ impl Status {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::RuntimeDelegate => "runtime_delegate",
             Self::Emitted => "emitted",
             Self::Partial => "partial",
             Self::Missing => "no_address",
@@ -202,6 +207,7 @@ impl Counts {
                 self.addressed += 1;
             }
             match row.status {
+                Status::RuntimeDelegate => self.runtime_delegate += 1,
                 Status::Missing => self.no_address += 1,
                 Status::Failed => self.failed += 1,
                 Status::OverLimit => self.over_limit += 1,
@@ -245,6 +251,7 @@ impl Counts {
             &self.invalid.to_string(),
             &self.skipped_words.to_string(),
             &self.native_references.to_string(),
+            &self.runtime_delegate.to_string(),
         ])?;
         Ok(())
     }
@@ -582,6 +589,11 @@ impl<'a, 'data> Batch<'a, 'data> {
             out,
             "// Khymics recovery output. Unavailable bodies are shown as signatures in comments."
         )?;
+        if let Some(decl) = delegates::declaration(model, tid) {
+            let rows = decl.write(self, tid, &mut out)?;
+            out.flush()?;
+            return Ok((relative, rows));
+        }
         if !ty.namespace.is_empty() {
             writeln!(out, "namespace {};\n", namespace(&ty.namespace))?;
         }
@@ -610,11 +622,16 @@ impl<'a, 'data> Batch<'a, 'data> {
         }
         writeln!(
             out,
-            "{access} {}{kind} {}{}{}\n{{",
+            "{access} {}{}{kind} {}{}{}\n{{",
             match (kind, ty.flags & 0x180) {
                 ("class", 0x80) => "abstract ",
                 ("class", 0x100) => "sealed ",
                 _ => "",
+            },
+            if delegates::partial(model, tid) {
+                "partial "
+            } else {
+                ""
             },
             bare(&ty.name),
             model.generic(ty.generic_container),
@@ -713,6 +730,10 @@ fn report(output: &Path, totals: &Counts, elapsed: f64) -> Result<()> {
         ("With a registered address", totals.addressed),
         ("Emitted bodies", totals.emitted),
         (
+            "Runtime methods represented by delegate declarations",
+            totals.runtime_delegate,
+        ),
+        (
             "Emitted with Native. references, opaque effects, unresolved calls, pending exceptions or invalid words",
             totals.partial,
         ),
@@ -737,7 +758,7 @@ fn report(output: &Path, totals: &Counts, elapsed: f64) -> Result<()> {
     }
     writeln!(
         out,
-        "\nThe emitted count includes partial bodies. Emission does not establish compilability or semantic equivalence. A method without a registered address may be abstract, generic or stripped. Nested types are written separately. The manifest links each selected definition to a file and records skipped or failed bodies."
+        "\nThe emitted count includes partial bodies. Runtime delegate rows retain native stub metrics in the manifest but are excluded from body totals. Emission does not establish compilability or semantic equivalence. A method without a registered address may be abstract, generic or stripped. Nested types are written separately. The manifest links each selected definition to a file and records skipped or failed bodies."
     )?;
     out.flush()?;
     Ok(())
@@ -880,11 +901,12 @@ pub fn export(
             started.elapsed().as_secs_f64()
         )?;
         eprintln!(
-            "{}  emitted {}/{}  partial {}  failed {}  over limit {}  {:.3}s",
+            "{}  emitted {}/{}  partial {}  runtime delegates {}  failed {}  over limit {}  {:.3}s",
             im.name,
             image_counts.emitted,
             image_counts.addressed,
             image_counts.partial,
+            image_counts.runtime_delegate,
             image_counts.failed,
             image_counts.over_limit,
             started.elapsed().as_secs_f64()
@@ -896,11 +918,12 @@ pub fn export(
     report(output, &totals, elapsed)?;
     writeln!(log, "total elapsed={elapsed:.3}s {totals:?}")?;
     eprintln!(
-        "{} methods, {} addressed, {} emitted ({} partial), {} no address, {} over limit, {} failed in {elapsed:.3}s",
+        "{} methods, {} addressed, {} emitted ({} partial), {} runtime delegate entries, {} no address, {} over limit, {} failed in {elapsed:.3}s",
         totals.methods,
         totals.addressed,
         totals.emitted,
         totals.partial,
+        totals.runtime_delegate,
         totals.no_address,
         totals.over_limit,
         totals.failed
@@ -1033,6 +1056,7 @@ mod tests {
             Status::Failed,
             Status::Missing,
             Status::OverLimit,
+            Status::RuntimeDelegate,
         ]
         .map(|status| Row {
             id: 0,
@@ -1047,7 +1071,7 @@ mod tests {
             skipped_words: 0,
             native_references: 3 * usize::from(status == Status::Partial),
             opaque: usize::from(status == Status::Partial),
-            unresolved_calls: 0,
+            unresolved_calls: 4 * usize::from(status == Status::RuntimeDelegate),
             elapsed_us: 0,
         });
         let mut counts = Counts::default();
@@ -1059,8 +1083,10 @@ mod tests {
                 counts.emitted,
                 counts.partial
             ),
-            (5, 4, 2, 1)
+            (6, 5, 2, 1)
         );
+        assert_eq!(rows[5].unresolved_calls, 4);
+        assert_eq!((counts.runtime_delegate, counts.unresolved_calls), (1, 0));
         assert_eq!(
             (counts.no_address, counts.failed, counts.over_limit),
             (1, 1, 1)

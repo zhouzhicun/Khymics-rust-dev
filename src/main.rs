@@ -41,6 +41,9 @@ enum Command {
     #[command(visible_alias = "decompile")]
     NativeDecompile {
         input: PathBuf,
+        /// Name SSA locals from verified field and call origins in C# output.
+        #[arg(long)]
+        readable_names: bool,
         #[arg(required=true,num_args=2..=5,value_name="[metadata] [none] selector output.cs [assembly]")]
         args: Vec<String>,
         /// Write the machine instructions with SSA inputs and outputs here.
@@ -50,6 +53,9 @@ enum Command {
     /// Write C#-style sources, a per-method manifest and per-assembly metrics.
     Export {
         input: PathBuf,
+        /// Name SSA locals from verified field and call origins in C# output.
+        #[arg(long)]
+        readable_names: bool,
         #[arg(required=true,num_args=1..=5,value_name="[metadata] output [assembly|all] [auto|none] [type-filter]")]
         args: Vec<String>,
         /// Fail after writing the report if a method failed or exceeded the limit.
@@ -113,7 +119,12 @@ fn main() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Command::NativeDecompile { input, args, ssa } => {
+        Command::NativeDecompile {
+            input,
+            args,
+            ssa,
+            readable_names,
+        } => {
             let (pair, mut args) = resolve_input(&input, &args)?;
             if args.first().is_some_and(|a| a == "none" || a == "auto") {
                 args = &args[1..];
@@ -125,6 +136,7 @@ fn main() -> Result<()> {
             let mut model = Model::load(&pair)?;
             model.keep_fallthrough = keep_fallthrough;
             model.disable_jump_tables = no_jump_tables;
+            model.readable_names = readable_names;
             let id = model.resolve(&args[0], args.get(2).map(String::as_str))?;
             let method = &model.md.methods[id];
             let address = model.addresses[id].context("no registered implementation")?;
@@ -154,6 +166,7 @@ fn main() -> Result<()> {
             );
         }
         Command::Export {
+            readable_names,
             input,
             args,
             strict,
@@ -174,6 +187,7 @@ fn main() -> Result<()> {
             let mut model = Model::load(&pair)?;
             model.keep_fallthrough = keep_fallthrough;
             model.disable_jump_tables = no_jump_tables;
+            model.readable_names = readable_names;
             export(
                 &model,
                 Path::new(&args[0]),

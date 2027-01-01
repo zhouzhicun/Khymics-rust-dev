@@ -153,7 +153,11 @@ impl Writer<'_> {
                 };
                 v.left = v.left.checked_sub(1)?;
                 used = true;
-                if pair {
+                if pair
+                    || self
+                        .scalar_sum(s)
+                        .is_some_and(|p| p.bits == 32 && p.src + V0 == r)
+                {
                     v.vector = true;
                 } else {
                     self.scalar_or_store(s, r)?;
@@ -252,6 +256,17 @@ mod tests {
             .source
     }
 
+    #[test]
+    fn pairwise_sum_honors_width_and_reads_the_snapshot_before_overwrite() {
+        let mut words = [0x6d410001, 0x2e21dc00, 0x7e30d800, 0xd65f03c0];
+        let text = sample(&words, 12, 20, false);
+        assert!(
+            text.contains(".X + ") && text.contains(".Y)") && !text.contains("Native."),
+            "{text}"
+        );
+        words[2] = 0x7e70d800;
+        assert!(!sample(&words, 12, 20, false).contains("Vector2("));
+    }
     #[test]
     fn paired_load_arithmetic_aliasing_store_and_high_lane() {
         // ldp d1,d0,[x0,#16]; fsub v0.2s,v0.2s,v1.2s;

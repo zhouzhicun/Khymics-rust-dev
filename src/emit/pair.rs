@@ -7,7 +7,7 @@ mod flags_word;
 mod interval;
 mod loads;
 mod merge;
-mod nullable;
+pub(super) mod nullable;
 mod record;
 use super::*;
 

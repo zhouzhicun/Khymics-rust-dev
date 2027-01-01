@@ -3,13 +3,15 @@
 //! a D at the store or need a zeroed upper lane on a later Q consumer.
 use super::{Graph, Slot, layout, reg};
 use crate::arm64::Flow;
-use crate::graph::{FLAGS, V0};
+use crate::graph::{FLAGS, Id, V0};
 use crate::{metadata::MethodDef, model::Model};
 
 #[derive(Clone, Copy, Default)]
 struct View {
     produced: u8,
     consumed: u8,
+    scalar: bool,
+    copied: bool,
 }
 
 pub(super) struct Views(Vec<View>);
@@ -113,8 +115,7 @@ fn call(m: &Model<'_>, target: u64) -> Option<([u8; 8], [u8; 8])> {
 // sources and loop backedges. A reload can use its scalar view only if
 // *every* concrete source and consumer in the component agrees. Keep
 // the existing forward store proof independent of this stricter check.
-fn join_uses(g: &Graph, views: &mut [View]) {
-    use crate::graph::Id;
+fn join_uses(g: &Graph, views: &mut [View], copies: &[CopyEdge]) {
     #[derive(Clone, Copy)]
     struct Group {
         parent: usize,
@@ -141,21 +142,27 @@ fn join_uses(g: &Graph, views: &mut [View]) {
             .iter()
             .flat_map(|b| &b.phis)
             .filter(|p| (V0..FLAGS).contains(&p.reg))
+            .map(|p| (p.id, p.args.as_slice()))
+            .chain(
+                copies
+                    .iter()
+                    .map(|c| (c.output, std::slice::from_ref(&c.input))),
+            )
     };
     let mut membership = std::collections::HashMap::<Id, usize>::new();
     let mut groups = Vec::new();
-    for p in phis() {
+    for (id, _) in phis() {
         let index = groups.len();
-        membership.insert(p.id, index);
+        membership.insert(id, index);
         groups.push(Group {
             parent: index,
             input: 0,
-            used: views[p.id as usize].consumed,
+            used: views[id as usize].consumed,
         });
     }
-    for (index, p) in phis().enumerate() {
+    for (index, (_, args)) in phis().enumerate() {
         let mut group = root(&mut groups, index);
-        for &(_, id) in &p.args {
+        for &(_, id) in args {
             let other = membership.entry(id).or_insert_with(|| {
                 let v = views[id as usize];
                 let defined = match v.produced {
@@ -187,17 +194,51 @@ fn join_uses(g: &Graph, views: &mut [View]) {
     }
 }
 
+// A full-register MOV preserves an already established low S/D value.
+// Track it as a single-input edge for the same all-uses proof as phis.
+// A MOV .8b, ORR of different sources or unknown vector fails closed.
+struct CopyEdge {
+    output: Id,
+    input: (Option<usize>, Id),
+}
+
+fn scalar_copy(step: &crate::graph::Step, views: &[View]) -> Option<CopyEdge> {
+    let w = step.ins.word;
+    if w & 0xffe0_fc00 != 0x4ea0_1c00 || (w >> 5) & 31 != (w >> 16) & 31 {
+        return None;
+    }
+    let src = step.read(V0 + ((w >> 5) & 31) as u8)?;
+    let output = step.written(V0 + (w & 31) as u8)?;
+    matches!(views[src as usize].produced, b's' | b'd').then_some(CopyEdge {
+        output,
+        input: (None, src),
+    })
+}
+
 impl Views {
     pub(super) fn collect(g: &Graph, m: Option<&Model<'_>>, id: Option<usize>) -> Self {
         let mut views = vec![View::default(); g.uses.len()];
+        let mut copies = Vec::new();
         if let Some(m) = m
             && let Some(f) = id.and_then(|id| m.md.methods.get(id))
         {
             for (slot, width) in views[V0 as usize..].iter_mut().zip(arguments(m, f)) {
                 slot.produced = width;
+                slot.scalar = matches!(width, b's' | b'd');
             }
         }
         for step in &g.steps {
+            if let Some(edge) = scalar_copy(step, &views) {
+                let source = views[edge.input.1 as usize];
+                views[edge.output as usize] = View {
+                    produced: source.produced,
+                    scalar: source.scalar,
+                    copied: true,
+                    consumed: 0,
+                };
+                copies.push(edge);
+                continue;
+            }
             let ins = &step.ins;
             let op = ins.mnemonic.as_str();
             let mut implicit = [0; 8];
@@ -213,7 +254,9 @@ impl Views {
                             implicit = inputs;
                             for &(r, id) in &step.outputs {
                                 if (V0..V0 + 8).contains(&r) {
-                                    views[id as usize].produced = output[usize::from(r - V0)];
+                                    let width = output[usize::from(r - V0)];
+                                    views[id as usize].produced = width;
+                                    views[id as usize].scalar = matches!(width, b's' | b'd');
                                 }
                             }
                         }
@@ -259,7 +302,10 @@ impl Views {
                 if let Some(r) = reg(dst).filter(|r| (V0..FLAGS).contains(r))
                     && let Some(id) = step.written(r)
                 {
-                    views[id as usize].produced = view(dst);
+                    let width = view(dst);
+                    views[id as usize].produced = width;
+                    views[id as usize].scalar =
+                        matches!(width, b's' | b'd') && crate::graph::scalar::float_inputs(op);
                 }
             }
             for &(r, id) in &step.inputs {
@@ -302,8 +348,27 @@ impl Views {
                 views[phi.id as usize].produced = width;
             }
         }
-        join_uses(g, &mut views);
+        join_uses(g, &mut views, &copies);
         Self(views)
+    }
+
+    // Width alone does not prove a numeric FP representation. A reload
+    // from an opaque bit buffer must keep its original representation.
+    pub(super) fn scalar(&self, g: &Graph, slot: &Slot) -> Option<&'static str> {
+        let ty = match slot.view {
+            b's' => "float",
+            b'd' => "double",
+            _ => return None,
+        };
+        for &site in &slot.sites {
+            if !site.load(g) {
+                let v = self.0[g.steps[site.i].read(site.reg(g)?)? as usize];
+                if !v.scalar || v.produced != slot.view {
+                    return None;
+                }
+            }
+        }
+        Some(ty)
     }
 
     pub(super) fn matches(&self, g: &Graph, slot: &Slot) -> bool {
@@ -323,8 +388,10 @@ impl Views {
                 step.written(r)
                     .is_some_and(|id| self.0[id as usize].consumed == slot.view)
             } else {
-                step.read(r)
-                    .is_some_and(|id| self.0[id as usize].produced == slot.view)
+                step.read(r).is_some_and(|id| {
+                    let v = self.0[id as usize];
+                    v.produced == slot.view && (!v.copied || v.consumed == slot.view)
+                })
             }
         })
     }

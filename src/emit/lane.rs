@@ -89,6 +89,93 @@ impl Writer<'_> {
     }
 }
 
+impl Writer<'_> {
+    // A scalar write clears the high bits. A subsequent D read of S must
+    // reinterpret that zero-extended word, not widen the managed number.
+    // Use one SSA proof for planning, suppressing INS, and emitting FADDP.
+    pub(super) fn scalar_sum(&self, step: &Step) -> Option<crate::arm64::PairSum> {
+        let sum = crate::arm64::PairSum::decode(step.ins.word)?;
+        let id = step.written(V0 + sum.dst)?;
+        let bits = self
+            .scalar_views
+            .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
+            .get(&id)?;
+        (step.ins.mnemonic == "faddp" && *bits == sum.bits).then_some(sum)
+    }
+
+    // INS can build a pair from two scalar parameters. Only look through a
+    // private insert consumed by the next reduction in the same block. A
+    // different lane, a wider reader or a second user needs the full vector.
+    fn inserted_sum(&self, i: usize) -> Option<String> {
+        let ins = self.g.steps.get(i)?;
+        let reduce = self.g.steps.get(i + 1)?;
+        let sum = self.scalar_sum(reduce)?;
+        let expected = if sum.bits == 32 {
+            0x6e0c_0400
+        } else {
+            0x6e18_0400
+        };
+        let word = ins.ins.word;
+        let dst = V0 + sum.src;
+        let src = V0 + ((word >> 5) & 31) as u8;
+        if word & 0xffff_fc1f != expected | u32::from(sum.src)
+            || self.g.index.contains_key(&reduce.ins.pc)
+            || ins.written(dst)? != reduce.read(dst)?
+            || self.g.uses[ins.written(dst)? as usize] != 1
+        {
+            return None;
+        }
+        let kind = if sum.bits == 32 { 12 } else { 13 };
+        let scalar = |r| {
+            let id = ins.read(r)?;
+            if id != Id::from(r) {
+                return None;
+            }
+            let (_, _, ty) = self
+                .model
+                .abi_inputs(&self.model.md.methods[self.id])
+                .find(|&(reg, rx, _)| !rx && reg == r)?;
+            let info = self.model.info(ty as u32)?;
+            (info.kind == kind && !info.by_ref).then(|| self.get(ins, r))
+        };
+        Some(format!("({} + {})", scalar(dst)?, scalar(src)?))
+    }
+    pub(super) fn private_insert(&self) -> bool {
+        self.inserted_sum(self.at).is_some()
+    }
+    // A reduction consumes both components. Use a snapshot even for a
+    // single SSA use: projecting an expression twice repeats its effects.
+    pub(super) fn pairwise_sum(&mut self, s: &Step, c: &mut Code) -> Option<()> {
+        let sum = self.scalar_sum(s)?;
+        let r = V0 + sum.src;
+        let id = s.read(r)?;
+        let (element, ty) = if sum.bits == 32 {
+            ("s", "float")
+        } else {
+            ("d", "double")
+        };
+        if let Some(value) = self.at.checked_sub(1).and_then(|i| self.inserted_sum(i)) {
+            self.assign_value(s, V0 + sum.dst, value, Some(ty), c);
+            return Some(());
+        }
+        let v = self.get(s, r);
+        let value = if sum.bits == 32 && self.float_pairs.contains(&id) && v == ident_of(r, id) {
+            format!("({v}.X + {v}.Y)")
+        } else if let (Some(x), Some(y)) = (
+            self.raw_lane(s, r, element, 0),
+            self.raw_lane(s, r, element, 1),
+        ) {
+            format!("({x} + {y})")
+        } else if self.vector_defs.contains(&id) && v == ident_of(r, id) {
+            format!("(({ty})Native.Lane_{element}({v}, 0) + ({ty})Native.Lane_{element}({v}, 1))")
+        } else {
+            return None;
+        };
+        self.assign_value(s, V0 + sum.dst, value, Some(ty), c);
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +251,72 @@ mod tests {
         let product = repeated.steps[0].written(V0).unwrap();
         assert_eq!(repeated.uses[product as usize], 1);
         assert!(uses.contains(&product) && dead.is_empty());
+    }
+
+    #[test]
+    fn scalar_reduction_and_insert_share_the_result_width_proof() {
+        let mut elf = crate::native::tests::example();
+        elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+        elf[0x688..0x690].copy_from_slice(&0x000c_0000u64.to_le_bytes());
+        elf[0x690..0x698].copy_from_slice(&0u64.to_le_bytes());
+        elf[0x698..0x6a0].copy_from_slice(&0x000d_0000u64.to_le_bytes());
+        let input = crate::input::Inputs {
+            elf,
+            metadata: crate::metadata::tests::fixture(31, 4),
+        };
+        let sample = |double: bool, result: i32, consumers: &[u32]| {
+            let mut m = Model::load(&input).unwrap();
+            let f = &mut m.md.methods[0];
+            f.flags = 0x16;
+            f.generic_container = -1;
+            f.return_type = result;
+            let ty = i32::from(double);
+            f.parameters = [("left", ty), ("right", ty), ("other", 1 - ty)]
+                .into_iter()
+                .map(|(name, type_index)| crate::metadata::Parameter {
+                    name: name.into(),
+                    type_index,
+                    token: 0,
+                })
+                .collect();
+            let mut code = if double {
+                vec![0x6e180420, 0x7e70d800] // ins v0.d[1],v1.d[0]; faddp d0,v0.2d
+            } else {
+                vec![0x6e0c0420, 0x7e30d800] // ins v0.s[1],v1.s[0]; faddp s0,v0.2s
+            };
+            code.extend_from_slice(consumers);
+            code.push(0xd65f03c0);
+            let bytes = code
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x2000, &bytes, |_| 0, m.return_mask(0)).unwrap();
+            let facts = crate::usage::Facts::default();
+            let analysis = crate::infer::Analysis::new(&g, &m, 0, &facts);
+            let w = Writer::new(&m, &g, 0, facts, analysis);
+            let approved = w.inserted_sum(0).is_some();
+            assert_eq!(approved, w.scalar_sum(&g.steps[1]).is_some());
+            let text = w.render(None, None).unwrap().0;
+            assert_eq!(approved, text.contains("left + right"), "{text}");
+            if !approved {
+                assert!(
+                    text.contains("Native.InsertLane_") && !text.contains("Native.After(0x2000UL"),
+                    "{text}"
+                );
+            }
+            approved
+        };
+        for (double, same, mixed) in [
+            (false, 0x1e212800, 0x1e622800),
+            (true, 0x1e612800, 0x1e222800),
+        ] {
+            let ty = i32::from(double);
+            assert!(sample(double, ty, &[]));
+            assert!(sample(double, ty, &[same]));
+            assert!(!sample(double, 1 - ty, &[]));
+            assert!(!sample(double, 1 - ty, &[mixed]));
+            assert!(!sample(double, ty, &[mixed | 3])); // second, conflicting reader
+        }
     }
 
     #[test]

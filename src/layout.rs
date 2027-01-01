@@ -821,5 +821,44 @@ pub(crate) fn reference_offset(m: &Model<'_>, ty: i32, bytes: i64) -> Option<Opt
     walk(m, ty, bytes, 0)
 }
 
+// A fixed MethodSpec can retain the exact substitutions even when no
+// closed TypeInfo survived stripping. Consult measured storage only for
+// sequential value types. A header-relative field is not a stack offset.
+pub(crate) fn receiver_reference(
+    m: &Model<'_>,
+    mid: usize,
+    spec: u32,
+    offset: i64,
+) -> Option<(i64, i32)> {
+    let (buffer, args) = receiver_storage(m, mid, spec)?;
+    let f = m.md.methods.get(mid)?;
+    let d = m.md.types.get(f.declaring_type as usize)?;
+    if d.flags & 0x18 != 8 || offset < 0 || offset + 8 > buffer.size {
+        return None;
+    }
+    let mut walker = Walker::new(m);
+    let mut fields = Vec::new();
+    let mut ty = m.info(d.byval_type as u32)?;
+    let mut bound = Some(args.as_slice());
+    let mut at = offset;
+    for _ in 0..4 {
+        let class = m.md.types.get(ty.definition? as usize)?;
+        if class.flags & 0x18 != 8 || class.bitfield & 3 != 1 {
+            return None;
+        }
+        fields.clear();
+        walker.measure_with(ty, bound.take(), Some(&mut fields))?;
+        let field = fields.iter().find(|field| {
+            field.offset <= HEADER + at && field.offset + field.width >= HEADER + at + 8
+        })?;
+        at -= field.offset - HEADER;
+        ty = m.info(field.ty as u32)?;
+        if field.width == 8 && at == 0 && reference(m, ty) && closed_element(m, ty) {
+            return Some((buffer.size, field.ty));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests;

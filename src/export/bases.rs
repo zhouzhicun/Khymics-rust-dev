@@ -65,7 +65,7 @@ fn relation(m: &Model<'_>, child: usize, index: i32, interface: bool) -> Option<
     spelling(m, child, t, 0, &mut budget)
 }
 
-fn spelling(
+pub(super) fn spelling(
     m: &Model<'_>,
     child: usize,
     t: TypeInfo,

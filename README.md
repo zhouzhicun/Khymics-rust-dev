@@ -592,6 +592,20 @@ bin=./target/release/khymics
 
 这些规则参考了 xdec 的 SSA 合流与调用目标核验思路，以及 zword 对 ARM64 调用结果和路径可用性的区分。Khymics 在自身 IR 上结合 IL2CPP 元数据验证存储位置、闭合类型及调用约定。还原时不依赖这两个项目。
 
+### 指令宽度、引用合流与调用恢复
+
+- [ARM64 标量归约](src/emit/lane.rs)按编码识别 FADDP 的 2S 和 2D 输入。先读取两个分量，再覆盖目标寄存器。只有所有结果使用者认可相同位宽，才能生成标量加法。布尔取反还要求输入确为布尔值，且唯一读者只取低位。
+- [跨块引用传播](src/emit/snapshot/joins.rs)把全宽复制和 phi 合流按连通分量处理。检查每个输入、回边和读者，只有来源与用途都相容时才采用具体引用类型。用同样的固定槽证明恢复循环中的 [MethodSpec](src/usage.rs)。
+- [栈别名分析](src/stack/plan/footprint.rs)按字节范围跟踪访存。部分覆盖、地址逃逸、栈写回与异常边会限制转发。[矩形数组](src/emit/rectangular.rs)和[可空值拆箱](src/emit/unbox.rs)要求固定类型与匹配的内存版本。
+- [直接调用副本](src/infer/replica.rs)先根据下游 ABI 筛选转换，再比较整个函数和重定位后的外部调用。还要排除异常表、地址相关数据、静态初始化等风险。对[间接调用](src/infer/indirect/joined.rs)逐边核对接收者与分派来源。
+- [跳转表](src/graph/switch.rs)单独证明索引范围与实际取址宽度。[分支合流](src/structure/converge.rs)只展开前向且入口封闭的空块，按原顺序保留每条边的并行赋值。不能证明的路径继续保留原跳转。
+
+完整的 CLR 委托按一个 C# 声明导出。manifest.csv 中四个运行时方法分别标为 `runtime_delegate`，保留原生桩分析的计数与诊断。coverage.csv 在最后一列单列这些方法，emitted、partial 和方法体的各项统计均排除这些声明。缺少完整签名或参数标志无法表达时保留常规输出。
+
+`decompile` 和 `export` 可附加 `--readable-names`。例如 `khymics export game.apk readable all auto --readable-names`。默认输出保留寄存器与 SSA 编号。开启后会在控制流结构化完成后，根据已核实的字段和调用来源命名局部变量，同名项按出现顺序加数字后缀。命名不改变 SSA 转储，也无法找回原始调试符号。
+
+实现对照包括 xdec 的指令规则和类型传播、zword 的通道宽度和名称冲突处理，以及 Khymics-dev 的 PackedLaneScalarization、CallCloneResolver 和 CSharpLocalNaming。Rust 的生成条件以本项目的元数据、寄存器使用和控制流证据为准。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。整数除法和取余的异常输入以同位宽 C# 运算符为准。其他输入比较硬件整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

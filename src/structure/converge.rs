@@ -104,3 +104,119 @@ impl Writer<'_> {
         Some((join, ends))
     }
 }
+
+// A compiler can share a second set of phi transfers between several
+// cases. Preserve *both* parallel assignments in order, never substitute
+// strings or move a shared operation past an arm. Only a closed forward
+// subgraph of empty blocks can be replaced this way.
+pub(super) struct CopyArms {
+    pub join: usize,
+    pub transfers: HashMap<u64, String>,
+}
+impl Writer<'_> {
+    pub(super) fn copy_arms(&self, owner: usize, r: Region) -> Option<CopyArms> {
+        let g = self.graph;
+        let dispatch = g.blocks[owner].switch.as_ref()?;
+        if self.cases == CaseLayout::Standard
+            || dispatch.residual
+            || r.enclosing.is_some()
+            || r.depth >= MAX_DEPTH
+            || !(3..=32).contains(&dispatch.cases.len())
+        {
+            return None;
+        }
+        let forward = |i: usize| -> Option<usize> {
+            if i <= owner
+                || i >= r.end
+                || i - owner > MAX_LOOP
+                || self.inline[i]
+                || self.labels[i] != 0
+            {
+                return None;
+            }
+            let b = &g.blocks[i];
+            let c = &self.codes[i];
+            if b.switch.is_some()
+                || c.switch.is_some()
+                || c.exit.is_some()
+                || c.condition.is_some()
+                || c.class_guard
+                || c.metadata_guard
+                || !c.external.is_empty()
+                || !c.body.is_empty()
+                || b.phis.len() > 8
+            {
+                return None;
+            }
+            let [pc] = b.edges.as_slice() else {
+                return None;
+            };
+            let target = *g.index.get(pc)?;
+            (target > i && target - i <= MAX_LOOP).then_some(target)
+        };
+        let mut routes = HashMap::new();
+        let mut tails = std::collections::HashSet::new();
+        let mut common = None;
+        for (pc, labels) in &dispatch.cases {
+            let a = *g.index.get(pc)?;
+            if labels.is_empty() || g.blocks[a].preds != [owner] {
+                return None;
+            }
+            let tail = forward(a)?;
+            let join = forward(tail)?;
+            if common.replace(join).is_some_and(|prev| prev != join)
+                || routes.insert(a, tail).is_some()
+            {
+                return None;
+            }
+            tails.insert(tail);
+        }
+        let join = common?;
+        if tails.len() < 2
+            || join > r.end
+            || join - owner > MAX_LOOP
+            || r.next(join) != Some(join)
+            || self.inline[join]
+            || g.blocks[join].phis.len() > 8
+        {
+            return None;
+        }
+        for &tail in &tails {
+            if routes.contains_key(&tail)
+                || g.blocks[tail]
+                    .preds
+                    .iter()
+                    .any(|i| routes.get(i) != Some(&tail))
+            {
+                return None;
+            }
+        }
+        if (owner + 1..join)
+            .any(|i| !self.inline[i] && !routes.contains_key(&i) && !tails.contains(&i))
+        {
+            return None;
+        }
+        let mut transfers = HashMap::new();
+        for (a, tail) in routes {
+            let mut body = String::new();
+            for (from, to) in [(owner, a), (a, tail), (tail, join)] {
+                let copy = self.assignment(from, to);
+                let text = copy.trim();
+                if !text.is_empty() {
+                    if text.contains(['\r', '\n'])
+                        || text.contains("//")
+                        || !text.ends_with(';')
+                        || body.len() + text.len() > 100
+                    {
+                        return None;
+                    }
+                    body.push_str(text);
+                    body.push(' ');
+                }
+            }
+            body.push_str("break;");
+            transfers.insert(g.blocks[a].start, body);
+        }
+        Some(CopyArms { join, transfers })
+    }
+}

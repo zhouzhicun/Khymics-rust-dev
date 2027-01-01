@@ -85,7 +85,7 @@ fn role(m: &Model<'_>, s: &Step, r: Reg, start: i64) -> Option<(Region, Role)> {
 // The existing outgoing-stack query conservatively returns unknown for an
 // indirect argument or an HFA overflow. Bound the one supported spill
 // (a final HFA), and reserve a GPR for the hidden MethodInfo pointer.
-fn window(m: &Model<'_>, s: &Step, a: &Analysis) -> Option<i64> {
+pub(super) fn window(m: &Model<'_>, s: &Step, a: &Analysis) -> Option<i64> {
     if borrow::register_only(s, m, a) {
         return Some(0);
     }

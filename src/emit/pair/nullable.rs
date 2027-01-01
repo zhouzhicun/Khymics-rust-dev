@@ -2,7 +2,7 @@
 //! the padding or the payload sharing the rest of the register.
 use super::*;
 
-fn nullable_flag(m: &Model<'_>, ty: i32) -> Option<String> {
+pub(in crate::emit) fn nullable_flag(m: &Model<'_>, ty: i32) -> Option<String> {
     let info = m.info(ty as u32)?;
     let owner = info.definition?;
     let d = m.md.types.get(owner as usize)?;

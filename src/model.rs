@@ -253,6 +253,7 @@ pub struct Model<'a> {
     pub(crate) static_getters: crate::infer::StaticGetters,
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
+    pub readable_names: bool,
     pub disable_jump_tables: bool,
     pub(crate) interface_count_offset: Option<i64>,
     pub(crate) defaults: Option<crate::usage::defaults::Table>,
@@ -697,6 +698,7 @@ impl<'a> Model<'a> {
             static_getters: crate::infer::StaticGetters::default(),
             helpers,
             keep_fallthrough: false,
+            readable_names: false,
             disable_jump_tables: false,
             interface_count_offset,
             defaults,

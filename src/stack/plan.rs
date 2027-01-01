@@ -3,6 +3,7 @@ mod boxing;
 mod closed;
 mod constructor;
 mod dynamic;
+mod footprint;
 mod forward;
 mod incoming;
 mod locals;
@@ -74,6 +75,7 @@ pub(crate) struct Plan {
     pub(crate) returned_copies: HashMap<u64, usize>,
     pub(crate) copied_args: HashMap<(u64, Reg), usize>,
     pub(crate) typed: HashMap<usize, i32>,
+    pub(crate) scalar_slots: HashMap<usize, &'static str>,
     pub(crate) retired_links: Vec<Id>,
     pub(crate) reference_loads: HashSet<Id>,
     pub(crate) borrowed_loads: HashMap<Id, i32>,
@@ -768,15 +770,27 @@ impl Scan {
         {
             self.padded_saves(g, m, a, plan, offsets, facts);
         }
-        // Prove a separate private prefix even when the *upper* frame
-        // contains a managed payload or an indirect result buffer.
-        if private_only
-            && let Some((m, a)) = managed
-            && let Some(end) = self.private_prefix(g, m, a)
-        {
-            for (&start, slot) in self.slots.range(..end).rev() {
+        // The prefix proof tolerates unknown *lengths* starting above
+        // a private slot. A bounded footprint can also certify holes
+        // between multiple borrows and the outgoing argument window.
+        if private_only && let Some((m, a)) = managed {
+            let end = self.private_prefix(g, m, a).unwrap_or(i64::MIN);
+            let exclusions = self.footprint(g, m, a, facts);
+            for (&start, slot) in self.slots.iter().rev() {
+                let extra = slot.end > end;
+                if extra
+                    && (!matches!(slot.view, b's' | b'd')
+                        || !exclusions
+                            .as_ref()
+                            .is_some_and(|frame| frame.disjoint(start, slot.end))
+                        || slot
+                            .sites
+                            .iter()
+                            .any(|s| plan.action(g.steps[s.i].ins.pc, s.n) != Action::Keep))
+                {
+                    continue;
+                }
                 if !slot.blocked
-                    && slot.end <= end
                     && slot.sites.len() > 1
                     && slot.sites.iter().any(|s| s.load(g))
                     && self.preserved(g, slot).is_none()
@@ -805,6 +819,12 @@ impl Scan {
             for (index, (start, slot, drop)) in chunk.iter().enumerate() {
                 if bad & (1u128 << index) != 0 {
                     continue;
+                }
+                if !drop
+                    && borrowed.is_none()
+                    && let Some(kind) = views.as_ref().and_then(|v| v.scalar(g, slot))
+                {
+                    plan.scalar_slots.insert(plan.locals, kind);
                 }
                 let ty = borrowed.as_ref().and_then(|types| types.get(start));
                 if let Some(&ty) = ty {

@@ -204,6 +204,61 @@ impl Writer<'_> {
             }
         }
     }
+    // A proven virtual receiver may be loop-carried. A numeric zero
+    // boxed by a dynamic tuple does not satisfy an "is null" guard.
+    // Change only this phi edge, never other uses of the zero value.
+    pub(super) fn receiver_nulls(&self, edges: &mut EdgeValues) {
+        if self.analysis.calls.is_empty() {
+            return;
+        }
+        let receivers = self
+            .g
+            .steps
+            .iter()
+            .filter_map(|s| {
+                if s.ins.flow != Flow::CallIndirect {
+                    return None;
+                }
+                let mid = *self.analysis.calls.get(&s.ins.pc)?;
+                let f = self.model.md.methods.get(mid)?;
+                (f.flags & 0x50 == 0x40).then_some(self.analysis.root(s.read(0)?))
+            })
+            .collect::<HashSet<_>>();
+        if receivers.is_empty() {
+            return;
+        }
+        for p in self
+            .g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .filter(|p| receivers.contains(&p.id))
+        {
+            let Some(name) = self
+                .analysis
+                .ty(p.id)
+                .and_then(|t| scalar::null_argument(self.model, t))
+            else {
+                continue;
+            };
+            for &(pred, v) in &p.args {
+                if let Some(pred) = pred
+                    && self.values[v as usize] == "0"
+                    && self.g.steps[self.g.blocks[pred].ops.clone()]
+                        .iter()
+                        .rev()
+                        .take(32)
+                        .any(|s| {
+                            s.ins.word & 0xffff_ffe0 == 0xaa1f_03e0 && s.written(p.reg) == Some(v)
+                        })
+                {
+                    edges
+                        .entry((self.g.blocks[pred].start, p.id))
+                        .or_insert_with(|| format!("({name})null"));
+                }
+            }
+        }
+    }
     pub(super) fn borrowed_nulls(&self, edges: &mut EdgeValues) {
         if self.stack.reference_loads.is_empty() || self.borrowed_outputs().is_empty() {
             return;

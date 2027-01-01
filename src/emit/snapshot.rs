@@ -1,5 +1,6 @@
 //! Keep a reference snapshot at its original call or field read. Narrow
 //! the local only if all consumers resolve to matching managed signatures.
+mod joins;
 use super::*;
 use crate::native::TypeInfo;
 
@@ -84,6 +85,30 @@ impl Writer<'_> {
 
     fn typed_consumer(&self, use_site: &Step, r: Reg, t: TypeInfo) -> Option<()> {
         let m = self.model;
+        // A bound delegate has a single Invoke signature. Its hidden
+        // target occupies X0 and cannot be mistaken for an argument.
+        if matches!(use_site.ins.flow, Flow::CallIndirect | Flow::JumpIndirect)
+            && self
+                .analysis
+                .delegate_receivers
+                .contains_key(&use_site.ins.pc)
+        {
+            let (sig, _) = self.analysis.specialized.get(&use_site.ins.pc)?;
+            if r == 0
+                || sig.name != "Invoke"
+                || sig.flags & 16 != 0
+                || sig.generic_container != -1
+                || !crate::specialize::register_call(m, sig)
+            {
+                return None;
+            }
+            let (_, _, ty) = m
+                .abi_inputs(sig)
+                .find(|&(arg, receiver, _)| !receiver && arg == r)?;
+            let formal = m.info(ty as u32)?;
+            return (!formal.by_ref && formal.kind == t.kind && formal.data == t.data)
+                .then_some(());
+        }
         let id = match use_site.ins.flow {
             Flow::Call(pc) if !m.helpers.contains_key(&pc) => m.unique(pc)?,
             Flow::Jump(pc) if !self.g.index.contains_key(&pc) && !m.helpers.contains_key(&pc) => {
@@ -364,7 +389,10 @@ impl Writer<'_> {
                     if self.g.uses[copy as usize] != 0 {
                         pending.push((i, next, copy));
                     }
-                } else if matches!(ins.flow, Flow::Call(_) | Flow::CallIndirect | Flow::Jump(_)) {
+                } else if matches!(
+                    ins.flow,
+                    Flow::Call(_) | Flow::CallIndirect | Flow::Jump(_) | Flow::JumpIndirect
+                ) {
                     self.typed_consumer(use_site, reg_src, t)?;
                     anchored = true;
                 } else if matches!(ins.op, Op::Load | Op::Store)

@@ -5,7 +5,10 @@ use super::*;
 use crate::structure::EdgeValues;
 use std::collections::{HashMap, HashSet};
 
-fn inversion(g: &Graph, i: usize, input: Id) -> Option<()> {
+// MVN complements the entire shifted word. Only its low bit can be
+// substituted by logical negation, and only before an exclusive AND #1.
+// Share the proof between local declaration and expression lowering.
+pub(super) fn inversion(g: &Graph, i: usize, input: Id) -> Option<()> {
     let mvn = g.steps.get(i)?;
     let [dst, src] = mvn.ins.operands.as_slice() else {
         return None;
@@ -161,7 +164,7 @@ impl Writer<'_> {
 
     pub(super) fn invert_accumulator(&mut self, s: &Step, r: Reg, c: &mut Code) -> Option<()> {
         let src = s.read(reg(s.ins.operands.get(1)?)?)?;
-        if self.bool_initializers.is_empty() || !self.managed_bools.contains(&src) {
+        if !self.managed_bool(src) || self.values[src as usize].is_empty() {
             return None;
         }
         inversion(self.g, self.at, src)?;
@@ -173,6 +176,69 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn logical_not_requires_an_exclusive_unshifted_low_bit() {
+        let accepts = |mvn: u32, mask: u32, reader: u32| {
+            let code = [mvn, mask, reader, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &code, |_| 0, 1).unwrap();
+            inversion(&g, 0, g.steps[0].read(0).unwrap()).is_some()
+        };
+        let mvn = 0x2a2003e8; // mvn w8,w0
+        let and = 0x12000100; // and w0,w8,#1
+        let nop = 0xd503201f;
+        assert!(accepts(mvn, and, nop));
+        assert!(!accepts(0x2a2007e8, and, nop)); // lsl #1
+        assert!(!accepts(0xaa2003e8, and, nop)); // x-register complement
+        assert!(!accepts(mvn, 0x12000500, nop)); // and #3
+        assert!(!accepts(mvn, 0x12000120, nop)); // unrelated w9
+        assert!(!accepts(mvn, and, 0xaa0803e1)); // second reader of x8
+    }
+
+    #[test]
+    fn masked_word_complement_is_logical_only_for_managed_bits() {
+        let emit = |kind: u64| {
+            let mut elf = crate::native::tests::example();
+            elf[0x480..0x48b].copy_from_slice(b"Example.dll");
+            elf[0x688..0x690].copy_from_slice(&(kind << 16).to_le_bytes());
+            let input = crate::input::Inputs {
+                elf,
+                metadata: crate::metadata::tests::fixture(31, 4),
+            };
+            let mut m = Model::load(&input).unwrap();
+            m.md.types[0].generic_container = -1;
+            let f = &mut m.md.methods[0];
+            f.flags = 0x16;
+            f.return_type = 0;
+            f.parameters[0].type_index = 0;
+            f.generic_container = -1;
+            m.addresses[0] = Some(0x4100);
+            m.address_map
+                .insert(0x4100, crate::model::AddressMethods::Single(0));
+            let code = [0x94000040, 0x2a2003e8, 0x12000100, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x4000, &code, |_| 1, 1).unwrap();
+            let facts = crate::usage::Facts::default();
+            let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+            crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+        };
+        let predicate = emit(2);
+        assert!(
+            predicate.contains("bool __x0_") && predicate.contains("return !("),
+            "{predicate}"
+        );
+        assert!(!predicate.contains('~') && !predicate.contains("dynamic "));
+        let word = emit(8);
+        assert!(
+            word.contains('~') && word.contains("& 1") && !word.contains("!("),
+            "{word}"
+        );
+    }
+
     #[test]
     fn only_closed_bit_recurrences_may_change_representation() {
         let prove_loop = |seed: &str, reader: u32, mask: u32| {

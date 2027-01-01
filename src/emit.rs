@@ -27,6 +27,7 @@ mod inline_static;
 mod lane;
 mod list_add;
 mod list_clear;
+mod local_names;
 pub(crate) mod math;
 pub(crate) mod native_refs;
 mod operators;
@@ -34,11 +35,14 @@ mod packed;
 mod pair;
 mod property;
 mod receiver;
+mod rectangular;
+mod reflection_type;
 mod runtime;
 mod scalar;
 mod snapshot;
 mod tables;
 mod typed_result;
+mod unbox;
 mod value_arrays;
 mod values;
 use crate::{
@@ -135,6 +139,7 @@ pub(crate) fn recover_member(
     );
     let facts = crate::usage::analyze(&graph, model);
     let mut analysis = crate::infer::Analysis::new(&graph, model, id, &facts);
+    analysis.bind_replicas(&graph, model);
     analysis.direct_pairs(&mut graph, model, id, &facts);
     analysis.bind_shared_results(&graph, model, &facts);
     analysis.bind_register_operators(&graph, model, &facts, id);
@@ -340,6 +345,11 @@ fn vector_uses(
                 }
             }
         }
+        if let Some(sum) = crate::arm64::PairSum::decode(s.ins.word)
+            && let Some(id) = s.read(V0 + sum.src)
+        {
+            repeated.insert(id);
+        }
         let start = match s.ins.op {
             Op::Store if s.ins.operands.len() > 2 => 0,
             // vector() emits the old destination as its own input for
@@ -383,11 +393,14 @@ struct Writer<'a> {
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
     atomic_types: std::collections::HashMap<Id, String>,
+    nullable_reads: std::collections::HashMap<(u64, usize), (String, &'static str)>,
     array_types: std::collections::HashMap<Id, String>,
     reference_types: std::collections::HashMap<Id, i32>,
+    reference_joins: std::collections::HashMap<Id, String>,
     array_expansion: usize,
     fixed_arrays: std::collections::HashMap<Id, u32>,
     allocation: Option<(Id, i32, usize)>,
+    rectangular: Option<(u64, i32, String)>,
     constructed: std::collections::HashSet<Id>,
     constructor_steps: Option<[usize; 4]>,
     decls: String,
@@ -570,7 +583,10 @@ impl<'a> Writer<'a> {
                     .and_then(|d| exact::public_type(model.typedef(d)))
                     .unwrap_or_else(|| model.ty(ty))
             });
-            let ty = ty.as_deref().unwrap_or("dynamic");
+            let ty = ty
+                .as_deref()
+                .or_else(|| stack.scalar_slots.get(&n).copied())
+                .unwrap_or("dynamic");
             let ty = ty.strip_prefix("ref ").unwrap_or(ty);
             let _ = writeln!(decls, "    {ty} __stack{n};");
         }
@@ -610,11 +626,14 @@ impl<'a> Writer<'a> {
             lookup,
             cursors,
             atomic_types: Default::default(),
+            nullable_reads: Default::default(),
             array_types: Default::default(),
             reference_types: Default::default(),
+            reference_joins: Default::default(),
             array_expansion: 4096,
             fixed_arrays: Default::default(),
             allocation: None,
+            rectangular: None,
             constructed: Default::default(),
             constructor_steps: None,
             decls,
@@ -760,6 +779,7 @@ impl<'a> Writer<'a> {
         }
         let mut add_return = None;
         let mut exact_nulls = crate::structure::EdgeValues::new();
+        self.plan_references(&mut exact_nulls);
         let mut discrete = std::collections::HashMap::new();
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
@@ -1209,6 +1229,7 @@ impl<'a> Writer<'a> {
                 .get(&p.id)
                 .or_else(|| self.array_types.get(&p.id))
                 .or_else(|| self.atomic_types.get(&p.id))
+                .or_else(|| self.reference_joins.get(&p.id))
                 .map(String::as_str)
                 .or_else(|| {
                     (boolean_phis.contains(&p.id) || self.managed_bools.contains(&p.id))
@@ -1227,6 +1248,7 @@ impl<'a> Writer<'a> {
         edge_values.extend(std::mem::take(&mut self.bool_initializers));
         self.borrowed_nulls(&mut edge_values);
         self.enumeration_nulls(&mut edge_values);
+        self.receiver_nulls(&mut edge_values);
         for join in &self.analysis.delegate_joins {
             for &(pc, phi, ref operand) in &join.edges {
                 use crate::infer::DelegateOperand;
@@ -1297,6 +1319,7 @@ impl<'a> Writer<'a> {
         );
         // Explicit native inputs and effects are not evidence of exact C# recovery.
         let unresolved = native_refs::inputs(&source);
+        let source = self.name_locals(source, &phis);
         Ok((source, self.opaque + unresolved, self.calls))
     }
     fn get(&self, s: &Step, r: Reg) -> String {
@@ -1481,6 +1504,8 @@ impl<'a> Writer<'a> {
                     .get(&id)
                     .map(String::as_str)
                     .or_else(|| self.atomic_types.get(&id).map(String::as_str))
+                    .or_else(|| snapshot.filter(|&v| v != "dynamic"))
+                    .or_else(|| self.reference_joins.get(&id).map(String::as_str))
                     .or(snapshot)
                     .or_else(|| self.flow_types.name(id))
                     .unwrap_or("dynamic");
@@ -2153,6 +2178,12 @@ impl<'a> Writer<'a> {
 
     fn helper(&self, s: &Step, addr: u64) -> Option<(String, bool, i32)> {
         let helper = self.model.helpers.get(&addr)?;
+        if *helper == crate::helpers::RECTANGULAR
+            && let Some((pc, t, creation)) = &self.rectangular
+            && *pc == s.ins.pc
+        {
+            return Some((creation.clone(), true, *t));
+        }
         if *helper == array_check::MISMATCH {
             return Some((
                 "new global::System.ArrayTypeMismatchException()".into(),
@@ -2334,6 +2365,11 @@ impl<'a> Writer<'a> {
         (!p.is_empty() && !p.starts_with("Native.After(")).then_some(p)
     }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if addr.and_then(|a| self.model.helpers.get(&a)) == Some(&crate::helpers::memory::UNBOX)
+            && self.unbox_nullable(s, c).is_some()
+        {
+            return;
+        }
         let ptr = |r, ty: &str| {
             let address = self.get(s, r);
             match &self.slot_helper {
@@ -2504,6 +2540,19 @@ impl<'a> Writer<'a> {
                 ));
                 return;
             }
+        }
+        if let Some(pc) = addr
+            && self.reflection_type(s, pc).is_some()
+        {
+            let name = self.get(s, 0);
+            self.assign_value(
+                s,
+                0,
+                format!("global::System.Type.GetType((string)({name}))"),
+                Some("global::System.Type"),
+                c,
+            );
+            return;
         }
         if let Some((inv, ret, ty)) = addr.and_then(|a| self.helper(s, a)) {
             if ret {
@@ -2991,6 +3040,9 @@ impl<'a> Writer<'a> {
         let Some((bytes, count)) = crate::stack::layout(ins) else {
             return false;
         };
+        if !load && self.write_dimensions(s, c).is_some() {
+            return true;
+        }
         if self.byref.active() && self.scalar_reference(s, base, bytes, c).is_some() {
             return true;
         }
@@ -3165,6 +3217,13 @@ impl<'a> Writer<'a> {
                 }
             }
             if let Some(slot) = self.stack.get(&ins.pc) {
+                if load
+                    && let Some(r) = target
+                    && let Some((member, ty)) = self.nullable_reads.get(&(ins.pc, n)).cloned()
+                {
+                    self.assign_value(s, r, member, Some(ty), c);
+                    continue;
+                }
                 let offset = slot + bytes * n as i64;
                 use crate::stack::Action;
                 match self.stack.action(ins.pc, n) {
@@ -3249,6 +3308,11 @@ impl<'a> Writer<'a> {
                         } else {
                             self.arg(s, n)
                         };
+                        let value = if let Some(ty) = self.stack.scalar_slots.get(&k) {
+                            format!("unchecked(({ty})({value}))")
+                        } else {
+                            value
+                        };
                         c.body.push(format!("__stack{k} = {value};"));
                         continue;
                     }
@@ -3280,6 +3344,7 @@ impl<'a> Writer<'a> {
                                 .and_then(|&ty| self.model.info(ty as u32))
                                 .filter(|t| t.kind == 8 && !t.by_ref)
                                 .map_or("dynamic", |_| "int");
+                            let ty = self.stack.scalar_slots.get(&k).copied().unwrap_or(ty);
                             self.assign_value(s, r, format!("__stack{k}"), Some(ty), c);
                         }
                         continue;
@@ -3573,6 +3638,13 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let args = &step.ins.operands;
+            if self
+                .scalar_sum(step)
+                .is_some_and(|p| p.bits == 32 && p.src + V0 == r)
+            {
+                uses += 1;
+                continue;
+            }
             if step.ins.mnemonic == "dup" {
                 if !args.first()?.starts_with('s')
                     || !(args.get(1)?.ends_with(".s[0]") || args.get(1)?.ends_with(".s[1]"))
@@ -3712,6 +3784,28 @@ impl<'a> Writer<'a> {
         }
     }
     fn step(&mut self, s: &Step, c: &mut Code) {
+        if let Some(&conversion) = self.analysis.conversions.get(&s.ins.pc) {
+            if let Some(mid) = conversion {
+                let f = &self.model.md.methods[mid];
+                let (_, args) = self.arguments(s, mid);
+                let ty = self.model.source_type(f.return_type);
+                let input = self.model.source_type(f.parameters[0].type_index);
+                let text = format!("unchecked(({ty})({input})({}))", args[0]);
+                self.assign_value(s, 0, text, Some(&ty), c);
+            } else {
+                // The high word was padding. Only a same-type argument
+                // reads this AND; its consumer needs the original value.
+                let value = self.get(s, 0);
+                self.assign(s, (s.ins.word & 31) as u8, value, false, c);
+            }
+            return;
+        }
+        if s.ins.word & 0xffe0_8400 == 0x6e00_0400 && self.private_insert() {
+            return;
+        }
+        if s.ins.mnemonic == "faddp" && self.pairwise_sum(s, c).is_some() {
+            return;
+        }
         if self.record_step(s.ins.pc, c) {
             return;
         }

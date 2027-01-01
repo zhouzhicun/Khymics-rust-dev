@@ -42,6 +42,9 @@ impl Op {
             _ => return Self::Branch,
         }
         let m = ins.mnemonic.as_str();
+        if super::PairSum::decode(ins.word).is_some() {
+            return Self::Float;
+        }
         if ins.simd_shift.is_some() {
             return Self::VectorShift;
         }

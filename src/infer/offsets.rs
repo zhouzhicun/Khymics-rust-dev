@@ -70,6 +70,36 @@ impl Analysis {
             {
                 continue;
             }
+            // An index in *elements* can include four header words.
+            // Require X-wide increment and subtraction, with the latter
+            // dominating every use of the cursor. The unsigned guard
+            // excludes UINT_MAX at the latch, so the low W comparison
+            // also bounds the computed X index on subsequent iterations.
+            for cursor in &h.phis {
+                if recurrence(g, cursor, entry, latch, 4, 1) != Some(true) {
+                    continue;
+                }
+                let Some(sub) = g.steps[h.ops.clone()]
+                    .iter()
+                    .take(16)
+                    .find(|s| s.read(cursor.reg) == Some(cursor.id))
+                else {
+                    continue;
+                };
+                let w = sub.ins.word;
+                if w & 0xffff_fc00 != 0xd100_1000
+                    || sub.read(((w >> 5) & 31) as u8) != Some(cursor.id)
+                    || w & 31 == 31
+                {
+                    continue;
+                }
+                let Some(id) = sub.written((w & 31) as u8) else {
+                    continue;
+                };
+                if g.blocks[i..latch].iter().any(|b| checked(g, b, id)) {
+                    self.offsets.insert((cursor.id, 3), id);
+                }
+            }
             let mut counters = h.phis.iter().filter(|p| {
                 recurrence(g, p, entry, latch, 0, 1).is_some()
                     && g.blocks[i..latch].iter().any(|b| checked(g, b, p.id))
@@ -84,7 +114,7 @@ impl Analysis {
                 // References on AArch64 occupy eight bytes. W-register
                 // pointer arithmetic could overflow independently.
                 if recurrence(g, cursor, entry, latch, 32, 8) == Some(true) {
-                    self.offsets.insert(cursor.id, counter.id);
+                    self.offsets.insert((cursor.id, 0), counter.id);
                 }
             }
         }
@@ -121,6 +151,35 @@ mod tests {
             let mut bad = code;
             bad[idx] = v;
             assert!(!proves(bad), "{idx}");
+        }
+    }
+
+    #[test]
+    fn reference_cursor_requires_x_width_and_a_checked_unbiased_counter() {
+        let code = [
+            0x52800082, // mov w2,#4
+            0xd503201f, 0xd1001041, // sub x1,x2,#4
+            0x6b03003f, // cmp w1,w3
+            0x540000a2, // b.hs exit
+            0xf8627800, // ldr x0,[x0,x2,lsl #3]
+            0x91000442, // add x2,x2,#1
+            0xd503201f, 0x17fffffa, // b loop
+            0xd65f03c0,
+        ];
+        assert!(proves(code));
+        for (idx, word) in [
+            (0, 0x52800062), // initial value 3
+            (2, 0x51001041), // truncating subtraction
+            (2, 0xd1000c41), // different adjustment
+            (3, 0x6b03005f), // checks the cursor instead of index
+            (4, 0x540000a8), // B.HI permits UINT_MAX
+            (6, 0x11000442), // W update wraps independently
+            (6, 0x91000842), // increments by two
+            (1, 0xb4000080), // branch bypasses subtraction and guard
+        ] {
+            let mut bad = code;
+            bad[idx] = word;
+            assert!(!proves(bad), "{idx} {word:x}");
         }
     }
 }

@@ -276,3 +276,27 @@ impl VectorImmediate {
         })
     }
 }
+
+/// Scalar pairwise reduction is encoded separately from vector FADDP.
+/// Read both lanes of *one* V register before writing the S/D result.
+/// FP16 encodings have a different layout and rounding model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairSum {
+    pub dst: u8,
+    pub src: u8,
+    pub bits: u8,
+}
+impl PairSum {
+    pub(crate) fn decode(word: u32) -> Option<Self> {
+        let bits = match word & 0xffff_fc00 {
+            0x7e30_d800 => 32,
+            0x7e70_d800 => 64,
+            _ => return None,
+        };
+        Some(Self {
+            bits,
+            dst: (word & 31) as u8,
+            src: ((word >> 5) & 31) as u8,
+        })
+    }
+}

@@ -21,6 +21,7 @@ pub(crate) mod lookup;
 pub(crate) use indirect::enum_storage;
 mod nested;
 mod offsets;
+mod replica;
 pub(crate) use nested::container;
 mod shared_refs;
 mod static_value;
@@ -204,7 +205,7 @@ pub(crate) struct Analysis {
     pub delegate_joins: Vec<DelegateJoin>,
     pub(crate) enumeration: Option<Box<enumeration::Enumeration>>,
     tags: Vec<Tag>,
-    offsets: HashMap<Id, Id>,
+    offsets: HashMap<(Id, u8), Id>,
     returned_references: HashMap<Id, i32>,
     reference_spills: HashMap<Id, Id>,
     pub(crate) spilled_values: std::collections::HashSet<Id>,
@@ -231,6 +232,7 @@ pub(crate) struct Analysis {
     pub(crate) has_registered_static: bool,
     pub shared_refs: HashMap<u64, shared_refs::Borrows>,
     pub(crate) register_operators: HashMap<u64, &'static str>,
+    pub(crate) conversions: HashMap<u64, Option<usize>>,
     pub(crate) aggregate_operators: HashMap<u64, (i32, &'static str)>,
     pub(crate) static_accessors: HashMap<u64, usize>,
     pub(crate) field_getters: HashMap<u64, (String, usize)>,
@@ -504,8 +506,8 @@ impl Analysis {
         let mut a = a;
         if a.offset == 0
             && bytes == 8
-            && let Some((cursor, 0, None)) = a.index
-            && let Some(&counter) = self.offsets.get(&cursor)
+            && let Some((cursor, scale, None)) = a.index
+            && let Some(&counter) = self.offsets.get(&(cursor, scale))
             && reference(m, elem)
             && crate::layout::closed_element(m, elem)
         {

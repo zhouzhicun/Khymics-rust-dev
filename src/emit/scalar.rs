@@ -1137,6 +1137,9 @@ impl Writer<'_> {
                         kind == 2 && op.ins.operands.get(1).and_then(|s| imm(s)) == Some(0)
                     }
                     "and" | "eor" if kind == 2 && self.managed_bool(id) => discrete::bit_reader(op),
+                    "mvn" if kind == 2 && self.managed_bool(id) => {
+                        accumulator::inversion(self.g, self.at + 1 + offset, id).is_some()
+                    }
                     // The emitter uses the Boolean directly only when the
                     // entire NZCV live range selects EQ or NE.
                     "cmp" | "tst" if kind == 2 && self.managed_bool(id) => {

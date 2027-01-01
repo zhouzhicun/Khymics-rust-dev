@@ -299,6 +299,15 @@ fn interleaved(op: &Instruction) -> bool {
         "adr" | "adrp" | "add" | "mov" | "movz" | "movn" | "nop" => true,
         // Scalar FP immediate writes only a SIMD register, never a GPR or NZCV.
         "fmov" => op.word & 0xff20_1fe0 == 0x1e20_1000,
+        // Scalar FP arithmetic cannot affect integer dispatch operands
+        // or the condition flags. Keep the operations in program order.
+        "fdiv" | "fmul" | "fadd" | "fsub" => op.word & 0xffa0_cc00 == 0x1e20_0800,
+        // A conditional frame push is live only on this edge. Do not
+        // promote general writeback stores to interleaved instructions.
+        "str" if op.word & 0xffe0_0fff == 0xf800_0ffe => {
+            let imm9 = (op.word >> 12) & 511;
+            imm9 >= 256 && imm9 & 15 == 0
+        }
         "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "ldp" | "str" | "strb" | "strh"
         | "stp" => op
             .memory
@@ -636,8 +645,22 @@ pub(super) fn recognize<'a>(
             return None;
         }
     }
+    // A scheduler can sink a zero-extending copy between CMP and
+    // B.cond. Only follow exact aliases defined after the comparison:
+    // bounds_cmp has proved the checked register and NZCV unmodified,
+    // and bind rejects new entries into this guard. Keep the physical
+    // selector (and e.g. a simultaneous spill) in SSA.
     if source != checked {
-        return None;
+        let g = guard.as_ref()?;
+        let cmp = usize::try_from(g.proof.checked_sub(entry)? / 4).ok()?;
+        let mut end = usize::try_from(g.branch.checked_sub(entry)? / 4).ok()?;
+        while source != checked {
+            let i = definition(ins, cmp + 1, end, source)?;
+            let w = ins.get(i)?.word;
+            source = copy_source(w)?;
+            zero_extended |= w >> 31 == 0;
+            end = i;
+        }
     }
     let direct_guard = if let Some(g) = &guard {
         let cmp = usize::try_from(g.proof.checked_sub(entry)? / 4).ok()?;
@@ -1690,5 +1713,43 @@ mod tests {
 
         words[1] |= 1 << 31; // An unsigned 64-bit comparison does not test (uint)index.
         assert!(render(&words, false).contains("outside()"));
+    }
+    #[test]
+    fn pre_branch_copy_must_be_reached_from_the_tested_value() {
+        let mut v = scheduled(&[0x2a0103e3, 0xf90003e3], &[], &[]);
+        v[0] = 0xaa0003e1; // incoming X1 upper half is unknown
+        v[7] = 0x3863690a; // ldrb w10,[x8,x3]
+        let g = build(&v, &[0, 2, 2]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert_eq!(sw.index, 3);
+        assert_eq!(g.steps[sw.load].read(3), g.steps[2].written(3));
+        assert_eq!(g.steps[sw.load].read(MEM), g.steps[3].written(MEM));
+        assert!(sw.direct_guard && !sw.skip(2) && !sw.skip(3));
+        for (i, word) in [
+            (2, 0xaa0103e3), // X copy preserves unknown upper bits
+            (2, 0x2a0203e3), // different source
+            (3, 0x2a0203e3), // late write
+            (3, 0x3100044a), // NZCV
+            (10, 0x17fffff8),
+        ] {
+            // alternate entry bypasses CMP
+            let mut bad = v.clone();
+            bad[i] = word;
+            preserved(&build(&bad, &[0, 2, 2]));
+        }
+    }
+    #[test]
+    fn conditional_link_save_and_fp_arithmetic_stay_on_the_dispatch_edge() {
+        let mut v = scheduled(&[], &[0xf81f0ffe], &[0x1e2e1960, 0x1e2d1941]);
+        let g = build(&v, &[0, 2, 2]);
+        let sw = g.blocks[1].switch.as_ref().unwrap();
+        assert!(!sw.skip(4) && !sw.skip(8) && !sw.skip(9));
+        assert!(g.steps[4].written(crate::graph::SP).is_some());
+        assert_eq!(g.steps[sw.load].read(MEM), g.steps[4].written(MEM));
+        assert!(g.steps[8].written(32).is_some() && g.steps[9].written(33).is_some());
+        for bad in [0xf81f0c3e, 0xf8010ffe, 0xf81f8ffe, 0xf81f0fe1] {
+            v[4] = bad;
+            preserved(&build(&v, &[0, 2, 2]));
+        }
     }
 }

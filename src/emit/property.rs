@@ -716,7 +716,21 @@ impl Writer<'_> {
                     || d.flags & 0x20 != 0
                     || m.slot == u16::MAX
                     || self.analysis.calls.get(&s.ins.pc) != Some(&id)
-                    || self.original_receiver(s, receiver)?.kind != 0x12
+                    || self
+                        .original_receiver(s, receiver)
+                        .or_else(|| {
+                            // A virtual tail can also consume a typed SSA local.
+                            // Use only the exact receiver and declaring type.
+                            let id = self.analysis.root(s.read(0)?);
+                            let t = self.model.info(self.analysis.ty(id)? as u32)?;
+                            (!t.by_ref
+                                && t.definition == Some(m.declaring_type)
+                                && !receiver.is_empty()
+                                && self.values.get(id as usize)? == receiver)
+                                .then_some(t)
+                        })?
+                        .kind
+                        != 0x12
                     || self.model.info(d.byval_type as u32)?.kind != 0x12
                 {
                     return None;

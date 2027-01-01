@@ -355,3 +355,30 @@ fn register_banks_match_decoder_and_keep_zero_distinct_from_sp() {
         }
     }
 }
+
+#[test]
+fn pairwise_float_reduction_uses_one_old_vector_and_one_scalar_result() {
+    use super::PairSum;
+    use crate::graph::{V0, bit};
+    for (base, bits) in [(0x7e30_d800u32, 32), (0x7e70_d800, 64)] {
+        for src in 0..32 {
+            for dst in 0..32 {
+                let word = base | u32::from(src) << 5 | u32::from(dst);
+                assert_eq!(PairSum::decode(word), Some(PairSum { src, dst, bits }));
+                let ins = super::decode(word, 0x1000);
+                assert_eq!(ins.op, super::Op::Float);
+                assert_eq!(ins.register_masks(), (bit(V0 + src), bit(V0 + dst)));
+            }
+        }
+    }
+    for word in [
+        0x7e30_f800,
+        0x7e30_c800,
+        0x2e20_d400,
+        0x7e30_d400,
+        0x5ef1_b800,
+        0x1e20_2800,
+    ] {
+        assert_eq!(PairSum::decode(word), None);
+    }
+}

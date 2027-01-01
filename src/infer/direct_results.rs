@@ -450,9 +450,11 @@ impl Analysis {
     pub(super) fn direct_results(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
         // A shared direct call can feed a field access without any indirect
         // call in its caller. Prove the result from the local MethodInfo.
-        if facts.specs.is_empty() {
+        if facts.specs.is_empty() && facts.spec_slots.is_empty() {
             return;
         }
+        let phis = std::cell::OnceCell::new();
+        let mut slots = std::collections::HashMap::new();
         for block in &g.blocks {
             let steps = &g.steps[block.ops.clone()];
             for (i, step) in steps.iter().enumerate() {
@@ -480,8 +482,60 @@ impl Analysis {
                     continue;
                 };
                 let arg = self.root(arg);
-                let Some(&index) = facts.specs.get(&arg) else {
-                    continue;
+                let index = if let Some(&index) = facts.specs.get(&arg) {
+                    index
+                } else {
+                    // A loop may keep a MethodInfo slot address in a
+                    // callee-saved register, including X-register copies
+                    // along a back edge. Preserve the actual memory read.
+                    // Do not generalize this evidence to static calls or
+                    // generic methods without an independent receiver.
+                    if facts.spec_slots.is_empty()
+                        || ret.kind != 0x13
+                        || !live(0)
+                        || method.flags & 16 != 0
+                        || method.generic_container != -1
+                        || !method.parameters.is_empty()
+                        || hidden != 1
+                        || m.helpers.contains_key(&pc)
+                    {
+                        continue;
+                    }
+                    let Some(src) = steps[..i]
+                        .iter()
+                        .rev()
+                        .take(24)
+                        .find(|p| p.written(1).is_some())
+                        .filter(|p| {
+                            p.ins.word & 0xffff_fc1f == 0xf940_0001 && p.written(1) == Some(arg)
+                        })
+                        .and_then(|p| p.read(((p.ins.word >> 5) & 31) as u8))
+                        .map(|v| self.root(v))
+                    else {
+                        continue;
+                    };
+                    let map = phis.get_or_init(|| {
+                        g.blocks
+                            .iter()
+                            .flat_map(|b| &b.phis)
+                            .filter(|p| p.reg < 31)
+                            .map(|p| (p.id, p))
+                            .collect()
+                    });
+                    let Some(index) = *slots.entry(src).or_insert_with(|| {
+                        let slot = crate::usage::joined_slot(
+                            src,
+                            map,
+                            |v| self.root(v),
+                            |v| facts.spec_slots.get(&v).copied(),
+                        )?;
+                        let (tag, index) =
+                            crate::usage::unpack(m.native.pointer(slot)?, m.md.version)?;
+                        (tag == 6).then_some(index)
+                    }) else {
+                        continue;
+                    };
+                    index
                 };
                 if m.native.method_spec(index).map(|n| n as usize) != Some(mid) {
                     continue;

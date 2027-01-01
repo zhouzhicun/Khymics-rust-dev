@@ -1,8 +1,10 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
 mod headers;
+mod joined;
 mod loop_slot;
 mod outgoing;
+mod receiver;
 mod scheduled;
 pub(crate) use outgoing::Outgoing;
 mod forward;
@@ -804,7 +806,13 @@ impl Analysis {
                 self.solve(g, m, method, facts);
             }
         }
+        if self.receiver_types(g, m, facts) {
+            self.solve(g, m, method, facts);
+        }
         self.rebind_virtuals(g, m, method, facts);
+        if self.bind_joined_classes(g, m, method) {
+            self.solve(g, m, method, facts);
+        }
         if self.retry_delegates(g, m, pending) {
             self.solve(g, m, method, facts);
         }

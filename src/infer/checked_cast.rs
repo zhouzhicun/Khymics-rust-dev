@@ -175,6 +175,40 @@ fn bypass(g: &Graph, success: usize) -> Vec<bool> {
     seen
 }
 
+// A checked cast can be skipped when its receiver is null. Its success
+// block then has exactly two incoming edges. The additional edge proves
+// only nullability, so require a separate non-null proof at the call.
+fn null_bypass(g: &Graph, checked: usize, join: usize, rx: Id, root: impl Fn(Id) -> Id) -> bool {
+    let b = &g.blocks[join];
+    let [left, right] = b.preds[..] else {
+        return false;
+    };
+    let p = if left == checked {
+        right
+    } else if right == checked {
+        left
+    } else {
+        return false;
+    };
+    let pre = &g.blocks[p];
+    let [taken, fall] = pre.edges[..] else {
+        return false;
+    };
+    let Some(branch) = g.steps[pre.ops.clone()].last() else {
+        return false;
+    };
+    let w = branch.ins.word;
+    p != checked
+        && p != join
+        && taken != fall
+        && matches!(
+            (w >> 24, taken == b.start, fall == b.start),
+            (0xb4, true, false) | (0xb5, false, true)
+        )
+        && w & 31 != 31
+        && branch.read((w & 31) as u8).is_some_and(|x| root(x) == rx)
+}
+
 impl Analysis {
     pub(super) fn bind_checked_virtuals(&mut self, g: &Graph, m: &Model<'_>) {
         let Some(layout) = layout(m.md.version) else {
@@ -190,7 +224,8 @@ impl Analysis {
         let mut guards = HashMap::new();
         for i in 0..g.blocks.len() {
             if let Some(cast) = self.cast_fact(g, m, i, false)
-                && g.blocks[cast.success].preds == [i]
+                && (g.blocks[cast.success].preds == [i]
+                    || null_bypass(g, i, cast.success, cast.receiver, |x| self.root(x)))
             {
                 // A second cast of this receiver could describe a different
                 // type. Avoid choosing a type by block or iteration order.
@@ -277,6 +312,8 @@ impl Analysis {
                     budget -= 1;
                 }
                 if !excluded.get_or_init(|| bypass(g, cast.success))[b]
+                    && (g.blocks[cast.success].preds.len() == 1
+                        || self.checked_receiver(g, b, cast.receiver))
                     && self.confirm_pair(s, a, hidden)
                 {
                     self.calls.insert(s.ins.pc, mid);
@@ -526,5 +563,22 @@ impl Analysis {
             skip: skipped,
             success: c.success,
         })
+    }
+}
+
+#[test]
+fn nullable_cast_must_only_merge_the_full_null_receiver() {
+    for (test, valid) in [
+        (0xb4000040, true),
+        (0xb4000041, false),
+        (0x34000040, false),
+        (0xb5000040, false),
+    ] {
+        let code = [test, 0xd503201fu32, 0xd65f03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let g = Graph::build(0x1000, &code, |_| 0, 1).unwrap();
+        assert_eq!(null_bypass(&g, 1, 2, 0, |x| x), valid, "{test:x}");
     }
 }

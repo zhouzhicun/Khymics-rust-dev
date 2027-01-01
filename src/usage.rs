@@ -109,6 +109,8 @@ pub(crate) struct Facts {
     pub fixed_methods: HashSet<Id>,
     pub specs: HashMap<Id, u32>,
     pub fixed_specs: HashSet<Id>,
+    // Addresses of MethodSpec slots, not loaded method pointers.
+    pub spec_slots: HashMap<Id, u64>,
     pub fixed_fields: HashMap<Id, u32>,
     pub init: HashSet<u64>,
 }
@@ -241,9 +243,10 @@ fn float_literal(bits: u128, dst: &str) -> Option<String> {
 // The compiler can hoist a metadata slot address above a loop and carry it
 // through several phi nodes. Check all external inputs, including backedges.
 // A cycle on its own proves nothing. Never merge by rendered type names.
-fn joined_slot(
+pub(crate) fn joined_slot(
     root: Id,
     phis: &HashMap<Id, &crate::graph::Phi>,
+    normalize: impl Fn(Id) -> Id,
     address: impl Fn(Id) -> Option<u64>,
 ) -> Option<u64> {
     let mut pending = vec![root];
@@ -259,6 +262,7 @@ fn joined_slot(
         let phi = phis.get(&id)?;
         budget = budget.checked_sub(phi.args.len())?;
         for &(_, input) in &phi.args {
+            let input = normalize(input);
             if phis.contains_key(&input) {
                 users.entry(input).or_default().push(id);
                 pending.push(input);
@@ -325,10 +329,15 @@ fn joined_classes(g: &Graph, model: &Model<'_>, values: &Addresses, f: &mut Fact
                 .and_then(|t| reg(t))
                 .and_then(|r| s.written(r))
             && let Some(slot) = *slots.entry(src).or_insert_with(|| {
-                joined_slot(src, &phis, |id| {
-                    f.slots.get(&id)?;
-                    Some(values.get(&id)?.va)
-                })
+                joined_slot(
+                    src,
+                    &phis,
+                    |id| id,
+                    |id| {
+                        f.slots.get(&id)?;
+                        Some(values.get(&id)?.va)
+                    },
+                )
             })
             && let Some((1, ty)) = model
                 .native
@@ -395,6 +404,9 @@ pub(crate) fn analyze(g: &Graph, model: &Model<'_>) -> Facts {
         {
             values.insert(id, v);
             if let Some((kind, index, text)) = usage(model, v.va) {
+                if kind == 6 && (v.fixed || v.via_relro) {
+                    f.spec_slots.insert(id, v.va);
+                }
                 if kind == 5
                     && (v.fixed || v.via_relro)
                     && model.md.literal(index).is_some_and(|s| s.len() <= 256)
@@ -538,11 +550,16 @@ mod tests {
             let first = phi(3, a);
             let second = phi(4, b);
             let phis = HashMap::from([(3, &first), (4, &second)]);
-            joined_slot(3, &phis, |v| match v {
-                0 | 1 => Some(0x1010),
-                2 => Some(0x2020),
-                _ => None,
-            })
+            joined_slot(
+                3,
+                &phis,
+                |id| id,
+                |v| match v {
+                    0 | 1 => Some(0x1010),
+                    2 => Some(0x2020),
+                    _ => None,
+                },
+            )
         };
         assert_eq!(check(&[0, 4], &[1, 3]), Some(0x1010));
         assert_eq!(check(&[0, 4], &[3, 2]), None); // conflict on a backedge
@@ -553,6 +570,41 @@ mod tests {
         assert_eq!(check(&[0; 513], &[1]), None);
     }
 
+    #[test]
+    fn method_slot_may_cross_full_width_copies_but_not_a_different_backedge() {
+        use crate::graph::Phi;
+        let header = Phi {
+            reg: 25,
+            id: 72,
+            args: vec![(Some(1), 70), (Some(4), 75)],
+        };
+        let latch = Phi {
+            reg: 26,
+            id: 74,
+            args: vec![(Some(2), 72), (Some(3), 73)],
+        };
+        let phis = HashMap::from([(72, &header), (74, &latch)]);
+        let check = |source| {
+            joined_slot(
+                72,
+                &phis,
+                |id| match id {
+                    75 => 74,
+                    73 => source,
+                    _ => id,
+                },
+                |v| match v {
+                    70 => Some(0x1010),
+                    71 => Some(0x1020),
+                    _ => None,
+                },
+            )
+        };
+        assert_eq!(check(72), Some(0x1010));
+        assert_eq!(check(70), Some(0x1010));
+        assert_eq!(check(71), None);
+        assert_eq!(check(82), None);
+    }
     #[test]
     fn tags_are_versioned_and_bounded() {
         assert_eq!(unpack(0xa0000011, 39), Some((5, 8)));

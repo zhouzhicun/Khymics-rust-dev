@@ -1053,6 +1053,7 @@ impl Writer<'_> {
                     let _ = writeln!(self.out, "switch (unchecked((uint)({value})))");
                     line(&mut self.out, d, "{");
                 }
+                let chains = self.copy_arms(i, r);
                 let contiguous = self.switch_arms(i, r);
                 let scattered = contiguous.is_none();
                 let regular = contiguous.or_else(|| self.scattered_arms(i, r));
@@ -1062,7 +1063,11 @@ impl Writer<'_> {
                     regular
                 };
                 let grouped = scattered && self.cases != CaseLayout::Standard;
-                let next = arms.as_ref().map(|(j, _)| *j).or(next);
+                let next = chains
+                    .as_ref()
+                    .map(|a| a.join)
+                    .or_else(|| arms.as_ref().map(|(j, _)| *j))
+                    .or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
                 let label_depth = if self.style == Style::Brief
@@ -1080,6 +1085,12 @@ impl Writer<'_> {
                     for case in labels {
                         indent(&mut self.out, label_depth);
                         let _ = writeln!(self.out, "case {case}:");
+                    }
+                    if let Some(arms) = &chains {
+                        self.out.pop();
+                        self.out.push(' ');
+                        line(&mut self.out, 0, &arms.transfers[pc]);
+                        continue;
                     }
                     // A break here exits the switch, never the enclosing loop.
                     let enclosing = r.enclosing.map(|l| Loop { after: None, ..l });
@@ -1160,6 +1171,12 @@ impl Writer<'_> {
                     );
                 }
                 line(&mut self.out, d, "}");
+                if let Some(arms) = chains {
+                    self.cases = CaseLayout::Joined;
+                    self.inline[i + 1..arms.join].fill(true);
+                    i = arms.join;
+                    continue;
+                }
                 if let Some((join, ends)) = arms {
                     if scattered {
                         // Per-edge copies are already in each case. Transfer

@@ -8,8 +8,8 @@ mod tests;
 
 pub(crate) use access::numbered;
 pub use access::{Op, register_bits};
-pub(crate) use semantics::VectorImmediate;
 pub use semantics::{Bitfield, Condition, FieldKind, SimdShift};
+pub(crate) use semantics::{PairSum, VectorImmediate};
 use yaxpeax_arch::{Decoder, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand, ShiftStyle, SizeCode};
 

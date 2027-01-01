@@ -8,7 +8,9 @@ mod interface;
 pub(crate) mod libm;
 pub(crate) mod memory;
 mod metadata;
+mod rectangular;
 mod sites;
+pub(crate) mod type_lookup;
 
 pub(crate) use classes::guarded_initializers;
 pub(crate) use exceptions::{exception_wrapper, unwind_resume};
@@ -70,6 +72,7 @@ impl Helper {
 const BARRIER: Helper = Helper::new("il2cpp_codegen_write_barrier", 2, false);
 
 const DIRTY: Helper = Helper::new("il2cpp_codegen_write_barrier_dirty", 1, false);
+pub(crate) const RECTANGULAR: Helper = Helper::new("il2cpp_codegen_array_new_rectangular", 2, true);
 const ARRAY32: Helper = Helper::new("il2cpp_codegen_array_new_specific_u32", 2, true);
 
 fn api(name: &str) -> Option<Helper> {
@@ -138,6 +141,7 @@ enum Adapter {
     DropOwner,
     StoreField,
     Length32,
+    ZeroBounds,
 }
 
 struct Wrapper {
@@ -163,6 +167,7 @@ impl Wrapper {
         match self.adapter {
             Adapter::Identity => Some(vm),
             Adapter::BalancedCall if !vm.noreturn() => Some(vm),
+            Adapter::ZeroBounds if vm.name == "il2cpp_array_new_full" => Some(RECTANGULAR),
             Adapter::Length32 if vm.name == "il2cpp_array_new_specific" => Some(ARRAY32),
             Adapter::StoreField if vm == DIRTY => Some(BARRIER),
             _ => None,
@@ -187,6 +192,11 @@ fn wrapper_at(native: &Native<'_>, entry: sites::Entry<'_>) -> Option<Wrapper> {
             // str x1,[x0] before GC dirty marking
             pc = pc.checked_add(4)?;
             Adapter::StoreField
+        }
+        0xaa1f03e2 => {
+            // GenArrayNew uses NewFull(klass, lengths, nullptr).
+            pc = pc.checked_add(4)?;
+            Adapter::ZeroBounds
         }
         0x2a0103e1 => {
             // mov w1,w1 clears the high half
@@ -417,7 +427,9 @@ fn propagate(n: &Native<'_>, wrappers: &mut Vec<(u64, Wrapper)>, known: &mut sit
         let Some(helper) = known.get(&w.target).and_then(|&vm| w.caller(vm)) else {
             return true;
         };
-        if n.function_end(*start) == Some(w.end) {
+        if n.function_end(*start) == Some(w.end)
+            && (w.adapter != Adapter::ZeroBounds || rectangular::body(n, w.target))
+        {
             found.push((*start, helper));
         }
         false

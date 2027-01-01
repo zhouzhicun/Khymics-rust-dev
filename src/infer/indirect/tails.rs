@@ -139,7 +139,7 @@ impl Analysis {
     // The speculative argument bank includes clobbers, e.g. V1..V3
     // after a function with no known HFA result. A phi cannot turn such
     // a value into a proven argument simply by adding a defined edge.
-    fn unavailable(&self, g: &Graph, m: &Model<'_>, caller: usize) -> HashSet<Id> {
+    pub(super) fn unavailable(&self, g: &Graph, m: &Model<'_>, caller: usize) -> HashSet<Id> {
         let incoming = m.param_mask(&m.md.methods[caller]);
         let mut unknown: HashSet<Id> = (0..MEM)
             .filter(|&r| incoming & bit(r) == 0)
@@ -324,7 +324,10 @@ impl Analysis {
                 }
                 self.dispatch_reads.remove(&pc);
             }
-            let Some(mid) = self.dispatch(m, s, f, interfaces) else {
+            let Some(mid) = self
+                .dispatch(m, s, f, interfaces)
+                .or_else(|| self.joined_class(g, m, b, i))
+            else {
                 continue;
             };
             let sig = self

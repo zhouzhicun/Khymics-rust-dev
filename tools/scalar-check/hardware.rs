@@ -77,6 +77,12 @@ fn emit_hardware_arithmetic() {
         }
         count += 1;
     };
+    // Pairwise addition must use the old low lane and the inserted lane,
+    // at the original precision. Exercise Rd == Rn and a distinct result.
+    for (kind, ins, add) in [(12, 0x6e0c0420, 0x7e30d800), (13, 0x6e180420, 0x7e70d800)] {
+        emit(&[ins, add], kind, kind, 2);
+        emit(&[ins | 1, add | 0x20], kind, kind, 2);
+    }
     for wide in [false, true] {
         let bit = u32::from(wide) << 31;
         let int = if wide { 10 } else { 8 };

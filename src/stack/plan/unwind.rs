@@ -55,7 +55,7 @@ pub(super) fn argument_bytes(g: &Graph, m: &Model<'_>, site: Site) -> Option<i64
 // A stack address can name an inline value placed in the upper half of
 // a save unit. Its extent comes from the actual receiver type or from
 // a closed method argument, never from the width of a neighboring store.
-fn managed_bytes(
+pub(super) fn managed_bytes(
     g: &Graph,
     m: &Model<'_>,
     a: &Analysis,

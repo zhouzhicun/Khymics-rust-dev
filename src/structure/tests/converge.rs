@@ -118,3 +118,76 @@ fn unrelated_dispatch_entry_stays_at_its_original_location() {
         assert_eq!(arms, HashMap::from([(2, 3), (4, 6)]));
     });
 }
+
+#[test]
+fn two_levels_of_case_copies_preserve_predecessors_and_reject_shared_work() {
+    let (mut table, _, _) = separated_table();
+    let mut sw = table.blocks[1].switch.take().unwrap();
+    sw.cases = vec![(2, vec![0, 3]), (3, vec![1]), (4, vec![2])];
+    let (mut g, mut c, v) = graph(&[&[7, 1], &[2, 3, 4], &[5], &[6], &[5], &[7], &[7], &[]]);
+    g.blocks[1].switch = Some(sw);
+    c[1].switch = Some("choice".into());
+    for code in &mut c[2..7] {
+        code.body.clear();
+    }
+    let mut copy = EdgeValues::new();
+    copy.insert((5, 7), "p5".into());
+    copy.insert((6, 7), "p6".into());
+    let paths = |g: &Graph, c: &[Code]| {
+        let view = View {
+            blocks: &g.blocks,
+            index: &g.index,
+            edge_values: &copy,
+        };
+        let mut w = detached_writer(&view, c, &v);
+        w.cases = CaseLayout::Search;
+        w.copy_arms(
+            1,
+            Region {
+                end: 8,
+                then: None,
+                enclosing: None,
+                depth: 1,
+            },
+        )
+    };
+    let arms = paths(&g, &c).unwrap();
+    assert_eq!(arms.join, 7);
+    assert_eq!(arms.transfers[&2], "p2 = v1; p5 = v2; p7 = p5; break;");
+    assert_eq!(arms.transfers[&3], "p3 = v1; p6 = v3; p7 = p6; break;");
+    assert_eq!(arms.transfers[&4], "p4 = v1; p5 = v4; p7 = p5; break;");
+    let view = View {
+        blocks: &g.blocks,
+        index: &g.index,
+        edge_values: &copy,
+    };
+    let mut w = detached_writer(&view, &c, &v);
+    w.cases = CaseLayout::Search;
+    w.style = Style::Brief;
+    w.region(
+        0,
+        Region {
+            end: 8,
+            then: None,
+            enclosing: None,
+            depth: 1,
+        },
+    );
+    let text = w.out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        text.contains("case 0: case 3: p2 = v1; p5 = v2; p7 = p5; break;"),
+        "{text}"
+    );
+    assert_eq!(text.matches("B7;").count(), 1);
+    assert_eq!(text.matches("p7 = v0;").count(), 1);
+    assert_eq!(text.matches("p7 = p5;").count(), 2);
+    assert_eq!(text.matches("p7 = p6;").count(), 1);
+    c[5].body.push("Observe();".into());
+    assert!(paths(&g, &c).is_none());
+    c[5].body.clear();
+    g.blocks[5].preds.push(0);
+    assert!(paths(&g, &c).is_none());
+    g.blocks[5].preds.pop();
+    g.blocks[6].edges = vec![3];
+    assert!(paths(&g, &c).is_none());
+}

@@ -1,6 +1,8 @@
 //! Whole-body summaries for outlined memory operations. Only apply a
 //! signature after checking the failure paths and all callees as well.
+mod nullable;
 use super::{DIRTY, Helper, Native, sites::*, word};
+pub(crate) use nullable::UNBOX;
 
 pub(crate) const FENCE: Helper = Helper::new("il2cpp_codegen_memory_barrier", 0, false);
 pub(crate) const STORE: Helper = Helper::new("il2cpp_codegen_array_store_ref", 3, false);
@@ -17,7 +19,8 @@ pub(super) fn candidate(a: u32, b: u32, c: u32) -> bool {
     exclusive_prefix(a, b, c)
         || matches!(
             (a, b, c),
-            (DMB, RET, _)
+            (0xa9be57fe, 0xa9014ff4, 0xf9404028)
+                | (DMB, RET, _)
                 | (LENGTH, CMP, BOUNDS)
                 | (PUSH_LR, LENGTH, CMP)
                 | (PUSH_LR, 0xb40000e1, 0xf9400008)
@@ -232,6 +235,7 @@ pub(super) fn collect(n: &Native<'_>, sites: &Sites, known: &mut Known) {
             known.insert(start, h);
         }
     }
+    nullable::collect(n, sites, known);
 }
 
 #[cfg(test)]

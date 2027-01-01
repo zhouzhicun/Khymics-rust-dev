@@ -823,3 +823,42 @@ fn scalar_spills_require_matching_views_through_every_join_and_backedge() {
         assert_eq!(p.locals(), 0, "{}", g.dump());
     }
 }
+
+#[test]
+fn low_scalar_spill_through_full_vector_copies_needs_one_width() {
+    // LDR s1; MOV v4.16b,v1.16b; STR s4; LDR s5; MOV v2.16b,v5.16b.
+    let words = [
+        ALLOC, DEF_S, 0x4ea11c24, 0xbd0003e4, 0xbd4003e5, 0x4ea51ca2, USE_S, FREE, RET,
+    ];
+    let (g, p) = plan(&words, Some(0));
+    assert_eq!(p.action(PC + 12, 0), Save(0), "{}", g.dump());
+    assert_eq!(p.action(PC + 16, 0), Load(0));
+    for (i, bad) in [
+        (2, 0x0ea11c24),
+        (2, 0x4ea31c24),
+        (5, 0x0ea51ca2),
+        (6, USE_D),
+        (6, USE_Q),
+    ] {
+        let mut changed = words;
+        changed[i] = bad;
+        let (g, p) = plan(&changed, Some(0));
+        assert_eq!(p.locals(), 0, "{}", g.dump());
+    }
+    let mut mixed = words.to_vec();
+    mixed.insert(7, USE_Q);
+    assert_eq!(plan(&mixed, Some(0)).1.locals(), 0);
+}
+
+#[test]
+fn full_copy_aliases_and_phi_alternatives_must_agree() {
+    for (alt, n) in [(0xbd400122, 1), (0xfd400122, 0), (0x3dc00122, 0)] {
+        let (g, p) = plan(
+            &[
+                ALLOC, DEF_S, PUT_S, 0xbd4003e5, 0x4ea51ca2, 0xb4000040, alt, USE_S, FREE, RET,
+            ],
+            Some(0),
+        );
+        assert_eq!(p.locals(), n, "{}", g.dump());
+    }
+}
