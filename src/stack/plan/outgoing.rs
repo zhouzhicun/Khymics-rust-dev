@@ -6,7 +6,13 @@ use crate::{arm64::Op, graph::MEM};
 // Walk memory versions backwards. A partial store shadows the earlier
 // definition even if the partial value itself is unknown. Only skip disjoint
 // stores with the very same base and no writeback.
-fn producer(g: &Graph, block: usize, call: usize, offset: i64, bytes: i64) -> Option<Site> {
+pub(super) fn producer(
+    g: &Graph,
+    block: usize,
+    call: usize,
+    offset: i64,
+    bytes: i64,
+) -> Option<Site> {
     let mut version = g.steps[call].read(MEM)?;
     let end = offset.checked_add(bytes)?;
     for i in (g.blocks[block].ops.start..call).rev().take(64) {

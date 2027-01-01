@@ -2,6 +2,8 @@
 //! on the original path, including branches that become breaks or continues.
 mod cascade;
 pub(crate) mod cleanup;
+mod converge;
+use converge::CaseLayout;
 mod diamonds;
 mod edges;
 mod islands;
@@ -113,6 +115,19 @@ impl Guard<'_> {
             .filter(|x| leaf(x))
         {
             dst.push_str(inner);
+            return;
+        }
+        // Only the two bare operands of a statically bound identity test.
+        // A compound expression beginning with the same call cannot be flipped.
+        if let Some(test) = self.cond.strip_prefix('!')
+            && let Some(args) = test
+                .strip_prefix("object.ReferenceEquals(")
+                .and_then(|s| s.strip_suffix(')'))
+            && let Some((left, right)) = args.split_once(", ")
+            && leaf(left)
+            && leaf(right)
+        {
+            dst.push_str(test);
             return;
         }
         for (suffix, opposite) in [(" is not null", " is null"), (" is null", " is not null")] {
@@ -301,6 +316,7 @@ struct Writer<'a> {
     // encountered a pair the ordinary guard merger left separate.
     extended: bool,
     compact: bool,
+    cases: CaseLayout,
     more_cascades: bool,
 }
 
@@ -1039,7 +1055,13 @@ impl Writer<'_> {
                 }
                 let contiguous = self.switch_arms(i, r);
                 let scattered = contiguous.is_none();
-                let arms = contiguous.or_else(|| self.scattered_arms(i, r));
+                let regular = contiguous.or_else(|| self.scattered_arms(i, r));
+                let arms = if regular.is_none() && self.cases != CaseLayout::Standard {
+                    self.converging_cases(i, r)
+                } else {
+                    regular
+                };
+                let grouped = scattered && self.cases != CaseLayout::Standard;
                 let next = arms.as_ref().map(|(j, _)| *j).or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
@@ -1075,7 +1097,11 @@ impl Writer<'_> {
                                 depth: body_depth,
                             },
                         );
-                        line(&mut self.out, body_depth, "break;");
+                        // A private terminal arm may have returned through
+                        // the ordinary inline-exit machinery.
+                        if !grouped || self.first_target(end - 1) == next {
+                            line(&mut self.out, body_depth, "break;");
+                        }
                         continue;
                     }
                     if arms.is_none()
@@ -1138,10 +1164,12 @@ impl Writer<'_> {
                     if scattered {
                         // Per-edge copies are already in each case. Transfer
                         // directly to the join without re-running any copy.
-                        for a in ends.into_keys() {
-                            self.inline[a] = true;
+                        for (start, end) in ends {
+                            self.inline[start..end].fill(true);
                         }
-                        self.jump(d, join);
+                        if !grouped || r.next_visible(i, &self.inline) != Some(join) {
+                            self.jump(d, join);
+                        }
                         i += 1;
                     } else {
                         i = join;
@@ -1366,13 +1394,7 @@ pub(crate) fn compact_body(old: &str, new: &str, saved: usize) -> bool {
     if new.len() > old.len() + saved {
         return false;
     }
-    let measure = |text: &str| {
-        let mut shape = Shape::default();
-        for line in text.lines() {
-            shape.add(line);
-        }
-        (shape, text.matches("goto L_").count())
-    };
+    let measure = |text: &str| (Shape::text(text), text.matches("goto L_").count());
     let (a, x) = measure(old);
     let (b, y) = measure(new);
     b.depth <= a.depth && b.lines <= a.lines && y <= x
@@ -1717,7 +1739,7 @@ fn select_layout(
         sizes,
     } = *input;
     let n = graph.blocks.len();
-    let render = |inline, style, capacity: usize, extended, compact| {
+    let render = |inline, style, capacity: usize, extended, compact, cases| {
         let mut writer = Writer {
             graph,
             codes,
@@ -1740,6 +1762,7 @@ fn select_layout(
             pinned: 0,
             extended,
             compact,
+            cases,
             more_cascades: false,
             labels: vec![0; n],
             stops: Vec::new(),
@@ -1762,7 +1785,9 @@ fn select_layout(
         );
         writer
     };
-    let write = |inline, style, capacity| render(inline, style, capacity, false, false);
+    let write = |inline, style, capacity| {
+        render(inline, style, capacity, false, false, CaseLayout::Standard)
+    };
     // A cleanup splits one layout decision in two. A compact guarded
     // throw can cost more bytes than a shared cold block in one half.
     // Bound the allowance by one throw expression per removed jump.
@@ -1904,7 +1929,7 @@ fn select_layout(
                     winner = previous;
                 }
                 let limit = winner.0.len();
-                let mut next = render(blocks, style, limit, extended, false);
+                let mut next = render(blocks, style, limit, extended, false, CaseLayout::Standard);
                 let more = next.more_cascades;
                 if next.pinned != open {
                     return more;
@@ -1957,10 +1982,17 @@ fn select_layout(
         // private out-of-line joins. Measure after guard and label cleanup.
         if compact
             && winner.1 > 0
-            && let Some(selection) = initial
+            && let Some(selection) = initial.as_ref()
         {
             let limit = winner.0.len();
-            let mut next = render(selection, Style::Brief, limit, true, true);
+            let mut next = render(
+                selection.clone(),
+                Style::Brief,
+                limit,
+                true,
+                true,
+                CaseLayout::Standard,
+            );
             if next.pinned == open {
                 next.schedule();
                 let (_, cost) = next.cost();
@@ -1975,7 +2007,30 @@ fn select_layout(
                 }
             }
         }
-        winner.0.render()
+        // Compare these cases only after both candidates have applied
+        // their local skip and shared throw rewrites. Keep the old text
+        // until bounds pruning and declaration selection have finished.
+        let mut selected = winner.0.render();
+        if cases
+            && winner.1 > 0
+            && open == 0
+            && let Some(selection) = initial
+        {
+            let mut next = render(
+                selection,
+                Style::Brief,
+                selected.text.len(),
+                true,
+                false,
+                CaseLayout::Search,
+            );
+            if next.cases == CaseLayout::Joined {
+                next.schedule();
+                let (_, cost) = next.cost();
+                selected.plan.alternative = Some(next.finish(cost).finish());
+            }
+        }
+        selected
     };
     if open != 0 {
         // Only the measured retries compare the fully compacted winner.
@@ -2066,7 +2121,6 @@ impl Shape {
         self.depth = self.depth.max(indent_width(line));
         self.labels += usize::from(is_label(line));
     }
-    #[cfg(test)]
     fn text(text: &str) -> Self {
         let mut result = Self::default();
         for line in text.lines() {

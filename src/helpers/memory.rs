@@ -14,16 +14,77 @@ const CMP: u32 = 0x6b08003f;
 const BOUNDS: u32 = 0x540000a2;
 
 pub(super) fn candidate(a: u32, b: u32, c: u32) -> bool {
-    matches!(
-        (a, b, c),
-        (DMB, RET, _)
-            | (LENGTH, CMP, BOUNDS)
-            | (PUSH_LR, LENGTH, CMP)
-            | (PUSH_LR, 0xb40000e1, 0xf9400008)
-            | (0xf81e0ffe, 0xa9014ff4, 0xaa0003f4)
-            | (0xf9400829, 0xb980182a, 0x928001e8)
-            | (0xf9400828, 0xb9801829, 0xb9402908)
-    )
+    exclusive_prefix(a, b, c)
+        || matches!(
+            (a, b, c),
+            (DMB, RET, _)
+                | (LENGTH, CMP, BOUNDS)
+                | (PUSH_LR, LENGTH, CMP)
+                | (PUSH_LR, 0xb40000e1, 0xf9400008)
+                | (0xf81e0ffe, 0xa9014ff4, 0xaa0003f4)
+                | (0xf9400829, 0xb980182a, 0x928001e8)
+                | (0xf9400828, 0xb9801829, 0xb9402908)
+        )
+}
+
+// An inlined LL/SC compare-exchange can implement the same helper as
+// the outlined LSE/LL-SC dispatch below. Derive the scratch registers
+// from the producer, then check their dataflow through both exits.
+// x0 = address, x1 = replacement, x2 = expected. Only caller-saved
+// temporaries may be clobbered; the old value survives dirty marking.
+fn exclusive_prefix(save: u32, read: u32, cmp: u32) -> bool {
+    let old = read & 31;
+    let spill = (save >> 10) & 31;
+    (19..=28).contains(&spill)
+        && save == 0xa9bf03fe | spill << 10
+        && (3..=17).contains(&old)
+        && read == 0xc85ffc00 | old
+        && cmp == 0xeb02001f | old << 5
+}
+
+fn exclusive_cas(ops: &[u32]) -> bool {
+    let [
+        save,
+        read,
+        cmp,
+        0x540000a1,
+        store,
+        retry,
+        yes,
+        0x14000003,
+        0xd5033f5f,
+        no,
+        DMB,
+        test,
+        select,
+        call,
+        result,
+        pop,
+        RET,
+    ] = *ops
+    else {
+        return false;
+    };
+    let status = (store >> 16) & 31;
+    let spill = (save >> 10) & 31;
+    let old = read & 31;
+    let flag = yes & 31;
+    exclusive_prefix(save, read, cmp)
+        && (3..=17).contains(&status)
+        && status != old
+        && store == 0xc800fc01 | status << 16
+        // Failed exclusive store must retry from the acquire load.
+        && retry == 0x35ffff80 | status
+        && (3..=17).contains(&flag)
+        && flag != old
+        && yes == 0x52800020 | flag
+        && matches!(no & !31, 0x2a1f03e0 | 0x52800000)
+        && no & 31 == flag
+        && test == 0x7100001f | flag << 5
+        && select == 0x9a801040 | old << 16 | spill
+        && call >> 26 == 0x25
+        && result == 0xaa0003e0 | spill << 16
+        && pop == 0xa8c103fe | spill << 10
 }
 
 // Both the LSE and exclusive paths must implement exactly
@@ -44,6 +105,7 @@ fn classify(
         |i| target(i, true).and_then(Helper::exception) == Some("IndexOutOfRangeException");
     match ops {
         [DMB, RET] => Some(FENCE),
+        code if exclusive_cas(code) && target(13, true) == Some(DIRTY) => Some(CAS),
         // Load FieldInfo.parent, sign-extend FieldInfo.offset and subtract
         // the boxed header only for a value-type owner. Neither form loads
         // the field value. The result is an interior address.
@@ -154,7 +216,7 @@ pub(super) fn collect(n: &Native<'_>, sites: &Sites, known: &mut Known) {
         if known.contains_key(&start) {
             continue;
         }
-        let Some(b) = read(n, start, 16) else {
+        let Some(b) = read(n, start, 17) else {
             continue;
         };
         let leaf = |i, link| {
@@ -311,5 +373,95 @@ mod tests {
             assert_eq!(plain(&form), None);
             form[i] = old;
         }
+    }
+}
+
+#[cfg(test)]
+mod exclusive_tests {
+    use super::*;
+    // Vary every scratch register independently. Keep both possible
+    // outcomes and the exclusive retry edge in the verified body.
+    fn sequence(old: u32, status: u32, flag: u32, saved: u32) -> [u32; 17] {
+        [
+            0xa9bf03fe | saved << 10,
+            0xc85ffc00 | old,
+            0xeb02001f | old << 5,
+            0x540000a1,
+            0xc800fc01 | status << 16,
+            0x35ffff80 | status,
+            0x52800020 | flag,
+            0x14000003,
+            0xd5033f5f,
+            0x2a1f03e0 | flag,
+            DMB,
+            0x7100001f | flag << 5,
+            0x9a801040 | old << 16 | saved,
+            0x94000100,
+            0xaa0003e0 | saved << 16,
+            0xa8c103fe | saved << 10,
+            RET,
+        ]
+    }
+    fn recognize(ops: &[u32], barrier: Helper) -> Option<Helper> {
+        classify(
+            ops,
+            |i, link| (i == 13 && link).then_some(barrier),
+            |_| false,
+        )
+    }
+    #[test]
+    fn exclusive_retry_needs_old_value_and_unconditional_gc_mark() {
+        for mut ops in [
+            sequence(8, 9, 9, 19),
+            sequence(16, 11, 10, 28),
+            sequence(4, 3, 8, 26),
+        ] {
+            assert!(candidate(ops[0], ops[1], ops[2]));
+            assert_eq!(recognize(&ops, DIRTY), Some(CAS));
+            assert_eq!(recognize(&ops, CHECK), None);
+            for i in 0..ops.len() {
+                let mut broken = ops;
+                broken[i] = 0xd503201f;
+                assert_eq!(recognize(&broken, DIRTY), None, "word {i}");
+            }
+            ops[9] = 0x52800000 | (ops[9] & 31);
+            assert_eq!(recognize(&ops, DIRTY), Some(CAS));
+        }
+    }
+    #[test]
+    fn exclusive_retry_rejects_aliases_truncation_and_weaker_ordering() {
+        for bad in [
+            sequence(2, 9, 9, 19),
+            sequence(8, 8, 9, 19),
+            sequence(8, 9, 8, 19),
+            sequence(8, 9, 9, 18),
+            sequence(8, 9, 19, 19),
+            sequence(18, 9, 9, 19),
+        ] {
+            assert_eq!(recognize(&bad, DIRTY), None);
+        }
+        for (index, bit) in [
+            (1, 15),
+            (1, 30),
+            (2, 16),
+            (3, 0),
+            (4, 15),
+            (4, 5),
+            (5, 5),
+            (7, 0),
+            (10, 8),
+            (12, 12),
+            (12, 5),
+            (14, 16),
+            (15, 10),
+        ] {
+            let mut wrong = sequence(8, 9, 9, 19);
+            wrong[index] ^= 1 << bit;
+            assert_eq!(recognize(&wrong, DIRTY), None, "word {index}");
+        }
+        let mut words = sequence(8, 9, 9, 19).to_vec();
+        words.push(RET);
+        assert_eq!(recognize(&words, DIRTY), None);
+        assert_eq!(recognize(&words[..16], DIRTY), None);
     }
 }

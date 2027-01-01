@@ -128,6 +128,8 @@ fn scalar_expression(step: &Step) -> Option<(Id, u8)> {
     let kind = channel(dest);
     let mut operands = &a[1..];
     match (step.ins.mnemonic.as_str(), kind, a.len()) {
+        ("fmov", SINGLE, 2) if a[1] == "wzr" => operands = &[],
+        ("fmov", DOUBLE, 2) if a[1] == "xzr" => operands = &[],
         ("fcsel", SINGLE | DOUBLE, 4) if step.ins.condition.is_some() => operands = &a[1..3],
         ("fmin" | "fmax" | "fminnm" | "fmaxnm", SINGLE | DOUBLE, 3)
         | ("fmadd" | "fmsub" | "fnmadd" | "fnmsub", SINGLE | DOUBLE, 4) => {}
@@ -160,28 +162,174 @@ fn vector_copy(s: &Step) -> Option<(Id, Id)> {
     Some((s.written(V0 + (word & 31) as Reg)?, s.read(V0 + src)?))
 }
 
-pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis) -> Types {
+// An HFA uses consecutive scalar registers. Keep the components
+// independent: a use of S1 as D1 cannot change an unrelated S0 result.
+// Restrict evidence to layouts with the same named scalar projections
+// that the renderer is able to expose.
+fn shape(m: &Model<'_>, ty: i32) -> (u8, u8) {
+    let scalar = m.info(ty as u32).filter(|t| !t.by_ref).map(|t| t.kind);
+    if let Some(k @ (INT | SINGLE | DOUBLE)) = scalar {
+        return (k, 1);
+    }
+    if matches!(scalar, Some(0x11 | 0x15))
+        && let Some((bits @ (32 | 64), n @ 1..=4)) = m.hfa(ty)
+        && m.hfa_members(ty).is_some()
+    {
+        return (if bits == 32 { SINGLE } else { DOUBLE }, n);
+    }
+    (CONFLICT, 1)
+}
+
+fn parameters(m: &Model<'_>, f: &crate::metadata::MethodDef<'_>, mut visit: impl FnMut(Reg, u8)) {
+    for (base, receiver, ty) in m.abi_inputs(f) {
+        if receiver || base >= FLAGS {
+            continue;
+        }
+        let (k, n) = shape(m, ty);
+        for r in base..base + n {
+            visit(r, k);
+        }
+    }
+}
+
+fn results(m: &Model<'_>, f: &crate::metadata::MethodDef<'_>) -> (u128, u8) {
+    let mask = m.result_mask(f);
+    let (k, n) = shape(m, f.return_type);
+    let expected = if matches!(k, SINGLE | DOUBLE) {
+        (bit(n) - 1) << V0
+    } else {
+        bit(0)
+    };
+    (mask, if mask == expected { k } else { CONFLICT })
+}
+
+// A literal loaded from read-only data or reconstructed by FMOV is an
+// independent FP definition, never an equivalence with its integer bits.
+// Use only values the emitter can actually represent as scalar literals.
+fn float_seed(
+    s: &Step,
+    facts: &crate::usage::Facts,
+    constants: &mut crate::fold::Constants,
+) -> Option<(Id, u8)> {
+    let op = s.ins.mnemonic.as_str();
+    let a = &s.ins.operands;
+    let dest = a.first()?;
+    if matches!(op, "movz" | "movk" | "movn" | "mov") && dest.starts_with(['x', 'w']) {
+        constants.fold(s, reg(dest)?);
+        return None;
+    }
+    let k = channel(dest);
+    if !matches!(k, SINGLE | DOUBLE) {
+        return None;
+    }
+    let r = reg(dest)?;
+    let id = s.written(r)?;
+    match op {
+        "ldr" | "ldur" if facts.literals.bits(id).is_some() && facts.derefs.contains_key(&id) => {}
+        "fmov" if a.len() == 2 && a[1].starts_with(['x', 'w']) => {
+            constants.fold(s, r)?;
+        }
+        "scvtf" | "ucvtf" if a.len() == 2 && a[1].starts_with(['x', 'w']) => {}
+        "fcvt" if a.len() == 2 && matches!(channel(&a[1]), SINGLE | DOUBLE) => {}
+        _ => return None,
+    }
+    Some((id, k))
+}
+
+// Read the exact member already resolved for this memory operation. A
+// load pair describes two independent field identities and byte offsets.
+// An unknown address, overlapping layout or raw word view supplies no type.
+struct MemoryTypes<'a, 'm> {
+    model: &'a Model<'m>,
+    analysis: &'a Analysis,
+    caller: u32,
+    facts: &'a crate::usage::Facts,
+}
+impl MemoryTypes<'_, '_> {
+    fn element(&self, s: &Step, n: usize, bytes: i64) -> Option<(Reg, u8)> {
+        let operand = s.ins.operands.get(n)?;
+        let r = reg(operand)?;
+        let m = self.model;
+        let a = self.analysis;
+        let t = if let Some(read) = a.static_reads.get(&s.ins.pc) {
+            let f = if n == 0 { read.first } else { read.second? };
+            m.info(f.ty as u32)?
+        } else {
+            match a.access(m, s, n, bytes) {
+                Some(Access::Member(_, f) | Access::Static(_, f) | Access::Nested(_, _, f)) => {
+                    m.info(f.ty as u32)?
+                }
+                Some(Access::Index {
+                    member: Some(_),
+                    element: Some(ty),
+                    ..
+                }) => m.info(ty as u32)?,
+                Some(Access::Index { base, .. }) => {
+                    m.native.type_at(a.array_element_address(m, base)?)?
+                }
+                None => {
+                    m.info(a.static_leaf(m, s, n, bytes, self.caller, self.facts)?.2.ty as u32)?
+                }
+                _ => return None,
+            }
+        };
+        if t.by_ref || !matches!(t.kind, INT | SINGLE | DOUBLE) {
+            return None;
+        }
+        scalar::snapshot(t.kind, r, Some((operand, bytes)))?;
+        Some((r, t.kind))
+    }
+
+    fn visit(&self, s: &Step, classes: &mut Classes) -> [Option<(Reg, u8)>; 2] {
+        let mut stores = [None; 2];
+        if matches!(s.ins.op, Op::Load | Op::Store)
+            && let Some((bytes, count @ 1..=2)) = crate::stack::layout(&s.ins)
+        {
+            for (n, store) in stores.iter_mut().enumerate().take(count) {
+                let Some((r, k)) = self.element(s, n, bytes) else {
+                    continue;
+                };
+                if s.ins.op == Op::Load {
+                    if let Some(id) = s.written(r) {
+                        classes.define(id, k, true);
+                    }
+                } else if s.ins.memory.as_ref().is_some_and(|mem| {
+                    reg(&mem.base) != Some(r) && mem.index.as_deref().and_then(reg) != Some(r)
+                }) {
+                    *store = Some((r, k));
+                }
+            }
+        }
+        stores
+    }
+}
+
+pub(super) fn plan(
+    g: &Graph,
+    m: &Model<'_>,
+    method: usize,
+    analysis: &Analysis,
+    facts: &crate::usage::Facts,
+) -> Types {
     // Bound temporary storage even for graphs with many call-clobbered ids.
     if g.uses.len() > 262_144
         || !g
             .blocks
             .iter()
             .any(|b| b.phis.iter().any(|p| p.reg < FLAGS))
-            && !(g.steps.len() <= 1024 && g.steps.iter().any(|s| s.ins.op == Op::Float))
+            && !(g.steps.len() <= 1024
+                && g.steps.iter().any(|s| {
+                    s.ins.op == Op::Float
+                        || (s.ins.op == Op::Load
+                            && s.outputs.iter().any(|&(r, _)| (V0..FLAGS).contains(&r)))
+                }))
     {
         return Types::default();
     }
     let mut classes = Classes::new(g.uses.len());
-    let kind = |ty: i32| {
-        m.info(ty as u32)
-            .filter(|t| !t.by_ref && matches!(t.kind, INT | SINGLE | DOUBLE))
-            .map_or(CONFLICT, |t| t.kind)
-    };
-    for (r, receiver, ty) in m.abi_inputs(&m.md.methods[method]) {
-        if r < FLAGS && !receiver {
-            classes.define(r.into(), kind(ty), true)
-        }
-    }
+    let current = &m.md.methods[method];
+    let (result_mask, result_kind) = results(m, current);
+    parameters(m, current, |r, k| classes.define(r.into(), k, true));
     for b in &g.blocks {
         for p in &b.phis {
             if p.reg >= FLAGS || p.reg == SP {
@@ -193,7 +341,17 @@ pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis)
             }
         }
     }
+    let memory = MemoryTypes {
+        model: m,
+        analysis,
+        caller: current.declaring_type,
+        facts,
+    };
+    let mut constants = crate::fold::Constants::default();
     for s in &g.steps {
+        if let Some((dst, k)) = float_seed(s, facts, &mut constants) {
+            classes.define(dst, k, true);
+        }
         let inputs = s.inputs.iter().copied().filter(|(r, _)| *r < FLAGS);
         // MOV Vd.16B,Vn.16B copies every lane. It supplies no type on
         // its own, so a conflicting D/S use or a missing producer still
@@ -235,65 +393,47 @@ pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis)
             continue;
         }
         let call = match s.ins.flow {
-            Flow::Call(pc) | Flow::Jump(pc) if !g.index.contains_key(&pc) => m.unique(pc),
+            Flow::Call(pc) | Flow::Jump(pc)
+                if !g.index.contains_key(&pc) && !m.helpers.contains_key(&pc) =>
+            {
+                m.unique(pc)
+            }
+            Flow::CallIndirect => analysis.calls.get(&s.ins.pc).copied(),
             _ => None,
         };
         if let Some(f) = call {
-            let target = &m.md.methods[f];
+            let target = analysis
+                .specialized
+                .get(&s.ins.pc)
+                .map_or(&m.md.methods[f], |v| &v.0);
+            let mut args = [CONFLICT; FLAGS as usize];
+            parameters(m, target, |r, k| args[usize::from(r)] = k);
             for (r, id) in inputs {
-                let k = m
-                    .abi_inputs(target)
-                    .find(|&(arg, _, _)| arg == r)
-                    .filter(|&(_, recv, _)| !recv)
-                    .map_or(CONFLICT, |(_, _, ty)| kind(ty));
-                classes.constrain(id, k, true);
+                classes.constrain(id, args[usize::from(r)], true);
             }
-            if matches!(s.ins.flow, Flow::Call(_))
-                && let Some(r) = m.return_reg(f)
-                && let Some(id) = s.written(r)
-                && m.return_mask(f) == bit(r)
-            {
-                classes.define(id, kind(target.return_type), true)
+            if matches!(s.ins.flow, Flow::Call(_) | Flow::CallIndirect) {
+                let (mask, k) = results(m, target);
+                for &(r, id) in &s.outputs {
+                    if mask & bit(r) != 0 {
+                        classes.define(id, k, true);
+                    }
+                }
             }
             continue;
         }
         let a = &s.ins.operands;
         let op = s.ins.mnemonic.as_str();
-        let field = if matches!(s.ins.op, Op::Load | Op::Store) {
-            crate::stack::layout(&s.ins).and_then(|(bytes, count)| {
-                if count != 1 {
-                    return None;
-                }
-                let Access::Member(_, f) = analysis.access(m, s, 0, bytes)? else {
-                    return None;
-                };
-                let r = reg(a.first()?)?;
-                let k = kind(f.ty);
-                scalar::snapshot(k, r, Some((&a[0], bytes)))?;
-                Some((r, k))
-            })
-        } else {
-            None
-        };
-        if let Some((r, k)) = field
-            && s.ins.op == Op::Load
-            && let Some(id) = s.written(r)
-        {
-            classes.define(id, k, true);
-        }
+        let fields = memory.visit(s, &mut classes);
         for (r, id) in inputs {
-            let constraint = if s.ins.flow == Flow::Return && m.return_reg(method) == Some(r) {
-                Some(kind(m.md.methods[method].return_type))
-            } else if let Some((src, k)) = field
-                && s.ins.op == Op::Store
-                && r == src
-                && s.ins.memory.as_ref().is_some_and(|mem| {
-                    reg(&mem.base) != Some(r) && mem.index.as_deref().and_then(reg) != Some(r)
-                })
-            {
-                Some(k)
+            let constraint = if s.ins.flow == Flow::Return && result_mask & bit(r) != 0 {
+                Some(result_kind)
             } else {
-                None
+                fields
+                    .iter()
+                    .flatten()
+                    .filter(|(src, _)| *src == r)
+                    .map(|(_, k)| *k)
+                    .reduce(meet)
             };
             if let Some(k) = constraint {
                 classes.constrain(id, k, true);
@@ -301,6 +441,11 @@ pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis)
                 let k = match op {
                     "cmp" | "cmn" | "cbz" | "cbnz" if a.len() == 2 && a[0].starts_with('w') => INT,
                     "fcmp" | "fcmpe" if a.len() == 2 => channel(&a[0]),
+                    "fcvt" | "fcvtzs" | "fcvtzu"
+                        if a.len() == 2 && matches!(channel(&a[1]), SINGLE | DOUBLE) =>
+                    {
+                        channel(&a[1])
+                    }
                     _ => CONFLICT,
                 };
                 classes.constrain(id, k, false);
@@ -349,3 +494,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod abi_tests;

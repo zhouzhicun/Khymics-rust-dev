@@ -244,12 +244,21 @@ impl Writer<'_> {
                     .analysis
                     .atomic_field(self.model, s.read(0)?, self.id)?;
                 let (place, _) = self.render_access(location, 0)?;
-                let name = self.model.ty(ty);
-                let cast = |arg: &str| format!("({name})(object)({})", reference_arg(arg));
+                let name = self.model.source_type(ty);
+                let cast = |index: usize| {
+                    let arg = &args[index];
+                    if let Some(id) = s.read(index as Reg).map(|id| self.analysis.root(id))
+                        && self.atomic_types.get(&id) == Some(&name)
+                        && self.values[id as usize] == *arg
+                    {
+                        return arg.clone();
+                    }
+                    format!("({name})(object)({})", reference_arg(arg))
+                };
                 Some(format!(
-                    "System.Threading.Interlocked.CompareExchange<{name}>(ref {place}, {}, {})",
-                    cast(&args[1]),
-                    cast(&args[2])
+                    "global::System.Threading.Interlocked.CompareExchange<{name}>(ref {place}, {}, {})",
+                    cast(1),
+                    cast(2)
                 ))
             }
             _ => None,

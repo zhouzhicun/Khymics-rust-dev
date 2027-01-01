@@ -1177,6 +1177,7 @@ fn detached_writer<'a>(g: &'a View<'a>, codes: &'a [Code], values: &'a Labels) -
         pinned: 0,
         extended: false,
         compact: false,
+        cases: CaseLayout::Standard,
         more_cascades: false,
     }
 }
@@ -2351,6 +2352,14 @@ fn inverse_of_a_null_pattern_or_boolean_uses_one_test() {
         ("v is not null", "if (v is null)"),
         ("v is null", "if (v is not null)"),
         ("!(__x0_23)", "if (__x0_23)"),
+        (
+            "!object.ReferenceEquals(x, y)",
+            "if (object.ReferenceEquals(x, y))",
+        ),
+        (
+            "!object.ReferenceEquals(x, y) || (a)",
+            "if (!(!object.ReferenceEquals(x, y) || (a)))",
+        ),
         ("a > b", "if (!(a > b))"),
         ("!(v) && (a)", "if (!(!(v) && (a)))"),
     ] {
@@ -2377,3 +2386,4 @@ fn only_embed_closed_property_assignments_on_temporaries() {
         assert!(!Writer::embedded(text));
     }
 }
+mod converge;

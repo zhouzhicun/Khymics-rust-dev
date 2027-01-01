@@ -382,6 +382,7 @@ struct Writer<'a> {
     scheduled: std::collections::HashSet<Id>,
     lookup: crate::infer::lookup::LookupPlan,
     cursors: cursors::Cursors,
+    atomic_types: std::collections::HashMap<Id, String>,
     array_types: std::collections::HashMap<Id, String>,
     reference_types: std::collections::HashMap<Id, i32>,
     array_expansion: usize,
@@ -608,6 +609,7 @@ impl<'a> Writer<'a> {
             scheduled,
             lookup,
             cursors,
+            atomic_types: Default::default(),
             array_types: Default::default(),
             reference_types: Default::default(),
             array_expansion: 4096,
@@ -645,7 +647,7 @@ impl<'a> Writer<'a> {
             projection,
             argument_types,
             byref: byref::Plan::default(),
-            flow_types: flow_types::plan(g, model, id, &analysis),
+            flow_types: flow_types::plan(g, model, id, &analysis, &facts),
             integer_moves: Default::default(),
             stack,
             constants: std::mem::take(&mut facts.literals),
@@ -733,6 +735,9 @@ impl<'a> Writer<'a> {
             &mut self.lookup,
             self.id,
         );
+        self.atomic_types = self
+            .analysis
+            .atomic_types(self.g, self.model, self.id, &checked);
         let internal = crate::guard::interior(
             self.g,
             self.model,
@@ -837,7 +842,7 @@ impl<'a> Writer<'a> {
                     let value = &self.values[cast.value as usize];
                     if let CastDestination::Merge(phi) = cast.destination {
                         let dst = &self.values[phi as usize];
-                        let ty = self.model.ty(cast.ty);
+                        let ty = self.model.source_type(cast.ty);
                         c.body.push(format!("{dst} = ({ty})(object)({value});"));
                         continue;
                     }
@@ -852,7 +857,10 @@ impl<'a> Writer<'a> {
                     } else {
                         format!("{}.", crate::model::namespace(&d.namespace))
                     };
-                    let name = format!("global::{prefix}{}", bare(&d.name));
+                    let name = self
+                        .model
+                        .closed_type(cast.ty)
+                        .unwrap_or_else(|| format!("global::{prefix}{}", bare(&d.name)));
                     if let CastDestination::As(id) | CastDestination::Is(id) = cast.destination {
                         let dst = &self.values[id as usize];
                         let op = if matches!(cast.destination, CastDestination::As(_)) {
@@ -1200,6 +1208,7 @@ impl<'a> Writer<'a> {
             let ty = discrete
                 .get(&p.id)
                 .or_else(|| self.array_types.get(&p.id))
+                .or_else(|| self.atomic_types.get(&p.id))
                 .map(String::as_str)
                 .or_else(|| {
                     (boolean_phis.contains(&p.id) || self.managed_bools.contains(&p.id))
@@ -1471,6 +1480,7 @@ impl<'a> Writer<'a> {
                     .array_types
                     .get(&id)
                     .map(String::as_str)
+                    .or_else(|| self.atomic_types.get(&id).map(String::as_str))
                     .or(snapshot)
                     .or_else(|| self.flow_types.name(id))
                     .unwrap_or("dynamic");

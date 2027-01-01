@@ -222,7 +222,7 @@ fn scalar_copy_needs_a_complete_move_and_consistent_lane_width() {
     ] {
         let g = graph(&[copy, op, 0xd65f03c0], bit(V0));
         let a = Analysis::new(&g, &m, 0, &Facts::default());
-        let types = flow_types::plan(&g, &m, 0, &a);
+        let types = flow_types::plan(&g, &m, 0, &a, &Facts::default());
         let id = g.steps[0].written(V0 + 1).unwrap();
         assert_eq!(types.name(id), expected, "{copy:#x} {op:#x}");
     }

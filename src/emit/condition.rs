@@ -430,7 +430,16 @@ impl Writer<'_> {
                     })
             })
         {
-            let test = format!("object.ReferenceEquals((object)({a}), (object)({b}))");
+            let typed = s.ins.operands[n..].iter().zip([&a, &b]).all(|(arg, text)| {
+                reg(arg).and_then(|r| s.read(r)).is_some_and(|id| {
+                    self.atomic_types.contains_key(&id) && self.values[id as usize] == *text
+                })
+            });
+            let test = if typed {
+                format!("object.ReferenceEquals({a}, {b})")
+            } else {
+                format!("object.ReferenceEquals((object)({a}), (object)({b}))")
+            };
             self.boolean_flags(
                 s,
                 id,

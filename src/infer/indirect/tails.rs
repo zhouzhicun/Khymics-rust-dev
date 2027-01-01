@@ -47,6 +47,33 @@ fn caller_restored(s: &Step, prior: &[Step], plan: &Plan) -> bool {
         .any(|p| p.written(30).is_some_and(|id| Some(id) == s.read(30)) && restore(p, plan))
 }
 
+// A terminal BR forwards control, not necessarily a result. An ordinary
+// virtual call can supply a scalar that its void caller never observes.
+// Keep the receiver, hidden MethodInfo and argument checks unchanged. No
+// such rule for byrefs, X8, composite returns, or special-name accessors.
+fn result_compatible(
+    caller: crate::native::TypeInfo,
+    callee: crate::native::TypeInfo,
+    expected: u128,
+    actual: u128,
+    flags: u16,
+) -> bool {
+    if caller.by_ref || callee.by_ref {
+        return false;
+    }
+    if caller.kind == callee.kind && caller.data == callee.data && expected == actual {
+        return true;
+    }
+    caller.kind == 1
+        && expected == 0
+        && flags & 0x857 == 0x46
+        && match callee.kind {
+            12 | 13 => actual == bit(crate::graph::V0),
+            2..=11 | 14 | 0x12 | 0x1c | 0x1d => actual == bit(0),
+            _ => false,
+        }
+}
+
 fn signature(
     m: &Model<'_>,
     caller: usize,
@@ -61,12 +88,13 @@ fn signature(
     else {
         return false;
     };
-    if a.by_ref
-        || b.by_ref
-        || a.kind != b.kind
-        || a.data != b.data
-        || m.result_mask(from) != m.result_mask(callee)
-        || !register_call(m, callee)
+    if !result_compatible(
+        a,
+        b,
+        m.result_mask(from),
+        m.result_mask(callee),
+        callee.flags,
+    ) || !register_call(m, callee)
     {
         return false;
     }
@@ -319,5 +347,40 @@ impl Analysis {
             self.tail_restores
                 .extend(prior.iter().filter(|p| restore(p, plan)).map(|p| p.ins.pc));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::TypeInfo;
+    #[test]
+    fn void_caller_can_discard_only_a_proven_register_result() {
+        let ty = |kind| TypeInfo {
+            kind,
+            attributes: 0,
+            by_ref: false,
+            definition: None,
+            data: 0,
+        };
+        let compatible = |t, mask, flags| result_compatible(ty(1), t, 0, mask, flags);
+        assert!(compatible(ty(2), 1, 0x146));
+        assert!(compatible(ty(12), bit(crate::graph::V0), 0x46));
+        assert!(!compatible(ty(12), 1, 0x46));
+        assert!(!compatible(ty(2), 1, 0x846));
+        assert!(!compatible(ty(2), 1, 0x56));
+        assert!(!compatible(
+            TypeInfo {
+                by_ref: true,
+                ..ty(2)
+            },
+            1,
+            0x46
+        ));
+        assert!(!compatible(ty(17), 1, 0x46));
+        assert!(!compatible(ty(17), 3, 0x46));
+        assert!(!result_compatible(ty(8), ty(2), 1, 1, 0x46));
+        assert!(!result_compatible(ty(8), ty(1), 1, 0, 0x46));
+        assert!(result_compatible(ty(8), ty(8), 1, 1, 0x06));
     }
 }

@@ -100,7 +100,7 @@ impl Analysis {
         if info.kind != 0x12
             || info.by_ref
             || d.generic_container != -1
-            || d.declaring_type != -1
+            || d.declaring_type != -1 && (!require_throw || m.closed_type(ty).is_none())
             || d.flags & 0x20 != 0
             || d.bitfield & 1 != 0
         {

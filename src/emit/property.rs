@@ -553,6 +553,44 @@ impl Writer<'_> {
                 _ => None,
             };
         }
+        // A parameterized framework Item property on an exact mutable
+        // stack receiver. Require its metadata getter and unambiguous int
+        // signature. A method named get_Item alone is insufficient.
+        if let [key] = args
+            && let crate::stack::Action::Borrow(k) = self.stack.action(s.ins.pc, 0)
+            && self.stack.typed.get(&k) == Some(&d.byval_type)
+            && receiver == format!("__stack{k}")
+            && model.info(d.byval_type as u32)?.kind == 0x11
+            && d.bitfield & 3 == 1
+            && d.flags & 7 == 1
+            && m.flags & 0xc57 == 0x806
+            && ret.kind != 1
+            && d.method_count <= 1024
+            && let Some((false, name)) = property(m, index, props)
+            && name == "Item"
+            && !crate::model::user_image(model.image(id))
+            && model
+                .info(m.parameters.first()?.type_index as u32)
+                .is_some_and(|t| !t.by_ref && t.kind == 8)
+        {
+            let start = d.method_start as usize;
+            let exact = model
+                .md
+                .methods
+                .get(start..start + d.method_count as usize)?
+                .iter()
+                .filter(|f| {
+                    f.name == m.name
+                        && f.parameters.len() == 1
+                        && model
+                            .info(f.parameters[0].type_index as u32)
+                            .is_some_and(|t| !t.by_ref && t.kind == 8)
+                })
+                .count();
+            if exact == 1 {
+                return Some(format!("{receiver}[unchecked((int)({key}))]"));
+            }
+        }
         let (set, name) = direct_property(m, index, props, ret.kind == 1)?;
         let image = model
             .md

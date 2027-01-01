@@ -22,6 +22,7 @@ type Edit = (usize, usize, String, usize);
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) alternative: Option<String>,
     previous: Option<GuardSite>,
     pending: Option<GuardSite>,
     edits: Vec<Edit>,
@@ -410,7 +411,17 @@ pub(crate) struct Scheduled {
 impl Scheduled {
     pub(crate) fn finish(mut self) -> String {
         let exits = std::mem::take(&mut self.plan.exits);
-        exits.expand(self.plan.apply(self.text))
+        let alternative = self.plan.alternative.take();
+        let old = exits.expand(self.plan.apply(self.text));
+        if let Some(new) = alternative
+            && compact_body(&old, &new, 0)
+            && new.matches("goto L_").count() < old.matches("goto L_").count()
+            && Shape::text(&new).labels <= Shape::text(&old).labels
+        {
+            new
+        } else {
+            old
+        }
     }
 }
 impl From<String> for Scheduled {

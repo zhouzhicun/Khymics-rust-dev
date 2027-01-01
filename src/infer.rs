@@ -3,6 +3,7 @@
 mod abstract_slots;
 mod aggregate_operator;
 pub(crate) use aggregate_operator::operator as arithmetic_symbol;
+mod atomic;
 mod checked_cast;
 pub(crate) use checked_cast::Destination as CastDestination;
 mod context;

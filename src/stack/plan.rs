@@ -11,6 +11,7 @@ mod outgoing;
 mod receivers;
 mod record;
 mod results;
+mod staged;
 pub(crate) use record::RecordOp;
 #[cfg(test)]
 mod tests_unwind;
@@ -607,6 +608,7 @@ impl Scan {
         if let Some((m, a)) = managed {
             self.forwarded(g, m, a, plan);
             self.result_fields(g, m, a, plan);
+            self.staged(g, m, a, plan);
         }
         if let Some((m, _)) = managed
             && self.wrapped(g, plan, || self.frame_offsets(g, m)).is_some()
