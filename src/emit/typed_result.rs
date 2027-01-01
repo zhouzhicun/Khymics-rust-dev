@@ -24,6 +24,15 @@ impl Writer<'_> {
         self.model.public_name(t).or_else(|| self.local_name(t))
     }
 
+    // A constructed value may later become a field initializer. Use the
+    // same visibility and qualification at both stages of that decision.
+    pub(super) fn construction_name(&self, ty: i32) -> String {
+        self.model
+            .info(ty as u32)
+            .and_then(|info| self.local_name(info))
+            .unwrap_or_else(|| self.model.construction_type(ty))
+    }
+
     // A directly nested type is visible inside its declaring class, even
     // when private. Do not leak that name into a caller in another class.
     fn local_name(&self, t: TypeInfo) -> Option<String> {
@@ -36,6 +45,16 @@ impl Writer<'_> {
             return None;
         }
         let index = m.md.methods[self.id].declaring_type;
+        if d.declaring_type == -1 && d.flags & 7 == 0 {
+            // Internal top-level references can be named only from this image.
+            // Unmapped type definitions share a sentinel, never a visibility scope.
+            let image = *m.image_of_type.get(index as usize)?;
+            m.md.images.get(image)?;
+            if *m.image_of_type.get(t.definition? as usize)? != image {
+                return None;
+            }
+            return exact::top_level_name(d);
+        }
         if d.declaring_type < 0 || m.info(d.declaring_type as u32)?.definition != Some(index) {
             return None;
         }

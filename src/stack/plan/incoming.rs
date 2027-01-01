@@ -4,6 +4,7 @@
 use super::*;
 
 struct Formal {
+    offset: i64,
     name: String,
     bank: u8,
     bytes: i64,
@@ -22,6 +23,7 @@ fn formals(m: &Model<'_>, id: usize) -> Option<Vec<Formal>> {
         return None;
     }
     let mut out = Vec::new();
+    let mut offset = 0;
     for (r, name, ty) in m.params(method) {
         if name == "this" {
             continue;
@@ -29,6 +31,29 @@ fn formals(m: &Model<'_>, id: usize) -> Option<Vec<Formal>> {
         let info = m.info(ty as u32)?;
         if info.by_ref {
             break;
+        }
+        // An HFA that does not fit in the remaining SIMD bank is passed
+        // wholly on the stack. Its fields are contiguous. Only the end of
+        // the aggregate rounds up to the next AAPCS64 argument slot.
+        if r == u8::MAX
+            && info.kind == 0x11
+            && let Some((bits, n)) = m.hfa(ty)
+        {
+            let Some(fields) = m.hfa_members(ty) else {
+                break;
+            };
+            let bytes = i64::from(bits / 8);
+            let bank = if bits == 32 { b's' } else { b'd' };
+            for (i, field) in fields.iter().enumerate() {
+                out.push(Formal {
+                    offset: offset + bytes * i as i64,
+                    name: format!("{name}.{field}"),
+                    bank,
+                    bytes,
+                });
+            }
+            offset += (i64::from(n) * bytes + 7) & !7;
+            continue;
         }
         let (bank, bytes) = match info.kind {
             2 | 4 | 5 => (b'w', 1),
@@ -50,7 +75,13 @@ fn formals(m: &Model<'_>, id: usize) -> Option<Vec<Formal>> {
             _ => break,
         };
         if r == u8::MAX {
-            out.push(Formal { name, bank, bytes });
+            out.push(Formal {
+                offset,
+                name,
+                bank,
+                bytes,
+            });
+            offset += 8;
         }
     }
     Some(out)
@@ -68,8 +99,15 @@ impl Scan {
         let proven = !self.indexed
             && self.arguments.is_empty()
             && self.pointer_slots.is_empty()
-            && self.pops.iter().all(|&(_, pos)| pos <= 0)
-            && self.incoming.iter().all(|(site, _, _)| site.load(g));
+            && self.pops.iter().all(|&(_, pos)| pos <= 0);
+        // Tail calls may reuse the incoming window. In this case only
+        // accept loads in the entry prefix preceding any incoming write.
+        let first_write = self
+            .incoming
+            .iter()
+            .filter(|(site, _, _)| !site.load(g))
+            .map(|(site, _, _)| site.i)
+            .min();
         let fields = if proven {
             managed
                 .and_then(|(m, id)| formals(m, id))
@@ -82,10 +120,11 @@ impl Scan {
             let matched = (|| {
                 // An unknown call later on cannot affect the unique entry
                 // prefix. A predecessor, even a backedge, defeats that proof.
-                if !disjoint_calls
+                if (!disjoint_calls || first_write.is_some())
                     && !(site.block == 0
                         && g.blocks[0].preds.is_empty()
-                        && site.i < self.first_call?)
+                        && site.i < self.first_call.unwrap_or(usize::MAX)
+                        && site.i < first_write.unwrap_or(usize::MAX))
                 {
                     return None;
                 }
@@ -96,14 +135,15 @@ impl Scan {
                     || mem.index.is_some()
                     || !matches!(step.ins.mnemonic.as_str(), "ldr" | "ldur" | "ldp")
                     || !matches!(width, 4 | 8)
-                    || count == 2 && width != 8
-                    || start % 8 != 0
+                    || start % width != 0
                 {
                     return None;
                 }
                 let mut lanes = [None; 2];
                 for (n, place) in lanes.iter_mut().enumerate().take(count) {
-                    let arg = fields.get(usize::try_from(start / 8).ok()?.checked_add(n)?)?;
+                    let offset = start.checked_add(n as i64 * width)?;
+                    let arg =
+                        fields.get(fields.binary_search_by_key(&offset, |v| v.offset).ok()?)?;
                     let dest = &step.ins.operands[n];
                     let id = step.written(reg(dest)?)?;
                     if arg.bytes != width || !dest.starts_with(arg.bank as char) {

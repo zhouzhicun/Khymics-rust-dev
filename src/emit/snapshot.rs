@@ -1,6 +1,7 @@
 //! Keep a reference snapshot at its original call or field read. Narrow
 //! the local only if all consumers resolve to matching managed signatures.
 mod joins;
+mod readers;
 use super::*;
 use crate::native::TypeInfo;
 
@@ -30,6 +31,18 @@ fn accepts(m: &Model<'_>, mut source: TypeInfo, formal: TypeInfo) -> bool {
         source = parent;
     }
     false
+}
+
+// A return has a fixed destination. A direct closed interface conversion
+// is safe here, but need not preserve overload selection at a call site.
+fn returns_as(m: &Model<'_>, t: TypeInfo, result: TypeInfo) -> bool {
+    !result.by_ref
+        && (accepts(m, t, result)
+            || result
+                .definition
+                .and_then(|i| m.md.types.get(i as usize))
+                .is_some_and(|d| d.flags & 0x20 != 0)
+                && crate::layout::reference_store(m, t, result))
 }
 
 impl Writer<'_> {
@@ -118,11 +131,16 @@ impl Writer<'_> {
                 }
                 callee
             }
-            Flow::CallIndirect => *self.analysis.calls.get(&use_site.ins.pc)?,
+            Flow::CallIndirect | Flow::JumpIndirect => {
+                *self.analysis.calls.get(&use_site.ins.pc)?
+            }
             _ => return None,
         };
         let f = m.md.methods.get(id)?;
         let owner = m.typedef(f.declaring_type);
+        if r == 0 && self.specialized_receiver(use_site, id, t).is_some() {
+            return Some(());
+        }
         if r == 0 && t.kind == 0x1d && arrays::runtime(m, id).is_some() {
             return Some(());
         }
@@ -156,7 +174,8 @@ impl Writer<'_> {
                 return None;
             }
             if t.definition == Some(f.declaring_type)
-                && (f.flags & 0x40 == 0 || use_site.ins.flow == Flow::CallIndirect)
+                && (f.flags & 0x40 == 0
+                    || matches!(use_site.ins.flow, Flow::CallIndirect | Flow::JumpIndirect))
             {
                 return Some(());
             }
@@ -380,6 +399,13 @@ impl Writer<'_> {
                     return None;
                 }
                 let ins = &use_site.ins;
+                if self.lookup_internal(i) {
+                    left -= 1;
+                    if left == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 if ins.word & 0xffe0ffe0 == 0xaa0003e0 && ((ins.word >> 16) & 31) as Reg == reg_src
                 {
                     let next = (ins.word & 31) as Reg;
@@ -396,7 +422,8 @@ impl Writer<'_> {
                     self.typed_consumer(use_site, reg_src, t)?;
                     anchored = true;
                 } else if matches!(ins.op, Op::Load | Op::Store)
-                    && self.field_consumer(i, reg_src, t).is_some()
+                    && (self.field_consumer(i, reg_src, t).is_some()
+                        || self.record_reader(use_site, reg_src, t).is_some())
                 {
                     anchored = true;
                 } else if ins.op == Op::Store {
@@ -410,7 +437,7 @@ impl Writer<'_> {
                     // A straight-line return anchors the exact reference
                     // type. A null edge returning false merely permits the
                     // use, and cannot supply a type to other readers.
-                    if accepts(m, t, result)
+                    if returns_as(m, t, result)
                         && self.g.steps[self.at + 1..i]
                             .iter()
                             .all(|s| s.ins.flow == Flow::Next)

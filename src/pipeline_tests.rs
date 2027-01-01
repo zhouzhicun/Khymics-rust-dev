@@ -3232,3 +3232,55 @@ fn boolean_snapshot_through_a_guarded_join_preserves_the_call() {
 }
 
 mod unity_math;
+
+#[test]
+fn multiply_before_wide_shift_preserves_both_halves() {
+    // LDRSW X8,[X0,#24]; MOVZ/MOVK W9; MUL X8,X8,X9; LSR X0,X8,#32.
+    let run_shift =
+        |mul, shift| run(&[0xb9801808, 0x528aaac9, 0x72aaaaa9, mul, shift, 0xd65f03c0]).source;
+    let wide = run_shift(0x9b097d08, 0xd360fd00);
+    assert!(
+        wide.contains("(long)(") && wide.contains("* (long)(uint)") && wide.contains(">> 32"),
+        "{wide}"
+    );
+    assert!(!run_shift(0x1b097d08, 0xd360fd00).contains("* (long)(uint)"));
+    assert!(!run_shift(0x9b097d08, 0x53017d00).contains("* (long)(uint)"));
+}
+
+#[test]
+fn wide_product_tracks_word_writes_across_copies_and_distance() {
+    let render = |prefix: &[u32], r: u32| {
+        let mut code = prefix.to_vec();
+        // mov w1,#3; mul x0,xN,x1; lsr x0,x0,#32; ret
+        code.extend([0x52800061, 0x9b017c00 | r << 5, 0xd360fc00, 0xd65f03c0]);
+        let mut data = example(&code);
+        data.elf[0x7c8..0x7d0].copy_from_slice(&0x830u64.to_le_bytes());
+        data.elf[0x838..0x840].copy_from_slice(&(8u64 << 16).to_le_bytes());
+        data.elf[0x81a] = 11;
+        let mut m = Model::load(&data).unwrap();
+        let f = &mut m.md.methods[0];
+        f.flags |= 16;
+        f.return_type = 0;
+        f.parameters[0].type_index = 17;
+        f.parameters[0].name = "x".into();
+        recover(&m, 0, 128, true).unwrap().source
+    };
+    // At x == -1, the upper word of 3 * UINT32_MAX is 2. Incorrectly
+    // sign-extending that operand produces UINT32_MAX instead.
+    let word = 0x2a0003e2; // mov w2,w0
+    let copy = 0xaa0203e3; // mov x3,x2
+    let mut distant = vec![word];
+    distant.extend([0xd503201f; 27]);
+    for body in [
+        render(&[word], 2),
+        render(&[word, copy], 3),
+        render(&[word, copy, 0xaa0303e4], 4),
+        render(&distant, 2),
+    ] {
+        assert!(body.contains("(long)(uint)(x) *"), "{body}");
+    }
+    let signed = render(&[word, 0x93407c42, copy], 3); // sxtw x2,w2
+    assert!(signed.contains("(long)((int)(x)) *"), "{signed}");
+    let unknown = render(&[0xaa0003e2, copy], 3); // no W definition
+    assert!(!unknown.contains("(long)(uint)(x) *"), "{unknown}");
+}

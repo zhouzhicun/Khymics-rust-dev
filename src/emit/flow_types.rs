@@ -252,6 +252,9 @@ impl MemoryTypes<'_, '_> {
         let m = self.model;
         let a = self.analysis;
         let t = if let Some(read) = a.static_reads.get(&s.ins.pc) {
+            if read.transfer.is_some() {
+                return None;
+            }
             let f = if n == 0 { read.first } else { read.second? };
             m.info(f.ty as u32)?
         } else {

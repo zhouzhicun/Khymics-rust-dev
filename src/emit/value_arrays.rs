@@ -278,7 +278,7 @@ impl Writer<'_> {
         if b.preds != [latch - 1] || g.blocks[latch - 1].edges.get(1) != Some(&b.start) {
             return None;
         }
-        let index = cursors::checked_index(g, m, a, &g.blocks[latch - 1], base)?;
+        let index = cursors::checked_index(g, m, a, &g.blocks[latch - 1], base, true)?;
         let q = g.blocks[head]
             .phis
             .iter()

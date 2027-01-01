@@ -1881,6 +1881,126 @@ mod abi_tests {
     }
 
     #[test]
+    fn incoming_hfa_reads_pair_without_exposing_padding_or_reused_slots() {
+        let mut data = input(4, 28);
+        data.elf[0x818] = 6;
+        let mut m = aggregate(&data, &[1, 1, 1]);
+        m.md.types[0].flags = 8;
+        m.md.types[0].generic_container = -1;
+        for (field, name) in m.md.fields.iter_mut().zip(["a", "b", "c"]) {
+            field.name = name.into();
+        }
+        let f = &mut m.md.methods[0];
+        f.flags = 16;
+        f.generic_container = -1;
+        let mut param = f.parameters[0].clone();
+        param.type_index = 1;
+        f.parameters = vec![param.clone(); 7];
+        param.name = "triple".into();
+        param.type_index = 0;
+        f.parameters.push(param);
+        let incoming = |words: &[u32]| {
+            let code = words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>();
+            let g = crate::graph::Graph::build(0x2000, &code, |_| 0, 0).unwrap();
+            let p = crate::stack::Plan::for_method(
+                &g,
+                |_| Some(0),
+                Some((&m, &Default::default())),
+                None,
+                Some(0),
+            );
+            let mut names = p.incoming.into_values().collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let (pair, store, ret) = (0x2d4087e0, 0xbd0007e2, 0xd65f03c0); // ldp s0,s1,[sp,#4]
+        assert_eq!(incoming(&[pair, store, ret]), ["triple.b", "triple.c"]);
+        assert!(incoming(&[store, pair, ret]).is_empty());
+        assert!(incoming(&[0x2d4107e0, ret]).is_empty()); // s1 would read padding
+    }
+
+    #[test]
+    fn overflow_hfa_preserves_lane_order_padding_and_memory_versions() {
+        let mut data = input(4, 28);
+        data.elf[0x818] = 6;
+        let render = |stores: &[u32], duplicate_field: bool| {
+            let mut m = aggregate(&data, &[1, 1, 1]);
+            let owner = &mut m.md.types[0];
+            owner.flags = 8;
+            owner.generic_container = -1;
+            owner.method_count = 0;
+            for (v, n) in m.md.fields.iter_mut().zip(["a", "b", "c"]) {
+                v.name = n.into();
+            }
+            if duplicate_field {
+                m.md.fields[0].name = "b".into();
+            }
+            let mut f = m.md.methods[0].clone();
+            f.flags = 16;
+            f.return_type = 1;
+            f.generic_container = -1;
+            f.name = "Use".into();
+            let mut param = f.parameters[0].clone();
+            param.type_index = 1;
+            f.parameters = vec![param.clone(); 7];
+            param.type_index = 0;
+            f.parameters.push(param.clone());
+            param.type_index = 1;
+            f.parameters.push(param);
+            m.md.methods[0] = f;
+            m.addresses[0] = Some(0x2400);
+            m.address_map.insert(0x2400, AddressMethods::Single(0));
+            let mut words = vec![0xd10083ffu32]; // reserve 32 bytes
+            words.extend(stores);
+            words.push(0x94000100 - words.len() as u32);
+            words.extend([0x910083ff, 0xd65f03c0]);
+            let bytes = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g =
+                crate::graph::Graph::build(0x2000, &bytes, |t| m.call_mask(t), m.return_mask(0))
+                    .unwrap();
+            let facts = crate::usage::analyze(&g, &m);
+            let a = crate::infer::Analysis::new(&g, &m, 0, &facts);
+            crate::emit::render(&m, &g, 0, facts, a).unwrap().0
+        };
+        // Store s2, then {s1,s0}, then s3 after the HFA's padding.
+        let stores = [0xbd000be2, 0x2d0003e1, 0xbd0013e3];
+        let out = render(&stores, false);
+        assert!(
+            out.contains("a = __stack0, b = __stack1, c = __stack2 }, __stack3)")
+                && !out.contains("Native.Stack"),
+            "{out}"
+        );
+        assert!(out.find("__stack2 =").unwrap() < out.find("__stack0 =").unwrap());
+        // One packed zero and one scalar. Both fields come from the same XZR.
+        let packed = render(&[0xf90003ff, stores[0], stores[2]], false);
+        assert!(
+            packed.contains("a = 0.0F, b = 0.0F, c = __stack0"),
+            "{packed}"
+        );
+        for bad in [
+            0x390007ff, // partial overlap
+            0xbd4003e4, // observable reload
+            0x910003e0, // frame escapes into the call
+            0xd63f0120, // intervening call
+            0x34000041, // independent predecessor
+        ] {
+            let out = render(&[stores[0], stores[1], bad, stores[2]], false);
+            assert!(
+                out.contains("Native.StackArg") && out.contains("Native.StackWrite"),
+                "{bad:x}: {out}"
+            );
+        }
+        assert!(render(&stores, true).contains("Native.StackArg"));
+        assert!(render(&[stores[1], stores[2]], false).contains("Native.StackArg"));
+    }
+
+    #[test]
     fn nested_hfa_masks_and_overflow_are_consistent() {
         let data = input(8, 32);
         let mut model = aggregate(&data, &[5, 5]);

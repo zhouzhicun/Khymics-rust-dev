@@ -46,7 +46,7 @@ impl Footprint {
 // A known direct call can overflow the SIMD bank while leaving argument
 // registers free. A generic owner needs a concrete receiver to resolve VAR.
 fn window(m: &Model<'_>, a: &Analysis, s: &Step) -> Option<i64> {
-    if let Some(width) = staged::window(m, s, a) {
+    if let Some(width) = staged::window(m, s, a).or_else(|| packets::window(m, a, s)) {
         return Some(width);
     }
     let id = match s.ins.flow {

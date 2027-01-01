@@ -313,7 +313,12 @@ fn a_public_constructor_cannot_make_an_internal_type_public() {
             .insert(g.steps.iter().find_map(|s| s.written(0)).unwrap(), 16);
         let a = crate::infer::Analysis::new(&g, &m, 1, &f);
         let text = crate::emit::render(&m, &g, 1, f, a).unwrap().0;
-        assert_eq!(text.contains("new Example(0)"), allowed, "{text}");
+        assert_eq!(
+            text.contains("new global::Ns.Example(0)"),
+            allowed,
+            "{text}"
+        );
+        assert!(!text.contains("new Example(0)"), "{text}");
         assert_eq!(text.contains("Native.Allocate"), !allowed, "{text}");
     }
 }

@@ -37,12 +37,12 @@ pub(super) fn checked_index(
     a: &Analysis,
     b: &Block,
     base: Id,
+    from_zero: bool,
 ) -> Option<Id> {
     let [.., load, cmp, br] = &g.steps[b.ops.clone()] else {
         return None;
     };
     if br.ins.word & 0xff00_001f != 0x5400_0002 // b.hs
-        || cmp.ins.word & 0xffe0_fc1f != 0xeb00_001f
         || cmp.written(FLAGS)? != br.read(FLAGS)?
         || !matches!(load.ins.mnemonic.as_str(),"ldr"|"ldur")
         || reg(load.ins.operands.first()?)? != ((cmp.ins.word>>16)&31) as Reg
@@ -53,12 +53,34 @@ pub(super) fn checked_index(
     let (bytes, 1) = crate::stack::layout(&load.ins)? else {
         return None;
     };
-    if load.written(len)? != cmp.read(len)?
+    if !checked_width(cmp.ins.word, bytes, from_zero)
+        || load.written(len)? != cmp.read(len)?
         || !matches!(a.access(m,load,0,bytes)?,Access::Length(id) if id==base)
     {
         return None;
     }
     cmp.read(((cmp.ins.word >> 5) & 31) as Reg)
+}
+
+// A W comparison only constrains the low half. In the cursor store
+// proof a zero seed and a unit increment on the successful edge keep
+// the entire counter in range by induction, including the final update.
+fn checked_width(word: u32, bytes: i64, from_zero: bool) -> bool {
+    match word & 0xffe0_fc1f {
+        0xeb00_001f => matches!(bytes, 4 | 8),
+        0x6b00_001f => from_zero && bytes == 4,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_bounds_check_needs_a_bounded_counter_and_matching_length() {
+    assert!(checked_width(0xeb0802df, 8, false));
+    assert!(checked_width(0x6b0802df, 4, true));
+    assert!(!checked_width(0x6b0802df, 4, false));
+    assert!(!checked_width(0x6b0802df, 8, true));
+    assert!(!checked_width(0x6b0806df, 4, true)); // shifted rhs
 }
 
 struct Proof<'a> {
@@ -106,7 +128,7 @@ impl Proof<'_> {
         // The explicit bounds check must dominate the call on each iteration.
         let index = g.blocks[head..latch]
             .iter()
-            .find_map(|b| checked_index(g, m, a, b, base))?;
+            .find_map(|b| checked_index(g, m, a, b, base, false))?;
         let counter = g.blocks[head]
             .phis
             .iter()

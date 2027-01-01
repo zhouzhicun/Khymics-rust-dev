@@ -328,7 +328,7 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let ty = m.construction_type(f.type_index);
+                let ty = self.construction_name(f.type_index);
                 if self.constructed.contains(&id)
                     && (value == format!("new {ty}()")
                         || self

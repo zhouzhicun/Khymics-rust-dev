@@ -2,8 +2,15 @@ use super::*;
 use crate::metadata::TypeDef;
 
 pub(super) fn public_type(d: &TypeDef) -> Option<String> {
-    if d.flags & 7 != 1
-        || d.declaring_type != -1
+    if d.flags & 7 != 1 {
+        return None;
+    }
+    top_level_name(d)
+}
+
+// The caller has already established accessibility.
+pub(super) fn top_level_name(d: &TypeDef) -> Option<String> {
+    if d.declaring_type != -1
         || d.generic_container != -1
         || d.name.is_empty()
         || ident(&d.name) != d.name

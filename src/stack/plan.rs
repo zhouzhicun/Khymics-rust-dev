@@ -9,6 +9,7 @@ mod incoming;
 mod locals;
 mod math;
 mod outgoing;
+mod packets;
 mod receivers;
 mod record;
 mod results;
@@ -628,7 +629,10 @@ impl Scan {
         }
         let mut candidates = vec![];
         let mut views = None;
-        let collect_views = || views::Views::collect(g, managed.map(|(m, _)| m), id);
+        let incoming: HashSet<_> = plan.incoming.keys().copied().collect();
+        let collect_views = || {
+            views::Views::with_formals(g, managed.map(|(m, _)| m), id, |v| incoming.contains(&v))
+        };
         let mut boundary = 0;
         let mut saved = 0u128;
         let frame = std::cell::OnceCell::new();
@@ -859,6 +863,22 @@ impl Scan {
                     plan.locals += 1;
                 }
             }
+        }
+        if !self.unbounded.is_empty()
+            && let Some((m, a)) = managed
+            && self.highest_escape.is_none()
+            && self.pointer_slots.is_empty()
+            && let Some(sp) = self.call_sp.filter(|sp| *sp < 0 && sp % 16 == 0)
+            && self
+                .unbounded
+                .iter()
+                .any(|&i| packets::window(m, a, &g.steps[i]).is_some())
+        {
+            let views = views.get_or_insert_with(collect_views);
+            if !plan.scalar_slots.is_empty() {
+                views.forwarded_scalars(g, plan);
+            }
+            self.float_packets(g, m, a, plan, views, sp);
         }
         if let (Some((m, a)), Some(facts), Some(id)) = (managed, facts, id)
             && !facts.fixed_specs.is_empty()

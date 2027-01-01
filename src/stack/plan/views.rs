@@ -217,6 +217,14 @@ fn scalar_copy(step: &crate::graph::Step, views: &[View]) -> Option<CopyEdge> {
 
 impl Views {
     pub(super) fn collect(g: &Graph, m: Option<&Model<'_>>, id: Option<usize>) -> Self {
+        Self::with_formals(g, m, id, |_| false)
+    }
+    pub(super) fn with_formals(
+        g: &Graph,
+        m: Option<&Model<'_>>,
+        id: Option<usize>,
+        formal: impl Fn(Id) -> bool,
+    ) -> Self {
         let mut views = vec![View::default(); g.uses.len()];
         let mut copies = Vec::new();
         if let Some(m) = m
@@ -304,8 +312,8 @@ impl Views {
                 {
                     let width = view(dst);
                     views[id as usize].produced = width;
-                    views[id as usize].scalar =
-                        matches!(width, b's' | b'd') && crate::graph::scalar::float_inputs(op);
+                    views[id as usize].scalar = matches!(width, b's' | b'd')
+                        && (crate::graph::scalar::float_inputs(op) || formal(id));
                 }
             }
             for &(r, id) in &step.inputs {
@@ -350,6 +358,32 @@ impl Views {
         }
         join_uses(g, &mut views, &copies);
         Self(views)
+    }
+
+    // Propagate the already proven local's scalar type to a subsequent
+    // outgoing spill. Only read back typed locals and exact full copies.
+    pub(super) fn forwarded_scalars(&mut self, g: &Graph, p: &super::Plan) {
+        for s in &g.steps {
+            if let Some(edge) = scalar_copy(s, &self.0) {
+                self.0[edge.output as usize].scalar = self.0[edge.input.1 as usize].scalar;
+                continue;
+            }
+            if s.ins.op != crate::arm64::Op::Load {
+                continue;
+            }
+            for (n, name) in s.ins.operands.iter().take(2).enumerate() {
+                if let super::Action::Load(k) = p.action(s.ins.pc, n)
+                    && let Some(ty) = p.scalar_slots.get(&k)
+                    && let Some(id) = reg(name).and_then(|r| s.written(r))
+                    && matches!(
+                        (self.0[id as usize].produced, *ty),
+                        (b's', "float") | (b'd', "double")
+                    )
+                {
+                    self.0[id as usize].scalar = true;
+                }
+            }
+        }
     }
 
     // Width alone does not prove a numeric FP representation. A reload

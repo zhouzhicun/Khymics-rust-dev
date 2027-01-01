@@ -147,3 +147,65 @@ fn typed_call_reader_rejects_hidden_overload_and_byref_formal() {
     m.md.types[0].method_count = 3;
     assert_eq!(read(&m), None);
 }
+
+#[test]
+fn internal_reference_name_requires_a_valid_shared_image() {
+    let input = input();
+    let mut m = model(&input);
+    m.md.types[0].flags = 0;
+    m.md.types[0].namespace = "Widgets".into();
+    m.md.types[0].name = "View".into();
+    let name = |m: &Model<'_>| {
+        let g = graph(m, &[RET]);
+        let a = Analysis::new(&g, m, 0, &Facts::default());
+        Writer::new(m, &g, 0, Facts::default(), a).result_name(m.info(2).unwrap())
+    };
+    assert_eq!(name(&m).as_deref(), Some("global::Widgets.View"));
+    m.md.types[0].generic_container = 0;
+    assert_eq!(name(&m), None);
+    m.md.types[0].generic_container = -1;
+    m.md.types[0].name = "<Invoke>d__1".into();
+    assert_eq!(name(&m), None);
+    m.md.types[0].name = "View".into();
+    m.image_of_type[0] = usize::MAX;
+    assert_eq!(name(&m), None);
+    m.image_of_type[0] = 0;
+    m.md.types.push(m.md.types[0].clone());
+    m.md.images.push(m.md.images[0].clone());
+    m.image_of_type.push(1);
+    m.md.methods[0].declaring_type = 1;
+    assert_eq!(name(&m), None);
+}
+
+#[test]
+fn interface_return_needs_metadata_and_does_not_change_call_conversions() {
+    let input = input();
+    let mut m = model(&input);
+    let dst = m.info(2).unwrap();
+    let mut implementation = m.md.types[0].clone();
+    implementation.name = "View".into();
+    implementation.parent_type = -1;
+    m.md.types.push(implementation);
+    m.md.types[0].flags |= 0x20;
+    let t = TypeInfo {
+        data: 1,
+        definition: Some(1),
+        ..dst
+    };
+    assert!(!returns_as(&m, t, dst));
+    m.md.interfaces = vec![2];
+    m.md.types[1].interface_start = 0;
+    m.md.types[1].interface_count = 1;
+    assert!(returns_as(&m, t, dst));
+    assert!(!accepts(&m, t, dst));
+    assert!(!returns_as(
+        &m,
+        t,
+        TypeInfo {
+            by_ref: true,
+            ..dst
+        }
+    ));
+    m.md.types[0].flags &= !0x20;
+    assert!(!returns_as(&m, t, dst));
+}

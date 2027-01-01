@@ -7,7 +7,12 @@ pub(super) use crate::graph::scalar::{float_inputs, scalar_views};
 /// Use the scalar operation at the physical operand width. Number forms
 /// select the numeric operand for a quiet NaN, unlike ordinary Min/Max.
 /// The pseudocode models numeric results, not FPCR or exception flags.
-pub(super) fn extrema(ins: &crate::arm64::Instruction, a: &str, b: &str) -> Option<String> {
+pub(super) fn extrema(
+    ins: &crate::arm64::Instruction,
+    a: &str,
+    b: &str,
+    api: math::Api<'_>,
+) -> Option<String> {
     let op = match ins.mnemonic.as_str() {
         "fmin" => "Min",
         "fmax" => "Max",
@@ -26,6 +31,11 @@ pub(super) fn extrema(ins: &crate::arm64::Instruction, a: &str, b: &str) -> Opti
     if !x.starts_with(lane) || !y.starts_with(lane) || [dst, x, y].iter().any(|r| reg(r).is_none())
     {
         return None;
+    }
+    if ty == "float"
+        && let Some(expr) = api.bounded(op, a, b, ins.pc)
+    {
+        return Some(expr);
     }
     Some(format!("{ty}.{op}(({ty})({a}), ({ty})({b}))"))
 }
@@ -66,9 +76,8 @@ pub(super) fn rounding(
     let v = format!("({fp})({value})");
     let rounded = match op {
         "frintn" | "fcvtns" | "fcvtnu" => api.call(fp, "Round", &[&v]),
-        "frinta" | "fcvtas" | "fcvtau" => {
-            format!("{fp}.Round({v}, System.MidpointRounding.AwayFromZero)")
-        }
+        "fcvtas" | "fcvtau" => api.away(fp, &v),
+        "frinta" => format!("{fp}.Round({v}, System.MidpointRounding.AwayFromZero)"),
         "frintm" | "fcvtms" | "fcvtmu" => api.call(fp, "Floor", &[&v]),
         "frintp" | "fcvtps" | "fcvtpu" => api.call(fp, "Ceiling", &[&v]),
         "frintz" => api.call(fp, "Truncate", &[&v]),
@@ -76,7 +85,7 @@ pub(super) fn rounding(
         _ => return None,
     };
     Some(match integer {
-        Some(ty) => format!("{fp}.ConvertToInteger<{ty}>({rounded})"),
+        Some(ty) => api.integer(fp, ty, &rounded, ins.pc),
         None => rounded,
     })
 }
@@ -305,6 +314,73 @@ pub(super) fn returned_bit(word: u32, value: &str) -> Option<String> {
 }
 
 impl Writer<'_> {
+    // A portable FCVT expression may exceed the inlining budget. It
+    // returns a signed int even in a checked caller. Narrow its temporary
+    // only if its single CSEL consumer has an integer alternative and a
+    // proven signed read, never when an X view could observe upper bits.
+    pub(super) fn converted_local(&self, s: &Step, r: Reg) -> Option<&'static str> {
+        if !matches!(
+            s.ins.mnemonic.as_str(),
+            "fcvtzs" | "fcvtms" | "fcvtps" | "fcvtas" | "fcvtns"
+        ) || s.ins.operands.len() != 2
+            || !s.ins.operands[0].starts_with('w')
+            || !s.ins.operands[1].starts_with(['s', 'd'])
+            || !self.math_api().unity()
+        {
+            return None;
+        }
+        let value = s.written(r)?;
+        if self.g.uses[value as usize] != 1 {
+            return None;
+        }
+        let following = &self.g.steps[self.at + 1..];
+        let (index, select) = following
+            .iter()
+            .take(16)
+            .enumerate()
+            .find(|(_, op)| op.read(r) == Some(value))?;
+        let [dst, a, b, ..] = select.ins.operands.as_slice() else {
+            return None;
+        };
+        if select.ins.mnemonic != "csel" || !dst.starts_with('w') {
+            return None;
+        }
+        let other = if reg(a) == Some(r) {
+            2
+        } else if reg(b) == Some(r) {
+            1
+        } else {
+            return None;
+        };
+        // The alternate constant can be defined between the FCVT and
+        // CSEL. It is not in the emitter's constants table yet.
+        let source = reg(&select.ins.operands[other])?;
+        let alt = select.read(source)?;
+        if self.constants.bits(alt) != Some(1 << 31)
+            && !following[..index]
+                .iter()
+                .any(|x| x.ins.word & !31 == 0x52b0_0000 && x.written(source) == Some(alt))
+        {
+            return None;
+        }
+        let dest = reg(dst)?;
+        let result = select.written(dest)?;
+        if self.g.uses[result as usize] != 1 {
+            return None;
+        }
+        let reader = following[index + 1..]
+            .iter()
+            .take(16)
+            .find(|op| op.read(dest) == Some(result))?;
+        if !matches!(
+            reader.ins.flow,
+            Flow::Return | Flow::Call(_) | Flow::Jump(_) | Flow::CallIndirect | Flow::JumpIndirect
+        ) {
+            return None;
+        }
+        self.local_type(select, dest, 8, None)
+    }
+
     // C# promotes the ternary int/uint pair to long. When FCVT writes
     // a signed W result, retain the exact 32-bit pattern of the
     // alternate arm without widening or changing its sign.
@@ -367,6 +443,13 @@ impl Writer<'_> {
                 }
                 _ => None,
             };
+        }
+        if matches!(
+            consumer.ins.flow,
+            Flow::Call(_) | Flow::Jump(_) | Flow::CallIndirect | Flow::JumpIndirect
+        ) && self.local_type(s, dst, 8, None) == Some("int")
+        {
+            return Some(expr);
         }
         // A four-byte store only observes the low bits. A pointer use
         // in the address or a store of X is not the same observation.
@@ -1121,6 +1204,21 @@ impl Writer<'_> {
                         .abi_inputs(callee)
                         .any(|(reg, recv, ty)| !recv && reg == r && same(ty))
                 }
+                Flow::CallIndirect | Flow::JumpIndirect => {
+                    let pc = op.ins.pc;
+                    let method = *self.analysis.calls.get(&pc)?;
+                    let raw = &self.model.md.methods[method];
+                    let sig = self.analysis.specialized.get(&pc).map_or(raw, |v| &v.0);
+                    // The branch register and hidden dispatch data cannot
+                    // certify a parameter. Match a real ABI position only.
+                    op.ins.operands.first().and_then(|v| reg(v)) != Some(r)
+                        && !self.analysis.buffered_delegates.contains_key(&pc)
+                        && crate::specialize::register_call(self.model, sig)
+                        && self
+                            .model
+                            .abi_inputs(sig)
+                            .any(|(reg, recv, ty)| !recv && reg == r && same(ty))
+                }
                 Flow::Next if op.ins.op == Op::Store => {
                     let (bytes, n) = crate::stack::layout(&op.ins)?;
                     let i = op
@@ -1154,6 +1252,18 @@ impl Writer<'_> {
                             )
                     }
                     "cmp" | "cmn" => matches!(kind, 8..=11),
+                    "scvtf" | "ucvtf" => {
+                        let signed = op.ins.mnemonic == "scvtf";
+                        op.ins.operands.len() == 2
+                            && op.ins.operands[0].starts_with(['s', 'd'])
+                            && matches!(
+                                (kind, signed, op.ins.operands[1].as_bytes().first()),
+                                (8, true, Some(b'w'))
+                                    | (9, false, Some(b'w'))
+                                    | (10, true, Some(b'x'))
+                                    | (11, false, Some(b'x'))
+                            )
+                    }
                     "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" | "fabs" | "fsqrt" | "fcmp"
                     | "fcmpe" | "fcsel" | "fmin" | "fmax" | "fmadd" | "fmsub" => {
                         matches!(kind, 12 | 13)

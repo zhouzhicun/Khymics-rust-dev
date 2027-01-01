@@ -189,3 +189,127 @@ fn divide_faults_stay_at_runtime_with_single_evaluation() {
         }
     }
 }
+
+// Mark only actual W destinations. The emitter may preserve their values
+// in signed C# locals. A later full-width copy still carries zero in the
+// upper word, even when the definition lives in a distant predecessor.
+// Build one bit per SSA value only for methods with a wide product.
+pub(super) struct ProductWords(Vec<u64>);
+
+impl ProductWords {
+    fn from_graph(g: &Graph) -> Self {
+        let mut bits = vec![0; g.uses.len().div_ceil(64)];
+        for s in &g.steps {
+            let ins = &s.ins;
+            if ins.flow != Flow::Next
+                || matches!(ins.op, Op::Store | Op::Atomic | Op::Opaque)
+                || ins.memory.as_ref().is_some_and(|m| m.writeback)
+            {
+                continue;
+            }
+            let count = if matches!(ins.mnemonic.as_str(), "ldp" | "ldnp") {
+                2
+            } else {
+                1
+            };
+            for dst in ins.operands.iter().take(count) {
+                if dst.starts_with('w')
+                    && let Some(r) = reg(dst)
+                    && r < crate::graph::SP
+                    && let Some(id) = s.written(r)
+                {
+                    bits[id as usize / 64] |= 1u64 << (id % 64);
+                }
+            }
+        }
+        Self(bits)
+    }
+
+    fn contains(&self, id: Id) -> bool {
+        self.0[id as usize / 64] & (1u64 << (id % 64)) != 0
+    }
+}
+
+impl Writer<'_> {
+    // An X-register multiply may consume two operands represented by C#
+    // int, notably array.Length after LDRSW and a MOVZ/MOVK multiplier.
+    // Casting the product at the subsequent shift is too late. Restrict the
+    // widening to private products whose consumers read the full X result.
+    pub(super) fn wide_product_read(&self, s: &Step, r: Reg) -> bool {
+        let Some(id) = s.written(r) else {
+            return false;
+        };
+        let mut left = self.g.uses[id as usize];
+        if !(1..=8).contains(&left) {
+            return false;
+        }
+        for reader in self.g.steps[self.at + 1..].iter().take(32) {
+            if reader.read(r) != Some(id) {
+                continue;
+            }
+            let [dst, src, count] = reader.ins.operands.as_slice() else {
+                return false;
+            };
+            if !matches!(reader.ins.mnemonic.as_str(), "lsr" | "asr")
+                || !dst.starts_with('x')
+                || reg(src) != Some(r)
+                || !src.starts_with('x')
+                || imm(count).is_none()
+            {
+                return false;
+            }
+            left -= 1;
+            if left == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn wide_product(&self, s: &Step, a: &str, b: &str) -> String {
+        let words = self
+            .product_words
+            .get_or_init(|| ProductWords::from_graph(self.g));
+        let word = |n: usize, value: &str| {
+            if s.ins
+                .operands
+                .get(n)
+                .and_then(|v| reg(v))
+                .and_then(|r| s.read(r))
+                // root follows exact MOV X copies only. SXTW, unknown
+                // incoming registers and phi results are not W writes.
+                .is_some_and(|id| words.contains(self.analysis.root(id)))
+            {
+                format!("(long)(uint)({value})")
+            } else {
+                format!("(long)({value})")
+            }
+        };
+        format!("unchecked({} * {})", word(1, a), word(2, b))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_product_does_not_promote_stack_pointers_or_signed_extensions() {
+    use crate::graph::SP;
+    let data = [
+        0x29400801u32, // ldp w1,w2,[x0]
+        0x93407c23,    // sxtw x3,w1
+        0x110043ff,    // add wsp,wsp,#16
+        0xf84087e4,    // ldr x4,[sp],#8
+        0xd65f03c0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let g = Graph::build(0x1000, &data, |_| 0, 0).unwrap();
+    let words = ProductWords::from_graph(&g);
+    let tested = |step: usize, r| words.contains(g.steps[step].written(r).unwrap());
+    assert!(tested(0, 1) && tested(0, 2));
+    assert!(!tested(1, 3));
+    assert!(!tested(2, SP));
+    assert!(!tested(3, SP));
+    assert!(!tested(3, 4));
+    assert!(!words.contains(0));
+}

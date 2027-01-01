@@ -11,9 +11,11 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 mod cycles;
 mod reload;
+mod terminal;
 
 #[derive(Default)]
 pub(crate) struct Initializers {
+    pub(crate) terminal: Option<usize>,
     pub(crate) loads: HashSet<usize>,
     pub(crate) heads: HashSet<usize>,
     pub(crate) expanded_arms: HashSet<usize>,
@@ -29,10 +31,11 @@ pub(crate) fn initializers(
     m: &Model<'_>,
     facts: &Facts,
     analysis: &Analysis,
-    caller: u32,
+    method: usize,
     addresses: HashMap<Id, u32>,
     (folded, has_entry_guard): (&HashSet<u64>, bool),
 ) -> Initializers {
+    let caller = m.md.methods[method].declaring_type;
     let known = |pc| {
         m.helpers
             .get(&pc)
@@ -101,6 +104,22 @@ pub(crate) fn initializers(
                 }
         },
     );
+    if let Some(offset) = m.class_init_offset
+        && m.info(m.md.methods[method].return_type as u32)
+            .is_some_and(|t| t.kind == 1 && !t.by_ref)
+        && let Some((head, load, id)) = terminal::prove(
+            g,
+            facts,
+            offset,
+            |pc| known(pc) && m.unique(pc).is_none(),
+            |id| analysis.class(id),
+        )
+    {
+        plan.terminal = Some(head);
+        plan.heads.insert(head);
+        plan.loads.insert(load);
+        plan.consumed.insert(id);
+    }
     plan.wrappers(g, &m.guarded_initializers);
     plan.defaults(g, facts, &m.helpers);
     plan
@@ -398,6 +417,43 @@ impl Addresses {
             .and_then(|k| self.classes.get(k))
             .or_else(|| self.joined_storage.get(&id))
             .copied()
+    }
+
+    // The static area belongs to a distinct allocation. An ordinary read
+    // of the area cannot update the cctor flag in Il2CppClass, even when
+    // the field shape has not been recovered. It remains in the same block
+    // and is never credited as a covered field read.
+    fn scheduled_static_read(&self, s: &Step) -> bool {
+        let Some(m) = s.ins.memory.as_ref() else {
+            return false;
+        };
+        s.ins.op == Op::Load
+            && s.ins.flow == Flow::Next
+            && !m.writeback
+            && !m.post_index
+            && m.index.is_none()
+            && m.offset >= 0
+            && s.written(MEM).is_none()
+            && reg(&m.base)
+                .and_then(|r| s.read(r))
+                .and_then(|id| self.area_slot(id))
+                .is_some_and(|slot| matches!(slot.location, Location::Fixed(_)))
+    }
+
+    // On a fully initialized fast edge the class metadata slot already
+    // holds its canonical value. Re-reading the same slot after invoking
+    // the idempotent helper also supplies the right class on the slow edge.
+    // Only bypass the fast-edge copy if this phi feeds a single, direct
+    // static-area read. Keep that read, the reload and the join value live.
+    fn live_static_base(&self, g: &Graph, join: usize, id: Id) -> bool {
+        g.uses[id as usize] == 1
+            && !self.covered.contains_key(&id)
+            && !self.cyclic.contains(&id)
+            && g.blocks[join].ops.clone().take(8).any(|pos| {
+                pointer(&g.steps[pos]).is_some_and(|(dst, base, off)| {
+                    base == id && Some(off) == self.statics && self.storage.get(&dst) == Some(&id)
+                })
+            })
     }
 
     // Walk uses in reverse CFG order. Only forward, grounded joins enter
@@ -752,7 +808,9 @@ fn scan(
         {
             continue;
         }
-        let Some((index, klass, condition, expanded)) = flag(g, i, offset, facts, &field) else {
+        let scheduled = |step: &Step, size| field(step, size) || a.scheduled_static_read(step);
+        let Some((index, klass, condition, expanded)) = flag(g, i, offset, facts, &scheduled)
+        else {
             continue;
         };
         let cycle = if a.classes.contains_key(&klass) {
@@ -876,9 +934,10 @@ fn scan(
                             && slow == after
                             && matches!(slot.location, Location::Fixed(_))
                             && a.classes.get(&phi.id) == Some(&slot)
-                            && a.covered.get(&phi.id).copied().unwrap_or_default() + 2
-                                == g.uses[phi.id as usize]
-                            && observed_by_guard() =>
+                            && (a.live_static_base(g, i + 2, phi.id)
+                                || (a.covered.get(&phi.id).copied().unwrap_or_default() + 2
+                                    == g.uses[phi.id as usize]
+                                    && observed_by_guard())) =>
                         {
                             // Keep the second guard and all mutable field reads,
                             // including a possible reload after a reentrant call.

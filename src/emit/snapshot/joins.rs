@@ -45,7 +45,7 @@ fn same(t: TypeInfo, u: TypeInfo) -> bool {
     !t.by_ref && !u.by_ref && t.kind == u.kind && t.data == u.data
 }
 
-fn unique_signature(m: &Model<'_>, target: usize) -> bool {
+pub(super) fn unique_signature(m: &Model<'_>, target: usize) -> bool {
     let Some(f) = m.md.methods.get(target) else {
         return false;
     };
@@ -113,7 +113,14 @@ impl Writer<'_> {
                         .and_then(|v| self.analysis.ty(v))
                         .and_then(|ty| m.info(ty as u32))
                         .is_some_and(|u| {
-                            !u.by_ref && u.kind == 0x12 && u.definition == Some(f.declaring_type)
+                            !u.by_ref
+                                && u.kind == 0x12
+                                && (u.definition == Some(f.declaring_type)
+                                    || f.flags & 7 == 6
+                                        && m.info(m.typedef(f.declaring_type).byval_type as u32)
+                                            .is_some_and(|owner| {
+                                                owner.kind == 0x12 && accepts(m, u, owner)
+                                            }))
                         })
             }
             Flow::Next
@@ -156,7 +163,7 @@ impl Writer<'_> {
         match s.ins.flow {
             Flow::Return if r == 0 => {
                 let result = m.info(m.md.methods[self.id].return_type as u32)?;
-                return accepts(m, t, result).then_some(true);
+                return returns_as(m, t, result).then_some(true);
             }
             Flow::Call(_) | Flow::CallIndirect | Flow::Jump(_) | Flow::JumpIndirect => {
                 self.typed_consumer(s, r, t)?;
@@ -208,7 +215,7 @@ impl Writer<'_> {
                     return Some(true);
                 }
             }
-            if self.field_consumer(i, r, t).is_some() {
+            if self.field_consumer(i, r, t).is_some() || self.record_reader(s, r, t).is_some() {
                 return Some(true);
             }
             if s.ins.op == Op::Store {
@@ -321,7 +328,7 @@ impl Writer<'_> {
                 }
             }
             for &(r, id) in &s.inputs {
-                if r >= SP || mv.is_some() {
+                if r >= SP || mv.is_some() || self.lookup_internal(i) {
                     continue;
                 }
                 let Some((root, t)) = check(id) else { continue };

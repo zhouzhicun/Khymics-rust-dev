@@ -128,6 +128,32 @@ impl Writer<'_> {
             .take(128)
             .find(|op| op.written(r) == Some(id))?;
         let ins = &d.ins;
+        // BL/BLR defines a whole volatile register bank. Only a resolved
+        // ABI result in V0 certifies a scalar, never another clobber or
+        // the low bits of a wider result.
+        if r == V0 && matches!(ins.flow, Flow::Call(_) | Flow::CallIndirect) {
+            let mid = match ins.flow {
+                Flow::Call(addr) if !self.model.helpers.contains_key(&addr) => {
+                    self.model.unique(addr)?
+                }
+                Flow::CallIndirect => *self.analysis.calls.get(&ins.pc)?,
+                _ => return None,
+            };
+            let f = self
+                .analysis
+                .specialized
+                .get(&ins.pc)
+                .map_or(&self.model.md.methods[mid], |v| &v.0);
+            let result = self.model.info(f.return_type as u32)?;
+            return (matches!(width, 32 | 64)
+                && !result.by_ref
+                && result.kind == kind
+                && self.model.result_mask(f) == bit(V0)
+                && self.analysis.special_result(self.model, ins.pc, f) == bit(V0)
+                && !self.analysis.buffered_delegates.contains_key(&ins.pc)
+                && !value.is_empty())
+            .then_some(value);
+        }
         let lane = if width == 32 { 's' } else { 'd' };
         if ins.op == Op::Load {
             let (size, count) = crate::stack::layout(ins)?;
@@ -214,9 +240,10 @@ impl Writer<'_> {
     /// Fold a signed/unsigned 32-bit index times an exact element stride
     /// only if every use of the address can be rendered at its original PC.
     pub(super) fn scaled_array(&mut self, op: &Step, rest: &[Step]) -> Option<()> {
-        let signed = match op.ins.word & 0xffe08000 {
-            0x9b200000 => true,
-            0x9ba00000 => false,
+        let narrow = match op.ins.word & 0xffe08000 {
+            0x9b200000 => Some(true),
+            0x9ba00000 => Some(false),
+            0x9b000000 => None,
             _ => return None,
         };
         let r = reg(op.ins.operands.first()?)?;
@@ -251,6 +278,34 @@ impl Writer<'_> {
         } else {
             return None;
         };
+        // MADD X consumes the high word too. Require the actual defining
+        // instruction to prove the W->X extension, even across blocks.
+        let (idx, signed) = if let Some(sign) = narrow {
+            (idx, sign)
+        } else {
+            let def = self.g.steps[..self.at]
+                .iter()
+                .rev()
+                .take(128)
+                .find(|s| s.outputs.iter().any(|&(_, out)| out == idx))?;
+            let extended = extended_index(def, idx)?;
+            // Extension proves the register width, not that a managed
+            // boolean, reference, or floating value can be cast to an index.
+            let src = self.analysis.root(extended.0);
+            if let Some(ty) = self
+                .argument_types
+                .get(src as usize)
+                .copied()
+                .flatten()
+                .or_else(|| self.analysis.ty(src))
+            {
+                let source = self.model.info(ty as u32)?;
+                if source.by_ref || !matches!(source.kind, 3..=11) {
+                    return None;
+                }
+            }
+            extended
+        };
         let product = Some((base, idx, signed, stride));
         let mut plan = Vec::new();
         let mut seen = 0;
@@ -279,5 +334,52 @@ impl Writer<'_> {
             }
         }
         None
+    }
+}
+
+// SXTW and MOV Wd,Wn are the signed and zero-extended variants of a
+// 32-bit subscript. A shift, a 64-bit move, or another definition fails.
+fn extended_index(def: &Step, dst: Id) -> Option<(Id, bool)> {
+    let w = def.ins.word;
+    let r = (w & 31) as Reg;
+    if r == 31 || def.written(r)? != dst {
+        return None;
+    }
+    let (src, signed) = if w & 0xffff_fc00 == 0x9340_7c00 {
+        ((w >> 5) & 31, true)
+    } else if w & 0xffe0_ffe0 == 0x2a00_03e0 {
+        ((w >> 16) & 31, false)
+    } else {
+        return None;
+    };
+    if src == 31 {
+        return None;
+    }
+    Some((def.read(src as Reg)?, signed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_register_index_needs_exact_extension_and_ssa_definition() {
+        for (word, expected) in [
+            (0x93407d4au32, Some((10, true))),
+            (0x2a1403e8, Some((20, false))),
+            (0xaa1403e8, None), // unproven upper word
+            (0x2a1407e8, None), // shifted
+            (0x9340794a, None), // 31-bit extraction
+            (0x2a1f03e8, None),
+        ] {
+            let bytes = [word, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &bytes, |_| 0, 0).unwrap();
+            let d = &g.steps[0];
+            let id = d.written((word & 31) as Reg).unwrap();
+            assert_eq!(extended_index(d, id), expected);
+            assert_eq!(extended_index(d, id + 1), None);
+        }
     }
 }

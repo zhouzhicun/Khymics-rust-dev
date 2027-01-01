@@ -689,6 +689,19 @@ impl Writer<'_> {
         }
     }
 
+    fn interface_tail(&self, s: &Step, mid: usize) -> bool {
+        let m = self.model;
+        let f = &m.md.methods[mid];
+        f.flags & 0x400 != 0
+            && self.analysis.calls.get(&s.ins.pc) == Some(&mid)
+            && s.read(0)
+                .and_then(|v| self.analysis.ty(self.analysis.root(v)))
+                .and_then(|ty| m.info(ty as u32))
+                .is_some_and(|t| {
+                    !t.by_ref && t.kind == 0x12 && t.definition == Some(f.declaring_type)
+                })
+    }
+
     pub(super) fn accessor(
         &self,
         s: &Step,
@@ -713,7 +726,10 @@ impl Writer<'_> {
                 let d = self.model.typedef(m.declaring_type);
                 if m.flags & 0x857 != 0x846
                     || m.generic_container != -1
-                    || d.flags & 0x20 != 0
+                    // For an interface tail the binding also proves the
+                    // slot lookup. Require an exact declared receiver to
+                    // keep explicit implementations and hidden properties.
+                    || d.flags & 0x20 != 0 && !self.interface_tail(s, id)
                     || m.slot == u16::MAX
                     || self.analysis.calls.get(&s.ins.pc) != Some(&id)
                     || self

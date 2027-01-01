@@ -618,6 +618,16 @@ bin=./target/release/khymics
 
 设计参考包括 xdec 的 `specs/arm64/system.xspec`、`src/passes/memory/stack_prop.cpp`，zword 的 `src/aarch64_system_ir.rs`、`src/decompile/condense_alias.rs`，以及 C# 版 Khymics 的 `SimdMaskTestFolding`、`StackSlotForwarding.FramePhis` 和 `CSharpLocalNaming`。运行时无需加载这些仓库。指令识别、调用绑定、原位编译和行为对照分别验证，单项通过不能推断整个方法等价。
 
+### 浮点结构体、调用栈与引用类型
+
+- [静态只读值](src/infer/static_value/snapshot.rs)使用同一个内存版本关联成组的浮点字段读取。仅当成员完整、互不重叠且搬运宽度一致时，才将多次原生读取还原成一次属性求值。遇到其他读写、部分覆盖或分支时停止合并。
+- [出站参数](src/stack/plan/packets.rs)按绑定签名、浮点寄存器占用和调用点的栈布局，恢复需要经栈传递的同构浮点聚合值。写入必须覆盖被读取的字节。栈位置被复用时，后一次调用不能读取前一次调用留下的参数。
+- [引用传播](src/emit/snapshot/readers.rs)检查成对读取的两个目标、嵌套字段、调用签名和接口查找路径。只在同一有效程序集内引用顶层内部类型。[对象构造](src/emit/typed_result.rs)和[字段初始化](src/emit/constructors/initializers.rs)共享类型名。返回接口时检查类实际实现的闭合接口，独立处理调用点的重载选择。
+- [数组写入](src/emit/elements.rs)核对元素步长、下标扩展、浮点结果和实际写入位置。[宽乘法](src/emit/arithmetic.rs)在读取乘积高位时保留 64 位运算，沿 SSA 复制链区分 W 写入的零扩展与显式符号扩展。数组越界检查与委托调用按原生顺序执行。优化编译可能改变异常发生的时机，仅凭 APK 有时无法推断原始 C# 的求值顺序。
+- [类型初始化](src/guard/class/terminal.rs)只合并栈帧恢复一致、没有其他入口的受检返回路径，保留初始化调用及异常。[Unity 数值表达式](src/emit/math.rs)在目标运行库缺少部分浮点 API 时，用单次求值的表达式保留饱和转换、带符号零和 NaN 行为。
+
+实现参考了 xdec 的 `src/passes/memory/stack_prop.cpp`、`src/passes/typing/apply_types.cpp` 及 zword 的 `src/decompile/propagated_types.rs`。成员身份、类型可见性、参数布局和副作用顺序由本项目结合 IL2CPP 元数据和 ARM64 数据流核对。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。整数除法和取余的异常输入以同位宽 C# 运算符为准。其他输入比较硬件整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。

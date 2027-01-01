@@ -440,6 +440,7 @@ struct Writer<'a> {
     float_pairs: std::collections::HashSet<Id>,
     vector_defs: std::collections::HashSet<Id>,
     scalar_views: std::cell::OnceCell<std::collections::HashMap<Id, u8>>,
+    product_words: std::cell::OnceCell<arithmetic::ProductWords>,
     mixed_fmoves: std::collections::HashMap<Id, u8>,
     bool_initializers: crate::structure::EdgeValues,
     bool_outputs: std::collections::HashSet<Id>,
@@ -685,6 +686,7 @@ impl<'a> Writer<'a> {
             float_pairs: Default::default(),
             vector_defs: Default::default(),
             scalar_views,
+            product_words: Default::default(),
             mixed_fmoves: Default::default(),
             bool_outputs,
             signed_stores: Default::default(),
@@ -777,7 +779,7 @@ impl<'a> Writer<'a> {
             self.model,
             &self.facts,
             &self.analysis,
-            self.model.md.methods[self.id].declaring_type,
+            self.id,
             addresses,
             (&inline.removed, guard.is_some()),
         );
@@ -962,7 +964,10 @@ impl<'a> Writer<'a> {
                 }
                 if class_head {
                     if i + 1 == b.ops.end {
-                        c.class_guard = true;
+                        // A terminal CBZ skips a private return epilogue.
+                        // Its verified helper lives on the taken edge.
+                        c.metadata_guard = class_init.terminal == Some(index);
+                        c.class_guard = !c.metadata_guard;
                         continue;
                     }
                     if class_init.loads.contains(&i) {
@@ -1065,7 +1070,7 @@ impl<'a> Writer<'a> {
                 {
                     continue;
                 }
-                if matches!(op.ins.mnemonic.as_str(), "smaddl" | "umaddl")
+                if matches!(op.ins.mnemonic.as_str(), "smaddl" | "umaddl" | "madd")
                     && self
                         .scaled_array(op, &self.g.steps[i + 1..b.ops.end])
                         .is_some()
@@ -1567,6 +1572,7 @@ impl<'a> Writer<'a> {
                     .or_else(|| self.reference_joins.get(&id).map(String::as_str))
                     .or(snapshot)
                     .or_else(|| self.flow_types.name(id))
+                    .or_else(|| self.converted_local(s, r))
                     .unwrap_or("dynamic");
                 let _ = write!(self.decls, "    {ty} ");
             }
@@ -2226,7 +2232,7 @@ impl<'a> Writer<'a> {
         }
         self.constructed.insert(allocated);
         let last = c.body.len() - 1;
-        let class = self.model.construction_type(ty);
+        let class = self.construction_name(ty);
         c.body[last] = format!("{dst} = new {class}({});", args.join(", "));
         true
     }
@@ -2586,13 +2592,8 @@ impl<'a> Writer<'a> {
                 let _ = writeln!(self.decls, "    {ty} __arg_{pc:X};");
                 c.body.push(format!("__arg_{pc:X} = {arg};"));
                 let _ = writeln!(self.decls, "    {ty} __whole_{pc:X};");
-                c.body
-                    .push(format!("__whole_{pc:X} = {ty}.Truncate(__arg_{pc:X});"));
-                // Infinity has a signed zero fraction. A negative integer
-                // (including negative zero) must keep its sign too.
-                let expr = format!(
-                    "{ty}.CopySign({ty}.IsInfinity(__arg_{pc:X}) ? 0 : __arg_{pc:X} - __whole_{pc:X}, __arg_{pc:X})"
-                );
+                let (whole, expr) = self.math_api().split(ty, pc);
+                c.body.push(format!("__whole_{pc:X} = {whole};"));
                 self.assign(s, V0, expr, true, c);
             } else {
                 let _ = writeln!(self.decls, "    {ty} __sin_{pc:X}, __cos_{pc:X};");
@@ -3184,6 +3185,20 @@ impl<'a> Writer<'a> {
                     "{local} = {ty}.{};",
                     self.model.md.properties[read.property].name
                 ));
+            }
+            if let Some(copy) = read.transfer {
+                let field = ident(&self.model.md.fields[copy.field].name);
+                let text = if let Some(second) = read.second {
+                    // Only the two lanes of the D store are overwritten.
+                    let x = ident(&self.model.md.fields[read.first.number].name);
+                    let y = ident(&self.model.md.fields[second.number].name);
+                    format!("(this.{field}.{x}, this.{field}.{y}) = ({local}.{x}, {local}.{y});")
+                } else {
+                    format!("this.{field} = {local};")
+                };
+                self.field_copies
+                    .insert((copy.pc, 0), packed::FieldCopy { text, record: None });
+                return true;
             }
             for (i, f) in std::iter::once(read.first).chain(read.second).enumerate() {
                 let text = format!("{local}.{}", self.model.md.fields[f.number].name);
@@ -4443,7 +4458,7 @@ impl<'a> Writer<'a> {
             let val = if matches!(op, "fmin" | "fmax" | "fminnm" | "fmaxnm")
                 && dest.starts_with(['s', 'd'])
             {
-                scalar::extrema(ins, &a, &b)
+                scalar::extrema(ins, &a, &b, self.math_api())
             } else if (op.starts_with("frint") || op.starts_with("fcvt") && op != "fcvt")
                 && ins.op == Op::Float
                 && let Some(expr) = scalar::rounding(ins, &a, self.math_api())
@@ -4463,6 +4478,8 @@ impl<'a> Writer<'a> {
                 arithmetic::floating(ins, &a, &b, third, self.math_api())
             } else if long_product {
                 Some(scalar::long_product(op, &a, &b, third))
+            } else if op == "mul" && dest.starts_with('x') && self.wide_product_read(s, r) {
+                Some(self.wide_product(s, &a, &b))
             } else if matches!(ins.op, Op::Vector | Op::VectorShift)
                 || matches!(op, "addv" | "saddlv" | "uaddlv" | "movi" | "mvni")
             {

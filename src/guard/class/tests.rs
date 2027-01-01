@@ -924,3 +924,77 @@ fn guarded_field_after_a_storage_merge_requires_a_proven_private_area() {
         }
     }
 }
+
+#[test]
+fn unlifted_static_area_keeps_the_reload_and_actual_memory_reads() {
+    for (location, storage, extra, ok) in [
+        (64, 0xf9405c08, 0xd503201f, true),
+        (72, 0xf9405c08, 0xd503201f, false), // different metadata slots
+        (64, 0xf9405808, 0xd503201f, false), // not the static area
+        (64, 0xf9405c08, 0xaa0003f6, false), // another phi use
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, 0x35000068, 0x94000030, 0xf9400280, storage, extra, 0x2d410500,
+            0xaa1303fe, 0xd65f03c0,
+        ]);
+        let first = g.steps[0].written(0).unwrap();
+        let second = g.steps[4].written(0).unwrap();
+        let mut facts = Facts::default();
+        facts.classes.extend([(first, 7), (second, 7)]);
+        facts.class_slots.extend([(first, 64), (second, location)]);
+        let p = recognize(
+            &g,
+            &facts,
+            Addresses::collect(&g, &facts, HashMap::new(), Some(184)),
+            Some(224),
+            |_| true,
+            (|_| Some(7), |_: &Step, _| None),
+            |_, _| false,
+        );
+        assert_eq!(p.heads.contains(&0), ok, "{}", g.dump());
+        assert_eq!(p.consumed.contains(&first), ok);
+        assert!(!p.consumed.contains(&second));
+        assert!(!p.consumed.contains(&g.steps[5].written(8).unwrap()));
+        assert!(p.retired_phis.is_empty());
+    }
+}
+
+#[test]
+fn scheduled_static_pair_requires_a_proven_area_and_preserves_the_pair() {
+    for (op, fixed, ok) in [
+        (0x2d410500, true, true),   // ldp s0,s1,[x8,#8]
+        (0x2d410500, false, false), // no fixed metadata slot
+        (0x2d410520, true, false),  // unrelated x9
+        (0x2d010500, true, false),  // stp
+        (0x2cc10500, true, false),  // post-indexed ldp
+    ] {
+        let g = graph(&[
+            0xf9400288, 0xf9405d08, 0xf94002a0, 0xb940e009, op, 0x35000049, 0x94000030, 0xaa1303fe,
+            0xd65f03c0,
+        ]);
+        let source = g.steps[0].written(8).unwrap();
+        let klass = g.steps[2].written(0).unwrap();
+        let mut facts = Facts::default();
+        facts.classes.extend([(source, 8), (klass, 7)]);
+        if fixed {
+            facts.class_slots.insert(source, 64);
+        }
+        let p = recognize(
+            &g,
+            &facts,
+            Addresses::collect(&g, &facts, HashMap::new(), Some(184)),
+            Some(224),
+            |_| true,
+            (
+                |id| if id == klass { Some(7) } else { Some(8) },
+                |_: &Step, _| None,
+            ),
+            |_, _| false,
+        );
+        assert_eq!(p.heads.contains(&0), ok, "{}", g.dump());
+        assert_eq!(p.loads.contains(&3), ok);
+        assert!(!p.loads.contains(&4));
+        assert!(!p.consumed.contains(&source));
+        assert!(!p.consumed.contains(&g.steps[1].written(8).unwrap()));
+    }
+}

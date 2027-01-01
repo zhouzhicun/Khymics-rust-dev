@@ -88,6 +88,88 @@ impl Writer<'_> {
 }
 
 impl Api<'_> {
+    pub(super) fn unity(self) -> bool {
+        self.0.is_some()
+    }
+
+    // Older Math.Min/Max have platform-dependent tie breaking for signed
+    // zeros. A finite literal endpoint permits a single evaluation with
+    // the exact ordered relation, including a tie with the opposite zero.
+    // Adding an unordered value to itself quiets an sNaN in the input lane
+    // without choosing a different NaN or losing a quiet payload.
+    pub(super) fn bounded(self, op: &str, a: &str, b: &str, pc: u64) -> Option<String> {
+        self.0?;
+        let limit = b.strip_suffix('F')?.parse::<f32>().ok()?;
+        if !limit.is_finite() {
+            return None;
+        }
+        let relation = match op {
+            "Min" if limit.to_bits() == (-0.0f32).to_bits() => ">=",
+            "Min" => ">",
+            "Max" if limit.to_bits() == 0 => "<=",
+            "Max" => "<",
+            _ => return None,
+        };
+        let x = format!("__f{pc:X}");
+        Some(format!(
+            "((float)({a}) switch {{ {relation} {b} => {b}, var {x} => float.IsNaN({x}) ? {x} + {x} : {x} }})"
+        ))
+    }
+
+    // FCVT saturates *after* the requested rounding mode. An unchecked
+    // cast alone is unspecified on overflow in older Unity runtimes. Match
+    // the bounds in the instruction's FP precision: integer maxima that
+    // round up become the first unrepresentable power of two. No FP input
+    // lies between the mathematical maximum and that rounded threshold.
+    pub(super) fn integer(self, fp: &str, ty: &str, rounded: &str, pc: u64) -> String {
+        if self.0.is_none() {
+            return format!("{fp}.ConvertToInteger<{ty}>({rounded})");
+        }
+        // The pattern-local capture also prevents another evaluation of a
+        // getter or dynamic conversion, including in a checked method.
+        let value = format!("__fcvt_{pc:X}");
+        format!(
+            "({rounded} switch {{ {fp}.NaN => ({ty})0, <= ({fp}){ty}.MinValue => {ty}.MinValue, >= ({fp}){ty}.MaxValue => {ty}.MaxValue, var {value} => unchecked(({ty}){value}) }})"
+        )
+    }
+
+    // Split (modf) has already captured its operand in a typed local.
+    // Copy only the sign bit. A numeric comparison misses negative zero
+    // and signed NaNs; a narrow conversion would lose the payload.
+    pub(super) fn split(self, fp: &str, pc: u64) -> (String, String) {
+        let arg = format!("__arg_{pc:X}");
+        let part = format!("{fp}.IsInfinity({arg}) ? 0 : {arg} - __whole_{pc:X}");
+        if self.unity() && fp == "double" {
+            let bits = "global::System.BitConverter";
+            return (
+                self.call(fp, "Truncate", &[&arg]),
+                format!(
+                    "{bits}.Int64BitsToDouble(({bits}.DoubleToInt64Bits({part}) & long.MaxValue) | ({bits}.DoubleToInt64Bits({arg}) & long.MinValue))"
+                ),
+            );
+        }
+        (
+            format!("{fp}.Truncate({arg})"),
+            format!("{fp}.CopySign({part}, {arg})"),
+        )
+    }
+
+    pub(super) fn away(self, fp: &str, value: &str) -> String {
+        if self.0.is_none() {
+            return format!("{fp}.Round({value}, System.MidpointRounding.AwayFromZero)");
+        }
+        // Every finite Single embeds exactly in Double. Rounding to an
+        // integer can't introduce another fractional bit at the final cast.
+        let v = format!(
+            "global::System.Math.Round({value}, global::System.MidpointRounding.AwayFromZero)"
+        );
+        if fp == "float" {
+            format!("((float){v})")
+        } else {
+            v
+        }
+    }
+
     pub(super) fn call(self, fp: &str, name: &str, args: &[&str]) -> String {
         let joined = args.join(", ");
         if let Some(api) = self.0 {
@@ -234,5 +316,86 @@ impl Writer<'_> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    fn profile() -> Unity {
+        Unity {
+            owner: 0,
+            images: HashSet::new(),
+            signatures: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn unity_modf_copies_the_original_sign_bit_from_the_snapshot() {
+        let unity = profile();
+        let api = Api(Some(&unity));
+        let (whole, part) = api.split("double", 0x88);
+        assert_eq!(whole, "global::System.Math.Truncate(__arg_88)");
+        assert_eq!(part.matches("__whole_88").count(), 1);
+        assert!(part.contains("DoubleToInt64Bits(__arg_88) & long.MinValue"));
+        assert!(part.contains("double.IsInfinity(__arg_88) ? 0 :"));
+        assert!(
+            Api(None)
+                .split("double", 1)
+                .1
+                .starts_with("double.CopySign")
+        );
+        assert!(api.split("float", 1).1.starts_with("float.CopySign"));
+    }
+
+    #[test]
+    fn unity_integer_uses_rounded_value_once_and_bounds_the_cast() {
+        let unity = profile();
+        for fp in ["float", "double"] {
+            for ty in ["int", "uint", "long", "ulong"] {
+                let exact = Api(Some(&unity)).integer(fp, ty, "Source()", 0x84);
+                assert_eq!(exact.matches("Source()").count(), 1);
+                for part in [
+                    format!("{fp}.NaN => ({ty})0"),
+                    format!("<= ({fp}){ty}.MinValue => {ty}.MinValue"),
+                    format!(">= ({fp}){ty}.MaxValue => {ty}.MaxValue"),
+                    format!("unchecked(({ty})__fcvt_84)"),
+                ] {
+                    assert!(exact.contains(&part), "{exact}");
+                }
+                assert_eq!(
+                    Api(None).integer(fp, ty, "Source()", 1),
+                    format!("{fp}.ConvertToInteger<{ty}>(Source())")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unity_literal_extrema_preserve_the_correct_zero_and_quiet_nan() {
+        let unity = profile();
+        let api = Api(Some(&unity));
+        for (op, bound, relation) in [
+            ("Max", "0.0F", "<="),
+            ("Max", "-0.0F", "<"),
+            ("Min", "0.0F", ">"),
+            ("Min", "-0.0F", ">="),
+            ("Min", "1.0F", ">"),
+        ] {
+            let expr = api.bounded(op, "Read()", bound, 0x42).unwrap();
+            assert_eq!(expr.matches("Read()").count(), 1);
+            assert!(
+                expr.contains(&format!("{relation} {bound} => {bound},")),
+                "{expr}"
+            );
+            assert!(expr.contains("float.IsNaN(__f42) ? __f42 + __f42 : __f42"));
+        }
+        for op in ["MinNumber", "MaxNumber"] {
+            assert!(api.bounded(op, "value", "1.0F", 0).is_none())
+        }
+        for bound in ["Other()", "0", "limitF", "NaNF", "InfinityF", "1E1000F"] {
+            assert!(api.bounded("Min", "value", bound, 0).is_none())
+        }
+        assert!(Api(None).bounded("Min", "value", "0.0F", 0).is_none());
     }
 }

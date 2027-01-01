@@ -1,6 +1,7 @@
 //! Inlined public accessors of private, readonly, flat floating-point values.
 //! A compatible signature alone does not authorize a private field read.
 mod outlined;
+mod snapshot;
 use super::*;
 use crate::guard::class::pointer;
 use std::sync::OnceLock;
@@ -262,6 +263,7 @@ pub(crate) struct Read {
     pub lane: u8,
     pub first: Field,
     pub second: Option<Field>,
+    pub transfer: Option<snapshot::Transfer>,
 }
 // LDP S/D, signed offset, no writeback.
 pub(super) fn float_pair(word: u32) -> bool {
@@ -279,9 +281,23 @@ impl Analysis {
         facts: &Facts,
         compatible: impl Fn(Id, u8) -> bool,
     ) {
-        if !self.has_float_pair || facts.class_slots.is_empty() {
+        if facts.class_slots.is_empty() {
             return;
         }
+        if self.has_float_pair {
+            self.track_pairs(g, m, method, facts, &compatible);
+        }
+        self.track_fragments(g, m, method, facts, compatible);
+    }
+
+    fn track_pairs(
+        &mut self,
+        g: &Graph,
+        m: &Model<'_>,
+        method: usize,
+        facts: &Facts,
+        compatible: impl Fn(Id, u8) -> bool,
+    ) {
         for b in &g.blocks {
             for i in b.ops.clone() {
                 let s = &g.steps[i];
@@ -320,6 +336,7 @@ impl Analysis {
                     lane,
                     first: parts[lane as usize],
                     second: Some(parts[lane as usize + 1]),
+                    transfer: None,
                 };
                 if lanes != 2 {
                     if i + 1 >= b.ops.end {
