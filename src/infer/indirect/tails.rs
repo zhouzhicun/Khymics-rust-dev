@@ -210,7 +210,7 @@ impl Analysis {
     ) {
         let stack = std::cell::OnceCell::new();
         let unknown = std::cell::OnceCell::new();
-        for b in &g.blocks {
+        for (bi, b) in g.blocks.iter().enumerate() {
             let i = b.ops.end - 1;
             let s = &g.steps[i];
             if s.ins.flow != Flow::JumpIndirect
@@ -242,6 +242,11 @@ impl Analysis {
                 )
             });
             if !caller_restored(s, prior, plan) {
+                continue;
+            }
+            if self.bind_open_tail(g, m, caller, b, i) {
+                self.tail_restores
+                    .extend(prior.iter().filter(|p| restore(p, plan)).map(|p| p.ins.pc));
                 continue;
             }
             let pc = s.ins.pc;
@@ -287,6 +292,23 @@ impl Analysis {
                     .extend(prior.iter().filter(|s| restore(s, plan)).map(|s| s.ins.pc));
                 continue;
             }
+            if b.preds.len() == 2
+                && b.ops.len() <= 33
+                && let Some(join) = self.branch_dispatch(g, m, b, s, unavailable)
+                && prior.iter().all(|p| {
+                    restore(p, plan)
+                        || p.ins.word & 0xffe0_ffff == 0xaa00_03e0
+                        || p.ins.word & 0xffc0_0000 == 0xf940_0000
+                            && p.outputs.iter().any(|(_, id)| join.private.contains(id))
+                })
+                && m.return_mask(caller) == 0
+                && m.return_mask(join.methods[0]) == 0
+            {
+                self.virtual_joins.insert(pc, join);
+                self.tail_restores
+                    .extend(prior.iter().filter(|p| restore(p, plan)).map(|p| p.ins.pc));
+                continue;
+            }
             // The high word is available only for the two forwarding
             // rules below, which also check the projected field types.
             let split = self.shared_pair.is_some();
@@ -327,6 +349,7 @@ impl Analysis {
             let Some(mid) = self
                 .dispatch(m, s, f, interfaces)
                 .or_else(|| self.joined_class(g, m, b, i))
+                .or_else(|| self.checked_tail(g, m, s, bi))
             else {
                 continue;
             };
@@ -344,6 +367,7 @@ impl Analysis {
             {
                 self.dispatch_reads.remove(&pc);
                 self.specialized.remove(&pc);
+                self.checked_receivers.remove(&pc);
                 continue;
             }
             self.calls.insert(pc, mid);

@@ -21,28 +21,38 @@ temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
 component = r'@?(?!\d)\w+(?:\.@?(?!\d)\w+)*'
 tuple_local = re.compile(r'^[ \t]*\(' + component + r'(?:, ' + component +
                          r'){1,3}\) (__[xv]\d+_\d+);$', re.M)
-# The emitter uses primitive aliases or globally qualified, closed types.
+# Snapshots can also use method parameters and generated nested types.
 # Parse generic arguments with a depth bound. A prefix regex would count
 # expressions or partially formed generic types as valid declarations.
 named_snapshot = re.compile(
     r'^[ \t]*([^;\n\r]+?)[ \t]+(__[xv]\d+_\d+);$', re.M)
 snapshot_type = re.compile(
     r'(?:global::' + component +
+    r'|(?:__[a-zA-Z_]\w*(?=<))'
     r'|(?:bool|char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double|string|object)\b)')
 array_rank = re.compile(r'\[,*\]')
 
 
-def type_end(label, pos=0, depth=0):
+# Only identifiers declared on this method are legal open type arguments.
+# Inspect the declaration before the body, never a generic call inside it.
+generic_method = re.compile(
+    r'\b\w+<(@?(?!\d)\w+(?:, *@?(?!\d)\w+)*)>\s*\(')
+identifier = re.compile(r'@?(?!\d)\w+')
+
+
+def type_end(label, parameters, pos=0, depth=0):
     if depth >= 12:
         return None
     match = snapshot_type.match(label, pos)
     if not match:
-        return None
+        match = identifier.match(label, pos)
+        if not match or match.group() not in parameters:
+            return None
     end = match.end()
-    if label.startswith('<', end) and label.startswith('global::', pos):
-        end = type_end(label, end + 1, depth + 1)
+    if label.startswith('<', end) and label.startswith(('global::', '__'), pos):
+        end = type_end(label, parameters, end + 1, depth + 1)
         while end is not None and label.startswith(', ', end):
-            end = type_end(label, end + 2, depth + 1)
+            end = type_end(label, parameters, end + 2, depth + 1)
         if end is None or not label.startswith('>', end):
             return None
         end += 1
@@ -52,8 +62,11 @@ def type_end(label, pos=0, depth=0):
 
 
 def snapshots(code):
+    header, brace, _ = code.partition('{')
+    match = brace and ';' not in header and generic_method.search(header)
+    parameters = {s.strip() for s in match[1].split(',')} if match else set()
     for label, name in named_snapshot.findall(code):
-        if type_end(label) == len(label):
+        if type_end(label, parameters) == len(label):
             yield name
 
 # Managed ref/out stack locals and byref-like results have explicit types.

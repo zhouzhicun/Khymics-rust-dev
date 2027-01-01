@@ -7,6 +7,7 @@ pub enum Op {
     Nop,
     Copy,
     Address,
+    ThreadPointer,
     Add,
     Sub,
     Mul,
@@ -42,6 +43,9 @@ impl Op {
             _ => return Self::Branch,
         }
         let m = ins.mnemonic.as_str();
+        if ins.word & !31 == 0xd53b_d040 && m == "mrs" {
+            return Self::ThreadPointer;
+        }
         if super::PairSum::decode(ins.word).is_some() {
             return Self::Float;
         }

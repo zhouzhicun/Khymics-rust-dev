@@ -25,6 +25,15 @@ fn hierarchy(version: u32, first: &[Step], second: &[Step], mem: Id) -> Option<I
     let [.., actual, required, compare, branch] = first else {
         return None;
     };
+    hierarchy_reads(version, [actual, required, compare, branch], second, mem)
+}
+
+fn hierarchy_reads(
+    version: u32,
+    [actual, required, compare, branch]: [&Step; 4],
+    second: &[Step],
+    mem: Id,
+) -> Option<Id> {
     let [table, add, entry, check, ..] = second else {
         return None;
     };
@@ -210,6 +219,52 @@ fn null_bypass(g: &Graph, checked: usize, join: usize, rx: Id, root: impl Fn(Id)
 }
 
 impl Analysis {
+    // Only the immediate, single-entry success block can consume this
+    // proof. Never narrow the original SSA reference on the failure edge.
+    pub(super) fn checked_tail(
+        &mut self,
+        g: &Graph,
+        m: &Model<'_>,
+        s: &Step,
+        b: usize,
+    ) -> Option<usize> {
+        let block = g.blocks.get(b)?;
+        let [pred] = block.preds[..] else {
+            return None;
+        };
+        if s.ins.flow != Flow::JumpIndirect || !block.edges.is_empty() {
+            return None;
+        }
+        let cast = self.cast_fact(g, m, pred, true)?;
+        let class =
+            m.md.types
+                .get(m.info(cast.ty as u32)?.definition? as usize)?;
+        if cast.success != b
+            || class.declaring_type >= 0
+            || class.flags & 7 != 1
+            || self.root(s.read(0)?) != cast.receiver
+            || s.read(MEM)? != cast.memory
+        {
+            return None;
+        }
+        let target = *self.loads.get(&op_id(s, 0)?)?;
+        if target.root != cast.class || target.index.is_some() {
+            return None;
+        }
+        let offset = target.offset.checked_sub(layout(m.md.version)?.vtable)?;
+        if offset < 0 || offset % 16 != 0 {
+            return None;
+        }
+        let mid = abstract_slots::declaration(m, cast.ty, u32::try_from(offset / 16).ok()?)?;
+        let f = m.md.methods.get(mid)?;
+        let hidden = (m.param_mask(f) & 255).count_ones() as u8;
+        if f.flags & 0x457 != 0x46 || !self.confirm_pair(s, target, hidden) {
+            return None;
+        }
+        self.checked_receivers.insert(s.ins.pc, cast.ty);
+        Some(mid)
+    }
+
     pub(super) fn bind_checked_virtuals(&mut self, g: &Graph, m: &Model<'_>) {
         let Some(layout) = layout(m.md.version) else {
             return;
@@ -337,6 +392,7 @@ pub(crate) struct Checked {
 pub(crate) enum Destination {
     Return,
     Discard,
+    TailReceiver,
     Merge(Id),
     Guard,
     As(Id),
@@ -352,6 +408,30 @@ struct Projection {
 }
 
 impl Analysis {
+    // A complete nullable type test proves the result of its own join.
+    // Downstream joins still need every incoming value to agree, and an
+    // unchecked source value must never inherit the narrowed type.
+    pub(super) fn bind_nullable_casts(
+        &mut self,
+        g: &Graph,
+        m: &Model<'_>,
+        facts: &Facts,
+        method: usize,
+    ) -> bool {
+        if facts.class_slots.is_empty() || !g.steps.iter().any(|s| s.ins.flow == Flow::CallIndirect)
+        {
+            return false;
+        }
+        for b in 1..g.blocks.len() {
+            if let Some(p) = self.inline_test(g, m, facts, b, method)
+                && let Destination::As(id) = p.checked.destination
+                && self.tags[id as usize] == Tag::Unknown
+            {
+                self.nullable_casts.insert(id, p.checked.ty);
+            }
+        }
+        !self.nullable_casts.is_empty()
+    }
     pub(crate) fn project_casts(
         &mut self,
         g: &Graph,
@@ -392,7 +472,10 @@ impl Analysis {
                 plan.skip[idx] = true;
             }
             plan.redirect.insert(head, success);
-            if !matches!(checked.destination, Destination::Discard) {
+            if !matches!(
+                checked.destination,
+                Destination::Discard | Destination::TailReceiver
+            ) {
                 plan.silent.insert(g.blocks[head].ops.end - 1);
             } else {
                 plan.silent.extend(g.blocks[head].ops.clone());
@@ -403,7 +486,9 @@ impl Analysis {
             if let Destination::As(id) = checked.destination {
                 self.tags[id as usize] = Tag::Value(checked.ty);
             }
-            result.insert(step, checked);
+            if !matches!(checked.destination, Destination::TailReceiver) {
+                result.insert(step, checked);
+            }
         }
         result
     }
@@ -462,10 +547,15 @@ impl Analysis {
         // operations. All register definitions in the check must be private.
         let ops = &g.steps[head.ops.clone()];
         let suffix = if c.exact { 2 } else { 4 };
+        if ops.len() > suffix + 4 {
+            return None;
+        }
         inline::header(
             self,
             facts,
-            ops.get(..ops.len().checked_sub(suffix)?)?,
+            &ops.get(..ops.len().checked_sub(suffix)?)?
+                .iter()
+                .collect::<Vec<_>>(),
             c.expected,
             c.class,
             c.receiver,
@@ -483,6 +573,35 @@ impl Analysis {
             for &(_, id) in &op.inputs {
                 *uses.entry(id).or_insert(0) += 1;
             }
+        }
+        // A checked receiver is already cast at the tail call. Account
+        // for the two private vtable reads that will disappear with it.
+        // No other use of the class, or observable work before dispatch,
+        // can be moved past a potentially throwing cast.
+        let mut receiver = false;
+        if join.preds == [b]
+            && let [prior @ .., call] = &g.steps[join.ops.clone()]
+            && call.ins.flow == Flow::JumpIndirect
+            && self.checked_receivers.get(&call.ins.pc) == Some(&c.ty)
+            && call.read(0).is_some_and(|id| self.root(id) == c.receiver)
+            && let Some(&(target, info)) = self.dispatch_reads.get(&call.ins.pc)
+            && let Some((first, second)) = prior.first().zip(prior.get(1))
+            && [first, second]
+                .into_iter()
+                .zip([target, info])
+                .all(|(s, id)| {
+                    s.ins.word & 0xffc00000 == 0xf9400000
+                        && output(s) == Some(id)
+                        && s.read(((s.ins.word >> 5) & 31) as u8) == Some(c.class)
+                })
+            && g.uses[target as usize] == 1
+            && g.uses[info as usize] == 0
+            && prior[2..].iter().all(|s| {
+                s.ins.word & 0xffe0_ffe0 == 0xaa00_03e0 || self.tail_restores.contains(&s.ins.pc)
+            })
+        {
+            *uses.entry(c.class).or_insert(0) += 2;
+            receiver = true;
         }
         for op in skipped
             .iter()
@@ -558,7 +677,11 @@ impl Analysis {
             checked: Checked {
                 value,
                 ty: c.ty,
-                destination: Destination::Discard,
+                destination: if receiver {
+                    Destination::TailReceiver
+                } else {
+                    Destination::Discard
+                },
             },
             skip: skipped,
             success: c.success,

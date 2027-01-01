@@ -34,29 +34,49 @@ fn analyze(
     if frame == 0 || frame % 16 != 0 {
         return result;
     }
-    // A missing exit is a barrier, including at back edges and joins
-    // reached via an unexamined block. Limit both paths and live slots.
-    let mut exits: Vec<Option<Vec<(i64, Id)>>> = vec![None; g.blocks.len().min(128)];
-    'block: for (b, block) in g.blocks.iter().take(exits.len()).enumerate() {
-        if block.ops.end > 1024 {
-            break;
+    // Unknown predecessors are optimistic *only* while solving. An escape
+    // on any incoming edge poisons the frame, while a narrow store removes
+    // just the overlapping slots. Re-scan loads after the fixed point so a
+    // late backedge cannot leave a stale proof in the returned map.
+    type Slots = Vec<(i64, Id)>;
+    #[derive(Clone, PartialEq, Eq)]
+    enum Exit {
+        Pending,
+        Escaped,
+        Live(Slots),
+    }
+    let blocks = g
+        .blocks
+        .iter()
+        .take(128)
+        .take_while(|b| b.ops.end <= 1024)
+        .count();
+    if blocks == 0 {
+        return result;
+    }
+    let mut exits = vec![Exit::Pending; blocks];
+    let incoming = |n: usize, exits: &[Exit]| {
+        if n == 0 {
+            return Exit::Live(Vec::new());
         }
-        let mut known = Vec::new();
-        if b != 0 {
-            let Some((&head, rest)) = block.preds.split_first() else {
-                continue;
-            };
-            let Some(Some(input)) = exits.get(head) else {
-                continue;
-            };
-            known.clone_from(input);
-            for &p in rest {
-                let Some(Some(input)) = exits.get(p) else {
-                    continue 'block;
-                };
-                known.retain(|pair| input.contains(pair));
+        let mut state = Exit::Pending;
+        for &pred in &g.blocks[n].preds {
+            match exits.get(pred) {
+                None | Some(Exit::Escaped) => return Exit::Escaped,
+                Some(Exit::Pending) => {}
+                Some(Exit::Live(input)) => match &mut state {
+                    Exit::Pending => state = Exit::Live(input.clone()),
+                    Exit::Live(known) => known.retain(|pair| input.contains(pair)),
+                    Exit::Escaped => unreachable!(),
+                },
             }
         }
+        state
+    };
+    let transfer = |block: &crate::graph::Block,
+                    mut known: Slots,
+                    observe: &mut dyn FnMut(Id, Id)|
+     -> Option<Slots> {
         for i in block.ops.clone() {
             if i == 0 {
                 continue;
@@ -67,7 +87,7 @@ fn analyze(
                 || matches!(ins.op, Op::Opaque | Op::Atomic)
                 || ins.mnemonic == ".word"
             {
-                continue 'block;
+                return None;
             }
             if s.read(SP).is_none() {
                 match ins.flow {
@@ -77,24 +97,20 @@ fn analyze(
                 }
                 continue;
             }
-            let Some(mem) = ins.memory.as_ref() else {
-                continue 'block;
-            };
+            let mem = ins.memory.as_ref()?;
             if mem.base != "sp"
                 || mem.index.is_some()
                 || mem.writeback
                 || mem.post_index
                 || mem.offset < 0
             {
-                continue 'block;
+                return None;
             }
-            let Some((width, n)) = layout(ins) else {
-                continue 'block;
-            };
+            let (width, n) = layout(ins)?;
             for lane in 0..n {
                 let off = mem.offset + width * lane as i64;
                 if off + width > frame {
-                    continue 'block;
+                    return None;
                 }
                 let full = width == 8 && off % 8 == 0;
                 let r = gpr64(&ins.operands[lane]).filter(|&r| r < SP);
@@ -103,7 +119,7 @@ fn analyze(
                         && let Some(out) = r.and_then(|r| s.written(r))
                         && let Some(&(_, src)) = known.iter().find(|&&(p, _)| p == off)
                     {
-                        result.insert(out, src);
+                        observe(out, src);
                     }
                 } else if ins.op == Op::Store {
                     known.retain(|&(p, _)| p + 8 <= off || p >= off + width);
@@ -114,11 +130,41 @@ fn analyze(
                         known.push((off, src))
                     }
                 } else {
-                    continue 'block;
+                    return None;
                 }
             }
         }
-        exits[b] = Some(known);
+        Some(known)
+    };
+    // Fixed-size budgets also bound adversarial irreducible graphs.
+    for _ in 0..16 {
+        let mut changed = false;
+        for n in 0..blocks {
+            let next = match incoming(n, &exits) {
+                Exit::Live(input) => {
+                    transfer(&g.blocks[n], input, &mut |_, _| {}).map_or(Exit::Escaped, Exit::Live)
+                }
+                state => state,
+            };
+            if next != exits[n] {
+                exits[n] = next;
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+        if exits.contains(&Exit::Pending) {
+            return result;
+        }
+        for (n, block) in g.blocks.iter().enumerate().take(blocks) {
+            if let Exit::Live(input) = incoming(n, &exits) {
+                transfer(block, input, &mut |out, src| {
+                    result.insert(out, src);
+                });
+            }
+        }
+        break;
     }
     result
 }
@@ -164,7 +210,38 @@ mod tests {
         check(&[STORE, 0xb4000040, 0xf90007e4], None);
         check(&[STORE, 0xb4000040, 0x910023e3], None);
         check(&[STORE, 0xb4000040, 0xb90013e3], Some(1));
-        check(&[STORE, 0xb5000000], None);
+    }
+    #[test]
+    fn loop_requires_a_grounded_full_word_on_every_iteration() {
+        check(&[STORE, 0xb5000000], Some(1));
+        let again = 0xb5ffffe0;
+        check(&[STORE, 0xb90013e3, again], Some(1)); // disjoint
+        check(&[STORE, 0xb9000fe3, again], None); // overwrites upper half
+        check(&[STORE, 0x910023e3, again], None); // address escapes
+        check(&[STORE, 0xd63f0100, again], None); // unknown effects
+        check(&[STORE, 0xb4000060, 0xf90007e4, 0xb5ffffc0], None);
+        check(&[0xb5000000], None);
+    }
+    #[test]
+    fn later_iteration_can_poison_an_earlier_read() {
+        for (op, expected) in [
+            (0xb90013e3, Some(1)),
+            (0xb9000fe3, None),
+            (0x910023e3, None),
+            (0xf90007e4, None),
+        ] {
+            let data = [0xd10083ffu32, STORE, LOAD, op, 0xb5ffffc0, 0xd65f03c0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &data, |_| 0, 0).unwrap();
+            let load = g.steps[2].written(2).unwrap();
+            assert_eq!(
+                analyze(&g, |_| false, |_| false).get(&load).copied(),
+                expected,
+                "{op:x}"
+            );
+        }
     }
 
     #[test]

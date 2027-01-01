@@ -382,3 +382,40 @@ fn pairwise_float_reduction_uses_one_old_vector_and_one_scalar_result() {
         assert_eq!(PairSum::decode(word), None);
     }
 }
+
+#[test]
+fn thread_pointer_is_a_distinct_64_bit_read() {
+    for r in 0..32 {
+        let ins = decode(0xd53b_d040 | r, 0x1000);
+        assert_eq!(ins.op, Op::ThreadPointer);
+        assert_eq!(ins.register_masks(), (0, if r == 31 { 0 } else { 1 << r }));
+    }
+    for w in [0xd53b_d060, 0xd51b_d040, 0xd53b_4200] {
+        assert_ne!(decode(w, 0x1000).op, Op::ThreadPointer)
+    }
+}
+
+#[test]
+fn vector_compare_mask_encodings_exclude_fp16_scalars_and_reserved_q0_double() {
+    use crate::graph::{V0, bit};
+    for (shape, width, lanes) in [(0, 32, 2), (0x40000000, 32, 4), (0x40400000, 64, 2)] {
+        for (op, relation) in [(0x0e20e400, "=="), (0x2e20e400, ">="), (0x2ea0e400, ">")] {
+            for r in 0u8..32 {
+                let word = op | shape | u32::from(r) << 16 | u32::from(31 - r) << 5 | u32::from(r);
+                let value = FloatMask::decode(word).unwrap();
+                assert_eq!(
+                    (value.width, value.lanes, value.relation),
+                    (width, lanes, relation)
+                );
+                assert_eq!((value.left, value.right, value.result), (31 - r, r, r));
+                assert_eq!(
+                    decode(word, 0x1000).register_masks(),
+                    (bit(V0 + r) | bit(V0 + 31 - r), bit(V0 + r))
+                );
+            }
+        }
+    }
+    for w in [0x2ee1e400, 0x7ea1e400, 0x2ea12400, 0x2ea1ec00, 0x0ea0c800] {
+        assert_eq!(FloatMask::decode(w), None);
+    }
+}

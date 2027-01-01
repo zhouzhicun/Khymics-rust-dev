@@ -104,12 +104,14 @@ impl Writer<'_> {
                         origins.insert(id, (r, label));
                     }
                 }
-            } else if let Flow::Call(t) = s.ins.flow
-                && let Some(mid) = self
+            } else if let Some(mid) = (match s.ins.flow {
+                Flow::Call(t) => self
                     .model
                     .unique(t)
-                    .or_else(|| self.analysis.calls.get(&s.ins.pc).copied())
-                && let mask = self.model.return_mask(mid)
+                    .or_else(|| self.analysis.calls.get(&s.ins.pc).copied()),
+                Flow::CallIndirect => self.analysis.calls.get(&s.ins.pc).copied(),
+                _ => None,
+            }) && let mask = self.model.return_mask(mid)
                 && mask.count_ones() == 1
                 && let r = mask.trailing_zeros() as Reg
                 && let Some(id) = s.written(r)
@@ -118,16 +120,24 @@ impl Writer<'_> {
                 origins.insert(id, (r, label));
             }
         }
+        // Use the same grounded phi traversal as metadata inference.
+        // A backedge through a different X register may preserve the name.
+        // Never prefer one field name when two incoming origins disagree.
+        let joins: HashMap<_, _> = self
+            .g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .map(|p| (p.id, p))
+            .collect();
         for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
-            let mut inputs = p
-                .args
-                .iter()
-                .filter(|(_, id)| *id != p.id)
-                .map(|(_, id)| origins.get(id).map(|(_, name)| name));
-            if let Some(Some(first)) = inputs.next()
-                && inputs.all(|x| x == Some(first))
-            {
-                origins.insert(p.id, (p.reg, first.clone()));
+            if let Some(label) = crate::usage::joined_value(
+                p.id,
+                &joins,
+                |id| self.analysis.root(id),
+                |id| origins.get(&id).map(|(_, n)| n.as_str()),
+            ) {
+                origins.insert(p.id, (p.reg, label.to_owned()));
             }
         }
         let locals: HashSet<_> = self

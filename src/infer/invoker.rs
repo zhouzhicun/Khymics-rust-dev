@@ -2,12 +2,14 @@
 //! register signature. The five inputs are methodPointer, MethodInfo, object,
 //! argv and result. Do not teach the ordinary virtual-call pass this ABI.
 use super::*;
+mod open;
+pub(crate) use open::Dispatch;
 
 pub(crate) struct Invocation {
     pub method: usize,
     pub ty: String,
     pub buffer: Id,
-    pub returns: bool,
+    pub reference_read: Option<u64>,
 }
 
 // Resolve MVAR in the *specified* method, not just by its display name.
@@ -139,23 +141,48 @@ impl Analysis {
             .then_some(payload)
     }
 
+    // Only argv[0] and the ABI mirror in X4 may consume the joined
+    // address/reference. A raw comparison or another use must retain
+    // the original untyped bits. Permit one explicit full-width MOV.
+    fn private_argument(g: &Graph, prior: &[Step], call: &Step, payload: Id) -> Option<()> {
+        let store = prior
+            .iter()
+            .rev()
+            .find(|s| s.written(crate::graph::MEM).is_some())?;
+        if op_id(store, 0)? != payload || g.uses[payload as usize] != 2 {
+            return None;
+        }
+        let x4 = call.read(4)?;
+        if x4 != payload {
+            let copy = prior.iter().rev().find(|s| s.written(4) == Some(x4))?;
+            if copy.ins.word & 0xffe0ffff != 0xaa0003e4
+                || op_id(copy, 1)? != payload
+                || g.uses[x4 as usize] != 1
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     // At a value/reference join argv[0] is either the buffer address or
-    // the object read from that same buffer. Recover a typed read of the
-    // buffer only for the exact class's value-type flag and branch polarity.
+    // the object already read from that buffer. Keep the original load
+    // location. Re-reading at the invoker would cross the argv store and
+    // could observe a different reference, especially through an alias.
     fn argument_buffer(
         &self,
         g: &Graph,
         join: &crate::graph::Block,
         payload: Id,
         entries: Id,
-    ) -> Option<(Id, u32)> {
+    ) -> Option<(u64, u32)> {
         let phi = join.phis.iter().find(|p| p.id == payload)?;
         let [(Some(x), a), (Some(y), b)] = phi.args[..] else {
             return None;
         };
-        let (test, value, deref, reference) = if self.pointer_load(b) == Some((a, 0)) {
+        let (test, value, deref, reference) = if self.pointer_load(b) == Some((self.root(a), 0)) {
             (x, a, y, b)
-        } else if self.pointer_load(a) == Some((b, 0)) {
+        } else if self.pointer_load(a) == Some((self.root(b), 0)) {
             (y, b, x, a)
         } else {
             return None;
@@ -166,13 +193,22 @@ impl Analysis {
         };
         if path.preds != [test]
             || path.edges != [join.start]
-            || !read.outputs.iter().any(|&(_, v)| v == reference)
+            || read.ins.word & 0xfffffc00 != 0xf9400000
+            || read
+                .read(((read.ins.word >> 5) & 31) as u8)
+                .map(|id| self.root(id))
+                != Some(self.root(value))
+            || read.written((read.ins.word & 31) as u8) != Some(reference)
+            || g.uses[reference as usize] != 1
         {
             return None;
         }
-        let [.., flags, _, branch] = &g.steps[g.blocks[test].ops.clone()] else {
-            return None;
-        };
+        let (branch, before) = g.steps[g.blocks[test].ops.clone()].split_last()?;
+        let flags = before.iter().rev().take(2).find(|s| {
+            s.outputs
+                .iter()
+                .any(|&(_, id)| Some(id) == op_id(branch, 0))
+        })?;
         if branch.ins.mnemonic != "tbnz"
             || branch.ins.flow != Flow::Conditional(join.start)
             || branch.ins.pc.checked_add(4)? != path.start
@@ -189,7 +225,8 @@ impl Analysis {
             return None;
         }
         let (base, offset) = self.pointer_load(class.root)?;
-        (base == entries && offset % 8 == 0).then_some((value, u32::try_from(offset / 8).ok()?))
+        (base == entries && offset % 8 == 0)
+            .then_some((read.ins.pc, u32::try_from(offset / 8).ok()?))
     }
 
     fn invoker(
@@ -222,8 +259,8 @@ impl Analysis {
             .method_context_spec(image, token, u32::try_from(offset / 8).ok()?)?;
         let (method, var, returns) = signature(m, caller, spec)?;
         let payload = self.payload(&g.steps[block.ops.start..index], s)?;
-        let buffer = if returns {
-            payload
+        let reference_read = if returns {
+            None
         } else {
             // No intervening write between the reference load and the
             // proven argv slot store. The descriptor is only ever read.
@@ -235,18 +272,19 @@ impl Analysis {
             {
                 return None;
             }
-            let (value, slot) = self.argument_buffer(g, block, payload, entries)?;
+            Self::private_argument(g, &g.steps[block.ops.start..index], s, payload)?;
+            let (read, slot) = self.argument_buffer(g, block, payload, entries)?;
             let class = m.native.method_context_class(image, token, slot)?;
             if variable(m, caller, m.info(class)?)? != var {
                 return None;
             }
-            value
+            Some(read)
         };
         Some(Invocation {
             method,
             ty: crate::model::ident(&m.md.generic_parameters[var as usize].name),
-            buffer,
-            returns,
+            buffer: payload,
+            reference_read,
         })
     }
 
@@ -283,6 +321,7 @@ impl Analysis {
     }
 
     pub(super) fn bind_invokers(&mut self, g: &Graph, m: &Model<'_>, caller: usize) {
+        self.bind_open(g, m, caller);
         let Some(hidden) = context(self, g, m, caller) else {
             return;
         };
@@ -298,6 +337,10 @@ impl Analysis {
                     {
                         self.invoker_reads
                             .extend(reads.map(|id| (id, binding.buffer)));
+                    }
+                    if let Some(pc) = binding.reference_read {
+                        self.invoker_arguments
+                            .insert(pc, (binding.buffer, binding.ty.clone()));
                     }
                     self.invokers.insert(s.ins.pc, binding);
                 }
@@ -366,15 +409,19 @@ mod tests {
             let mut a = Analysis::default();
             a.track(&g);
             let payload = a.payload(&g.steps[5..10], &g.steps[10])?;
+            Analysis::private_argument(&g, &g.steps[5..10], &g.steps[10], payload)?;
             a.argument_buffer(&g, &g.blocks[2], payload, 28)
         };
-        assert_eq!(check(&original), Some((24, 0)));
+        assert_eq!(check(&original), Some((0x1010, 0)));
         for (i, alternate) in [
             (0, 0xa9400748), // Different context
             (1, 0xb9402508), // Wrong flag offset
             (3, 0x36f80048), // Opposite polarity
             (3, 0x37f00048), // Bit 30
             (4, 0xf9400338), // Dereference of another address
+            (4, 0xb9400318), // Truncated reference
+            (4, 0xf9400718), // Adjacent buffer
+            (8, 0xaa1803e2), // Additional observer of the raw payload
             (5, 0xf81f03b9), // Stored a different value
             (7, 0xd10023a3), // Adjacent argument slot
             (8, 0xf90000a0), // Memory clobber

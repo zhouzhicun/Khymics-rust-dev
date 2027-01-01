@@ -35,7 +35,7 @@ impl Initializers {
         Self(map)
     }
 
-    fn identity(&self, id: Id) -> Id {
+    pub(super) fn identity(&self, id: Id) -> Id {
         self.0.get(&id).copied().unwrap_or(id)
     }
 

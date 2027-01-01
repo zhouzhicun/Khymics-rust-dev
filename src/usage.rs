@@ -242,16 +242,17 @@ fn float_literal(bits: u128, dst: &str) -> Option<String> {
 
 // The compiler can hoist a metadata slot address above a loop and carry it
 // through several phi nodes. Check all external inputs, including backedges.
-// A cycle on its own proves nothing. Never merge by rendered type names.
-pub(crate) fn joined_slot(
+// A cycle on its own proves nothing. Callers supply the fact to compare
+// (for example, the address of a slot, never just a rendered type name).
+pub(crate) fn joined_value<T: Copy + Eq>(
     root: Id,
     phis: &HashMap<Id, &crate::graph::Phi>,
     normalize: impl Fn(Id) -> Id,
-    address: impl Fn(Id) -> Option<u64>,
-) -> Option<u64> {
+    input_value: impl Fn(Id) -> Option<T>,
+) -> Option<T> {
     let mut pending = vec![root];
     let mut visited = HashSet::new();
-    let mut slot = None;
+    let mut common = None;
     let mut users = HashMap::<Id, Vec<Id>>::new();
     let mut anchored = Vec::new();
     let mut budget = 512usize;
@@ -267,11 +268,11 @@ pub(crate) fn joined_slot(
                 users.entry(input).or_default().push(id);
                 pending.push(input);
             } else {
-                let va = address(input)?;
-                if slot.is_some_and(|v| v != va) {
+                let fact = input_value(input)?;
+                if common.is_some_and(|v| v != fact) {
                     return None;
                 }
-                slot = Some(va);
+                common = Some(fact);
                 anchored.push(id);
             }
         }
@@ -284,18 +285,22 @@ pub(crate) fn joined_slot(
             anchored.append(&mut next);
         }
     }
-    if visited.is_empty() { slot } else { None }
+    if visited.is_empty() { common } else { None }
 }
 
-// Keep the actual loads visible. Only interface dispatch may use this
-// extra evidence, independently of the normal class propagation.
+// Keep the actual loads visible. Use the extra evidence for interface lookup
+// and allocation results independently of removable class loads.
 fn joined_classes(g: &Graph, model: &Model<'_>, values: &Addresses, f: &mut Facts) {
     let lookup = |s: &Step| {
         let Flow::Call(pc) = s.ins.flow else {
             return false;
         };
         model.helpers.get(&pc).is_some_and(|h| {
-            h.name == "il2cpp_codegen_get_interface_invoke_data" && h.args == 3 && h.returns
+            h.returns
+                && matches!(
+                    (h.name, h.args),
+                    ("il2cpp_codegen_get_interface_invoke_data", 3) | ("il2cpp_object_new", 1)
+                )
         })
     };
     if f.slots.is_empty()
@@ -311,6 +316,19 @@ fn joined_classes(g: &Graph, model: &Model<'_>, values: &Addresses, f: &mut Fact
         .filter(|p| p.reg < 31)
         .map(|p| (p.id, p))
         .collect();
+    // A loop latch may save a slot in a different callee-saved X
+    // register. Follow only exact 64-bit MOV aliases, never W writes.
+    let mut copies = HashMap::new();
+    for step in &g.steps {
+        let word = step.ins.word;
+        if word & 0xffe0_ffe0 == 0xaa00_03e0
+            && let Some(src) = step.read(((word >> 16) & 31) as u8)
+            && let Some(dst) = step.written((word & 31) as u8)
+        {
+            copies.insert(dst, copies.get(&src).copied().unwrap_or(src));
+        }
+    }
+    let canonical = |id| copies.get(&id).copied().unwrap_or(id);
     let mut slots = HashMap::new();
     for s in &g.steps {
         if matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
@@ -320,6 +338,7 @@ fn joined_classes(g: &Graph, model: &Model<'_>, values: &Addresses, f: &mut Fact
             && mem.index.is_none()
             && mem.offset == 0
             && let Some(src) = reg(&mem.base).and_then(|r| s.read(r))
+            && let src = canonical(src)
             && phis.contains_key(&src)
             && let Some(dst) = s
                 .ins
@@ -329,15 +348,11 @@ fn joined_classes(g: &Graph, model: &Model<'_>, values: &Addresses, f: &mut Fact
                 .and_then(|t| reg(t))
                 .and_then(|r| s.written(r))
             && let Some(slot) = *slots.entry(src).or_insert_with(|| {
-                joined_slot(
-                    src,
-                    &phis,
-                    |id| id,
-                    |id| {
-                        f.slots.get(&id)?;
-                        Some(values.get(&id)?.va)
-                    },
-                )
+                joined_value(src, &phis, canonical, |id| {
+                    f.slots.get(&id)?;
+                    let va = values.get(&id)?;
+                    (va.fixed || va.via_relro).then_some(va.va)
+                })
             })
             && let Some((1, ty)) = model
                 .native
@@ -550,7 +565,7 @@ mod tests {
             let first = phi(3, a);
             let second = phi(4, b);
             let phis = HashMap::from([(3, &first), (4, &second)]);
-            joined_slot(
+            joined_value(
                 3,
                 &phis,
                 |id| id,
@@ -585,7 +600,7 @@ mod tests {
         };
         let phis = HashMap::from([(72, &header), (74, &latch)]);
         let check = |source| {
-            joined_slot(
+            joined_value(
                 72,
                 &phis,
                 |id| match id {

@@ -4,7 +4,7 @@
 use super::*;
 use crate::graph::{Block, MEM, bit};
 
-fn incoming(b: &Block, value: Id, pred: usize) -> Option<Id> {
+pub(super) fn incoming(b: &Block, value: Id, pred: usize) -> Option<Id> {
     let Some(phi) = b.phis.iter().find(|p| p.id == value) else {
         return Some(value);
     };

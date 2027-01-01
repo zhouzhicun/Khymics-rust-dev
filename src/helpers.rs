@@ -9,7 +9,11 @@ pub(crate) mod libm;
 pub(crate) mod memory;
 mod metadata;
 mod rectangular;
+pub(crate) mod shared;
 mod sites;
+mod stub_async;
+mod stub_ctor;
+pub(crate) use stub_async::collect as async_delegates;
 pub(crate) mod type_lookup;
 
 pub(crate) use classes::guarded_initializers;
@@ -88,8 +92,10 @@ fn api(name: &str) -> Option<Helper> {
         ("il2cpp_gc_wbarrier_set_field", 3, false),
         ("il2cpp_value_box", 2, true),
         ("il2cpp_object_unbox", 1, true),
+        ("il2cpp_object_get_virtual_method", 2, true),
         ("il2cpp_object_get_class", 1, true),
         ("il2cpp_class_get_type", 1, true),
+        ("il2cpp_class_from_type", 1, true),
         ("il2cpp_class_is_assignable_from", 2, true),
         ("il2cpp_type_get_object", 1, true),
         ("il2cpp_string_new", 1, true),
@@ -104,6 +110,7 @@ fn api(name: &str) -> Option<Helper> {
     // Runtime compatibility exports with the same C argument protocol.
     let name = match name {
         "mono_object_unbox_internal" | "mono_object_unbox" => "il2cpp_object_unbox",
+        "il2cpp_class_from_il2cpp_type" => "il2cpp_class_from_type",
         "il2cpp_string_new_wrapper" => "il2cpp_string_new",
         _ => name,
     };
@@ -142,6 +149,7 @@ enum Adapter {
     StoreField,
     Length32,
     ZeroBounds,
+    ThrowOnError,
 }
 
 struct Wrapper {
@@ -156,6 +164,9 @@ impl Wrapper {
         match self.adapter {
             Adapter::Identity => Some(api),
             Adapter::BalancedCall if !api.noreturn() => Some(api),
+            Adapter::ThrowOnError if api.name == "il2cpp_class_from_type" => {
+                Some(Helper::new("il2cpp_vm_class_from_type", 2, true))
+            }
             Adapter::DropOwner if api.name == "il2cpp_gc_wbarrier_set_field" => Some(BARRIER),
             Adapter::StoreField if api == BARRIER => Some(DIRTY),
             _ => None,
@@ -167,6 +178,9 @@ impl Wrapper {
         match self.adapter {
             Adapter::Identity => Some(vm),
             Adapter::BalancedCall if !vm.noreturn() => Some(vm),
+            Adapter::ThrowOnError if vm.name == "il2cpp_vm_class_from_type" => {
+                Some(Helper::new("il2cpp_class_from_type", 1, true))
+            }
             Adapter::ZeroBounds if vm.name == "il2cpp_array_new_full" => Some(RECTANGULAR),
             Adapter::Length32 if vm.name == "il2cpp_array_new_specific" => Some(ARRAY32),
             Adapter::StoreField if vm == DIRTY => Some(BARRIER),
@@ -192,6 +206,11 @@ fn wrapper_at(native: &Native<'_>, entry: sites::Entry<'_>) -> Option<Wrapper> {
             // str x1,[x0] before GC dirty marking
             pc = pc.checked_add(4)?;
             Adapter::StoreField
+        }
+        0x52800021 => {
+            // Class::FromIl2CppType(type, throwOnError: true).
+            pc = pc.checked_add(4)?;
+            Adapter::ThrowOnError
         }
         0xaa1f03e2 => {
             // GenArrayNew uses NewFull(klass, lengths, nullptr).
@@ -416,6 +435,8 @@ pub(crate) fn discover(elf: &[u8], native: &Native<'_>) -> HashMap<u64, Helper> 
     // Bounds failures, type checks and dirty marking often go through
     // distinct veneers. Only inspect compound helpers after their leaves.
     memory::collect(native, &sites, &mut known);
+    shared::collect(native, &sites, &mut known);
+    stub_ctor::collect(native, &file, &sites, &mut known);
     known.retain(|a, _| !matches!(anchors.get(a), Some(None)));
     propagate(native, &mut wrappers, &mut known);
     known
@@ -566,6 +587,33 @@ mod tests {
         assert_eq!(thunk(Adapter::StoreField).caller(store), None);
     }
 
+    #[test]
+    fn class_from_type_adapters_preserve_the_throw_argument() {
+        let public = api("il2cpp_class_from_type").unwrap();
+        assert_eq!(api("il2cpp_class_from_il2cpp_type"), Some(public));
+        let adapter = thunk(Adapter::ThrowOnError);
+        let vm = adapter.callee(public).unwrap();
+        assert_eq!((public.args, vm.args), (1, 2));
+        assert_eq!(adapter.caller(vm), Some(public));
+        assert_eq!(adapter.caller(public), None);
+        assert_eq!(adapter.callee(api("il2cpp_object_new").unwrap()), None);
+        for (mov, ok) in [
+            (0x52800021u32, true),
+            (0x52800001, false),
+            (0x52800022, false),
+        ] {
+            let mut bytes = crate::native::tests::example();
+            bytes[0x100..0x104].copy_from_slice(&mov.to_le_bytes());
+            bytes[0x104..0x108].copy_from_slice(&0x14000004u32.to_le_bytes());
+            let n = Native::read_image(&bytes).unwrap();
+            assert_eq!(
+                wrapper(&n, 0x4100).is_some_and(|w| w.adapter == Adapter::ThrowOnError
+                    && w.end == 0x4108
+                    && w.target == 0x4114),
+                ok
+            );
+        }
+    }
     #[test]
     fn narrowing_is_specific_to_the_array_length_parameter() {
         let narrowed = thunk(Adapter::Length32);

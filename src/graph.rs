@@ -238,7 +238,30 @@ impl Graph {
             returns,
             stops,
             code,
-            (table, TableScope::All),
+            (table, TableScope::All, &|_, _| false),
+        )
+    }
+
+    pub(crate) fn build_with_spill_facts<'a, A: Into<CallEffects>>(
+        entry: u64,
+        bytes: &[u8],
+        args: impl Fn(u64) -> A,
+        returns: u128,
+        stops: impl Fn(u64) -> bool,
+        code: impl Fn(u64) -> Option<u32>,
+        (table, calls): (
+            impl Fn(u64, usize) -> Option<&'a [u8]>,
+            impl Fn(u64, Option<Reg>) -> bool,
+        ),
+    ) -> Result<Self> {
+        Self::build_cfg(
+            entry,
+            bytes,
+            args,
+            returns,
+            stops,
+            code,
+            (table, TableScope::All, &calls),
         )
     }
 
@@ -249,7 +272,11 @@ impl Graph {
         returns: u128,
         stops: impl Fn(u64) -> bool,
         code: impl Fn(u64) -> Option<u32>,
-        (table, scope): (impl Fn(u64, usize) -> Option<&'a [u8]>, TableScope),
+        (table, scope, calls): (
+            impl Fn(u64, usize) -> Option<&'a [u8]>,
+            TableScope,
+            &dyn Fn(u64, Option<Reg>) -> bool,
+        ),
     ) -> Result<Self> {
         ensure!(
             entry & 3 == 0 && !bytes.is_empty() && bytes.len().is_multiple_of(4),
@@ -422,7 +449,7 @@ impl Graph {
             let proposed = tables.len();
             let mut rejected = HashSet::new();
             for (branch, dispatch) in tables {
-                if let Some((i, sw)) = dispatch.bind(&blocks, &steps, &index) {
+                if let Some((i, sw)) = dispatch.bind(&blocks, &steps, &index, calls) {
                     blocks[i].switch = Some(sw);
                 } else {
                     rejected.insert(branch);
@@ -437,7 +464,15 @@ impl Graph {
                 } else {
                     return Self::build_with_islands(entry, bytes, args, returns, stops, code);
                 };
-                return Self::build_cfg(entry, bytes, args, returns, stops, code, (table, next));
+                return Self::build_cfg(
+                    entry,
+                    bytes,
+                    args,
+                    returns,
+                    stops,
+                    code,
+                    (table, next, calls),
+                );
             }
         }
         // Pruned SSA. Solve liveness by a backwards work queue, then rename in

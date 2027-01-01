@@ -523,7 +523,7 @@ impl Analysis {
                             .collect()
                     });
                     let Some(index) = *slots.entry(src).or_insert_with(|| {
-                        let slot = crate::usage::joined_slot(
+                        let slot = crate::usage::joined_value(
                             src,
                             map,
                             |v| self.root(v),

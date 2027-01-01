@@ -59,8 +59,8 @@ fn accesses(ins: &Instruction) -> Option<(u128, u128)> {
         return vector_accesses(ins.word);
     }
     // MRS Xt, TPIDR_EL0 has no incoming integer or vector operand.
-    if ins.word & !31 == 0xd53b_d040 {
-        return Some((0, bit((ins.word & 31) as u8)));
+    if ins.op == Op::ThreadPointer {
+        return Some(ins.register_masks());
     }
     match ins.op {
         Op::Opaque | Op::Atomic | Op::VectorShift | Op::Trap => return None,

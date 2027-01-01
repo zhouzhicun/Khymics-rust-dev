@@ -1207,13 +1207,22 @@ mod tests {
         };
         a.tags[0] = Tag::Value(2);
         let mut facts = Facts::default();
-        let id = g.steps[2].written(8)?;
+        let id = g.steps.iter().find_map(|s| s.written(8))?;
         a.tags[id as usize] = Tag::Class(0);
         facts.classes.insert(id, 0);
         if valid {
             facts.class_slots.insert(id, 0x1000);
         }
         a.track(&g);
+        if words.contains(&0xd63f0200) {
+            if !a.bind_nullable_casts(&g, &m, &facts, 0) {
+                return None;
+            }
+            assert_eq!(a.ty(0), Some(2));
+            assert_eq!(a.nullable_casts.len(), 1);
+            let result = g.blocks.last()?.phis.first()?.id;
+            assert_eq!(a.nullable_casts.get(&result), Some(&0));
+        }
         let stack = stack::Plan::new(&g, |_| Some(0));
         let mut plan = lookup::LookupPlan::default();
         let mut casts = a.project_casts(&g, &m, &facts, &stack, &mut plan, 0);
@@ -1284,6 +1293,20 @@ mod tests {
             (13, 0x9a9f0020),
         ] {
             let mut bad = words;
+            bad[i] = op;
+            assert!(!check(&bad), "{i} {op:x}");
+        }
+        // Dispatch consumes the result of this cast, after an interleaved
+        // object depth read and an independent metadata slot load.
+        let mut scheduled = words;
+        scheduled.swap(2, 3);
+        let mut dispatch = scheduled.to_vec();
+        dispatch.insert(14, 0xd63f0200); // blr x16
+        assert!(check(&scheduled));
+        assert!(check(&dispatch));
+        assert!(projection(&dispatch, false, false, false).is_none());
+        for (i, op) in [(2, 0x3944c10b), (3, 0xf9000028), (5, 0x6b0b017f)] {
+            let mut bad = scheduled;
             bad[i] = op;
             assert!(!check(&bad), "{i} {op:x}");
         }

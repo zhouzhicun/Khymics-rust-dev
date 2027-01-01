@@ -10,20 +10,19 @@ use crate::guard::class::pointer;
 pub(super) fn header(
     a: &Analysis,
     facts: &Facts,
-    setup: &[Step],
+    setup: &[&Step],
     expected: Id,
     class: Id,
     receiver: Id,
     memory: Id,
 ) -> Option<()> {
-    let [prefix @ .., lhs, rhs] = setup else {
-        return None;
-    };
-    let (object, target) = if output(lhs) == Some(class) {
-        (lhs, rhs)
-    } else {
-        (rhs, lhs)
-    };
+    let object = *setup.iter().find(|op| output(op) == Some(class))?;
+    let target = *setup.iter().find(|op| output(op) == Some(expected))?;
+    let prefix = setup
+        .iter()
+        .copied()
+        .filter(|op| !std::ptr::eq(*op, object) && !std::ptr::eq(*op, target))
+        .collect::<Vec<_>>();
     let (loaded, obj, 0) = pointer(object)? else {
         return None;
     };
@@ -37,7 +36,7 @@ pub(super) fn header(
     {
         return None;
     }
-    match prefix {
+    match prefix.as_slice() {
         [] => Some(()),
         [page]
             if matches!(page.ins.mnemonic.as_str(), "adrp" | "adr")
@@ -154,7 +153,27 @@ impl Analysis {
                 let depth = &g.blocks[prev];
                 let early = &g.steps[depth.ops.clone()];
                 let mem = ops[0].read(MEM)?;
-                let class = hierarchy(m.md.version, early, ops, mem)?;
+                let [setup @ .., compare, branch] = early else {
+                    return None;
+                };
+                if !(4..=6).contains(&setup.len()) {
+                    return None;
+                }
+                // A scheduler may load the object's depth before it finishes
+                // materializing TypeInfo. Follow the comparison's SSA inputs.
+                let a = op_id(compare, 0)?;
+                let b = op_id(compare, 1)?;
+                if a == b {
+                    return None;
+                }
+                let actual = setup.iter().find(|s| output(s) == Some(a))?;
+                let required = setup.iter().find(|s| output(s) == Some(b))?;
+                let class =
+                    hierarchy_reads(m.md.version, [actual, required, compare, branch], ops, mem)?;
+                let prefix = setup
+                    .iter()
+                    .filter(|s| output(s) != Some(a) && output(s) != Some(b))
+                    .collect::<Vec<_>>();
                 let [a, z] = depth.edges[..] else { return None };
                 let failed = match early.last()?.ins.mnemonic.as_str() {
                     "b.hs" if a == tail.start => z,
@@ -162,13 +181,7 @@ impl Analysis {
                     _ => return None,
                 };
                 skip.push(prev);
-                (
-                    prev,
-                    class,
-                    &early[..early.len() - 4],
-                    Some(*g.index.get(&failed)?),
-                    mem,
-                )
+                (prev, class, prefix, Some(*g.index.get(&failed)?), mem)
             } else {
                 // A class-pointer comparison represents 'is'/'as' only for
                 // a sealed reference type with no generic variance.
@@ -178,7 +191,7 @@ impl Analysis {
                 (
                     b,
                     op_id(cmp, 0)?,
-                    &ops[..ops.len() - 2],
+                    ops[..ops.len() - 2].iter().collect::<Vec<_>>(),
                     None,
                     ops[0].read(MEM)?,
                 )
@@ -202,7 +215,7 @@ impl Analysis {
         {
             return None;
         }
-        header(self, facts, prefix, expected, class, root, mem)?;
+        header(self, facts, &prefix, expected, class, root, mem)?;
         let success = *g.index.get(&to)?;
         let join = &g.blocks[success];
         let [phi] = join.phis.as_slice() else {

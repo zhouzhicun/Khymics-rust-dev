@@ -60,6 +60,8 @@ pub(super) struct Sites {
     pub isinst: Vec<u64>,
     pub cast: Vec<u64>,
     pub memory: Vec<u64>,
+    pub shared: Vec<u64>,
+    pub stub_ctor: Vec<u64>,
     pub generic_lookup: Vec<u64>,
 }
 impl Sites {
@@ -79,6 +81,12 @@ impl Sites {
             return;
         };
         let [a, b, c] = words.map(u32::from_le_bytes);
+        if super::stub_ctor::candidate(a, b, c) {
+            self.stub_ctor.push(start);
+        }
+        if super::shared::candidate(a, b, c) {
+            self.shared.push(start);
+        }
         if super::memory::candidate(a, b, c) {
             self.memory.push(start);
         }

@@ -2387,3 +2387,37 @@ fn only_embed_closed_property_assignments_on_temporaries() {
     }
 }
 mod converge;
+
+#[test]
+fn short_shared_case_tail_runs_once_after_incoming_copies() {
+    let mut table = separated_table().0.blocks[1].switch.take().unwrap();
+    table.cases = vec![(2, vec![0]), (6, vec![1, 2]), (3, vec![3]), (4, vec![4])];
+    let (mut g, mut code, values) = graph(&[&[6, 1], &[2, 6, 3, 4], &[6], &[5], &[5], &[6], &[]]);
+    g.blocks[1].switch = Some(table);
+    code[1].switch = Some("selector".into());
+    code[5].body = vec!["__result = update(p5);".into()];
+    let out = structure(&g, &code, &values);
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(out.matches("update(p5)").count(), 2, "{out}");
+    for i in [3, 4] {
+        assert!(
+            flat.contains(&format!(
+                "B{i}; p5 = v{i}; __result = update(p5); p6 = v5; break;"
+            )),
+            "{out}"
+        );
+    }
+    assert!(flat.contains("B2; p6 = v2; break;"), "{out}");
+    assert!(!flat.contains("goto "), "{out}");
+    code[5].body = vec!["var local = update(p5);".into()];
+    assert_eq!(
+        structure(&g, &code, &values).matches("update(p5)").count(),
+        1
+    );
+    code[5].body = vec!["__result = update(p5);".into()];
+    g.blocks[5].preds.push(0);
+    assert_eq!(
+        structure(&g, &code, &values).matches("update(p5)").count(),
+        1
+    );
+}

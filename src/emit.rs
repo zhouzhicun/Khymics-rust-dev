@@ -7,6 +7,7 @@ mod barrier;
 mod boolean;
 mod borrowed;
 mod bounds;
+mod branch_call;
 mod byref;
 mod catch;
 mod condition;
@@ -20,7 +21,9 @@ mod exits;
 mod field_return;
 mod field_store;
 mod finally;
+mod float_mask;
 mod flow_types;
+mod format_copy;
 mod forward_member;
 mod indirect_record;
 mod inline_static;
@@ -30,6 +33,7 @@ mod list_clear;
 mod local_names;
 pub(crate) mod math;
 pub(crate) mod native_refs;
+mod open;
 mod operators;
 mod packed;
 mod pair;
@@ -39,6 +43,7 @@ mod rectangular;
 mod reflection_type;
 mod runtime;
 mod scalar;
+mod shared_unbox;
 mod snapshot;
 mod tables;
 mod typed_result;
@@ -107,7 +112,7 @@ pub(crate) fn recover_member(
         bytes,
         frame,
     } = body;
-    let mut graph = Graph::build_with_tables(
+    let mut graph = Graph::build_with_spill_facts(
         start,
         bytes,
         |a| model.effects(a),
@@ -125,13 +130,16 @@ pub(crate) fn recover_member(
                 model.native.bytes_at(pc, 4)?.try_into().ok()?,
             ))
         },
-        |va, len| {
-            if model.disable_jump_tables {
-                None
-            } else {
-                model.native.jump_table_bytes(va, len, start)
-            }
-        },
+        (
+            |va, len| {
+                if model.disable_jump_tables {
+                    None
+                } else {
+                    model.native.jump_table_bytes(va, len, start)
+                }
+            },
+            |pc, borrowed| model.spill_call(pc, borrowed),
+        ),
     )?;
     ensure!(
         graph.steps.len() <= limit,
@@ -144,8 +152,16 @@ pub(crate) fn recover_member(
     analysis.bind_shared_results(&graph, model, &facts);
     analysis.bind_register_operators(&graph, model, &facts, id);
     analysis.bind_aggregate_operators(&mut graph, model, &facts);
-    let incoming = model.param_mask(&model.md.methods[id]);
+    let entry = &model.md.methods[id];
+    let incoming = model.param_mask(entry);
+    let runtime = (entry.impl_flags & 3 == 3).then_some(id);
     let unresolved = graph.refine_arguments(incoming, |s| {
+        if analysis.runtime_invoke.is_some_and(|v| v.0 == s.ins.pc) {
+            return Some((bit(0) | bit(1) | bit(2), 0));
+        }
+        if let Some(open) = analysis.open_calls.get(&s.ins.pc) {
+            return Some(open.masks());
+        }
         if analysis.aggregate_operators.contains_key(&s.ins.pc) {
             return Some((bit(0) | bit(1) | bit(8), 0));
         }
@@ -156,12 +172,19 @@ pub(crate) fn recover_member(
         }
         if let Some((def, _)) = analysis.specialized.get(&s.ins.pc) {
             return Some((
-                model.param_mask(def)
+                analysis.delegate_mask(s.ins.pc, runtime, model.param_mask(def))
                     | analysis
                         .buffered_delegates
                         .get(&s.ins.pc)
                         .map_or(0, |v| bit(v.result.reg)),
                 analysis.special_result(model, s.ins.pc, def),
+            ));
+        }
+        if let Some(join) = analysis.virtual_joins.get(&s.ins.pc) {
+            let mid = join.methods[0];
+            return Some((
+                model.param_mask(&model.md.methods[mid]),
+                model.return_mask(mid),
             ));
         }
         if let Some(&mid) = analysis.calls.get(&s.ins.pc) {
@@ -380,6 +403,7 @@ fn vector_uses(
 }
 
 struct Writer<'a> {
+    format_copy: Option<Box<format_copy::Plan>>,
     records: indirect_record::Plan,
     model: &'a Model<'a>,
     g: &'a Graph,
@@ -404,6 +428,7 @@ struct Writer<'a> {
     constructed: std::collections::HashSet<Id>,
     constructor_steps: Option<[usize; 4]>,
     decls: String,
+    shared_unbox: Option<Box<shared_unbox::Plan>>,
     slot_helper: Option<String>,
     opaque: usize,
     calls: usize,
@@ -422,6 +447,7 @@ struct Writer<'a> {
     borrowed_returns: std::cell::OnceCell<std::collections::HashSet<Id>>,
     managed_bools: std::collections::HashSet<Id>,
     enum_results: std::collections::HashMap<Id, u8>,
+    stack_words: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
     field_copies: std::collections::HashMap<(u64, usize), packed::FieldCopy>,
     last_record_store: Option<(u64, i32, i64)>,
@@ -535,6 +561,7 @@ impl<'a> Writer<'a> {
         }
         let (mut consumed, scheduled) = analysis.dispatch_plan(g, &facts);
         consumed.extend(&analysis.context_reads);
+        consumed.extend(&analysis.open_reads);
         consumed.extend(analysis.shared_refs.values().map(|b| b.metadata));
         consumed.extend(analysis.shared_results.values().map(|b| b.metadata));
         consumed.extend(analysis.predicates.values().map(|b| b.metadata));
@@ -552,6 +579,14 @@ impl<'a> Writer<'a> {
                 }
                 let label = ident_of(p.reg, p.id);
                 values[p.id as usize] = label;
+            }
+        }
+        for join in analysis.virtual_joins.values() {
+            for &v in &join.private {
+                if v != join.target || join.methods[0] == join.methods[1] {
+                    consumed.insert(v);
+                    values[v as usize].clear();
+                }
             }
         }
         for join in &analysis.delegate_joins {
@@ -610,9 +645,12 @@ impl<'a> Writer<'a> {
         } else {
             None
         };
+        let shared_unbox = shared_unbox::Plan::prove(g, model, id, &mut decls).map(Box::new);
         let mut outgoing = std::collections::HashSet::new();
         let repeated = vector_uses(g, &stack, &mut outgoing, &mut consumed);
+        let format_copy = format_copy::Plan::prove(g, model, &analysis, &facts).map(Box::new);
         let mut w = Self {
+            format_copy,
             records: Default::default(),
             model,
             g,
@@ -654,7 +692,9 @@ impl<'a> Writer<'a> {
             managed_bools: Default::default(),
             bool_initializers: Default::default(),
             slot_helper,
+            shared_unbox,
             enum_results: Default::default(),
+            stack_words: Default::default(),
             raw_integers: Default::default(),
             field_copies: Default::default(),
             last_record_store: None,
@@ -744,8 +784,10 @@ impl<'a> Writer<'a> {
         class_init.heads.extend(inline.heads);
         class_init.retired_phis.extend(inline.phis);
         self.consumed.extend(inline.metadata);
-        self.consumed
-            .extend(self.analysis.consumed_delegate(self.g));
+        self.consumed.extend(
+            self.analysis
+                .consumed_delegate(self.g, self.runtime_entry()),
+        );
         let checked = self.analysis.project_casts(
             self.g,
             self.model,
@@ -1215,6 +1257,13 @@ impl<'a> Writer<'a> {
         // A pair of phis may have become a single managed local. Emit
         // declarations once their surviving destinations are known.
         let (mut edge_values, boolean_phis) = self.boolean_returns();
+        let selectors: std::collections::HashMap<_, _> = self
+            .analysis
+            .virtual_joins
+            .values()
+            .filter(|j| j.methods[0] != j.methods[1])
+            .map(|j| (j.target, j.first))
+            .collect();
         let mut phis = String::new();
         for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
             let label = &self.values[p.id as usize];
@@ -1223,6 +1272,16 @@ impl<'a> Writer<'a> {
                 || self.lookup.retired.contains(&p.id)
                 || self.cursors.contains_key(&p.id)
             {
+                continue;
+            }
+            if let Some(&first) = selectors.get(&p.id) {
+                for &(pred, _) in &p.args {
+                    if let Some(i) = pred {
+                        let start = self.g.blocks[i].start;
+                        edge_values.insert((start, p.id), (start == first).to_string());
+                    }
+                }
+                let _ = writeln!(phis, "    bool {label};");
                 continue;
             }
             let ty = discrete
@@ -1964,11 +2023,33 @@ impl<'a> Writer<'a> {
                 args.push(arg);
                 continue;
             }
+            // Stack reloads preserve register bits but not a C# enum
+            // identity. Restore it only at a verified parameter boundary.
+            // Reuse the captured W value, including when the stack slot
+            // is overwritten or another consumer interprets it as an int.
+            if r < 8
+                && !self.stack_words.is_empty()
+                && parameter.is_some_and(|p| p.type_index == ty)
+                && let Some(src) = s.read(r)
+                && self.stack_words.contains(&self.analysis.root(src))
+                && self.values[src as usize] == val
+                && let Some(backing) = crate::infer::enum_storage(self.model, ty)
+                && let Some(kind) = self.model.info(backing as u32)
+                && let Some(name) = self.model.closed_type(ty)
+                && let Some(cast) = typed_result::word_enum(kind.kind, &name, &val)
+            {
+                args.push(cast);
+                continue;
+            }
             args.push(val);
         }
 
         (receiver, args)
     }
+    fn runtime_entry(&self) -> Option<usize> {
+        (self.model.md.methods[self.id].impl_flags & 3 == 3).then_some(self.id)
+    }
+
     fn invocation(&mut self, s: &Step, id: usize) -> String {
         let m = &self.model.md.methods[id];
         if let Some(&property) = self.analysis.static_accessors.get(&s.ins.pc) {
@@ -1976,6 +2057,22 @@ impl<'a> Writer<'a> {
             return format!("{}.{name}", self.model.ty(m.return_type));
         }
         let (mut receiver, args) = self.arguments(s, id);
+        if let Some([target, code, method]) =
+            self.analysis.entry_dispatch(s.ins.pc, self.runtime_entry())
+        {
+            // Keep the ABI field reads in native order. Arguments use the
+            // managed signature so ref/out forwarding and FP lanes survive.
+            let result = if self.model.return_mask(id) == 0 {
+                String::new()
+            } else {
+                format!("<{}>", self.model.ty(m.return_type))
+            };
+            let value = |i: Id| self.values[i as usize].as_str();
+            let mut inputs = vec![value(target), value(code)];
+            inputs.extend(args.iter().map(String::as_str));
+            inputs.push(value(method));
+            return format!("Native.InvokeDelegate{result}({})", inputs.join(", "));
+        }
         if let Some(op) = self.analysis.register_operators.get(&s.ins.pc)
             && let [left, right] = args.as_slice()
         {
@@ -2201,7 +2298,10 @@ impl<'a> Writer<'a> {
         if helper.math.is_some() {
             return None;
         }
-        let args = (0..helper.args).map(|r| self.get(s, r)).collect::<Vec<_>>();
+        let mut args = (0..helper.args).map(|r| self.get(s, r)).collect::<Vec<_>>();
+        if *helper == crate::helpers::shared::WRITE {
+            args[3] = format!("unchecked((uint)({}))", args[3]);
+        }
         if let Some(expr) = self.runtime(s, *helper, &args) {
             return Some((expr, helper.returns, -1));
         }
@@ -2365,6 +2465,9 @@ impl<'a> Writer<'a> {
         (!p.is_empty() && !p.starts_with("Native.After(")).then_some(p)
     }
     fn call(&mut self, s: &Step, addr: Option<u64>, c: &mut Code) {
+        if self.shared_unbox.is_some() && self.shared_value(s, c).is_some() {
+            return;
+        }
         if addr.and_then(|a| self.model.helpers.get(&a)) == Some(&crate::helpers::memory::UNBOX)
             && self.unbox_nullable(s, c).is_some()
         {
@@ -2441,16 +2544,12 @@ impl<'a> Writer<'a> {
         {
             let method = ident(&self.model.md.methods[binding.method].name);
             let ty = &binding.ty;
-            // The fully shared invoker receives raw storage. A return writes
-            // that storage, never x0. Keep the read/write at the BLR site.
-            let slot = format!(
-                "global::System.Runtime.CompilerServices.Unsafe.AsRef<{ty}>((void*)(nint)({pointer}))"
-            );
-            c.body.push(if binding.returns {
-                format!("unsafe {{ {slot} = this.{method}<{ty}>(); }}")
-            } else {
-                format!("unsafe {{ this.{method}<{ty}>({slot}); }}")
-            });
+            c.body.push(open::transfer(
+                &format!("this.{method}<{ty}>"),
+                ty,
+                pointer,
+                binding.reference_read.is_none(),
+            ));
             return;
         }
         if !self.model.keep_fallthrough
@@ -2990,6 +3089,25 @@ impl<'a> Writer<'a> {
     // managed aggregate. Keep each store at its original address and
     // width, and do not change the definition seen by other users.
     fn stored_value(&self, s: &Step, n: usize, bytes: i64) -> String {
+        // This argv cell can carry an existing boxed reference. A dynamic
+        // invocation of stur8 could unbox it and create a different box.
+        if bytes == 8
+            && n == 0
+            && !self.analysis.invoker_arguments.is_empty()
+            && let Some(id) = s
+                .ins
+                .operands
+                .first()
+                .and_then(|v| reg(v))
+                .and_then(|r| s.read(r))
+            && self
+                .analysis
+                .invoker_arguments
+                .values()
+                .any(|&(payload, _)| id == payload)
+        {
+            return format!("(object)({})", self.arg(s, n));
+        }
         if let Some(source) = s.ins.operands.get(n)
             && source.starts_with(['q', 'd', 's'])
             && self.constants.stored_bits(s, n) == Some(0)
@@ -3354,6 +3472,12 @@ impl<'a> Writer<'a> {
                 if load {
                     let expr = format!("Native.StackRead_{}{}({offset})", ins.mnemonic, bytes);
                     if let Some(r) = target {
+                        if bytes == 4
+                            && ins.operands[n].starts_with('w')
+                            && let Some(id) = s.written(r)
+                        {
+                            self.stack_words.insert(id);
+                        }
                         if bytes == 8
                             && ins.operands[n].starts_with('d')
                             && let Some(id) = s.written(r)
@@ -3513,6 +3637,23 @@ impl<'a> Writer<'a> {
                         && let Some(value) = packed::signed_word(&val, bits)
                     {
                         c.body.push(format!("{text} = {value};"));
+                        continue;
+                    }
+                    // A word-sized enum can reach an integral field without
+                    // any native conversion. C# still needs a conversion at
+                    // that store, including for a dynamic receiver.
+                    if bytes == 4
+                        && let Some(target) = info.filter(|i| !i.by_ref && matches!(i.kind, 8 | 9))
+                        && ins.operands[n].starts_with('w')
+                        && let Some(id) = reg(&ins.operands[n]).and_then(|r| s.read(r))
+                        && !val.is_empty()
+                        && val == self.values[id as usize]
+                        && let Some(source) = self.analysis.ty(id)
+                        && let Some(backing) = crate::infer::enum_storage(self.model, source)
+                        && let Some(ty) = self.model.info(backing as u32)
+                        && let Some(cast) = typed_result::enum_word(ty.kind, target.kind, &val)
+                    {
+                        c.body.push(format!("{text} = {cast};"));
                         continue;
                     }
                     // Only a private low-word consumer may change the
@@ -3732,6 +3873,13 @@ impl<'a> Writer<'a> {
             {
                 args.push(source)
             }
+            "fcmgt" | "fcmge"
+                if crate::arm64::FloatMask::decode(ins.word).is_some()
+                    && ins.operands.len() == 3 =>
+            {
+                args.push(source);
+                args.push(self.arg(s, 2));
+            }
             "fcmeq" | "ushll" | "sshll" | "ushll2" | "sshll2" | "and" | "orr" | "eor" | "bic"
             | "orn" | "cmhi" | "cmhs" | "cmgt" | "cmge" | "cmeq" | "cmtst" | "add" | "sub"
             | "mul" | "addp" | "shl" | "sshr" | "ushr" | "fadd" | "fsub" | "fmul" | "fdiv"
@@ -3784,6 +3932,14 @@ impl<'a> Writer<'a> {
         }
     }
     fn step(&mut self, s: &Step, c: &mut Code) {
+        if (!self.analysis.open_calls.is_empty() || !self.analysis.invoker_arguments.is_empty())
+            && self.emit_open_call(s, c).is_some()
+        {
+            return;
+        }
+        if self.format_copy.is_some() && self.format_copy_step(s, c).is_some() {
+            return;
+        }
         if let Some(&conversion) = self.analysis.conversions.get(&s.ins.pc) {
             if let Some(mid) = conversion {
                 let f = &self.model.md.methods[mid];
@@ -3798,6 +3954,30 @@ impl<'a> Writer<'a> {
                 let value = self.get(s, 0);
                 self.assign(s, (s.ins.word & 31) as u8, value, false, c);
             }
+            return;
+        }
+        if s.ins.op == Op::ThreadPointer {
+            // TPIDR_EL0 is neither a managed thread id nor a constant. A
+            // snapshot cannot be moved across another system access or call.
+            let reg = (s.ins.word & 31) as Reg;
+            if reg < 31 {
+                self.assign_value(
+                    s,
+                    reg,
+                    "Native.ReadThreadPointer()".into(),
+                    Some("ulong"),
+                    c,
+                );
+            } else {
+                c.body.push("_ = Native.ReadThreadPointer();".into());
+            }
+            return;
+        }
+        if matches!(
+            s.ins.mnemonic.as_str(),
+            "fcmgt" | "fcmge" | "fcmeq" | "fmov"
+        ) && self.mask_transfer(s, c).is_some()
+        {
             return;
         }
         if s.ins.word & 0xffe0_8400 == 0x6e00_0400 && self.private_insert() {
@@ -3817,6 +3997,9 @@ impl<'a> Writer<'a> {
         let ins = &s.ins;
         let op = ins.mnemonic.as_str();
         let ret = self.model.return_reg(self.id);
+        if matches!(ins.flow, Flow::CallIndirect | Flow::JumpIndirect) && self.joined_call(s, c) {
+            return;
+        }
         match ins.flow {
             Flow::Return => {
                 c.exit = Some(if let Some(r) = ret {
@@ -3857,6 +4040,26 @@ impl<'a> Writer<'a> {
             Flow::Call(addr) => return self.call(s, Some(addr), c),
             Flow::CallIndirect => return self.call(s, None, c),
             Flow::JumpIndirect => {
+                if let Some((pc, ty, result)) = self.analysis.runtime_invoke
+                    && pc == s.ins.pc
+                    && let Some(branch) = s.ins.operands.first().and_then(|x| reg(x))
+                {
+                    let t = self.model.ty(ty);
+                    let target = self.get(s, branch);
+                    let code = self.get(s, 0);
+                    let method = self.get(s, 2);
+                    c.exit = Some(if result {
+                        format!(
+                            "return Native.InvokeDelegateResult<{t}>({target}, {code}, {method});"
+                        )
+                    } else {
+                        let value = self.get(s, 1);
+                        format!(
+                            "Native.InvokeDelegateArgument<{t}>({target}, {code}, {value}, {method}); return;"
+                        )
+                    });
+                    return;
+                }
                 if let Some(&id) = self.analysis.calls.get(&s.ins.pc) {
                     let inv = self.invocation(s, id);
                     c.exit = Some(if ret.is_some() {

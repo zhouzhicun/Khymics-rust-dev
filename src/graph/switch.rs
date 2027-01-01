@@ -3,6 +3,7 @@
 use super::{Block, Decoded, FLAGS, Id, Reg, Step, bit, reg};
 use crate::arm64::{Flow, Instruction};
 use std::collections::HashMap;
+mod wide;
 
 #[derive(Clone)]
 pub struct Switch {
@@ -207,6 +208,7 @@ impl Candidate {
         blocks: &[Block],
         steps: &[Step],
         index: &HashMap<u64, usize>,
+        calls: &dyn Fn(u64, Option<Reg>) -> bool,
     ) -> Option<(usize, Switch)> {
         let i = *index.get(&self.start)?;
         let b = &blocks[i];
@@ -246,14 +248,16 @@ impl Candidate {
             {
                 return None;
             }
-            if let Some(store) = guard.spill
-                && !exact_spill(blocks, steps, pred, store)
-            {
-                if !joined_spill(blocks, steps, pred, store) {
-                    return None;
+            if let Some(store) = guard.spill {
+                if store & 0x4000_0000 != 0 {
+                    wide::prove(blocks, steps, pred, guard.proof, store, calls)?;
+                } else if !exact_spill(blocks, steps, pred, store) {
+                    if !joined_spill(blocks, steps, pred, store) {
+                        return None;
+                    }
+                    sw.residual = true;
+                    sw.suppressed = 0;
                 }
-                sw.residual = true;
-                sw.suppressed = 0;
             }
         }
         let delta = sw.branch.checked_sub(sw.load)?;
@@ -601,13 +605,13 @@ pub(super) fn recognize<'a>(
         let copy = ins.get(i)?.word;
         // Only the first dispatch instruction may reload a spilled selector.
         // Preserve the load and any MOVs in SSA and emit the actual index.
-        if cross_block && i == start && copy & 0xffc0_03e0 == 0xb940_03e0 {
+        if cross_block && i == start && copy & 0xbfc0_03e0 == 0xb940_03e0 {
             // A reloaded selector can require residual dispatch and its
             // read is not the original checked register.
             if shifted.is_some() {
                 return None;
             }
-            guard.as_mut()?.spill = Some(0xb900_03e0 | (copy & 0x003f_fc00) | u32::from(checked));
+            guard.as_mut()?.spill = Some(0xb900_03e0 | (copy & 0x403f_fc00) | u32::from(checked));
             source = checked;
             zero_extended = true;
             break;
@@ -1221,6 +1225,85 @@ mod tests {
             preserved(&rejected);
             assert!(!rejected.index.contains_key(&0x4034));
         }
+    }
+
+    #[test]
+    fn a_wide_reload_needs_matching_private_slots_on_every_edge() {
+        let mut words = vec![
+            0xd10103ff, // sub sp,sp,#64
+            0xb9001fe0, // str w0,[sp,#28]
+            0xb9401fe1, // ldr w1,[sp,#28]
+            0x7100083f, // cmp w1,#2
+            0x2a0103e3, // mov w3,w1
+            0xf90003e3, // str x3,[sp]
+            0xd503201f, // nop
+            0xd503201f, // nop
+            0x14000001, // b compare
+            0xb9401fe1, // ldr w1,[sp,#28]
+        ];
+        words.extend_from_slice(&WORDS[1..3]);
+        words.push(0xf94003e3); // ldr x3,[sp]
+        words.extend_from_slice(&WORDS[3..]);
+        words[11] += 32;
+        words[13] -= 10 * 32;
+        words[15] = 0x3863690a;
+        let g = build(&words, &[0, 2, 2]);
+        let sw = g.blocks[g.index[&0x4030]].switch.as_ref().unwrap();
+        assert_eq!(sw.cases, [(0x4048, vec![0]), (0x4050, vec![1, 2])]);
+        assert!(!sw.residual && !sw.skip(12) && sw.skip(15));
+        assert_eq!(g.steps[sw.load].read(3), g.steps[12].written(3));
+        for (i, w) in [
+            (0, 0xd10043ff),  // selector outside frame
+            (1, 0xb4000104),  // bypass the spill
+            (2, 0xb9401be1),  // wrong source
+            (4, 0xaa0103e3),  // no W-copy proof
+            (4, 0x2a0203e3),  // different selector
+            (5, 0xf90003e0),  // different stored X register
+            (6, 0x39000bff),  // partial overwrite of wide selector
+            (6, 0x79003bff),  // partial overwrite of checked value
+            (6, 0x910003e1),  // unproven stack alias
+            (7, 0x94001000),  // unknown callee
+            (7, 0xd10043ff),  // varying frame
+            (9, 0xb9401be1),  // mismatched checked value
+            (12, 0xf94007e3), // adjacent slot
+        ] {
+            let mut bad = words.clone();
+            bad[i] = w;
+            let g = build(&bad, &[0, 2, 2]);
+            assert!(g.blocks.iter().all(|b| b.switch.is_none()), "{w:x}");
+        }
+        // Only a proven direct call can borrow the disjoint local.
+        let borrowed = |offset: u32, known: bool| {
+            let mut code = words.clone();
+            code[6] = 0x910003e1 | (offset << 10);
+            code[7] = 0x94001000;
+            let bytes = code
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>();
+            Graph::build_with_spill_facts(
+                0x4000,
+                &bytes,
+                |_| bit(1),
+                1,
+                |_| false,
+                |_| None,
+                (
+                    |base, len| (base == 0x410c && len == 3).then_some(&[0, 2, 2][..]),
+                    |_, borrowed| known && matches!(borrowed, None | Some(1)),
+                ),
+            )
+            .unwrap()
+        };
+        assert!(borrowed(36, true).blocks.iter().any(|b| b.switch.is_some()));
+        assert!(
+            borrowed(36, false)
+                .blocks
+                .iter()
+                .all(|b| b.switch.is_none())
+        );
+        assert!(borrowed(4, true).blocks.iter().all(|b| b.switch.is_none()));
+        assert!(borrowed(28, true).blocks.iter().all(|b| b.switch.is_none()));
     }
 
     #[test]

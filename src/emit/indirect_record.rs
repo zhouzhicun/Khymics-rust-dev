@@ -38,7 +38,7 @@ impl Writer<'_> {
         if m.boxed_size(owner)? <= 32 {
             return None;
         }
-        let n = layout::indirect_size(m, t).or_else(|| large_record(m, t))?;
+        let n = layout::indirect_size(m, t).or_else(|| layout::large_record(m, t))?;
         let byval = m.typedef(owner).byval_type;
         let r = Record {
             ty: byval,
@@ -221,46 +221,6 @@ impl Writer<'_> {
         }
         Some(format!("unchecked({a} {op} {b})"))
     }
-}
-
-// An explicitly laid out subrecord can stop recursive layout without
-// making its containing record ambiguous. Never reinterpret the nested
-// storage. Require registered widths and an unbroken tiling of the outer
-// sequential value. Five non-empty members rule out a 4-lane HFA.
-fn large_record(m: &Model<'_>, t: crate::native::TypeInfo) -> Option<u8> {
-    let id = t.definition?;
-    let d = m.typedef(id);
-    let bytes = u8::try_from(layout::width(m, t)?).ok()?;
-    if t.by_ref
-        || t.kind != 0x11
-        || d.generic_container >= 0
-        || d.bitfield & 3 != 1
-        || d.flags & 0x18 != 8
-        || bytes <= 32
-        || !(5..=128).contains(&d.field_count)
-    {
-        return None;
-    }
-    let mut cursor = 16;
-    let mut n = 0;
-    for i in 0..d.field_count {
-        let field = m.md.fields.get(d.field_start.checked_add(i)? as usize)?;
-        let f = m.info(field.type_index as u32)?;
-        if f.attributes & 0x50 != 0 {
-            continue;
-        }
-        let len = layout::width(m, f)?;
-        if f.by_ref
-            || len <= 0
-            || !matches!(f.kind, 2..=13 | 0x11)
-            || i64::from(m.native.field_offset(id, i)?) != cursor
-        {
-            return None;
-        }
-        cursor += len;
-        n += 1;
-    }
-    (n > 4 && cursor == 16 + i64::from(bytes)).then_some(bytes)
 }
 
 #[cfg(test)]

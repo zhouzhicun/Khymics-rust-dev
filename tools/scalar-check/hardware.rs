@@ -77,6 +77,13 @@ fn emit_hardware_arithmetic() {
         }
         count += 1;
     };
+    // A vector comparison followed by a low-lane bitcast returns an
+    // all-ones integer on true, including comparisons with signed zeros.
+    for op in [0x0e21e400, 0x2e21e400, 0x2ea1e400] {
+        emit(&[op, 0x1e260000], 12, 8, 2);
+        emit(&[op | 0x40000001, 0x1e260020], 12, 8, 2);
+        emit(&[op | 0x40400000, 0x9e660000], 13, 10, 2);
+    }
     // Pairwise addition must use the old low lane and the inserted lane,
     // at the original precision. Exercise Rd == Rn and a distinct result.
     for (kind, ins, add) in [(12, 0x6e0c0420, 0x7e30d800), (13, 0x6e180420, 0x7e70d800)] {

@@ -2,6 +2,7 @@
 //! managed delegate. Require the companion MethodInfo from the same object.
 mod buffer;
 mod embedded;
+mod trampoline;
 use super::*;
 use crate::{graph::MEM, metadata::MethodDef, specialize};
 pub(crate) use buffer::Buffered;
@@ -472,10 +473,33 @@ impl Analysis {
         }
         changed
     }
-    pub(crate) fn consumed_delegate(&self, g: &Graph) -> HashSet<Id> {
+    // In the runtime implementation of Invoke, folding these loads into
+    // a managed call on the same receiver would make the method recursive.
+    // A call from any other method, or via another instance, stays managed.
+    pub(crate) fn entry_dispatch(&self, pc: u64, runtime: Option<usize>) -> Option<[Id; 3]> {
+        let caller = runtime?;
+        if self.calls.get(&pc) != Some(&caller) || self.delegate_receivers.get(&pc) != Some(&0) {
+            return None;
+        }
+        self.delegate_inputs.get(&pc).copied()
+    }
+
+    pub(crate) fn delegate_mask(&self, pc: u64, runtime: Option<usize>, mask: u128) -> u128 {
+        // arguments() has proved that the first free X register holds
+        // MethodInfo. FP parameters occupy a separate register bank.
+        if self.entry_dispatch(pc, runtime).is_some() {
+            mask | (1u128 << (mask & 255).count_ones())
+        } else {
+            mask
+        }
+    }
+
+    pub(crate) fn consumed_delegate(&self, g: &Graph, runtime: Option<usize>) -> HashSet<Id> {
         self.delegate_inputs
             .iter()
-            .filter(|(pc, _)| self.calls.contains_key(pc))
+            .filter(|(pc, _)| {
+                self.calls.contains_key(pc) && self.entry_dispatch(**pc, runtime).is_none()
+            })
             .flat_map(|(_, ids)| *ids)
             .filter(|&id| g.uses[id as usize] <= 1)
             .flat_map(|id| [id, self.root(id)])
@@ -641,11 +665,36 @@ mod tests {
                 assert!(a.pointer_source(&[], id).is_none());
                 a.delegate_inputs.insert(s.ins.pc, arguments(s, 1).unwrap());
                 a.calls.insert(s.ins.pc, 1);
-                assert!(a.consumed_delegate(&g).contains(&src));
+                assert!(a.consumed_delegate(&g, None).contains(&src));
                 g.uses[src as usize] += 1;
-                assert!(!a.consumed_delegate(&g).contains(&src));
+                assert!(!a.consumed_delegate(&g, None).contains(&src));
             }
         }
+    }
+
+    #[test]
+    fn runtime_entry_preserves_dispatch_inputs_only_for_the_same_instance() {
+        let g = graph(0xd503201f);
+        let call = &g.steps[4];
+        let pc = call.ins.pc;
+        let ids = arguments(call, 1).unwrap();
+        let mut a = Analysis::default();
+        a.delegate_inputs.insert(pc, ids);
+        a.calls.insert(pc, 1);
+        a.delegate_receivers.insert(pc, 0);
+        assert_eq!(a.entry_dispatch(pc, Some(1)), Some(ids));
+        assert!(a.consumed_delegate(&g, Some(1)).is_empty());
+        let mask = bit(0) | bit(V0) | bit(V0 + 1);
+        assert_eq!(a.delegate_mask(pc, Some(1), mask), mask | bit(1));
+        assert_eq!(a.delegate_mask(pc, Some(2), mask), mask);
+        assert_eq!(a.delegate_mask(pc, None, mask), mask);
+        for caller in [None, Some(2)] {
+            assert_eq!(a.entry_dispatch(pc, caller), None);
+            let hidden = a.consumed_delegate(&g, caller);
+            assert!(ids.iter().all(|id| hidden.contains(id)));
+        }
+        a.delegate_receivers.insert(pc, 19);
+        assert_eq!(a.entry_dispatch(pc, Some(1)), None);
     }
 
     #[test]
@@ -655,9 +704,9 @@ mod tests {
         let ids = arguments(call, 1).unwrap();
         let mut a = Analysis::default();
         a.delegate_inputs.insert(call.ins.pc, ids);
-        assert!(a.consumed_delegate(&g).is_empty());
+        assert!(a.consumed_delegate(&g, None).is_empty());
         a.calls.insert(call.ins.pc, 1);
-        let consumed = a.consumed_delegate(&g);
+        let consumed = a.consumed_delegate(&g, None);
         assert!(!consumed.contains(&ids[0]));
         assert!(consumed.contains(&ids[1]) && consumed.contains(&ids[2]));
     }

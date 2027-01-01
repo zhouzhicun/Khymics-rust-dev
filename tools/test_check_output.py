@@ -57,6 +57,20 @@ H('(', '(', '(', '\'');""", [])
                       "global::A<bad>", "return global::A", "(global::A<int>)"):
             self.check(label + " __x1_3;", ["temp declarations"])
 
+    def test_open_snapshots_require_declared_parameters(self):
+        body = ("static T[] Read<T, V>() {\n"
+                "T[] __x0_73;\n"
+                "global::A.List<V> __x1_80;\n"
+                "__Closure<T> __x2_81;\n"
+                "return __x0_73;\n}")
+        self.check(body, [])
+        for other in (body.replace("List<V>", "List<U>"),
+                      body.replace("__Closure<T>", "__Closure<T"),
+                      body.replace("Read<T, V>()", "Read()"),
+                      "Call<T>();\nT __x0_1;",
+                      "void Read() {\nCall<T>();\nT __x0_1;\n}"):
+            self.check(other, ["temp declarations"])
+
     def test_character_literals_cannot_mask_real_errors(self):
         self.check("F('(', ']'); G(1;", ["unbalanced delimiter counts"])
         self.check("F('\"', , '\"');", ["empty argument or expression"])

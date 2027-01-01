@@ -5,6 +5,7 @@ mod aggregate_operator;
 pub(crate) use aggregate_operator::operator as arithmetic_symbol;
 mod atomic;
 mod checked_cast;
+mod unboxed;
 pub(crate) use checked_cast::Destination as CastDestination;
 mod context;
 mod delegate;
@@ -190,6 +191,12 @@ impl Origin {
         Some(self)
     }
 }
+pub(crate) struct VirtualJoin {
+    pub target: Id,
+    pub methods: [usize; 2],
+    pub first: u64,
+    pub private: std::collections::HashSet<Id>,
+}
 pub(crate) enum DelegateOperand {
     Value(Id),
     Bool(bool),
@@ -203,8 +210,10 @@ pub(crate) struct DelegateJoin {
 #[derive(Default)]
 pub(crate) struct Analysis {
     pub delegate_joins: Vec<DelegateJoin>,
+    pub virtual_joins: HashMap<u64, VirtualJoin>,
     pub(crate) enumeration: Option<Box<enumeration::Enumeration>>,
     tags: Vec<Tag>,
+    nullable_casts: HashMap<Id, i32>,
     offsets: HashMap<(Id, u8), Id>,
     returned_references: HashMap<Id, i32>,
     reference_spills: HashMap<Id, Id>,
@@ -238,11 +247,19 @@ pub(crate) struct Analysis {
     pub(crate) field_getters: HashMap<u64, (String, usize)>,
     pub(crate) predicates: HashMap<u64, shared_refs::Predicate>,
     pub(crate) shared_results: HashMap<u64, shared_refs::ResultCall>,
+    // Open MethodInfo loads have variable arity. Keep them separate from
+    // the four-ID class-context tuples consumed by list projection.
+    pub(crate) open_reads: Vec<Id>,
+    pub open_allocations: HashMap<u64, u64>,
+    pub open_calls: HashMap<u64, invoker::Dispatch>,
     pub invokers: HashMap<u64, invoker::Invocation>,
     pub invoker_reads: HashMap<Id, Id>,
+    // Exact reference-arm load PC, joined argv value and type parameter.
+    pub(crate) invoker_arguments: HashMap<u64, (Id, String)>,
     context_classes: HashMap<Id, crate::layout::ContextClass>,
     tail_restores: std::collections::HashSet<u64>,
     dispatch_reads: HashMap<u64, (Id, Id)>,
+    pub runtime_invoke: Option<(u64, i32, bool)>,
     delegate_inputs: HashMap<u64, [Id; 3]>,
     pub embedded_args: HashMap<u64, bool>,
     embedded_receivers: HashMap<Id, (usize, Field)>,
@@ -971,7 +988,9 @@ impl Analysis {
         let mut rules = vec![];
         for b in &g.blocks {
             for p in &b.phis {
-                if p.reg < SP {
+                if let Some(&ty) = self.nullable_casts.get(&p.id) {
+                    self.tags[p.id as usize] = Value(ty);
+                } else if p.reg < SP {
                     rules.push((p.id, Expr::Phi(&p.args)))
                 }
             }
@@ -1027,7 +1046,15 @@ impl Analysis {
                         )
                         && let Some(src) = s.read(0)
                     {
-                        rules.push((out, Expr::Alloc(src)));
+                        if h.name == "il2cpp_object_new"
+                            && let Some(&ty) = facts.joined_classes.get(&self.root(src))
+                            && m.info(ty as u32)
+                                .is_some_and(|t| !t.by_ref && t.kind == 0x12)
+                        {
+                            self.tags[out as usize] = Value(ty);
+                        } else {
+                            rules.push((out, Expr::Alloc(src)));
+                        }
                     } else if let Flow::Call(t) = s.ins.flow
                         && m.helpers
                             .get(&t)
@@ -1245,7 +1272,11 @@ impl Analysis {
             a.enumeration = Some(e);
             a.solve(g, m, method, facts);
         }
+        if a.bind_nullable_casts(g, m, facts, method) {
+            a.solve(g, m, method, facts);
+        }
         a.bind_calls(g, m, facts, method);
+        a.runtime_invoke = a.runtime_trampoline(g, m, method);
         a.bind_reference_copies(g, m, facts);
         a.bind_context_methods(g, m, facts);
         a.bind_invokers(g, m, method);

@@ -254,6 +254,7 @@ pub struct Model<'a> {
     /// Diagnostic mode for comparing coverage with a conservative CFG.
     pub keep_fallthrough: bool,
     pub readable_names: bool,
+    core_array: std::sync::OnceLock<Option<i32>>,
     pub disable_jump_tables: bool,
     pub(crate) interface_count_offset: Option<i64>,
     pub(crate) defaults: Option<crate::usage::defaults::Table>,
@@ -653,6 +654,7 @@ impl<'a> Model<'a> {
             }
         }
         let (address_map, boundaries) = address_indexes(&addresses, &specializations, parallel);
+        crate::helpers::async_delegates(&md, &native, &addresses, &mut helpers);
         helpers.retain(|addr, _| {
             !address_map.contains_key(addr) && !specializations.contains_key(addr)
         });
@@ -699,6 +701,7 @@ impl<'a> Model<'a> {
             helpers,
             keep_fallthrough: false,
             readable_names: false,
+            core_array: Default::default(),
             disable_jump_tables: false,
             interface_count_offset,
             defaults,
@@ -895,6 +898,35 @@ impl<'a> Model<'a> {
         } else {
             format!("<{}>", names.join(", "))
         }
+    }
+    // SZARRAY and ARRAY carry their element or rank data, not a TypeDef.
+    // Only inherited slots on the unique core System.Array can be used.
+    pub(crate) fn core_array(&self) -> Option<i32> {
+        *self.core_array.get_or_init(|| {
+            let mut matches = self.md.types.iter().enumerate().filter(|(i, t)| {
+                t.name == "Array"
+                    && t.namespace == "System"
+                    && t.generic_container < 0
+                    && t.declaring_type < 0
+                    && self
+                        .image_of_type
+                        .get(*i)
+                        .and_then(|j| self.md.images.get(*j))
+                        .is_some_and(|im| {
+                            matches!(
+                                im.name.as_str(),
+                                "mscorlib.dll" | "System.Private.CoreLib.dll"
+                            )
+                        })
+            });
+            let (index, d) = matches.next()?;
+            let t = self.info(d.byval_type as u32)?;
+            (matches.next().is_none()
+                && t.kind == 0x12
+                && !t.by_ref
+                && t.definition == Some(index as u32))
+            .then_some(d.byval_type)
+        })
     }
     pub fn typedef(&self, i: u32) -> &TypeDef {
         &self.md.types[i as usize]
@@ -1292,6 +1324,36 @@ impl<'a> Model<'a> {
         let mask = self.return_mask(id);
         (mask != 0).then(|| mask.trailing_zeros() as Reg)
     }
+    // For a bounded jump table, prove that a direct call cannot borrow
+    // the private selector slots. At most two IL2CPP arguments fit even
+    // at the ABI upper bound of two GPRs or four FP lanes each, including
+    // a receiver and the trailing MethodInfo in the integer register bank.
+    pub(crate) fn spill_call(&self, pc: u64, borrowed: Option<Reg>) -> bool {
+        if let Some(h) = self.helpers.get(&pc) {
+            return borrowed.is_none()
+                || borrowed == Some(1) && h.name == "il2cpp_value_box" && h.args == 2;
+        }
+        let Some(id) = self.unique(pc) else {
+            return false;
+        };
+        let f = &self.md.methods[id];
+        if borrowed.is_none() {
+            return f.parameters.len() <= 2 || self.outgoing_stack(pc) == Some(0);
+        }
+        // A disjoint local can be the receiver of a primitive operation
+        // returning a managed string, never a byref or interior pointer.
+        borrowed == Some(0)
+            && f.flags & 16 == 0
+            && f.parameters.is_empty()
+            && f.generic_container == -1
+            && self
+                .info(self.typedef(f.declaring_type).byval_type as u32)
+                .is_some_and(|t| !t.by_ref && matches!(t.kind, 2..=13))
+            && self
+                .info(f.return_type as u32)
+                .is_some_and(|t| !t.by_ref && t.kind == 14)
+    }
+
     /// Prove that all arguments, including IL2CPP's MethodInfo*, fit
     /// registers. Unknown composite ABI or stack placement stays unknown.
     pub(crate) fn outgoing_stack(&self, target: u64) -> Option<u64> {

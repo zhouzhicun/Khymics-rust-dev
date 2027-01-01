@@ -1,10 +1,12 @@
 //! Resolve an indirect managed call from its receiver, dispatch slot and hidden argument.
 use super::*;
+mod branches;
 mod headers;
 mod joined;
 mod loop_slot;
 mod outgoing;
 mod receiver;
+mod records;
 mod scheduled;
 pub(crate) use outgoing::Outgoing;
 mod forward;
@@ -528,13 +530,30 @@ impl Analysis {
             return None;
         }
         let slot = u32::try_from(off / 16).ok()?;
-        let method = Self::virtual_method(m, ty, slot).or_else(|| {
-            if s.ins.flow == Flow::JumpIndirect {
-                abstract_slots::declaration(m, ty, slot)
-            } else {
-                None
+        let method = if matches!(m.info(ty as u32)?.kind, 0x14 | 0x1d) {
+            let mid = Self::virtual_method(m, m.core_array()?, slot)?;
+            let f = m.md.methods.get(mid)?;
+            let d = m.md.types.get(f.declaring_type as usize)?;
+            // The runtime may add interface entries after this prefix.
+            // Bind only inherited, public Object slots, never an array helper.
+            if !matches!(m.image(mid), "mscorlib.dll" | "System.Private.CoreLib.dll")
+                || d.namespace != "System"
+                || d.name != "Object"
+                || f.flags & 0x457 != 0x46
+                || !register_call(m, f)
+            {
+                return None;
             }
-        })?;
+            mid
+        } else {
+            Self::virtual_method(m, ty, slot).or_else(|| {
+                if s.ins.flow == Flow::JumpIndirect {
+                    abstract_slots::declaration(m, ty, slot)
+                } else {
+                    None
+                }
+            })?
+        };
         // Require the companion MethodInfo* from the very same slot.
         if !self.confirm_pair(s, *load, Self::hidden(m, method)?) {
             return None;
@@ -809,6 +828,9 @@ impl Analysis {
         if self.receiver_types(g, m, facts) {
             self.solve(g, m, method, facts);
         }
+        if self.unboxed_references(g, m) {
+            self.solve(g, m, method, facts);
+        }
         self.rebind_virtuals(g, m, method, facts);
         if self.bind_joined_classes(g, m, method) {
             self.solve(g, m, method, facts);
@@ -817,7 +839,11 @@ impl Analysis {
             self.solve(g, m, method, facts);
         }
         self.bind_tails(g, m, facts, &interfaces, method, tails);
+        self.bind_branch_calls(g, m, method);
         self.bind_shared_refs(g, m, facts, method);
         self.embedded_callbacks(g, m, method);
+        if self.record_virtuals(g, m) {
+            self.solve(g, m, method, facts);
+        }
     }
 }

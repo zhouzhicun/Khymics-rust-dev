@@ -563,7 +563,12 @@ impl Writer<'_> {
         if r.depth >= MAX_DEPTH
             || t <= a
             || t > r.end
-            || t - a > span
+            // A complete private table can be longer than an ordinary
+            // arm. Preserve the range check when the dispatched selector
+            // is a reload and must not execute on the default path.
+            || t - a > span && !(t - a <= MAX_LOOP && r.depth + 2 <= MAX_DEPTH
+                && g.blocks[a].switch.is_some()
+                && self.table_regions(a,r,true).is_some_and(|(join,_)|join==t))
             || g.blocks[a].start != fall
             || self.inline[t]
             || self.inline[a]
@@ -653,9 +658,21 @@ impl Writer<'_> {
     // must own a forward region with one entry, and every final edge must
     // agree on the same continuation. Never consume a loop or another table.
     fn switch_arms(&self, i: usize, r: Region) -> Option<(usize, HashMap<usize, usize>)> {
+        self.table_regions(i, r, false)
+    }
+
+    fn table_regions(
+        &self,
+        i: usize,
+        r: Region,
+        shared: bool,
+    ) -> Option<(usize, HashMap<usize, usize>)> {
         let g = self.graph;
         let sw = g.blocks[i].switch.as_ref()?;
-        if r.depth + 2 > MAX_DEPTH || sw.residual || !(2..=MAX_LOOP).contains(&sw.cases.len()) {
+        if r.depth + if shared { 1 } else { 2 } > MAX_DEPTH
+            || sw.residual
+            || !(2..=MAX_LOOP).contains(&sw.cases.len())
+        {
             return None;
         }
         let mut starts = sw
@@ -680,13 +697,53 @@ impl Writer<'_> {
         {
             return None;
         }
-        if starts.last() != Some(&join) {
+        if starts.last() == Some(&join) {
+            starts.pop();
+        }
+        let suffix = join - 1;
+        if shared {
+            // Some case paths share the final assignment block. Its only
+            // incoming edges must be the final edges of private arms. Do
+            // not replicate labels, declarations or nested control flow.
+            let tail = &g.blocks[suffix];
+            let code = &self.codes[suffix];
+            if *starts.last()? >= suffix
+                || tail.edges != [pc]
+                || tail.switch.is_some()
+                || !(2..=4).contains(&tail.preds.len())
+                || self.inline[suffix]
+                || self.labels[suffix] != 0
+                || code.class_guard
+                || code.metadata_guard
+                || code.shared_publication
+                || code.exit.is_some()
+                || code.condition.is_some()
+                || code.switch.is_some()
+                || !code.external.is_empty()
+                || code.body.len() > 2
+                || code.body.iter().any(|s| {
+                    s.len() > 160
+                        || s.contains(['{', '}', '\n'])
+                        || !s.ends_with(';')
+                        || !s.split_once(" = ").is_some_and(|(lhs, _)| {
+                            lhs.starts_with("__") && !lhs.contains(' ')
+                                || lhs.starts_with('(') && lhs.contains(").")
+                        })
+                })
+            {
+                return None;
+            }
+            starts.push(suffix);
+        } else {
             starts.push(join);
         }
         let mut arms = HashMap::with_capacity(starts.len() - 1);
         for pair in starts.windows(2) {
             let [a, end] = [pair[0], pair[1]];
-            if end - a > MAX_ARM || g.blocks[end - 1].edges != [pc] {
+            if end - a > MAX_ARM
+                || (g.blocks[end - 1].edges != [pc]
+                    && !(shared && g.blocks[end - 1].edges == [g.blocks[suffix].start]))
+            {
                 return None;
             }
             for k in a..end {
@@ -719,6 +776,14 @@ impl Writer<'_> {
                 }
             }
             arms.insert(a, end);
+        }
+        if shared
+            && !g.blocks[suffix]
+                .preds
+                .iter()
+                .all(|p| arms.values().any(|end| *end == p + 1))
+        {
+            return None;
         }
         Some((join, arms))
     }
@@ -1054,7 +1119,12 @@ impl Writer<'_> {
                     line(&mut self.out, d, "{");
                 }
                 let chains = self.copy_arms(i, r);
-                let contiguous = self.switch_arms(i, r);
+                let mut suffix = None;
+                let contiguous = self.switch_arms(i, r).or_else(|| {
+                    let (join, arms) = self.table_regions(i, r, true)?;
+                    suffix = Some(join - 1);
+                    Some((join, arms))
+                });
                 let scattered = contiguous.is_none();
                 let regular = contiguous.or_else(|| self.scattered_arms(i, r));
                 let arms = if regular.is_none() && self.cases != CaseLayout::Standard {
@@ -1070,7 +1140,8 @@ impl Writer<'_> {
                     .or(next);
                 // The unsigned range check remains in the predecessor. Shared
                 // labels run exactly one set of copies per distinct edge.
-                let label_depth = if self.style == Style::Brief
+                let label_depth = if suffix.is_some()
+                    || self.style == Style::Brief
                     || arms.is_none()
                         && matches!(
                             self.style,
@@ -1099,15 +1170,23 @@ impl Writer<'_> {
                         && let Some(&end) = ends.get(&start)
                     {
                         self.copies(body_depth, i, start);
+                        let tail = suffix.filter(|&k| self.first_target(end - 1) == Some(k));
                         self.region(
                             start,
                             Region {
                                 end,
-                                then: next,
+                                then: tail.or(next),
                                 enclosing,
                                 depth: body_depth,
                             },
                         );
+                        if let Some(k) = tail {
+                            // Each selected arm has executed its own phi
+                            // transfers. Execute the short shared suffix once
+                            // and only then transfer the suffix's outgoing edge.
+                            self.write_block(k, body_depth);
+                            self.copies(body_depth, k, k + 1);
+                        }
                         // A private terminal arm may have returned through
                         // the ordinary inline-exit machinery.
                         if !grouped || self.first_target(end - 1) == next {

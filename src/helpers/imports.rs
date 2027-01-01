@@ -130,7 +130,14 @@ pub(super) fn collect(
                     super::libm::declaration(name, provider, st_info)
                 })
             } else {
-                super::local_contract(n, symbol.address(), symbol.size(), prototype(name)?)
+                // A local, preemptible runtime API may have a PLT slot too.
+                let helper = match name {
+                    "il2cpp_class_from_type"
+                    | "il2cpp_class_from_il2cpp_type"
+                    | "il2cpp_raise_exception" => super::api(name)?,
+                    _ => prototype(name)?,
+                };
+                super::local_contract(n, symbol.address(), symbol.size(), helper)
             }
         });
         bind(&mut slots, address, helper);

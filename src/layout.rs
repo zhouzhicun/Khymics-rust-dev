@@ -642,6 +642,46 @@ pub(crate) fn pair_size(m: &Model<'_>, t: TypeInfo) -> Option<u8> {
     gpr_layout(m, t, 9..=16).map(|(bytes, _)| bytes)
 }
 
+// An explicitly laid out subrecord can stop recursive layout without
+// making its containing record ambiguous. Never reinterpret the nested
+// storage. Require registered widths and an unbroken tiling of the outer
+// sequential value. Five non-empty members rule out a 4-lane HFA.
+pub(crate) fn large_record(m: &Model<'_>, t: crate::native::TypeInfo) -> Option<u8> {
+    let id = t.definition?;
+    let d = m.typedef(id);
+    let bytes = u8::try_from(width(m, t)?).ok()?;
+    if t.by_ref
+        || t.kind != 0x11
+        || d.generic_container >= 0
+        || d.bitfield & 3 != 1
+        || d.flags & 0x18 != 8
+        || bytes <= 32
+        || !(5..=128).contains(&d.field_count)
+    {
+        return None;
+    }
+    let mut cursor = 16;
+    let mut n = 0;
+    for i in 0..d.field_count {
+        let field = m.md.fields.get(d.field_start.checked_add(i)? as usize)?;
+        let f = m.info(field.type_index as u32)?;
+        if f.attributes & 0x50 != 0 {
+            continue;
+        }
+        let len = width(m, f)?;
+        if f.by_ref
+            || len <= 0
+            || !matches!(f.kind, 2..=13 | 0x11)
+            || i64::from(m.native.field_offset(id, i)?) != cursor
+        {
+            return None;
+        }
+        cursor += len;
+        n += 1;
+    }
+    (n > 4 && cursor == 16 + i64::from(bytes)).then_some(bytes)
+}
+
 /// For a by-value non-HFA larger than two words the ABI passes a copy
 /// indirectly. Keep positive non-floating evidence and the layout checks.
 pub(crate) fn indirect_size(m: &Model<'_>, t: TypeInfo) -> Option<u8> {

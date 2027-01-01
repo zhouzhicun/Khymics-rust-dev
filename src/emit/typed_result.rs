@@ -52,6 +52,15 @@ pub(super) fn enum_word(storage: u8, formal: u8, value: &str) -> Option<String> 
     }
 }
 
+pub(super) fn word_enum(kind: u8, name: &str, value: &str) -> Option<String> {
+    let word = match kind {
+        8 => "int",
+        9 => "uint",
+        _ => return None,
+    };
+    Some(format!("unchecked(({name})({word})({value}))"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,3 +83,18 @@ mod tests {
 
 #[cfg(test)]
 mod propagation_tests;
+
+#[test]
+fn raw_register_word_needs_the_declared_enum_signedness() {
+    assert_eq!(
+        word_enum(8, "State", "v").as_deref(),
+        Some("unchecked((State)(int)(v))")
+    );
+    assert_eq!(
+        word_enum(9, "Options", "bits").as_deref(),
+        Some("unchecked((Options)(uint)(bits))")
+    );
+    for k in [2, 3, 4, 5, 6, 7, 10, 11, 12, 13] {
+        assert!(word_enum(k, "E", "v").is_none());
+    }
+}

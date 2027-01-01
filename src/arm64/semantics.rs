@@ -300,3 +300,40 @@ impl PairSum {
         })
     }
 }
+
+/// Advanced SIMD register comparisons write a per-element *bit mask*.
+/// A floating-point compare with zero, the absolute variants and FP16
+/// have different encodings. Never infer these from an assembly alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FloatMask {
+    pub left: u8,
+    pub right: u8,
+    pub result: u8,
+    pub width: u8,
+    pub lanes: u8,
+    pub relation: &'static str,
+}
+impl FloatMask {
+    pub fn decode(word: u32) -> Option<Self> {
+        let relation = match word & 0xbfa0_fc00 {
+            0x0e20_e400 => "==",
+            0x2e20_e400 => ">=",
+            0x2ea0_e400 => ">",
+            _ => return None,
+        };
+        let (width, lanes) = match (word >> 30 & 1, word >> 22 & 1) {
+            (0, 0) => (32, 2),
+            (1, 0) => (32, 4),
+            (1, 1) => (64, 2),
+            _ => return None,
+        };
+        Some(Self {
+            left: (word >> 5 & 31) as u8,
+            right: (word >> 16 & 31) as u8,
+            result: (word & 31) as u8,
+            width,
+            lanes,
+            relation,
+        })
+    }
+}

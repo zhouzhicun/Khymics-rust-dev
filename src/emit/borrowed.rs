@@ -208,36 +208,42 @@ impl Writer<'_> {
     // boxed by a dynamic tuple does not satisfy an "is null" guard.
     // Change only this phi edge, never other uses of the zero value.
     pub(super) fn receiver_nulls(&self, edges: &mut EdgeValues) {
-        if self.analysis.calls.is_empty() {
+        if !self.g.blocks.iter().any(|b| !b.phis.is_empty()) {
             return;
         }
+        // A full-width field store gives a private phi an unambiguous
+        // reference demand even when the other input is a generic call.
         let receivers = self
             .g
             .steps
             .iter()
             .filter_map(|s| {
-                if s.ins.flow != Flow::CallIndirect {
+                if s.ins.flow == Flow::CallIndirect {
+                    let mid = *self.analysis.calls.get(&s.ins.pc)?;
+                    let f = self.model.md.methods.get(mid)?;
+                    let id = self.analysis.root(s.read(0)?);
+                    return (f.flags & 0x50 == 0x40).then_some((id, self.analysis.ty(id)?));
+                }
+                if s.ins.op != Op::Store
+                    || s.ins.mnemonic != "str"
+                    || crate::stack::layout(&s.ins)? != (8, 1)
+                {
                     return None;
                 }
-                let mid = *self.analysis.calls.get(&s.ins.pc)?;
-                let f = self.model.md.methods.get(mid)?;
-                (f.flags & 0x50 == 0x40).then_some(self.analysis.root(s.read(0)?))
+                let id = s.read(reg(s.ins.operands.first()?)?)?;
+                if self.g.uses[id as usize] != 1 {
+                    return None;
+                }
+                Some((id, self.managed_access(s, 0, 8)?.1))
             })
-            .collect::<HashSet<_>>();
+            .collect::<HashMap<_, _>>();
         if receivers.is_empty() {
             return;
         }
-        for p in self
-            .g
-            .blocks
-            .iter()
-            .flat_map(|b| &b.phis)
-            .filter(|p| receivers.contains(&p.id))
-        {
-            let Some(name) = self
-                .analysis
-                .ty(p.id)
-                .and_then(|t| scalar::null_argument(self.model, t))
+        for p in self.g.blocks.iter().flat_map(|b| &b.phis) {
+            let Some(name) = receivers
+                .get(&p.id)
+                .and_then(|&t| scalar::null_argument(self.model, t))
             else {
                 continue;
             };

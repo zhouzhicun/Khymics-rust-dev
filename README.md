@@ -606,6 +606,18 @@ bin=./target/release/khymics
 
 实现对照包括 xdec 的指令规则和类型传播、zword 的通道宽度和名称冲突处理，以及 Khymics-dev 的 PackedLaneScalarization、CallCloneResolver 和 CSharpLocalNaming。Rust 的生成条件以本项目的元数据、寄存器使用和控制流证据为准。
 
+### 浮点掩码、泛型分派和多路径栈槽
+
+- [浮点掩码](src/emit/float_mask.rs)按 FCMEQ、FCMGE、FCMGT 的操作数宽度比较各通道。在比较时捕获输入，只有唯一消费者为同宽 FMOV 时才投影低通道，真值保留全 1。MRS TPIDR_EL0 读取原生线程指针，保留后续的线程数据访问和栈保护检查。
+- [SSA 合流](src/usage.rs)追踪全宽复制和每条回边，所有来源必须指向同一个有依据的值。分支可分别读取接收者、虚表函数指针和隐藏参数。[分派检查](src/infer/indirect/branches.rs)逐条核对它们的来源、内存版本和参数布局。[受检拆箱](src/infer/unboxed.rs)只为成功路径上的引用字段增加类型信息。
+- [泛型调用](src/infer/invoker/open.rs)根据方法上下文、类型实参归属及实际参数恢复构造器、方法组、调用和尾调用。[共享泛型](src/emit/shared_unbox.rs)保留空值、类型检查和写入时机。运行时的引用缓冲先保存对象身份，值类型路径保留原生地址，按实际调用时机读写。缺少字段身份或约束分派依据时保留[具名运行时调用](src/helpers/shared.rs)。
+- CLR 委托的[构造器](src/helpers/stub_ctor.rs)、[异步调用](src/helpers/stub_async.rs)和[共享尾跳转](src/infer/delegate/trampoline.rs)使用各自的元数据、函数边界和跳转目标证据。规则只覆盖已核对的 ARM64 布局。识别出运行时操作后仍保留参数、异常和写回顺序，实际委托目标在运行时确定。单独反编译 `Invoke` 时，[签名精简](src/infer/delegate.rs)保留运行时分派所需的隐藏 `MethodInfo`，避免输出递归的 `this.Invoke`。普通调用者仍使用托管签名。证据不足时保留原始调用。
+- [值类型传参](src/infer/indirect/records.rs)验证私有栈副本的完整字节范围。ABI 传递副本的地址时，C# 形参仍按值传递。枚举在调用点、写入点分别核对底层宽度和符号。[格式化副本](src/emit/format_copy/body.rs)核对完整函数、重定位、类型检查和私有存储。
+- [栈引用传播](src/stack/reloads.rs)按字节区间处理覆盖，合流时取所有可达前驱的交集，固定点稳定后才记录读取类型。地址逃逸、未证明的调用效果或超过求解预算时放弃推断。该分析只传递类型，保留实际的内存读操作。
+- [宽索引跳转表](src/graph/switch/wide.rs)验证范围检查与实际索引取自同一值，并排除高位污染及中间覆盖。[结构化](src/structure.rs)在每条私有路径上先完成入边的并行赋值，再执行短共享尾块及出边赋值。可读变量名也会使用已绑定的间接调用和跨块同源信息，遇到冲突时保留 SSA 名称。
+
+设计参考包括 xdec 的 `specs/arm64/system.xspec`、`src/passes/memory/stack_prop.cpp`，zword 的 `src/aarch64_system_ir.rs`、`src/decompile/condense_alias.rs`，以及 C# 版 Khymics 的 `SimdMaskTestFolding`、`StackSlotForwarding.FramePhis` 和 `CSharpLocalNaming`。运行时无需加载这些仓库。指令识别、调用绑定、原位编译和行为对照分别验证，单项通过不能推断整个方法等价。
+
 ## 可复现检查
 
 在 ARM64 的 macOS 或 Linux 主机上，运行 [tools/scalar-check/hardware.sh](tools/scalar-check/hardware.sh) 可将同一套合成指令分别交给反编译器和本机处理器。脚本需要 clang、.NET 10 SDK 和已缓存的 Rust 依赖。整数除法和取余的异常输入以同位宽 C# 运算符为准。其他输入比较硬件整数值或浮点位型，包括有符号零。两侧均为 NaN 时忽略符号和载荷。脚本只执行 [测试中定义的固定指令](tools/scalar-check/hardware.rs)，不读取应用样本。
