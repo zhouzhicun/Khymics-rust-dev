@@ -46,6 +46,49 @@ fn returns_as(m: &Model<'_>, t: TypeInfo, result: TypeInfo) -> bool {
 }
 
 impl Writer<'_> {
+    // The native receiver of a primitive instance call is an address.
+    // Resolve it at the call, even after a writeback and intervening calls:
+    // materializing the value when the address is formed would read too soon.
+    pub(super) fn primitive_receiver(&self, s: &Step, mid: usize) -> Option<String> {
+        let m = self.model;
+        let f = m.md.methods.get(mid)?;
+        let Flow::Call(target) = s.ins.flow else {
+            return None;
+        };
+        if !f.parameters.is_empty()
+            || f.flags & 0x817 != 6
+            || f.generic_container != -1
+            || m.unique(target) != Some(mid)
+            || m.md.methods[self.id].flags & 16 != 0
+        {
+            return None;
+        }
+        let d = m.typedef(f.declaring_type);
+        let element = m.info(d.byval_type as u32)?;
+        if d.namespace != "System"
+            || d.generic_container != -1
+            || d.bitfield & 3 != 1
+            || element.by_ref
+            || !matches!(element.kind, 2..=13)
+        {
+            return None;
+        }
+        let crate::infer::Access::Member(0, field) =
+            self.analysis.reference_access(m, s.read(0)?, element)?
+        else {
+            return None;
+        };
+        let owner = m.md.methods[self.id].declaring_type;
+        if field.is_static
+            || m.typedef(owner).bitfield & 1 != 0
+            || m.typedef(owner).generic_container != -1
+        {
+            return None;
+        }
+        self.visible_field(owner, field.number, false)?;
+        Some(format!("this.{}", m.md.fields[field.number].name))
+    }
+
     // Protected instance calls must use this (or a derived receiver).
     // Follow only the original this and a closed inheritance chain.
     fn visible_consumer(&self, use_site: &Step, f: &crate::metadata::MethodDef<'_>) -> bool {
@@ -333,8 +376,7 @@ impl Writer<'_> {
         if self.analysis.root(s.read(r)?) != root || field.offset != mem.offset || field.is_static {
             return None;
         }
-        field_store::mutable_field(m, m.typedef(t.definition?), field.number)?;
-        Some(())
+        self.visible_field(t.definition?, field.number, s.ins.op == Op::Store)
     }
 
     pub(super) fn reference_snapshot(&self, s: &Step, r: Reg, ty: i32) -> Option<String> {
@@ -379,6 +421,8 @@ impl Writer<'_> {
                     || f.return_type != ty
                     || f.generic_container != -1
                     || m.typedef(f.declaring_type).generic_container != -1
+                        && (!self.analysis.specialized.contains_key(&s.ins.pc)
+                            || self.closed_member(s, m.unique(pc)?).is_none())
                     || m.helpers.contains_key(&pc)
                     || !(f.flags & 16 != 0
                         || s.read(0).is_some_and(|v| {
@@ -415,6 +459,17 @@ impl Writer<'_> {
                     return None;
                 }
                 let field = match self.analysis.access(m, s, n, 8)? {
+                    Access::Selected {
+                        root,
+                        first: f,
+                        second,
+                        ..
+                    } if self
+                        .selected_names(root, [f.number, second.number])
+                        .is_some() =>
+                    {
+                        f
+                    }
                     Access::Member(root, f)
                         if !f.is_static
                             && (self.analysis.root(root) == 0

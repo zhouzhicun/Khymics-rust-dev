@@ -7,6 +7,7 @@ mod atomic;
 mod checked_cast;
 mod unboxed;
 pub(crate) use checked_cast::Destination as CastDestination;
+pub(crate) use unboxed::guard as unbox_guard;
 mod context;
 mod delegate;
 pub(crate) use delegate::{declaration as delegate_declaration, invoke as delegate_invoke};
@@ -146,6 +147,12 @@ fn merge(a: Tag, b: Tag, m: &Model<'_>) -> Tag {
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum Access {
     Member(Id, Field),
+    Selected {
+        root: Id,
+        offset: Id,
+        first: Field,
+        second: Field,
+    },
     VectorField(Id, crate::layout::ArrayField),
     Nested(Id, usize, Field),
     Static(i32, Field),
@@ -159,38 +166,7 @@ pub(crate) enum Access {
         member: Option<usize>,
     },
 }
-#[derive(Debug, Clone, Copy)]
-struct Origin {
-    root: Id,
-    offset: i64,
-    index: Option<(Id, u8, Option<bool>)>,
-}
-impl Origin {
-    fn plain(root: Id) -> Self {
-        Self {
-            root,
-            offset: 0,
-            index: None,
-        }
-    }
-    fn plus(mut self, off: i64) -> Option<Self> {
-        self.offset = self.offset.checked_add(off)?;
-        Some(self)
-    }
-    fn indexed(mut self, id: Id, shift: u8, extend: Option<&str>) -> Option<Self> {
-        if self.index.is_some() {
-            return None;
-        }
-        let ext = match extend {
-            Some("sxtw") => Some(true),
-            Some("uxtw") => Some(false),
-            None | Some("lsl") | Some("sxtx") | Some("uxtx") => None,
-            _ => return None,
-        };
-        self.index = Some((id, shift, ext));
-        Some(self)
-    }
-}
+use crate::semantic::memory::Address as Origin;
 pub(crate) struct VirtualJoin {
     pub target: Id,
     pub methods: [usize; 2],
@@ -222,12 +198,13 @@ pub(crate) struct Analysis {
     has_float_pair: bool,
     pub(crate) context_reads: Vec<Id>,
     pub(crate) static_reads: HashMap<u64, static_value::Read>,
-    static_joins: HashMap<Id, i32>,
+    static_joins: HashMap<Id, nested::ClassOrigin>,
     copies: HashMap<Id, Id>,
     addresses: HashMap<Id, Origin>,
     loads: HashMap<Id, Origin>,
     integer_conversions: HashMap<Id, (bool, i64)>,
     indexed_constants: HashMap<Id, u64>,
+    selected_offsets: HashMap<Id, [i32; 2]>,
     pub stack_interfaces: HashMap<u64, indirect::Outgoing>,
     // Exact incoming addresses only. A value-type tag alone could instead
     // name a scalar, a register aggregate, or the result of a previous load.
@@ -332,7 +309,7 @@ impl Analysis {
         }
         let base = s.read(reg(&mem.base)?)?;
         let offset = if mem.post_index { 0 } else { mem.offset };
-        let mut a = self.origin(base).plus(offset + bytes * n as i64)?;
+        let mut a = self.origin(base).plus(offset)?.lane(bytes, n)?.address;
         if let Some(r) = mem.index.as_deref() {
             a = a.indexed(
                 self.root(s.read(reg(r)?)?),
@@ -350,10 +327,7 @@ impl Analysis {
             return false;
         };
         let b = self.origin(slot);
-        matches!(a.index, Some((_, 3, _)))
-            && a.index == b.index
-            && a.root == b.root
-            && a.offset == b.offset
+        matches!(a.index, Some((_, 3, _))) && a == b
     }
 
     fn track(&mut self, g: &Graph) {
@@ -372,6 +346,21 @@ impl Analysis {
                 {
                     let shift = ((word >> 21) & 3) * 16;
                     movz[rd as usize] = Some((id, u64::from((word >> 5) & 65535) << shift));
+                }
+            } else if s.ins.mnemonic == "csel" {
+                // Both sources are the exact MOVZ definitions read by this
+                // select. Restrict to positive Int32 displacements: W/X and
+                // all index extensions then denote the same byte offset.
+                let constant = |n: usize| -> Option<i32> {
+                    let r = reg(ops.get(n)?)?;
+                    let (id, bits) = (*movz.get(r as usize)?)?;
+                    (s.read(r) == Some(id)).then_some(i32::try_from(bits).ok()?)
+                };
+                if let (Some(first), Some(second), Some(out)) =
+                    (constant(1), constant(2), s.written((word & 31) as u8))
+                    && first != second
+                {
+                    self.selected_offsets.insert(out, [first, second]);
                 }
             } else if let Some(mem) = &s.ins.memory
                 && let Some(r) = mem.index.as_deref().and_then(reg)
@@ -569,6 +558,30 @@ impl Analysis {
                 if info.kind == 0x1d && !info.by_ref {
                     self.array_access(m, a, bytes, load, info.data)
                 } else if !info.by_ref {
+                    if load
+                        && a.offset == 0
+                        && let Some((index, 0, _)) = a.index
+                        && let Some(&[x, y]) = self.selected_offsets.get(&index)
+                        && reference(m, info)
+                        && !self.spilled_values.contains(&a.root)
+                    {
+                        let first = field(m, t, i64::from(x), bytes, false)?;
+                        let second = field(m, t, i64::from(y), bytes, false)?;
+                        let ty = m.info(first.ty as u32)?;
+                        if first.ty == second.ty
+                            && first.number != second.number
+                            && !ty.by_ref
+                            && (reference(m, ty) || matches!(ty.kind, 8..=13))
+                        {
+                            return Some(Access::Selected {
+                                root: a.root,
+                                offset: index,
+                                first,
+                                second,
+                            });
+                        }
+                        return None;
+                    }
                     let offset = self.member_offset(m, info, a)?;
                     if let Some(f) = field(m, t, offset, bytes, false).or_else(|| {
                         // An open class can have a proven invariant prefix even when
@@ -666,7 +679,7 @@ impl Analysis {
                 m.info(f.ty as u32)?
             }
             Access::Index { base, .. } => m.native.type_at(m.info(self.ty(base)? as u32)?.data)?,
-            Access::VectorField(..) | Access::Length(_) => return None,
+            Access::Selected { .. } | Access::VectorField(..) | Access::Length(_) => return None,
         };
         (!actual.by_ref && element.kind == actual.kind && element.data == actual.data)
             .then_some(access)
@@ -736,9 +749,10 @@ impl Analysis {
         let operand = s.ins.operands.get(n)?;
         let fp = operand.starts_with(['s', 'd', 'q', 'v']);
         let info = match access {
-            Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f) => {
-                m.info(f.ty as u32)?
-            }
+            Access::Selected { first: f, .. }
+            | Access::Member(_, f)
+            | Access::Nested(_, _, f)
+            | Access::Static(_, f) => m.info(f.ty as u32)?,
             Access::Index {
                 member: Some(_),
                 element: Some(ty),
@@ -905,9 +919,12 @@ impl Analysis {
         }
         match self.classify(m, a, bytes, true) {
             Some(Access::VectorField(_, f)) => Vector(f.element),
-            Some(Access::Member(_, f) | Access::Nested(_, _, f) | Access::Static(_, f)) => {
-                Value(f.ty)
-            }
+            Some(
+                Access::Selected { first: f, .. }
+                | Access::Member(_, f)
+                | Access::Nested(_, _, f)
+                | Access::Static(_, f),
+            ) => Value(f.ty),
             Some(Access::Index {
                 element: Some(t), ..
             }) => Value(t),
@@ -1281,7 +1298,7 @@ impl Analysis {
         a.bind_context_methods(g, m, facts);
         a.bind_invokers(g, m, method);
         a.bind_static_accessors(g, m, method);
-        a.track_static_joins(g, facts);
+        a.track_static_joins(g, m, facts);
         a
     }
 }
@@ -1326,5 +1343,32 @@ mod length_tests {
         assert!(!converted(&[LOAD_S, LOAD_S, SIGNED], 4));
         assert!(!converted(&[LOAD_S, SIGNED ^ 32], 4));
         assert!(!converted(&[LOAD_S, 0x1e220040], 4)); // scvtf s0, w2
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    #[test]
+    fn selected_field_displacements_are_tied_to_ssa_inputs() {
+        let check = |second, select, gap| {
+            let words = [0x52800408, second, select, gap, 0xf8686a74, 0xd65f03c0];
+            let data = words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let g = Graph::build(0x1000, &data, |_| 0, 1 << 20).unwrap();
+            let mut a = Analysis::default();
+            a.track(&g);
+            let index = a.memory(&g.steps[4], 0, 8).unwrap().index.unwrap().0;
+            a.selected_offsets.get(&index).copied()
+        };
+        const SELECT: u32 = 0x9A881128;
+        const NOP: u32 = 0xd503201f;
+        assert_eq!(check(0x52800609, SELECT, NOP), Some([48, 32]));
+        assert_eq!(check(0x52800609, SELECT, 0xaa0303e8), None);
+        assert_eq!(check(0xaa0303e9, SELECT, NOP), None);
+        assert_eq!(check(0x52800609, SELECT | 0x400, NOP), None);
+        assert_eq!(check(0xd2e00029, SELECT, NOP), None);
     }
 }

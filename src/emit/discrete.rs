@@ -113,7 +113,7 @@ impl Writer<'_> {
             return None;
         }
         let d = m.md.types.get(t.definition? as usize)?;
-        let name = exact::public_type(d)?;
+        let name = m.public_name(t)?;
         let mut changes = EdgeValues::new();
         for &(pred, id) in &p.args {
             let value = self.values.get(id as usize)?;
@@ -188,4 +188,81 @@ fn branch_joins_exclude_integer_consumers_and_backing_word_tests() {
         g.uses[phi.id as usize] += 1;
         assert!(!branch_users(&g, b, phi));
     }
+}
+
+// CINC reverses the encoded CSINC condition. The assembler's printed
+// predicate is also the one used by Writer::branch.
+fn increment_arms(op: &str, a: u32, b: u32) -> Option<(u32, u32)> {
+    match op {
+        "cinc" => Some((a.wrapping_add(1), a)),
+        "csinc" => Some((a, b.wrapping_add(1))),
+        _ => None,
+    }
+}
+
+impl Writer<'_> {
+    // Keep the condition in place. Only the unique direct consumer can
+    // identify the enum, and both alternatives must have a declared name.
+    pub(super) fn enum_increment(&self, s: &Step, r: Reg) -> Option<String> {
+        if r >= 8 || s.ins.word & 0xffe00c00 != 0x1a800400 {
+            return None;
+        }
+        let id = s.written(r)?;
+        if self.g.uses[id as usize] != 1 {
+            return None;
+        }
+        let call = self
+            .g
+            .steps
+            .get(self.at + 1..)?
+            .iter()
+            .take(16)
+            .find(|q| q.read(r) == Some(id))?;
+        let Flow::Call(pc) = call.ins.flow else {
+            return None;
+        };
+        let m = self.model;
+        let f = m.md.methods.get(m.unique(pc)?)?;
+        if m.helpers.contains_key(&pc)
+            || self.analysis.specialized.contains_key(&call.ins.pc)
+            || f.generic_container != -1
+            || m.typedef(f.declaring_type).generic_container != -1
+        {
+            return None;
+        }
+        let (_, _, ty) = m.abi_inputs(f).find(|&(p, recv, _)| p == r && !recv)?;
+        let t = m.info(ty as u32)?;
+        if t.by_ref || t.kind != 0x11 {
+            return None;
+        }
+        let k = m.info(crate::infer::enum_storage(m, ty)? as u32)?.kind;
+        if !matches!(k, 8 | 9) {
+            return None;
+        }
+        let bits = |shift: u32| {
+            u32::try_from(
+                self.constants
+                    .bits(s.read(((s.ins.word >> shift) & 31) as Reg)?)?,
+            )
+            .ok()
+        };
+        let (yes, no) = increment_arms(&s.ins.mnemonic, bits(5)?, bits(16)?)?;
+        let d = m.md.types.get(t.definition? as usize)?;
+        let tyname = m.public_name(t)?;
+        let label = |word: u32| field_store::named_variant(m, ty, d, k, 4, word.into());
+        Some(format!(
+            "({} ? {tyname}.{} : {tyname}.{})",
+            self.branch(s),
+            label(yes)?,
+            label(no)?
+        ))
+    }
+}
+
+#[test]
+fn conditional_increment_respects_alias_polarity_and_register_width() {
+    assert_eq!(increment_arms("cinc", 41, 41), Some((42, 41)));
+    assert_eq!(increment_arms("csinc", 17, 41), Some((17, 42)));
+    assert_eq!(increment_arms("csinc", 11, u32::MAX), Some((11, 0)));
+    assert_eq!(increment_arms("csneg", 11, 7), None);
 }

@@ -3,11 +3,76 @@
 use super::*;
 
 impl Writer<'_> {
+    // Resolve both names on the receiver's static type. A derived
+    // declaration that hides a base member invalidates the projection.
+    pub(in crate::emit) fn selected_names(
+        &self,
+        root: Id,
+        fields: [usize; 2],
+    ) -> Option<[String; 2]> {
+        let m = self.model;
+        let mut ty = self.analysis.ty(root)?;
+        let [a, b] = fields;
+        let names = [
+            ident(&m.md.fields.get(a)?.name),
+            ident(&m.md.fields.get(b)?.name),
+        ];
+        if names[0] == names[1] {
+            return None;
+        }
+        let mut found = [false; 2];
+        for _ in 0..16 {
+            let t = m.info(ty as u32)?;
+            if t.kind != 0x12 || t.by_ref {
+                return None;
+            }
+            let owner = t.definition?;
+            let d = m.md.types.get(owner as usize)?;
+            if d.field_count > 1024 {
+                return None;
+            }
+            let start = d.field_start as usize;
+            let list =
+                m.md.fields
+                    .get(start..start.checked_add(d.field_count as usize)?)?;
+            for (i, field) in list.iter().enumerate() {
+                for n in 0..2 {
+                    if !found[n] && ident(&field.name) == names[n] {
+                        if fields[n] != start + i {
+                            return None;
+                        }
+                        self.visible_field(owner, start + i, false)?;
+                        found[n] = true;
+                    }
+                }
+            }
+            if found == [true, true] {
+                return Some(names);
+            }
+            ty = d.parent_type;
+        }
+        None
+    }
+
+    // Only fold the select itself if its sole consumer is the adjacent
+    // load. Otherwise compare the captured displacement at the load.
+    pub(in crate::emit) fn offset_test(&self, offset: Id) -> Option<String> {
+        let s = self.g.steps.get(self.at.checked_sub(1)?)?;
+        let r = reg(s.ins.operands.first()?)?;
+        (s.ins.mnemonic == "csel"
+            && s.written(r) == Some(offset)
+            && (s.ins.condition? as u8) < 14
+            && self.comparisons.contains_key(&s.read(FLAGS)?)
+            && self.g.uses[offset as usize] == 1
+            && self.values[offset as usize] != ident_of(r, offset))
+        .then(|| self.branch(s))
+    }
+
     pub(in crate::emit) fn selected_member(
         &self,
         load: &Step,
         bytes: i64,
-    ) -> Option<(Reg, String)> {
+    ) -> Option<(Reg, String, bool)> {
         let ins = &load.ins;
         let mem = ins.memory.as_ref()?;
         let base = reg(&mem.base)?;
@@ -148,10 +213,10 @@ impl Writer<'_> {
             {
                 return None;
             }
-            Some((name, (t.kind, t.data)))
+            Some((name, (t.kind, t.data), crate::infer::reference(m, t)))
         };
-        let (yes, a) = resolve(1)?;
-        let (no, b) = resolve(2)?;
+        let (yes, a, yes_ref) = resolve(1)?;
+        let (no, b, no_ref) = resolve(2)?;
         if a != b || yes == no {
             return None;
         }
@@ -160,6 +225,7 @@ impl Writer<'_> {
         Some((
             dst,
             format!("({} ? this.{yes} : this.{no})", self.branch(select)),
+            yes_ref && no_ref,
         ))
     }
 }
@@ -169,12 +235,15 @@ mod tests {
     use super::*;
 
     fn example(words: &[u32], second: u8, flags: u32, offset: u32) -> String {
+        with_first(words, 8, second, flags, offset)
+    }
+    fn with_first(words: &[u32], first: u8, second: u8, flags: u32, offset: u32) -> String {
         let mut elf = crate::native::tests::example();
         elf[0x480..0x48b].copy_from_slice(b"Example.dll");
         for (addr, val) in [
             (0x680, 0u64),
             (0x688, 0x120000),
-            (0x698, 0x80000),
+            (0x698, u64::from(first) << 16),
             (0x6a0, 0),
             (0x6a8, u64::from(second) << 16),
             (0x6f0, 16 | (u64::from(offset) << 32)),
@@ -206,6 +275,34 @@ mod tests {
         recover_body(&m, 0, 64, false, (0x4000, &body))
             .unwrap()
             .source
+    }
+
+    #[test]
+    fn cbz_tests_null_only_for_matching_reference_fields() {
+        // cmp w1,#0; mov w8,#16; mov w9,#24; csel x8,x9,x8,eq;
+        // ldr x10,[x0,x8]; cbz x10,+12; mov x0,#1; ret; mov x0,#0; ret
+        let code = [
+            0x7100003f, 0x52800208, 0x52800309, 0x9a880128, 0xf868680a, 0xb400006a, 0xd2800020,
+            0xd65f03c0, 0xd2800000, 0xd65f03c0,
+        ];
+        let text = with_first(&code, 14, 14, 1, 24);
+        assert!(
+            text.contains("? this.b : this.a")
+                && (text.contains("is null") || text.contains("is not null")),
+            "{text}"
+        );
+        let number = with_first(&code, 10, 10, 1, 24);
+        assert!(
+            number.contains("? this.b : this.a") && !number.contains("null"),
+            "{number}"
+        );
+        for types in [(10, 14), (14, 10), (14, 0x1c)] {
+            let bad = with_first(&code, types.0, types.1, 1, 24);
+            assert!(
+                bad.contains("Native.ldr8") && !bad.contains("is null"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -10,11 +10,19 @@ use crate::semantic::Primitive;
 pub(super) fn origin(g: &Graph, site: Site, view: u8) -> Option<Reg> {
     let mut r = site.reg(g)?;
     let mut v = g.steps[site.i].read(r)?;
-    for step in g.steps[..site.i].iter().rev().take(64) {
+    for step in g.steps[..site.i].iter().rev().take(512) {
         if v == Id::from(r) {
             break;
         }
         if step.written(r) != Some(v) {
+            continue;
+        }
+        if matches!(view, b's' | b'd')
+            && let Some((dest, src)) = crate::semantic::vector_copy(step)
+            && dest == v
+        {
+            r = V0 + ((step.ins.word >> 5) & 31) as Reg;
+            v = src;
             continue;
         }
         let ops = &step.ins.operands;
@@ -204,58 +212,50 @@ impl Scan {
         {
             return None;
         }
-        let mut commit = |pc, store: Site, source, class, addr| {
-            plan.actions
-                .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
+        // Stage every range before committing. A single escaping or
+        // overlapping lane invalidates the whole plan, even if two
+        // addresses disagree about the start of the same value.
+        let mut claimed = HashSet::new();
+        let mut pending = Vec::new();
+        let mut bases = HashMap::<Id, u32>::new();
+        for &(site, start) in &self.arguments {
+            let (class, addr) = self.box_inputs(g, m, site)?;
+            let scalar = Primitive::descriptor(m, facts, class).and_then(|(base, primitive)| {
+                self.primitive_box(g, m, a, id, primitive, (site, start))
+                    .map(|(store, value)| (base, vec![store], value))
+            });
+            let (base, stores, value) = if let Some(scalar) = scalar {
+                scalar
+            } else {
+                // A fixed value-type descriptor can describe a complete
+                // homogeneous aggregate split across several STP/STR lanes.
+                if self.arguments.len() > 1 && !facts.class_slots.contains_key(&class) {
+                    return None;
+                }
+                let (stores, value) = self.box_parameter(g, m, id, facts, (site, start, class))?;
+                (None, stores, value)
+            };
+            if stores.iter().any(|s| {
+                !claimed.insert((s.i, s.n)) || plan.action(g.steps[s.i].ins.pc, s.n) != Action::Keep
+            }) {
+                return None;
+            }
+            if let Some(base) = base {
+                *bases.entry(base).or_default() += 1;
+            }
+            pending.push((g.steps[site.i].ins.pc, stores, value, class, addr));
+        }
+        for (pc, stores, source, class, addr) in pending {
+            for store in stores {
+                plan.actions
+                    .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
+            }
             plan.silent.insert(addr);
             if let BoxValue::Snapshot(value, ty) = source {
                 plan.boxed_types.insert(value, ty);
             }
             plan.boxed_arguments.insert(pc, source);
             plan.boxed_loads.push(class);
-        };
-        if let &[(site, start)] = self.arguments.as_slice() {
-            let (class, addr) = self.box_inputs(g, m, site)?;
-            let Some((base, primitive)) = Primitive::descriptor(m, facts, class) else {
-                return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
-            };
-            let Some((store, source)) = self.primitive_box(g, m, a, id, primitive, (site, start))
-            else {
-                // A nominally identical parameter may still have a stack
-                // representation (e.g. an STP lane) outside the scalar plan.
-                return self.box_parameter(g, plan, m, id, facts, (site, start, class, addr));
-            };
-            commit(g.steps[site.i].ins.pc, store, source, class, addr);
-            if let Some(v) = base
-                && g.uses[v as usize] == 1
-            {
-                plan.boxed_loads.push(v);
-            }
-            return Some(());
-        }
-        if facts.default_classes.is_empty() && facts.class_slots.is_empty() {
-            return None;
-        }
-        // Prove every escaped pointer a private, fully consumed argument.
-        // No slot may appear twice, even under different SSA names. Commit
-        // only after checking all widths and uses, including shared bases.
-        let mut slots = HashSet::new();
-        let mut pending = Vec::new();
-        let mut bases = HashMap::<Id, u32>::new();
-        for &(site, start) in &self.arguments {
-            let (class, addr) = self.box_inputs(g, m, site)?;
-            let (base, primitive) = Primitive::descriptor(m, facts, class)?;
-            if !slots.insert(start) {
-                return None;
-            }
-            let (store, source) = self.primitive_box(g, m, a, id, primitive, (site, start))?;
-            if let Some(base) = base {
-                *bases.entry(base).or_default() += 1;
-            }
-            pending.push((g.steps[site.i].ins.pc, store, source, class, addr));
-        }
-        for (pc, store, source, class, addr) in pending {
-            commit(pc, store, source, class, addr);
         }
         plan.boxed_loads.extend(
             bases
@@ -296,13 +296,16 @@ impl Scan {
     fn box_parameter(
         &self,
         g: &Graph,
-        plan: &mut Plan,
         m: &Model<'_>,
         id: usize,
         facts: &crate::usage::Facts,
-        (site, start, class, addr): (Site, i64, Id, Id),
-    ) -> Option<()> {
-        let call = &g.steps[site.i];
+        (site, start, class): (Site, i64, Id),
+    ) -> Option<(Vec<Site>, BoxValue)> {
+        // A conflicting runtime primitive descriptor must not fall
+        // through from the scalar recognizer to the aggregate path.
+        if facts.default_classes.iter().any(|&(id, ..)| id == class) {
+            return None;
+        }
         let &ty = facts.classes.get(&class)?;
         let t = m.info(ty as u32)?;
         if t.by_ref {
@@ -341,14 +344,7 @@ impl Scan {
         {
             return None;
         }
-        for store in sites {
-            plan.actions
-                .insert((g.steps[store.i].ins.pc, store.n), Action::Drop);
-        }
-        plan.silent.insert(addr);
-        plan.boxed_arguments
-            .insert(call.ins.pc, BoxValue::Parameter(name));
-        Some(())
+        Some((sites, BoxValue::Parameter(name)))
     }
 }
 
@@ -381,6 +377,8 @@ mod tests {
         let pair = 0x2d0127e8; // stp s8,s9,[sp,#8]
         let nop = 0xd503201f;
         assert_eq!(lanes(copy0, copy1, pair, nop), Some(V0));
+        assert_eq!(lanes(0x4ea01c08, 0x4ea11c29, pair, nop), Some(V0));
+        assert_eq!(lanes(0x4ea11c08, 0x4ea11c29, pair, nop), None);
         assert_eq!(lanes(copy0, copy1, 0x2d0123e9, nop), None);
         assert_eq!(lanes(copy0, 0x1e604029, pair, nop), None); // fmov d9,d1
         assert_eq!(lanes(copy0, copy1, pair, 0xb9400be2), None); // readback

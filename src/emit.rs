@@ -1,5 +1,6 @@
 //! SSA to C#-style source. Unresolved native operations stay explicit.
 mod accumulator;
+mod aggregate_places;
 mod arithmetic;
 mod array_check;
 mod arrays;
@@ -419,8 +420,10 @@ struct Writer<'a> {
     cursors: cursors::Cursors,
     atomic_types: std::collections::HashMap<Id, String>,
     nullable_reads: std::collections::HashMap<(u64, usize), (String, &'static str)>,
+    place_types: std::collections::HashMap<Id, String>,
     array_types: std::collections::HashMap<Id, String>,
     reference_types: std::collections::HashMap<Id, i32>,
+    selected_references: std::collections::HashSet<Id>,
     reference_joins: std::collections::HashMap<Id, String>,
     array_expansion: usize,
     fixed_arrays: std::collections::HashMap<Id, u32>,
@@ -451,6 +454,7 @@ struct Writer<'a> {
     enum_results: std::collections::HashMap<Id, u8>,
     stack_words: std::collections::HashSet<Id>,
     raw_integers: std::collections::HashSet<Id>,
+    snapshot_stores: std::collections::HashMap<u64, u64>,
     field_copies: std::collections::HashMap<(u64, usize), packed::FieldCopy>,
     last_record_store: Option<(u64, i32, i64)>,
     scaled_fields: std::collections::HashMap<(u64, usize), String>,
@@ -669,8 +673,10 @@ impl<'a> Writer<'a> {
             cursors,
             atomic_types: Default::default(),
             nullable_reads: Default::default(),
+            place_types: Default::default(),
             array_types: Default::default(),
             reference_types: Default::default(),
+            selected_references: Default::default(),
             reference_joins: Default::default(),
             array_expansion: 4096,
             fixed_arrays: Default::default(),
@@ -701,6 +707,7 @@ impl<'a> Writer<'a> {
             enum_results: Default::default(),
             stack_words: Default::default(),
             raw_integers: Default::default(),
+            snapshot_stores: Default::default(),
             field_copies: Default::default(),
             last_record_store: None,
             scaled_fields: Default::default(),
@@ -824,9 +831,25 @@ impl<'a> Writer<'a> {
         for &id in &arrays.retired {
             self.values[id as usize].clear();
         }
+        let aggregate_places = aggregate_places::Plan::build(&mut self);
+        for &id in &aggregate_places.retired {
+            self.values[id as usize].clear();
+        }
         let mut add_return = None;
         let mut exact_nulls = crate::structure::EdgeValues::new();
-        self.plan_references(&mut exact_nulls);
+        let places = self.plan_references(
+            &mut exact_nulls,
+            guard.is_some(),
+            exception
+                .as_ref()
+                .is_some_and(|(_, eh)| !eh.edges().is_empty()),
+        );
+        let unboxes = unbox::checked::Plan::build(
+            &mut self,
+            exception
+                .as_ref()
+                .is_some_and(|(_, eh)| !eh.edges().is_empty()),
+        );
         let mut discrete = std::collections::HashMap::new();
         for (index, b) in self.g.blocks.iter().enumerate() {
             self.allocation = None;
@@ -1000,7 +1023,11 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 self.at = i;
-                if arrays.emit(&mut self, i, &mut c) {
+                if unboxes.emit(&mut self, i, &mut c)
+                    || places.emit(&mut self, i, &mut c)
+                    || arrays.emit(&mut self, i, &mut c)
+                    || aggregate_places.emit(&mut self, i, &mut c)
+                {
                     continue;
                 }
                 let op = &self.g.steps[i];
@@ -1295,6 +1322,7 @@ impl<'a> Writer<'a> {
             let ty = discrete
                 .get(&p.id)
                 .or_else(|| self.array_types.get(&p.id))
+                .or_else(|| self.place_types.get(&p.id))
                 .or_else(|| self.atomic_types.get(&p.id))
                 .or_else(|| self.reference_joins.get(&p.id))
                 .map(String::as_str)
@@ -1569,6 +1597,7 @@ impl<'a> Writer<'a> {
                 let ty = self
                     .array_types
                     .get(&id)
+                    .or_else(|| self.place_types.get(&id))
                     .map(String::as_str)
                     .or_else(|| self.atomic_types.get(&id).map(String::as_str))
                     .or_else(|| snapshot.filter(|&v| v != "dynamic"))
@@ -1936,6 +1965,10 @@ impl<'a> Writer<'a> {
                         format!("{}.", crate::model::namespace(&d.namespace))
                     };
                     receiver = format!("((global::{prefix}{}){})", bare(&d.name), guarded(&val));
+                    continue;
+                }
+                if let Some(place) = self.primitive_receiver(s, id) {
+                    receiver = place;
                     continue;
                 }
                 receiver = self
@@ -2988,15 +3021,20 @@ impl<'a> Writer<'a> {
             &self.facts,
         )?;
         let d = m.md.types.get(owner as usize)?;
-        let mut name = String::from("global::");
-        if !d.namespace.is_empty() {
-            name.push_str(&crate::model::namespace(&d.namespace));
-            name.push('.');
-        }
+        let mut name = if d.declaring_type >= 0 {
+            m.closed_type(d.byval_type)?
+        } else {
+            let mut name = String::from("global::");
+            if !d.namespace.is_empty() {
+                name.push_str(&crate::model::namespace(&d.namespace));
+                name.push('.');
+            }
+            name.push_str(&ident(&d.name));
+            name
+        };
         write!(
             name,
-            "{}.{}.{}",
-            ident(&d.name),
+            ".{}.{}",
             ident(&m.md.fields.get(outer)?.name),
             ident(&m.md.fields.get(leaf.number)?.name)
         )
@@ -3021,6 +3059,33 @@ impl<'a> Writer<'a> {
         };
         let field = |index: usize| ident(&self.model.md.fields[index].name);
         Some(match access {
+            Access::Selected {
+                root,
+                offset,
+                first,
+                second,
+            } => {
+                if reference {
+                    return None;
+                }
+                // Test the captured SSA value, never re-evaluate flags or
+                // eagerly read both fields. The load remains at this PC.
+                let [yes, no] = self.selected_names(root, [first.number, second.number])?;
+                let receiver = if root == 0 && self.model.md.methods[self.id].flags & 16 == 0 {
+                    String::from("this")
+                } else {
+                    let ty = self.model.closed_type(self.analysis.ty(root)?)?;
+                    format!("(({ty})(object)({}))", value(root)?)
+                };
+                let test = match self.offset_test(offset) {
+                    Some(test) => test,
+                    None => format!("{} == {}", value(offset)?, first.offset),
+                };
+                (
+                    format!("({test} ? {receiver}.{yes} : {receiver}.{no})"),
+                    first.ty,
+                )
+            }
             Access::VectorField(root, f) => {
                 if reference {
                     return None;
@@ -3175,6 +3240,28 @@ impl<'a> Writer<'a> {
         if self.byref.active() && self.scalar_reference(s, base, bytes, c).is_some() {
             return true;
         }
+        if !load
+            && !self.snapshot_stores.is_empty()
+            && let Some(pc) = self.snapshot_stores.remove(&ins.pc)
+        {
+            let read = self.analysis.static_reads[&pc];
+            let copy = read.transfer.expect("registered snapshot transfer");
+            let dest = copy.destination(
+                self.model,
+                || self.get(s, base),
+                |id| self.values[id as usize].clone(),
+            );
+            let local = format!("__static{}", read.group);
+            let text = if let Some(second) = read.second {
+                let x = ident(&self.model.md.fields[read.first.number].name);
+                let y = ident(&self.model.md.fields[second.number].name);
+                format!("({dest}.{x}, {dest}.{y}) = ({local}.{x}, {local}.{y});")
+            } else {
+                format!("{dest} = {local};")
+            };
+            c.body.push(text);
+            return true;
+        }
         if load
             && !self.analysis.static_reads.is_empty()
             && let Some(&read) = self.analysis.static_reads.get(&ins.pc)
@@ -3197,17 +3284,7 @@ impl<'a> Writer<'a> {
                 ));
             }
             if let Some(copy) = read.transfer {
-                let field = ident(&self.model.md.fields[copy.field].name);
-                let text = if let Some(second) = read.second {
-                    // Only the two lanes of the D store are overwritten.
-                    let x = ident(&self.model.md.fields[read.first.number].name);
-                    let y = ident(&self.model.md.fields[second.number].name);
-                    format!("(this.{field}.{x}, this.{field}.{y}) = ({local}.{x}, {local}.{y});")
-                } else {
-                    format!("this.{field} = {local};")
-                };
-                self.field_copies
-                    .insert((copy.pc, 0), packed::FieldCopy { text, record: None });
+                self.snapshot_stores.insert(copy.pc, ins.pc);
                 return true;
             }
             for (i, f) in std::iter::once(read.first).chain(read.second).enumerate() {
@@ -3701,6 +3778,15 @@ impl<'a> Writer<'a> {
                         ("1", Some(t)) if t.kind == 2 && !t.by_ref => "true",
                         _ => &val,
                     };
+                    if bytes == 1
+                        && n == 0
+                        && info.is_some_and(|t| t.kind == 2)
+                        && matches!(literal, "true" | "false")
+                        && let Some(name) = self.analysis.bool_setter(self.model, self.id, s)
+                    {
+                        c.body.push(format!("this.{name} = {literal};"));
+                        continue;
+                    }
                     c.body.push(format!("{text} = {literal};"));
                     // Record only an emitted, full-width managed assignment.
                     // A raw store, a partial word or a different lowering
@@ -3717,8 +3803,13 @@ impl<'a> Writer<'a> {
             } else {
                 if load
                     && n == 0
-                    && let Some((dst, expr)) = self.selected_member(s, bytes)
+                    && let Some((dst, expr, reference)) = self.selected_member(s, bytes)
                 {
+                    // A null test must never invoke an overloaded operator.
+                    // This fact does not prove a typed C# local or receiver.
+                    if reference && let Some(id) = s.written(dst) {
+                        self.selected_references.insert(id);
+                    }
                     self.assign(s, dst, expr, true, c);
                     continue;
                 }
@@ -4169,6 +4260,7 @@ impl<'a> Writer<'a> {
                     if ins.operands[0].starts_with('x')
                         && (self.analysis.inferred_vector(id)
                             || self.metadata.reference(&self.facts, self.analysis.root(id))
+                            || self.selected_references.contains(&self.analysis.root(id))
                             || self
                                 .analysis
                                 .equality_tails
@@ -4679,6 +4771,10 @@ impl<'a> Writer<'a> {
                             }
                         }
                         "csinc" | "csneg" | "csinv" | "cinc" | "cneg" | "cinv" => {
+                            if let Some(expr) = self.enum_increment(s, r) {
+                                self.assign(s, r, expr, false, c);
+                                return;
+                            }
                             let unary = op.starts_with("cs");
                             let other = if unary { &b } else { &a };
                             let expr = if op.ends_with("inc") {

@@ -74,6 +74,50 @@ impl Decoded {
     }
 }
 
+/// The linker may relocate a single LDR out of line and jump straight
+/// back to PC + 4. Put its memory effect in execution order *before* SSA.
+/// Keep the two navigation instructions (including PCs and original
+/// words) for diagnostics. Neither is a control decision in this block.
+pub(super) fn inline_load(steps: &mut [Step], leaders: &mut [bool]) {
+    use crate::arm64::{Flow, Op};
+    let [body @ .., load, back] = steps else {
+        return;
+    };
+    let Flow::Jump(resume) = back.ins.flow else {
+        return;
+    };
+    if load.ins.word & 0xffc00000 != 0xf9400000 || leaders[body.len() + 1] {
+        return;
+    }
+    let island = load.ins.pc;
+    let mut from = None;
+    for (i, step) in body.iter().enumerate() {
+        match step.ins.flow {
+            Flow::Jump(target) if target == island && from.is_none() => from = Some(i),
+            Flow::Jump(t) | Flow::Conditional(t) | Flow::Call(t)
+                if t == resume || t == island || t == back.ins.pc =>
+            {
+                return;
+            }
+            Flow::JumpIndirect => return,
+            _ => {}
+        }
+    }
+    let Some(i) = from else { return };
+    if body[i].ins.pc.checked_add(4) != Some(resume)
+        || body.get(i + 1).map(|s| s.ins.pc) != Some(resume)
+    {
+        return;
+    }
+    leaders[i + 1..steps.len()].rotate_right(2);
+    steps[i + 1..].rotate_right(2);
+    leaders[i + 1..=i + 3].fill(false);
+    for j in [i, i + 2] {
+        steps[j].ins.flow = Flow::Next;
+        steps[j].ins.op = Op::Nop;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

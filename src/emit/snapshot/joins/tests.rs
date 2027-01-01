@@ -60,7 +60,7 @@ fn hints(m: &Model<'_>, g: &Graph) -> (Option<String>, EdgeValues) {
     let a = Analysis::new(g, m, 0, &facts);
     let mut w = Writer::new(m, g, 0, facts, a);
     let mut edges = EdgeValues::new();
-    w.plan_references(&mut edges);
+    w.plan_references(&mut edges, false, false);
     let phi = g
         .blocks
         .iter()
@@ -284,7 +284,34 @@ fn closed_receiver_must_prove_binding_abi_and_the_real_property_row() {
         test(&m),
         (true, Some("items[unchecked((int)(index))]".into()))
     );
+    let specialized = |m: &Model<'_>, result, suffix: &str| {
+        let g = graph(m, &[0x94000040, RET]);
+        let facts = Facts::default();
+        let mut a = Analysis::new(&g, m, 0, &facts);
+        let mut sig = m.md.methods[1].owned_signature();
+        sig.return_type = result;
+        a.specialized
+            .insert(g.steps[0].ins.pc, (sig, suffix.to_owned()));
+        let mut w = Writer::new(m, &g, 0, facts, a);
+        let call = &g.steps[0];
+        w.at = 0;
+        let bound = w.typed_consumer(call, 0, m.info(3).unwrap()).is_some();
+        // A signature alone cannot anchor the result of a dynamic
+        // receiver. Once the exact receiver has a typed declaration,
+        // the closed result should survive the return edge too.
+        assert_eq!(w.reference_snapshot(call, 0, 0), None);
+        w.reference_types.insert(call.read(0).unwrap(), 3);
+        assert_eq!(
+            w.reference_snapshot(call, 0, 0).as_deref(),
+            bound.then_some("string")
+        );
+        bound
+    };
+    assert!(specialized(&m, 0, ""));
+    assert!(!specialized(&m, 1, ""));
+    assert!(!specialized(&m, 0, "<string>"));
     m.md.properties[0].get = 1;
+    assert!(!specialized(&m, 0, ""));
     assert_eq!(test(&m), (false, None));
     m.md.properties[0].get = 0;
     m.md.generic_parameters[0].owner = 1;
@@ -348,4 +375,209 @@ fn object_store_join_needs_reference_evidence_on_every_non_null_edge() {
     assert!(!accepts(&[(Some(2), 0), (Some(4), 0)]));
     assert!(!accepts(&[(Some(2), 1), (Some(4), 3)]));
     assert!(!accepts(&[(None, 1), (Some(4), 2)]));
+}
+
+#[test]
+fn a_private_instance_field_anchors_a_receiver_only_within_its_declaration() {
+    for (attr, own, store, expected) in [
+        (1, true, false, true), // private
+        (1, false, false, false),
+        (1, true, true, true),
+        (0x21, true, false, true), // initonly
+        (0x21, true, true, false),
+        (0x11, true, false, false), // static
+        (0x41, true, false, false), // literal
+        (6, false, false, true),    // public
+    ] {
+        let mut data = input();
+        data.elf[0x798..0x7a0].copy_from_slice(&(0x80000u64 + attr).to_le_bytes());
+        data.elf[0x6f0..0x6f4].copy_from_slice(&16u32.to_le_bytes());
+        let mut m = model(&data);
+        m.md.types[0].field_start = 0;
+        m.md.types[0].field_count = 1;
+        m.md.fields = vec![crate::metadata::FieldDef {
+            name: "state".into(),
+            token: 0,
+            type_index: 1,
+        }];
+        m.md.methods[0].parameters = vec![parameter(2), parameter(1)];
+        if !own {
+            m.md.types.push(m.md.types[0].clone());
+            m.md.methods[0].declaring_type = 1;
+        }
+        let g = graph(&m, &[if store { 0xb9001001 } else { 0xb9401001 }, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let w = Writer::new(&m, &g, 0, facts, a);
+        assert_eq!(
+            w.field_consumer(0, 0, m.info(2).unwrap()).is_some(),
+            expected,
+            "{attr} {own} {store} {}",
+            g.dump()
+        );
+    }
+}
+
+fn two_strings() -> Inputs {
+    let mut data = input();
+    data.elf[0x788..0x790].copy_from_slice(&0x0e0001u64.to_le_bytes());
+    data.elf[0x6f0..0x6f8].copy_from_slice(&(16u64 | 24 << 32).to_le_bytes());
+    data.elf[0x6e0..0x6e4].copy_from_slice(&32u32.to_le_bytes());
+    data
+}
+
+fn string_model(input: &Inputs) -> Model<'_> {
+    let mut m = model(input);
+    m.md.types[0].field_start = 0;
+    m.md.types[0].field_count = 2;
+    m.md.fields = ["first", "second"]
+        .into_iter()
+        .map(|name| crate::metadata::FieldDef {
+            name: name.into(),
+            token: 0,
+            type_index: 0,
+        })
+        .collect();
+    m.md.methods[0].parameters = vec![parameter(2), parameter(1)];
+    m
+}
+
+#[test]
+fn joined_read_preserves_both_field_choices_and_rejects_nonexact_loads() {
+    let data = two_strings();
+    let m = string_model(&data);
+    for (other, op, ok) in [
+        (0x91006008, 0xf9400100, true),  // LDR X0,[X8]
+        (0x91006008, 0xb9400100, false), // partial access
+        (0x91006008, 0xf9400500, false), // nonzero displacement
+        (0x91006008, 0xf9000100, false), // store
+        (0x91007008, 0xf9400100, false), // inside second
+    ] {
+        let g = graph(&m, &[0x34000061, 0x91004008, 0x14000002, other, op, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let src = crate::emit::render(&m, &g, 0, facts, a).unwrap().0;
+        assert_eq!(
+            src.contains(".first") && src.contains(".second"),
+            ok,
+            "{src}"
+        );
+        if ok {
+            assert!(
+                !src.contains("Native.") && !src.contains("dynamic"),
+                "{src}"
+            );
+        }
+    }
+}
+
+#[test]
+fn field_choice_cannot_cross_effects_escape_or_change_the_selected_type() {
+    let data = two_strings();
+    for (before, after, protected, accepted) in [
+        (0x52800061, RET, false, true),         // an independent constant
+        (0xf9000401, RET, false, false),        // store
+        (0x94000050, RET, false, false),        // call
+        (0xb9400008, RET, false, false),        // another definition
+        (0xf9400003, RET, false, false),        // possibly throwing read
+        (0x52800061, 0xaa0803e2, false, false), // escaped pointer
+        (0x52800061, RET, true, false),
+    ] {
+        let m = string_model(&data);
+        let g = graph(
+            &m,
+            &[
+                0x34000081, 0x91004008, before, 0x14000002, 0x91006008, 0xf9400100, after, RET,
+            ],
+        );
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let mut w = Writer::new(&m, &g, 0, facts, a);
+        let phi = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .find(|p| p.reg == 8)
+            .unwrap()
+            .id;
+        w.plan_references(&mut EdgeValues::new(), false, protected);
+        assert_eq!(
+            w.reference_joins.contains_key(&phi),
+            accepted,
+            "{}",
+            g.dump()
+        );
+    }
+    let mut m = string_model(&data);
+    m.md.fields[1].type_index = 2;
+    let g = graph(
+        &m,
+        &[
+            0x34000061, 0x91004008, 0x14000002, 0x91006008, 0xf9400100, RET,
+        ],
+    );
+    let facts = Facts::default();
+    let a = Analysis::new(&g, &m, 0, &facts);
+    assert!(
+        crate::emit::render(&m, &g, 0, facts, a)
+            .unwrap()
+            .0
+            .contains("Native.ldr8")
+    );
+}
+
+#[test]
+fn integer_slot_and_comparison_must_agree_with_the_enum_word() {
+    let data = input();
+    let m = model(&data);
+    let proof = |word| {
+        let g = graph(&m, &[0xb9401008, word, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, &m, 0, &facts);
+        let w = Writer::new(&m, &g, 0, facts, a);
+        w.enum_readers(0, 8, m.info(2).unwrap())
+    };
+    assert!(proof(0x7100051f)); // CMP W8,#1
+    assert!(!proof(0xf100051f)); // CMP X8,#1
+    assert!(!proof(0x11000500)); // ADD W0,W8,#1
+    assert!(!proof(0x6b01011f)); // CMP W8,W1
+}
+
+#[test]
+fn instance_call_requires_the_full_primitive_field_on_this() {
+    let mut data = two_strings();
+    data.elf[0x798..0x7a0].copy_from_slice(&0x080001u64.to_le_bytes());
+    let mut m = string_model(&data);
+    m.md.fields[0].type_index = 1;
+    m.md.methods[0].flags = 6;
+    m.md.methods[0].parameters.clear();
+    let mut primitive = m.md.types[0].clone();
+    primitive.name = "Int32".into();
+    primitive.namespace = "System".into();
+    primitive.byval_type = 1;
+    primitive.bitfield = 1;
+    primitive.field_count = 0;
+    primitive.method_start = 1;
+    primitive.method_count = 1;
+    m.md.types.push(primitive);
+    let mut f = m.md.methods[0].clone();
+    f.name = "ToString".into();
+    f.declaring_type = 1;
+    m.md.methods.push(f);
+    m.address_map.insert(0x4100, AddressMethods::Single(1));
+    m.addresses.push(Some(0x4100));
+    let check = |m: &Model<'_>, word| {
+        let g = graph(m, &[word, 0x9400003f, RET]);
+        let facts = Facts::default();
+        let a = Analysis::new(&g, m, 0, &facts);
+        let w = Writer::new(m, &g, 0, facts, a);
+        w.primitive_receiver(&g.steps[1], 1)
+    };
+    assert_eq!(check(&m, 0x91004000).as_deref(), Some("this.first"));
+    // STR W1,[X0,#16]! writes the field and leaves its address in X0.
+    assert_eq!(check(&m, 0xb8010c01).as_deref(), Some("this.first"));
+    assert_eq!(check(&m, 0x91004400), None); // partial
+    assert_eq!(check(&m, 0x91006000), None); // string
+    m.md.methods[1].parameters.push(parameter(1));
+    assert_eq!(check(&m, 0x91004000), None);
 }

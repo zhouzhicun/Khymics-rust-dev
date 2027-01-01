@@ -2,13 +2,50 @@
 //! packed into a D/Q register. Keep the original load and store positions.
 //! An unobserved carrier is only a copy when it reaches a single store of
 //! the same width and field layout in this block.
+mod setter;
 use super::*;
 use crate::graph::{MEM, V0};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Transfer {
     pub pc: u64,
-    pub field: usize,
+    destination: Destination,
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Parameter(Id),
+    Property(usize),
+    Field { receiver: Option<i32>, field: usize },
+}
+
+impl Transfer {
+    // The destination object may have been loaded between the source
+    // read and the store. Resolve it at the store, even for a partial copy.
+    pub(crate) fn destination(
+        self,
+        m: &Model<'_>,
+        object: impl FnOnce() -> String,
+        param: impl FnOnce(Id) -> String,
+    ) -> String {
+        match self.destination {
+            Destination::Parameter(id) => param(id),
+            Destination::Property(p) => format!("this.{}", m.md.properties[p].name),
+            Destination::Field { receiver, field } => {
+                let field = crate::model::ident(&m.md.fields[field].name);
+                if let Some(ty) = receiver {
+                    let name = m.source_type(ty);
+                    format!("(({name})(object)({})).{field}", object())
+                } else {
+                    format!("this.{field}")
+                }
+            }
+        }
+    }
+}
+
+fn writable_parameter(t: crate::native::TypeInfo, owner: u32) -> bool {
+    t.by_ref && t.attributes & 1 == 0 && t.kind == 0x11 && t.definition == Some(owner)
 }
 
 // A snapshot is scoped to adjacent, disjoint pieces of the same static
@@ -150,16 +187,42 @@ impl Analysis {
         bytes: i64,
     ) -> Option<Transfer> {
         let f = m.md.methods.get(method)?;
-        let d = m.typedef(f.declaring_type);
-        let off = self.receiver_offset(s)?;
-        let ty = d.byval_type;
-        if f.flags & 16 != 0
+        let (root, off) = self.fixed_location(s)?;
+        let direct = self.root(s.read(reg(&s.ins.memory.as_ref()?.base)?)?) == root;
+        let own = root == 0 && f.flags & 16 == 0;
+        if !own
+            && root < 8
+            && direct
+            && off == 4 * i64::from(lane)
+            && crate::specialize::register_call(m, f)
+            && m.abi_inputs(f).any(|(r, recv, ty)| {
+                !recv
+                    && Id::from(r) == root
+                    && m.info(ty as u32)
+                        .is_some_and(|t| writable_parameter(t, owner))
+            })
+        {
+            return Some(Transfer {
+                pc: s.ins.pc,
+                destination: Destination::Parameter(root),
+            });
+        }
+        let ty = self.ty(root)?;
+        let t = m.info(ty as u32)?;
+        let def = t.definition?;
+        let d = m.typedef(def);
+        if !reference(m, t)
             || d.generic_container >= 0
-            || d.flags & 0x10 != 0
-            || self.ty(0)? != ty
-            || !reference(m, m.info(ty as u32)?)
+            || d.flags & 0x30 != 0
+            || d.byval_type != ty && own
+            || own && def != f.declaring_type
+            || !own
+                && (!direct
+                    || t.kind != 0x12
+                    || m.closed_type(ty).is_none()
+                    || self.spilled_values.contains(&root))
             || off < 16
-            || off.checked_add(bytes)? > i64::from(m.boxed_size(f.declaring_type)?)
+            || off.checked_add(bytes)? > i64::from(m.boxed_size(def)?)
         {
             return None;
         }
@@ -168,10 +231,10 @@ impl Analysis {
         let info = m.info(meta.type_index as u32)?;
         if part.number < d.field_start as usize
             || part.number >= d.field_start.checked_add(d.field_count)? as usize
-            || crate::model::ident(&meta.name) != meta.name
             || meta.name.is_empty()
             || part.ty != meta.type_index
             || info.attributes & 0x70 != 0
+            || !own && info.attributes & 7 != 6
             || info.kind != 0x11
             || info.by_ref
             || info.definition != Some(owner)
@@ -180,9 +243,19 @@ impl Analysis {
         {
             return None;
         }
+        let destination = if crate::model::ident(&meta.name) == meta.name {
+            Destination::Field {
+                receiver: (!own).then_some(ty),
+                field: part.number,
+            }
+        } else if own && lane == 0 && part.width == bytes {
+            Destination::Property(setter::property(m, method, part)?)
+        } else {
+            return None;
+        };
         Some(Transfer {
             pc: s.ins.pc,
-            field: part.number,
+            destination,
         })
     }
 
@@ -414,4 +487,28 @@ mod tests {
             assert!(!accepts(&words), "{words:x?}");
         }
     }
+}
+
+#[test]
+fn mutable_snapshot_target_requires_exact_managed_parameter() {
+    use crate::native::TypeInfo;
+    let mut t = TypeInfo {
+        kind: 0x11,
+        by_ref: true,
+        attributes: 0,
+        definition: Some(5),
+        data: 5,
+    };
+    assert!(writable_parameter(t, 5));
+    t.attributes = 2;
+    assert!(writable_parameter(t, 5));
+    t.attributes = 1;
+    assert!(!writable_parameter(t, 5));
+    t.attributes = 0;
+    t.by_ref = false;
+    assert!(!writable_parameter(t, 5));
+    t.by_ref = true;
+    assert!(!writable_parameter(t, 6));
+    t.kind = 0x15;
+    assert!(!writable_parameter(t, 5));
 }

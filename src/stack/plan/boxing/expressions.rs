@@ -3,6 +3,7 @@
 //! must participate in the proof, even across mutually exclusive branches.
 use super::*;
 use crate::graph::{FLAGS, MEM};
+use crate::semantic::memory::Address;
 
 struct Sources<'g> {
     g: &'g Graph,
@@ -472,9 +473,16 @@ impl Scan {
             {
                 return None;
             }
-            let store = slot.sites.iter().copied().find(|s| {
-                s.block == site.block && s.i < site.i && g.steps[s.i].written(MEM) == Some(memory)
-            })?;
+            let region = Address::frame(start).lane(width, 0)?;
+            let writer =
+                region.reaching_store(g, g.blocks[site.block].ops.start..site.i, memory, |s| {
+                    Some(Address::frame(*p.get(&s.ins.pc)?))
+                })?;
+            let store = slot
+                .sites
+                .iter()
+                .copied()
+                .find(|s| s.block == site.block && s.i == writer)?;
             let step = &g.steps[store.i];
             let mem = step.ins.memory.as_ref()?;
             if !matches!(step.ins.mnemonic.as_str(), "str" | "stur")
@@ -800,7 +808,10 @@ mod tests {
         let store = 0xbd000fe8;
         let p = prove(copy, store, true, false);
         assert_eq!(p.boxed_arguments.len(), 1);
-        assert_eq!(p.action(0x1018, 0), Action::BoxInput("float"));
+        assert_eq!(p.action(0x1018, 0), Action::Drop);
+        assert!(
+            matches!(p.boxed_arguments.get(&0x101c), Some(BoxValue::Parameter(name)) if !name.starts_with("__result_"))
+        );
         for p in [
             prove(copy, store, false, false),
             prove(copy, store, true, true),
@@ -1044,6 +1055,11 @@ mod tests {
         assert_eq!(disjoint.boxed_loads.len(), 1);
         assert_eq!(disjoint.action(0x1010, 0), Action::BoxInput("int"));
         assert_eq!(disjoint.action(0x1024, 0), Action::Keep);
+        // The following STR advances the global MEM id but touches only
+        // the adjacent four bytes. The whole version of the box still reaches it.
+        let adjacent = pair(add, store, 0xb9000ff3, "Int32");
+        assert_eq!(adjacent.boxed_arguments.len(), 2);
+        assert_eq!(adjacent.action(0x1028, 0), Action::Keep);
         let p = pair(add, store, nop, "Int32");
         assert_eq!(p.boxed_arguments.len(), 2);
         assert_eq!(p.action(0x1010, 0), Action::BoxInput("int"));

@@ -20,6 +20,9 @@ fn object_join(args: &[(Option<usize>, Id)], kind: impl Fn(Id) -> Option<bool>) 
     has_ref
 }
 
+mod enums;
+mod places;
+
 struct Groups(Vec<Id>);
 impl Groups {
     fn root(&mut self, mut id: Id) -> Id {
@@ -240,11 +243,18 @@ impl Writer<'_> {
         None
     }
 
-    pub(in crate::emit) fn plan_references(&mut self, nulls: &mut EdgeValues) {
+    pub(in crate::emit) fn plan_references(
+        &mut self,
+        nulls: &mut EdgeValues,
+        guard: bool,
+        protected: bool,
+    ) -> places::Plan {
         let g = self.g;
         if g.uses.len() > 131_072 || g.steps.len() > 16_384 {
-            return;
+            return places::Plan::default();
         }
+        self.plan_enum_reads();
+        let places = places::Plan::new(self, guard, protected);
         let m = self.model;
         let info = |id: Id| {
             let n = self.analysis.ty(id)?;
@@ -385,6 +395,10 @@ impl Writer<'_> {
                 }
                 let Some((root, t)) = check(id) else { continue };
                 let c = proof.entry(root).or_default();
+                if places.reader(i, id) {
+                    c.reader = true;
+                    continue;
+                }
                 match self.reference_reader(i, s, r, t) {
                     Some(strong) => c.reader |= strong,
                     None => c.rejected = true,
@@ -415,6 +429,7 @@ impl Writer<'_> {
                 nulls.insert((pc, phi), "null".into());
             }
         }
+        places
     }
 }
 

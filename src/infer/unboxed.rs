@@ -4,7 +4,7 @@
 use super::*;
 use crate::graph::MEM;
 
-fn guard(ops: &[Step], object: Id, mem: Id) -> Option<Id> {
+pub(crate) fn guard(ops: &[Step], object: Id, mem: Id) -> Option<Id> {
     let [.., klass, expected, a, b, cmp, br] = ops else {
         return None;
     };

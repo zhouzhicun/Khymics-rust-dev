@@ -374,6 +374,9 @@ impl Graph {
             }
         }
         let mut steps = decoded.finish(&mut leaders);
+        if islands.len() == 1 && occupied.len() == 2 && tables.is_empty() {
+            decoded::inline_load(&mut steps, &mut leaders);
+        }
         // finish compacts only the reachable prefix of the leader bitmap.
         let n = leaders[..steps.len()].iter().map(|&b| usize::from(b)).sum();
         let mut blocks: Vec<Block> = Vec::with_capacity(n);
@@ -1045,6 +1048,39 @@ mod tests {
         assert_eq!(g.steps[0].read(1), Some(1));
         assert_eq!(g.steps[1].read(2), g.steps[0].written(2));
         assert_eq!(g.steps[1].read(1), None);
+    }
+
+    #[test]
+    fn a_private_outlined_load_executes_before_its_only_successor() {
+        let build = |entry: u32, back: u32| {
+            // Optional edge into the continuation. Never inline along a
+            // path that bypasses the load.
+            let words = [entry, 0x1400003f, 0x91000400, 0xd65f03c0];
+            Graph::build_with_islands(
+                0x1000,
+                &words
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+                |_| 0,
+                bit(0),
+                |_| false,
+                |pc| match pc {
+                    0x1100 => Some(0xf9400020),
+                    0x1104 => Some(back),
+                    _ => None,
+                },
+            )
+            .unwrap()
+        };
+        let g = build(0xd503201f, 0x17ffffc1);
+        assert_eq!(g.blocks.len(), 1);
+        assert_eq!(g.steps.len(), 6);
+        assert_eq!(g.steps[2].ins.pc, 0x1100);
+        assert_eq!(g.steps[2].read(MEM), Some(Id::from(MEM)));
+        assert_eq!(g.steps[4].read(0), g.steps[2].written(0));
+        assert!(build(0xb4000042, 0x17ffffc1).index.contains_key(&0x1100));
+        assert!(build(0xd503201f, 0x17ffffc2).index.contains_key(&0x1100));
     }
 
     #[test]

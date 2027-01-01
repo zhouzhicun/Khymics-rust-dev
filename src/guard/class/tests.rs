@@ -1042,3 +1042,75 @@ fn typed_call_uses_one_fixed_descriptor_without_hiding_other_reads() {
         assert_eq!(p.retired_phis.contains(&class), expected);
     }
 }
+
+#[test]
+fn class_completion_requires_the_normal_helper_return_and_identical_reload() {
+    for (branch, init, after, reload_slot, expected) in [
+        (0x35000068u32, true, 0xf9400280, Some(0x70), true),
+        (0x34000068, true, 0xf9400280, Some(0x70), false), // reversed test
+        (0x35000068, false, 0xf9400280, Some(0x70), false), // unrelated call
+        (0x35000068, true, 0xf94002a0, Some(0x78), false), // class alias
+        (0x35000068, true, 0xf9400280, None, false),       // object class
+    ] {
+        let g = graph(&[
+            0xf9400280, 0xb940e008, branch, 0x94000030, after, 0xf9405c08, 0xf9400109, 0xaa1303fe,
+            0xd65f03c0,
+        ]);
+        let (fast, slow) = (
+            g.steps[0].written(0).unwrap(),
+            g.steps[4].written(0).unwrap(),
+        );
+        let p = g.blocks[2].phis.iter().find(|p| p.reg == 0).unwrap();
+        let mut f = Facts::default();
+        f.class_slots.insert(fast, 0x70);
+        if let Some(va) = reload_slot {
+            f.class_slots.insert(slow, va);
+        }
+        f.classes.extend([(fast, 7), (slow, 7)]);
+        let check = |f: &Facts, offset, ty| completed_at_join(&g, 2, p, f, ty, offset, |_| init);
+        assert_eq!(check(&f, Some(224), 7), expected, "{}", g.dump());
+        assert!(!check(&f, Some(228), 7));
+        assert!(!check(&f, Some(224), 8));
+        f.classes.remove(&slow);
+        assert!(!check(&f, Some(224), 7));
+    }
+}
+
+#[test]
+fn distant_class_continuation_must_be_reached_by_the_private_arm() {
+    let run = |post, end| {
+        let g = graph(&[
+            0xb40000c1, 0xf9400280, 0xb940e008, 0x35000088, 0x94000030, post, 0xd65f03c0, end,
+            0xd65f03c0,
+        ]);
+        plan(&g, &[(1, 0)], HashMap::new()).heads.contains(&1)
+    };
+    assert!(run(0x14000002, 0xaa1303fe));
+    assert!(!run(0x14000001, 0xaa1303fe));
+    assert!(!run(0x14000002, 0xf9000260));
+}
+
+#[test]
+fn distant_join_accepts_only_identical_register_inputs_on_the_guard_edges() {
+    let g = graph(&[
+        0xb40000e1, 0xf9400280, 0xaa0103f3, 0xb940e008, 0x350000a8, 0x94000030, 0x14000003,
+        0xaa0203f3, 0x14000001, 0xf9000293, 0xaa1503fe, 0xd65f03c0,
+    ]);
+    assert!(
+        plan(&g, &[(1, 0)], HashMap::new()).heads.contains(&1),
+        "{}",
+        g.dump()
+    );
+    let mut g = g;
+    let phi = g
+        .blocks
+        .last_mut()
+        .unwrap()
+        .phis
+        .iter_mut()
+        .find(|p| p.reg == 19)
+        .unwrap();
+    let (_, v) = phi.args.iter_mut().find(|a| a.0 == Some(2)).unwrap();
+    *v = 2;
+    assert!(!plan(&g, &[(1, 0)], HashMap::new()).heads.contains(&1));
+}

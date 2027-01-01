@@ -108,6 +108,9 @@ impl Writer<'_> {
         if value.contains("Native.") || self.vector_defs.contains(&id) {
             return None;
         }
+        if width == 32 && self.place_types.get(&id).is_some_and(|ty| ty == "float") {
+            return Some(value);
+        }
         if let Some((group, _)) = self.parts.get(&id) {
             let (ty, _) = self.aggregates.get(group)?;
             return (self.model.hfa(*ty)?.0 == width).then_some(value);

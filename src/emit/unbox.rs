@@ -1,5 +1,6 @@
 //! UnBoxNullable_internal itself performs no cast check. A managed cast
 //! is sound only on the null and matching-element edges of the caller.
+pub(super) mod checked;
 use super::*;
 use crate::graph::SP;
 

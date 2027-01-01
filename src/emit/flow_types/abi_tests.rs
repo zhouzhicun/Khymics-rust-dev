@@ -252,3 +252,58 @@ fn floating_array_loads_use_the_registered_element_and_return_view() {
         assert!(src.contains(&format!("    {name} __v0_")), "{src}");
     }
 }
+
+#[test]
+fn separate_boxes_keep_the_aggregate_and_float_abi() {
+    let data = fixture(20);
+    let mut m = model(&data, &[0, 1], 3);
+    m.md.methods[0].parameters[1].name = "weight".into();
+    let helper = crate::helpers::Helper::new("il2cpp_value_box", 2, true);
+    m.helpers.insert(0x4100, helper);
+    let prove = |pair, offset: u32, kind, conflict: bool| {
+        let (g, _) = analyze(
+            &m,
+            &[
+                0xd10083ff,
+                0x4ea21c48, // reserve 32 bytes and preserve S2
+                0xf9400280,
+                pair,
+                0x910023e1,
+                0x9400003b, // +8, box the two field parameter
+                0xf94002a0,
+                0xbd0003e8 | (offset << 8),
+                0x910003e1 | (offset << 10),
+                0x94000037,
+                0x910083ff,
+                RET,
+            ],
+        );
+        let mut facts = Facts::default();
+        for (at, ty, va) in [(2, 0, 0x710), (6, kind, 0x718)] {
+            let id = g.steps[at].written(0).unwrap();
+            facts.class_slots.insert(id, va);
+            facts.classes.insert(id, ty);
+        }
+        if conflict {
+            facts
+                .default_classes
+                .push((g.steps[2].written(0).unwrap(), None, "Single"));
+        }
+        let a = Analysis::new(&g, &m, 0, &facts);
+        crate::stack::Plan::for_method(&g, |_| Some(0), Some((&m, &a)), Some(&facts), Some(0))
+    };
+    let ok = prove(0x2d0107e0, 16, 1, false);
+    assert_eq!(ok.boxed_arguments.len(), 2);
+    for (pc, n) in [(0x400c, 0), (0x400c, 1), (0x401c, 0)] {
+        assert_eq!(ok.action(pc, n), crate::stack::Action::Drop);
+    }
+    for p in [
+        prove(0x2d0103e1, 16, 1, false),
+        prove(0x2d0107e0, 12, 1, false),
+        prove(0x2d0107e0, 16, 3, false),
+        prove(0x2d0107e0, 16, 1, true),
+    ] {
+        assert!(p.boxed_arguments.is_empty());
+        assert_eq!(p.action(0x400c, 0), crate::stack::Action::Keep);
+    }
+}

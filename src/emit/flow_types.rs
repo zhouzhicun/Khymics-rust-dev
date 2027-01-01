@@ -260,9 +260,12 @@ impl MemoryTypes<'_, '_> {
             m.info(f.ty as u32)?
         } else {
             match a.access(m, s, n, bytes) {
-                Some(Access::Member(_, f) | Access::Static(_, f) | Access::Nested(_, _, f)) => {
-                    m.info(f.ty as u32)?
-                }
+                Some(
+                    Access::Selected { first: f, .. }
+                    | Access::Member(_, f)
+                    | Access::Static(_, f)
+                    | Access::Nested(_, _, f),
+                ) => m.info(f.ty as u32)?,
                 // Array.Length is Int32 and has no field TypeIndex.
                 Some(Access::Length(_))
                     if s.ins.op == Op::Load && bytes == 4 && operand.starts_with('w') =>

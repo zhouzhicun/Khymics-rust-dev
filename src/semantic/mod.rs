@@ -3,6 +3,7 @@
 //! Keep machine identities so unclaimed uses and effects stay observable.
 mod class_call;
 pub(crate) use class_call::{ClassCall, ClassOp, Metadata};
+pub(crate) mod memory;
 mod primitive;
 pub(crate) use primitive::Primitive;
 

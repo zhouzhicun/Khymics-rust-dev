@@ -466,8 +466,12 @@ impl Scan {
         let duplicate = site.load(g) && count == 2 && site.reg(g) == (Site { n: 1, ..site }).reg(g);
         for (n, name) in ins.operands.iter().take(count).enumerate() {
             let site = Site { n, ..site };
-            let begin = start + width * n as i64;
-            let end = begin + width;
+            let Some(place) = crate::semantic::memory::Address::frame(start).lane(width, n) else {
+                self.invalid = true;
+                return;
+            };
+            let begin = place.address.offset;
+            let end = place.end;
             let view = name.as_bytes()[0];
             let slot = self.slots.entry(begin).or_insert_with(|| Slot {
                 end,

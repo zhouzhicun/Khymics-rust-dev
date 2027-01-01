@@ -1,6 +1,7 @@
 //! Recognize a private fast path around IL2CPP metadata publication.
 //! Detection runs after call input refinement and does not change the graph.
 pub(crate) mod class;
+mod publication;
 pub(crate) mod strings;
 use crate::{
     arm64::Flow,
@@ -66,6 +67,7 @@ fn page(s: &Step) -> Option<(Id, u64)> {
 }
 
 struct Interior<'a> {
+    ones: std::cell::OnceCell<std::collections::HashSet<Id>>,
     pages: std::cell::OnceCell<std::collections::HashMap<Id, u64>>,
     classes: &'a class::Initializers,
     independent: &'a dyn Fn(&Step) -> bool,
@@ -174,6 +176,7 @@ pub(crate) fn interior(
         return result;
     }
     let proof = Interior {
+        ones: Default::default(),
         pages: Default::default(),
         classes,
         independent: &|s| {
@@ -226,7 +229,15 @@ fn recognize_at(
         return None;
     };
     if (index == 0 && !head.preds.is_empty())
-        || (index > 0 && join.preds.len() != 2)
+        || (index > 0
+            && join.preds.len() != 2
+            && (interior.is_none()
+                || join.preds.len() < 3
+                || join.phis.iter().any(|p| p.reg != MEM)
+                || !join
+                    .preds
+                    .iter()
+                    .all(|&p| p <= index + 1 && g.blocks[p].edges.contains(&join.start))))
         || head.edges != [join.start, init.start]
         || init.preds != [index]
         || init.edges != [join.start]
@@ -293,16 +304,27 @@ fn recognize_at(
     if body.last()?.ins.flow == Flow::Jump(join.start) {
         body = &body[..body.len() - 1];
     }
-    let [calls @ .., one, store] = body else {
-        return None;
+    let (value, prefix_calls) =
+        publication::pending(g, body, addr, va, index > 0 && interior.is_some())?;
+    let (one, earlier) = prefix_calls.split_last()?;
+    let calls = if one.ins.word & 0x7fff_ffe0 == 0x5280_0020 && single_use(g, one) == Some(value) {
+        earlier
+    } else {
+        // The same preserved register can publish many guards. Its
+        // definition stays in place. The SSA id excludes a clobber on any
+        // incoming edge as well as a caller-saved register after the helper.
+        let known = interior?.ones.get_or_init(|| {
+            g.steps
+                .iter()
+                .filter(|s| s.ins.word & 0x7fff_ffe0 == 0x5280_0020)
+                .filter_map(|s| s.written((s.ins.word & 31) as u8))
+                .collect()
+        });
+        if !known.contains(&value) {
+            return None;
+        }
+        prefix_calls
     };
-    if store.ins.mnemonic != "strb"
-        || byte_address(store)? != addr
-        || one.ins.word & 0x7fff_ffe0 != 0x5280_0020
-        || store.read(reg(store.ins.operands.first()?)?)? != single_use(g, one)?
-    {
-        return None;
-    }
     let calls = if index > 0 && join.phis.iter().any(|p| p.reg != MEM) {
         private_reload(g, facts, interior?.classes, index, calls)?
     } else {
@@ -514,6 +536,7 @@ mod tests {
     }
     fn nested(g: &Graph, f: &Facts, c: &class::Initializers, store: bool) -> Option<Guard> {
         let proof = Interior {
+            ones: Default::default(),
             pages: Default::default(),
             classes: c,
             independent: &|s| store && s.ins.mnemonic == "str",
@@ -527,6 +550,65 @@ mod tests {
             |va| va == 0x4000 + 0x2a8,
             Some(&proof),
         )
+    }
+
+    #[test]
+    fn publication_page_may_be_rebuilt_from_the_same_immediate_only() {
+        let valid = |a, b, store| {
+            let seq = [
+                0xb4000040, 0xd65f03c0, WORDS[0], WORDS[1], WORDS[2], 0x370000e8, WORDS[4],
+                WORDS[5], WORDS[6], a, b, store, WORDS[9], WORDS[10],
+            ];
+            let (g, mut f) = fixture(&seq, 0);
+            f.fixed_slot_addresses.extend(f.slots.keys());
+            nested(&g, &f, &Default::default(), false).is_some()
+        };
+        let page = 0x90000009; // adrp x9, same page
+        let store = 0x390aa128; // strb w8,[x9,#680]
+        assert!(valid(WORDS[7], page, store));
+        assert!(valid(page, WORDS[7], store));
+        assert!(!valid(WORDS[7], 0xb0000009, store));
+        assert!(!valid(WORDS[7], page, store + 1024));
+        assert!(!valid(WORDS[7], page, store + 1));
+        assert!(!valid(0x52800048, page, store));
+    }
+
+    #[test]
+    fn publication_may_share_a_continuation_only_with_memory_phis() {
+        let mut seq = vec![0xb4000040, 0x1400000a];
+        seq.extend(WORDS);
+        seq[4] = 0xd503201f; // No private LR save escaping on the other edge.
+        let run = |ret| {
+            let (g, mut f) = fixture(&seq, ret);
+            assert_eq!(g.blocks[4].preds.len(), 3);
+            f.fixed_slot_addresses.extend(f.slots.keys());
+            nested(&g, &f, &Default::default(), false)
+        };
+        assert!(run(0).is_some());
+        assert!(run(1).is_none());
+    }
+
+    #[test]
+    fn external_done_byte_requires_the_exact_reaching_definition() {
+        let run = |value, store| {
+            let seq = [
+                WORDS[0], value, 0xb4000041, 0xd65f03c0, WORDS[1], WORDS[2], 0x370000a8, WORDS[4],
+                WORDS[5], WORDS[6], store, WORDS[9], WORDS[10],
+            ];
+            let (g, mut f) = fixture(&seq, 0);
+            f.fixed_slot_addresses.extend(f.slots.keys());
+            nested(&g, &f, &Default::default(), false)
+        };
+        // MOV W22,#1 in the common predecessor. STRB W22,[X20,#680].
+        assert!(run(0x52800036, 0x390aa296).is_some());
+        for (value, store) in [
+            (0x52800056, 0x390aa296),
+            (0x52800036, 0x390aa297),
+            (0x52800028, 0x390aa288),
+            (0x52800036, 0x390aa696),
+        ] {
+            assert!(run(value, store).is_none());
+        }
     }
 
     #[test]

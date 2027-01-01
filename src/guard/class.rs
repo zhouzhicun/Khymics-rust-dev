@@ -736,6 +736,63 @@ fn flag(
     None
 }
 
+// A phi is a usable proof of cctor completion only when every path
+// entering the join saw the success flag or returned normally from the
+// matching helper and reloaded the same fixed class slot. Keep the proof
+// local to that SSA value. Do not mark an entire type as initialized.
+pub(crate) fn completed_at_join(
+    g: &Graph,
+    join: usize,
+    phi: &crate::graph::Phi,
+    facts: &Facts,
+    ty: i32,
+    offset: Option<i64>,
+    init: impl Fn(u64) -> bool,
+) -> bool {
+    let Some(i) = join.checked_sub(2) else {
+        return false;
+    };
+    let [head, arm, end, ..] = &g.blocks[i..] else {
+        return false;
+    };
+    if end.preds.len() != 2
+        || phi.args.len() != 2
+        || head.ops.is_empty()
+        || head.edges != [end.start, arm.start]
+        || arm.preds != [i]
+        || arm.edges != [end.start]
+        || !arm.phis.is_empty()
+        || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(end.start)
+    {
+        return false;
+    }
+    let arg = |index| {
+        phi.args
+            .iter()
+            .find(|(pred, _)| *pred == Some(index))
+            .map(|p| p.1)
+    };
+    let (Some(fast), Some(slow), Some(offset)) = (arg(i), arg(i + 1), offset) else {
+        return false;
+    };
+    if facts
+        .class_slots
+        .get(&fast)
+        .is_none_or(|slot| facts.class_slots.get(&slow) != Some(slot))
+        || facts.classes.get(&fast) != Some(&ty)
+        || facts.classes.get(&slow) != Some(&ty)
+    {
+        return false;
+    }
+    let [call, load] = &g.steps[arm.ops.clone()] else {
+        return false;
+    };
+    matches!(call.ins.flow,Flow::Call(pc) if init(pc))
+        && call.read(0) == Some(fast)
+        && pointer(load).is_some_and(|(dst, _, _)| dst == slow)
+        && flag(g, i, offset, facts, &|_, _| false).is_some_and(|(_, klass, _, _)| klass == fast)
+}
+
 fn recognize(
     g: &Graph,
     facts: &Facts,
@@ -813,13 +870,30 @@ fn scan(
         let [head, arm, join, ..] = &g.blocks[i..] else {
             continue;
         };
-        if head.edges != [join.start, arm.start]
-            || arm.edges.last() != Some(&join.start)
+        // A cold arm may end in B to a later, shared continuation.
+        // The regular reload proof assumes an adjacent join. For a
+        // distant target accept only a private helper and a direct B,
+        // requiring identical register inputs on the two edges.
+        let Some(&target) = head.edges.first() else {
+            continue;
+        };
+        let distant = target != join.start;
+        if head.edges != [target, arm.start]
+            || arm.edges.last() != Some(&target)
             || arm.preds != [i]
             || !arm.phis.is_empty()
             || !(1..=6).contains(&arm.ops.len())
             || head.ops.is_empty()
-            || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(join.start)
+            || g.steps[head.ops.end - 1].ins.flow != Flow::Conditional(target)
+            || distant
+                && (target < join.start
+                    || arm.edges != [target]
+                    || g.index.get(&target).is_none_or(|&j| {
+                        g.blocks[j].phis.iter().any(|p| {
+                            let arg = |b| p.args.iter().find(|a| a.0 == Some(b)).map(|a| a.1);
+                            p.reg != MEM && (arg(i).is_none() || arg(i) != arg(i + 1))
+                        })
+                    }))
         {
             continue;
         }
@@ -860,7 +934,14 @@ fn scan(
         {
             continue;
         }
-        if cycle.is_none() && arm.edges == [join.start] && a.private_reloads(g, i, slot, reload) {
+        if distant {
+            if cycle.is_some() || !matches!(reload, [b] if b.ins.flow == Flow::Jump(target)) {
+                continue;
+            }
+        } else if cycle.is_none()
+            && arm.edges == [join.start]
+            && a.private_reloads(g, i, slot, reload)
+        {
             // The reverse walk has already charged all incoming values.
             // Multiple retired joins also remove parallel copies on both
             // edges, just as a managed reload removes its fast-edge copy.

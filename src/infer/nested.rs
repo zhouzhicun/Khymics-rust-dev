@@ -180,15 +180,20 @@ fn one_container_rejects_overlaps_gaps_and_unknown_storage() {
     assert!(container(&[a], i64::MAX, 4).is_none());
 }
 
+pub(super) struct ClassOrigin {
+    ty: i32,
+    initialized: bool,
+}
+
 impl Analysis {
     // A class initialization guard may reload the same type on one edge.
     // Every incoming value must have an exact metadata origin. The normal
     // class tag also accepts runtime objects of a derived type.
-    pub(super) fn track_static_joins(&mut self, g: &Graph, facts: &Facts) {
+    pub(super) fn track_static_joins(&mut self, g: &Graph, m: &Model<'_>, facts: &Facts) {
         if facts.classes.is_empty() {
             return;
         }
-        for b in &g.blocks {
+        for (block, b) in g.blocks.iter().enumerate() {
             for p in &b.phis {
                 let Some(ty) = self.class(p.id) else {
                     continue;
@@ -200,11 +205,29 @@ impl Analysis {
                             && facts
                                 .classes
                                 .get(&id)
-                                .or_else(|| self.static_joins.get(&id))
+                                .or_else(|| self.static_joins.get(&id).map(|c| &c.ty))
                                 == Some(&ty)
                     })
                 {
-                    self.static_joins.insert(p.id, ty);
+                    let initialized = crate::guard::class::completed_at_join(
+                        g,
+                        block,
+                        p,
+                        facts,
+                        ty,
+                        m.class_init_offset,
+                        |pc| {
+                            m.helpers.get(&pc).is_some_and(|h| {
+                                *h == crate::helpers::Helper::new(
+                                    "il2cpp_runtime_class_init",
+                                    1,
+                                    false,
+                                )
+                            }) && m.unique(pc).is_none()
+                        },
+                    );
+                    self.static_joins
+                        .insert(p.id, ClassOrigin { ty, initialized });
                 }
             }
         }
@@ -221,7 +244,7 @@ impl Analysis {
         caller: u32,
         facts: &Facts,
     ) -> Option<(u32, usize, Field)> {
-        if s.ins.op != Op::Load
+        if !matches!(s.ins.op, Op::Load | Op::Store)
             || !matches!(bytes, 4 | 8)
             || !s.ins.operands.get(n)?.starts_with(['s', 'd'])
         {
@@ -232,6 +255,7 @@ impl Analysis {
             return None;
         };
         let slot = self.loads.get(&a.root)?;
+        let join = self.static_joins.get(&slot.root);
         if a.index.is_some()
             || a.offset < 0
             || slot.index.is_some()
@@ -239,7 +263,7 @@ impl Analysis {
             || facts
                 .classes
                 .get(&slot.root)
-                .or_else(|| self.static_joins.get(&slot.root))
+                .or_else(|| join.map(|c| &c.ty))
                 != Some(&ty)
         {
             return None;
@@ -249,10 +273,11 @@ impl Analysis {
         let d = m.md.types.get(owner as usize)?;
         if !matches!(info.kind, 0x11 | 0x12)
             || info.by_ref
-            || d.declaring_type >= 0
             || d.generic_container >= 0
-            || d.flags & 0x100030 != 0x100000
-            || (owner != caller && d.flags & 7 != 1)
+            || d.flags & 0x30 != 0
+            || d.flags & 0x100000 == 0 && !join.is_some_and(|c| c.initialized)
+            || d.declaring_type >= 0 && m.closed_type(d.byval_type).is_none()
+            || d.declaring_type < 0 && owner != caller && d.flags & 7 != 1
         {
             return None;
         }
@@ -283,6 +308,7 @@ impl Analysis {
             || leaf.width != bytes
             || scalar.attributes & 7 != 6
             || scalar.by_ref
+            || s.ins.op == Op::Store && (attr | scalar.attributes) & 0x20 != 0
             || !matches!((scalar.kind, bytes), (12, 4) | (13, 8))
         {
             return None;
