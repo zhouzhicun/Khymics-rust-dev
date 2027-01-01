@@ -16,6 +16,7 @@ pub(crate) struct MethodBody<'a> {
 }
 
 mod float_record;
+mod source_names;
 type Hfa = (u8, u8);
 
 #[derive(Default)]
@@ -238,6 +239,7 @@ pub struct Model<'a> {
     pub(crate) fields: Vec<OnceLock<Vec<crate::infer::Field>>>,
     pub(crate) instantiated_fields: TypeCache<crate::layout::FieldCache>,
     pub(crate) constructed_types: OnceLock<crate::layout::Constructed>,
+    pub(crate) split_q_words: bool,
     pub(crate) unity_math: OnceLock<Option<crate::emit::math::Unity>>,
     pub(crate) binary_operators: OnceLock<Vec<usize>>,
     pub(crate) fully_shared_methods: Vec<(u16, u16)>,
@@ -663,6 +665,7 @@ impl<'a> Model<'a> {
         Ok(Self {
             hfas: (0..md.types.len()).map(|_| OnceLock::new()).collect(),
             pair_sizes: TypeCache::new(cached_types),
+            split_q_words: source_names::legacy_vectors(&md),
             type_ids: OnceLock::new(),
             byref_types: OnceLock::new(),
             constructed_types: OnceLock::new(),
@@ -1298,6 +1301,14 @@ impl<'a> Model<'a> {
         }
         for p in &m.parameters {
             let t = self.info(p.type_index as u32)?;
+            // Closed generic classes still travel as one reference.
+            // Never use this fact for a generic value type or VAR.
+            if t.kind == 0x15
+                && crate::infer::reference(self, t)
+                && crate::layout::closed_element(self, t)
+            {
+                continue;
+            }
             if !t.by_ref
                 && matches!(t.kind, 0x11 | 0x13 | 0x15 | 0x1e)
                 && self.hfa_info(t).is_none()

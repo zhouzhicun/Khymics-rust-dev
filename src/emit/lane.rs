@@ -2,7 +2,13 @@
 //! at another width, a call or a whole-vector store still sees the raw word.
 use super::*;
 
-fn projection(name: &str, word: u8, kind: &str, index: u8) -> Option<String> {
+pub(super) fn projection(
+    name: &str,
+    word: u8,
+    kind: &str,
+    index: u8,
+    split: bool,
+) -> Option<String> {
     let raw = match word {
         128 => "global::System.UInt128",
         64 => "ulong",
@@ -16,13 +22,22 @@ fn projection(name: &str, word: u8, kind: &str, index: u8) -> Option<String> {
     if index >= word / width {
         return None;
     }
-    let shift = if index == 0 {
+    let (bits, offset) = if word == 128 && split {
+        let part = 1 + index * width / 64;
+        (
+            format!("(((ulong, ulong)){name}).Item{part}"),
+            index * width % 64,
+        )
+    } else {
+        (format!("({raw}){name}"), index * width)
+    };
+    let shift = if offset == 0 {
         String::new()
     } else {
-        format!(" >> {}", index * width)
+        format!(" >> {offset}")
     };
     Some(format!(
-        "global::System.BitConverter.{conv}(unchecked(({ty})(({raw}){name}{shift})))"
+        "global::System.BitConverter.{conv}(unchecked(({ty})({bits}{shift})))"
     ))
 }
 
@@ -45,7 +60,7 @@ impl Writer<'_> {
         if self.values.get(id as usize)? != &name {
             return None;
         }
-        projection(&name, bits, kind, index)
+        projection(&name, bits, kind, index, self.model.split_q_words)
     }
 
     pub(super) fn fp_element(&self, s: &Step, r: Reg, kind: &str, index: u8) -> Option<String> {
@@ -81,17 +96,24 @@ mod tests {
     fn vector_projection_is_bounded_and_bitwise() {
         for (word, kind, width) in [(128, "s", 32), (128, "d", 64), (64, "s", 32)] {
             for i in 0..word / width {
-                let expr = projection("value", word, kind, i).unwrap();
+                let expr = projection("value", word, kind, i, false).unwrap();
                 assert!(expr.contains("BitsTo") && expr.contains("unchecked"));
                 if i > 0 {
                     assert!(expr.contains(&format!(" >> {}", i * width)))
                 }
                 assert_eq!(expr.matches("value").count(), 1);
+                if word == 128 {
+                    let v = projection("Read()", word, kind, i, true).unwrap();
+                    assert!(v.contains(&format!(".Item{}", 1 + i * width / 64)), "{v}");
+                    assert_eq!(v.contains(" >> 32"), i * width % 64 == 32);
+                    assert_eq!(v.matches("Read()").count(), 1);
+                    assert!(!v.contains("UInt128"));
+                }
             }
-            assert!(projection("word", word, kind, word / width).is_none());
+            assert!(projection("word", word, kind, word / width, false).is_none());
         }
-        assert!(projection("word", 32, "s", 0).is_none());
-        assert!(projection("word", 128, "h", 0).is_none());
+        assert!(projection("word", 32, "s", 0, false).is_none());
+        assert!(projection("word", 128, "h", 0, false).is_none());
     }
 
     #[test]

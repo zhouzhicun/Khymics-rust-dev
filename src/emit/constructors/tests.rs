@@ -186,7 +186,7 @@ fn inlined_int_constructor_matches_parent_and_one_exact_store() {
     let m = with_int(&data);
     let text = source(&m, &ZERO_SITE, true);
     assert!(
-        text.contains(" = new Example(0);")
+        text.contains(" = new global::Ns.Example(0);")
             && !text.contains("Native.Constructor")
             && !text.contains(".Field ="),
         "{text}"
@@ -357,9 +357,7 @@ fn implicit_empty_parent_keeps_field_initializers_in_place() {
     assert!(run(0xd65f03c0, 0xaa0203e0, 0x1400002e).contains("Native.Constructor"));
 }
 
-#[test]
-fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
-    use crate::metadata::Parameter;
+pub(in crate::emit) fn delegate_image() -> Inputs {
     let mut data = image(THUNK);
     let mut put = |at: usize, v: u64| data.elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put(0x550, 5);
@@ -372,7 +370,12 @@ fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
         put(addr, def);
         put(addr + 8, if slot == 15 { 0x180000 } else { 0x120000 });
     }
-    let mut m = model(&data);
+    data
+}
+
+pub(in crate::emit) fn delegate_model(data: &Inputs) -> Model<'_> {
+    use crate::metadata::Parameter;
+    let mut m = model(data);
     m.md.types[0].method_start = 0;
     m.md.types[0].method_count = 1;
     m.md.types[0].bitfield = 0;
@@ -408,6 +411,13 @@ fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
             token: 0,
         })
         .collect();
+    m
+}
+
+#[test]
+fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
+    let data = delegate_image();
+    let mut m = delegate_model(&data);
     // Preserve this in X19, allocate, bind callback in X2, invoke .ctor.
     let render = |m: &Model<'_>, stable: bool, rx: u32| {
         let words = [
@@ -430,7 +440,10 @@ fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
     let this = 0xaa1303e1;
     let null = 0xaa1f03e1;
     let code = render(&m, true, this);
-    assert!(code.contains("new Action(this.Callback)"), "{code}");
+    assert!(
+        code.contains("new global::System.Action(this.Callback)"),
+        "{code}"
+    );
     assert!(render(&m, false, this).contains("Native.Method"));
     assert!(render(&m, true, null).contains("Native.Method"));
     m.md.methods[0].flags |= 0x40;
@@ -438,7 +451,10 @@ fn method_group_needs_exact_invoke_and_single_stable_methoddef() {
     m.md.methods[0].flags = 0x11;
     assert!(render(&m, true, this).contains("Native.Method"));
     let code = render(&m, true, null);
-    assert!(code.contains("new Action(Example.Callback)"), "{code}");
+    assert!(
+        code.contains("new global::System.Action(Example.Callback)"),
+        "{code}"
+    );
     m.md.methods[2].return_type = 19;
     assert!(render(&m, true, null).contains("Native.Method"));
     m.md.methods[2].return_type = 17;
@@ -688,18 +704,18 @@ fn two_stage_initializer_requires_the_same_private_call_result_and_object() {
     ];
     let src = source(&m, &site, true);
     assert!(
-        src.contains("new Example(-2)")
+        src.contains("new global::Ns.Example(-2)")
             && !src.contains("Read()")
             && !src.contains("Native.Constructor"),
         "{src}"
     );
     let mut shifted = site;
     shifted[6] = 0x52a00028; // movz w8, #1, lsl #16
-    assert!(source(&m, &shifted, true).contains("new Example(65536)"));
+    assert!(source(&m, &shifted, true).contains("new global::Ns.Example(65536)"));
     let mut zero = site;
     zero[6] = 0xd503201f;
     zero[8] = 0xb900127f;
-    assert!(source(&m, &zero, true).contains("new Example(0)"));
+    assert!(source(&m, &zero, true).contains("new global::Ns.Example(0)"));
     for (at, word) in [
         (6, 0x2a0103e8),  // source unknown
         (7, 0xaa0203e0),  // non-null context
@@ -858,14 +874,14 @@ fn reference_constructor_needs_the_same_argument_field_and_barrier() {
     let m = with_reference(&data);
     let text = source(&m, &REFERENCE_SITE, true);
     assert!(
-        text.contains("new Example((Example)(object)arg)")
+        text.contains("new global::Ns.Example((Example)(object)arg)")
             && !text.contains("Native.Constructor")
             && !text.contains(".Field ="),
         "{text}"
     );
     let mut reordered = REFERENCE_SITE;
     reordered.swap(7, 8);
-    assert!(source(&m, &reordered, true).contains("new Example((Example)(object)arg)"));
+    assert!(source(&m, &reordered, true).contains("new global::Ns.Example((Example)(object)arg)"));
     for (pos, word) in [
         (1, 0xaa0203f3),
         (4, 0xaa0203e1),
@@ -950,14 +966,17 @@ fn an_inlined_reference_forwarder_must_copy_all_arguments_and_clear_context() {
     let m = make(&data);
     let valid = source(&m, &site, true);
     assert!(
-        valid.contains("new Example((Example)(object)arg)")
+        valid.contains("new global::Ns.Example((Example)(object)arg)")
             && !valid.contains("Native.Constructor"),
         "{valid}"
     );
     let mut null = site;
     null[4] = THUNK[0];
     let src = source(&m, &null, true);
-    assert!(src.contains("new Example((Example)null)"), "{src}");
+    assert!(
+        src.contains("new global::Ns.Example((Example)null)"),
+        "{src}"
+    );
     for (at, w) in [
         (1, 0xaa0203f3),
         (4, 0x2a1303e1),
@@ -986,7 +1005,10 @@ fn an_inlined_reference_forwarder_must_copy_all_arguments_and_clear_context() {
     hierarchy.md.types[1].byval_type = 15;
     hierarchy.md.methods[1].parameters[0].type_index = 15;
     let up = source(&hierarchy, &site, true);
-    assert!(up.contains("new Example((Example)(object)arg)"), "{up}");
+    assert!(
+        up.contains("new global::Ns.Example((Example)(object)arg)"),
+        "{up}"
+    );
     hierarchy.md.methods[1].parameters[0].type_index = 16;
     hierarchy.md.methods[0].parameters[0].type_index = 15;
     assert!(source(&hierarchy, &site, true).contains("Native.Allocate"));
@@ -1056,7 +1078,7 @@ fn scheduled_capture_read_needs_a_proven_receiver_and_unpublished_destination() 
     ];
     let good = source(&m, &site, true);
     assert!(
-        good.contains("new Example(0)")
+        good.contains("new global::Ns.Example(0)")
             && good.contains("this.Capture")
             && !good.contains("Native.Constructor"),
         "{good}"
@@ -1095,7 +1117,7 @@ fn inline_bool_requires_a_canonical_literal_and_the_exact_byte_store() {
         let text = source(&m, words, true);
         if let Some(value) = want {
             assert!(
-                text.contains(&format!(" = new Example({value});"))
+                text.contains(&format!(" = new global::Ns.Example({value});"))
                     && !text.contains(".Field =")
                     && !text.contains("Native.Constructor")
                     && !text.contains("Native.Allocate"),
@@ -1163,7 +1185,7 @@ fn inline_bool_crosses_a_fixed_class_slot_only_after_a_proven_empty_base() {
         crate::emit::render(&m, &g, 0, f, a).unwrap().0
     };
     let text = run(true, true);
-    assert!(text.contains("new Example(false)"), "{text}");
+    assert!(text.contains("new global::Ns.Example(false)"), "{text}");
     assert!(run(false, true).contains("Native.Constructor"));
     assert!(run(true, false).contains("Native.Constructor"));
 }
@@ -1254,9 +1276,9 @@ fn direct_ctor_preserves_a_private_float_literal_spill() {
         );
     }
     assert!(
-        text.contains(" = new Example(0.75F);")
+        text.contains(" = new global::Ns.Example(0.75F);")
             && text.contains("__stack0 = 0.75F;")
-            && text.find("__stack0 = ") < text.find(" = new Example(")
+            && text.find("__stack0 = ") < text.find(" = new global::Ns.Example(")
             && !text.contains("Native.Constructor"),
         "{text}"
     );

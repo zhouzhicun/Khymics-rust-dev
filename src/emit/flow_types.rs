@@ -126,14 +126,18 @@ fn scalar_expression(step: &Step) -> Option<(Id, u8)> {
     let a = &step.ins.operands;
     let dest = a.first()?;
     let kind = channel(dest);
+    let mut operands = &a[1..];
     match (step.ins.mnemonic.as_str(), kind, a.len()) {
+        ("fcsel", SINGLE | DOUBLE, 4) if step.ins.condition.is_some() => operands = &a[1..3],
+        ("fmin" | "fmax" | "fminnm" | "fmaxnm", SINGLE | DOUBLE, 3)
+        | ("fmadd" | "fmsub" | "fnmadd" | "fnmsub", SINGLE | DOUBLE, 4) => {}
         ("mov" | "movz" | "neg", INT, 2)
         | ("add" | "sub" | "mul", INT, 3)
         | ("fmov" | "fneg" | "fabs" | "fsqrt", SINGLE | DOUBLE, 2)
         | ("fadd" | "fsub" | "fmul" | "fdiv", SINGLE | DOUBLE, 3) => {}
         _ => return None,
     }
-    for v in &a[1..] {
+    for v in operands {
         if reg(v).is_some() {
             if channel(v) != kind {
                 return None;
@@ -147,6 +151,15 @@ fn scalar_expression(step: &Step) -> Option<(Id, u8)> {
     Some((step.written(reg(dest)?)?, kind))
 }
 
+fn vector_copy(s: &Step) -> Option<(Id, Id)> {
+    let word = s.ins.word;
+    let src = ((word >> 5) & 31) as Reg;
+    if word & 0xffe0fc00 != 0x4ea01c00 || (word >> 16) & 31 != u32::from(src) {
+        return None;
+    }
+    Some((s.written(V0 + (word & 31) as Reg)?, s.read(V0 + src)?))
+}
+
 pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis) -> Types {
     // Bound temporary storage even for graphs with many call-clobbered ids.
     if g.uses.len() > 262_144
@@ -154,6 +167,7 @@ pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis)
             .blocks
             .iter()
             .any(|b| b.phis.iter().any(|p| p.reg < FLAGS))
+            && !(g.steps.len() <= 1024 && g.steps.iter().any(|s| s.ins.op == Op::Float))
     {
         return Types::default();
     }
@@ -181,6 +195,14 @@ pub(super) fn plan(g: &Graph, m: &Model<'_>, method: usize, analysis: &Analysis)
     }
     for s in &g.steps {
         let inputs = s.inputs.iter().copied().filter(|(r, _)| *r < FLAGS);
+        // MOV Vd.16B,Vn.16B copies every lane. It supplies no type on
+        // its own, so a conflicting D/S use or a missing producer still
+        // invalidates the entire equivalence class.
+        if let Some((dst, src)) = vector_copy(s) {
+            classes.define(dst, 0, false);
+            classes.link(dst, src);
+            continue;
+        }
         if let Some((dest, k)) = scalar_expression(s) {
             classes.define(dest, k, k != INT);
             for (_, id) in inputs {

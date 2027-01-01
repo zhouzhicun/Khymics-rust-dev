@@ -328,7 +328,7 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let ty = m.ty(f.type_index);
+                let ty = m.construction_type(f.type_index);
                 if self.constructed.contains(&id)
                     && (value == format!("new {ty}()")
                         || self
@@ -372,8 +372,15 @@ impl Writer<'_> {
                 // Accept only a single freshly constructed reference used
                 // immediately by its own store, never a parameter or alias.
                 let id = lhs.strip_prefix("__x0_")?.parse::<Id>().ok()?;
-                if self.values.get(id as usize)? != lhs
-                    || declarations.next()?.trim() != format!("dynamic {lhs};")
+                if self.values.get(id as usize)? != lhs {
+                    return None;
+                }
+                let declared = declarations
+                    .next()?
+                    .trim()
+                    .strip_suffix(&format!(" {lhs};"))?;
+                if declared != "dynamic"
+                    && declared != self.result_name(m.info(self.analysis.ty(id)? as u32)?)?
                 {
                     return None;
                 }

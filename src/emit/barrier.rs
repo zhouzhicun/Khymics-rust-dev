@@ -176,7 +176,15 @@ impl Writer<'_> {
             .iter()
             .rev()
             .take(16)
-            .filter(|s| !(s.ins.mnemonic == "nop" || tail && self.private_restore(s)));
+            .filter(|s| {
+                // Scheduling a fixed metadata address does not change the
+                // class or storage. Leave the computation and all its uses
+                // in place. Ordinary and mutable loads still stop matching.
+                !(matches!(s.ins.mnemonic.as_str(), "nop" | "adrp")
+                    || tail && self.private_restore(s)
+                    || pointer(s)
+                        .is_some_and(|(id, _, _)| self.facts.fixed_slot_addresses.contains(&id)))
+            });
         let last = ops.next()?;
         let (load, expected, delta) =
             if last.ins.word & 0xffc0_0000 == 0x9100_0000 && last.written(0) == Some(slot) {
@@ -752,6 +760,8 @@ mod tests {
             src.contains("Example.Field =") && !src.contains(DIRTY.name),
             "{src}"
         );
+        let scheduled = run(&[0x9000000a, 0xf943c128, 0xf9405d00, ADD], true, false);
+        assert!(!scheduled.contains(DIRTY.name), "{scheduled}");
         for seq in [
             &[0xf943c528, 0xf9405d00, ADD][..],         // other slot
             &[0xf943c128, 0xf9406100, ADD],             // different class member

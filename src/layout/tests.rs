@@ -1481,7 +1481,7 @@ fn direct_enum_argument_requires_the_registered_underlying_field() {
         .insert(0x1100, crate::model::AddressMethods::Single(0));
     let call = |m: &Model<'_>, op| pair_source(m, &[op, 0x9400003f, 0xd65f03c0]);
     let small = call(&m, 0x52800080);
-    assert!(small.contains(".Select((Mode)4)"), "{small}");
+    assert!(small.contains(".Select((global::Ns.Mode)4)"), "{small}");
     m.md.fields[0].name = "mask".into();
     assert!(call(&m, 0x52800080).contains(".Select(4)"));
 }

@@ -21,16 +21,41 @@ temp = r'\b__(?:(?:x\d+|v\d+|sp|nzcv)_\d+|result_[0-9A-F]+|stack\d+)\b'
 component = r'@?(?!\d)\w+(?:\.@?(?!\d)\w+)*'
 tuple_local = re.compile(r'^[ \t]*\(' + component + r'(?:, ' + component +
                          r'){1,3}\) (__[xv]\d+_\d+);$', re.M)
-# A field loaded for boxing can be a primitive snapshot. Match only a
-# complete declaration, never a return statement or a use in a cast.
-primitive_local = re.compile(
-    r'^[ \t]*(?:bool|char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double)'
-    r'[ \t]+(__[xv]\d+_\d+);$', re.M)
-# Reference, enum and whole-value snapshots are declared at method scope.
-# Only accept the generated type spelling, never a cast or a return.
+# The emitter uses primitive aliases or globally qualified, closed types.
+# Parse generic arguments with a depth bound. A prefix regex would count
+# expressions or partially formed generic types as valid declarations.
 named_snapshot = re.compile(
-    r'^[ \t]*(?:string|object|global::' + component +
-    r'(?:\[,*\])*)[ \t]+(__[xv]\d+_\d+);$', re.M)
+    r'^[ \t]*([^;\n\r]+?)[ \t]+(__[xv]\d+_\d+);$', re.M)
+snapshot_type = re.compile(
+    r'(?:global::' + component +
+    r'|(?:bool|char|sbyte|byte|short|ushort|int|uint|long|ulong|float|double|string|object)\b)')
+array_rank = re.compile(r'\[,*\]')
+
+
+def type_end(label, pos=0, depth=0):
+    if depth >= 12:
+        return None
+    match = snapshot_type.match(label, pos)
+    if not match:
+        return None
+    end = match.end()
+    if label.startswith('<', end) and label.startswith('global::', pos):
+        end = type_end(label, end + 1, depth + 1)
+        while end is not None and label.startswith(', ', end):
+            end = type_end(label, end + 2, depth + 1)
+        if end is None or not label.startswith('>', end):
+            return None
+        end += 1
+    while (rank := array_rank.match(label, end)):
+        end = rank.end()
+    return end
+
+
+def snapshots(code):
+    for label, name in named_snapshot.findall(code):
+        if type_end(label) == len(label):
+            yield name
+
 # Managed ref/out stack locals and byref-like results have explicit types.
 typed_local = re.compile(
     r'^[ \t]*(?!(?:dynamic|return|throw|goto|yield)\b)'
@@ -54,8 +79,7 @@ for r in rows:
     if set(targets) != set(labels) or len(labels) != len(set(labels)) or len(targets) != int(r['gotos']):
         issues.append([key, "labels"])
     decls = re.findall(r'dynamic (' + temp + ')', code)
-    decls.extend(primitive_local.findall(code))
-    decls.extend(named_snapshot.findall(code))
+    decls.extend(snapshots(code))
     if "__stack" in code or "__result_" in code:
         decls.extend(typed_local.findall(code))
     if ") __" in code:

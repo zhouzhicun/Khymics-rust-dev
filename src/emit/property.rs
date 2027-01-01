@@ -212,7 +212,7 @@ pub(super) fn property_lanes(m: &Model<'_>, ty: i32, write: bool) -> Option<Vec<
     lanes.into_iter().collect()
 }
 
-fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
+pub(super) fn collection(model: &Model<'_>, id: usize, d: &TypeDef) -> bool {
     matches!(
         model.image(id),
         "mscorlib.dll" | "System.Private.CoreLib.dll"
@@ -534,6 +534,14 @@ impl Writer<'_> {
                 {
                     Some(format!("{discard}{receiver}[unchecked((int)({key}))]"))
                 }
+                ("Item", true, [key, value])
+                    if m.flags & 0xd77 == 0x966
+                        && int_arg
+                        && ret.kind == 1
+                        && self.record_operand(s.ins.pc, 2).is_some() =>
+                {
+                    Some(format!("{receiver}[unchecked((int)({key}))] = {value}"))
+                }
                 ("Capacity", false, []) if m.flags & 0xc47 == 0x806 && ret.kind == 8 => {
                     Some(format!("{discard}{receiver}.Capacity"))
                 }
@@ -596,9 +604,14 @@ impl Writer<'_> {
             && (matches!(
                 self.stack.action(s.ins.pc, 0),
                 crate::stack::Action::Borrow(k) if self.stack.typed.get(&k) == Some(&d.byval_type)
-            ) || self
-                .original_receiver(s, receiver)
-                .is_some_and(|t| ref_place(t, m.declaring_type)))
+            ) || self.original_receiver(s, receiver).is_some_and(|t| {
+                ref_place(t, m.declaring_type)
+                    || receiver != "this"
+                        && t.kind == 0x11
+                        && !t.by_ref
+                        && t.definition == Some(m.declaring_type)
+                        && crate::layout::indirect_size(model, t).is_some()
+            }))
         {
             // Take the property on the place itself. A cast would copy
             // a mutable value type and silently lose writes by its getter.
@@ -812,6 +825,12 @@ impl Writer<'_> {
     // Only the read side of List<T>'s private size has this public
     // representation. Verify the entire property body against the field.
     pub(super) fn list_count(&self, root: Id, f: Field) -> Option<String> {
+        self.list_count_field(root, f)?;
+        let value = self.values.get(root as usize).filter(|v| !v.is_empty())?;
+        Some(format!("{}.Count", guarded(value)))
+    }
+
+    pub(super) fn list_count_field(&self, root: Id, f: Field) -> Option<()> {
         let model = self.model;
         if f.width != 4 || f.is_static || model.md.fields.get(f.number)?.name != "_size" {
             return None;
@@ -849,8 +868,7 @@ impl Writer<'_> {
         if model.unique(pc) != Some(id) || !size_leaf(bytes, f.offset) {
             return None;
         }
-        let value = self.values.get(root as usize).filter(|v| !v.is_empty())?;
-        Some(format!("{}.Count", guarded(value)))
+        Some(())
     }
 }
 

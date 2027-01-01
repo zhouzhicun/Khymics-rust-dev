@@ -464,7 +464,10 @@ pub(crate) fn direct_vector(
         return None;
     }
     let suffix = if c.is_method {
-        let names = args.into_iter().map(|i| m.ty(i)).collect::<Vec<_>>();
+        let names = args
+            .into_iter()
+            .map(|i| m.source_type(i))
+            .collect::<Vec<_>>();
         format!("<{}>", names.join(", "))
     } else {
         String::new()
@@ -555,7 +558,13 @@ pub(crate) fn reference_projection(
         && crate::infer::reference(m, closed)
         && m.param_mask(&signature) == (1u128 << f.parameters.len()) - 1
         && m.result_mask(&signature) == 1)
-        .then(|| (id as usize, signature, format!("<{}>", m.ty(element))))
+        .then(|| {
+            (
+                id as usize,
+                signature,
+                format!("<{}>", m.source_type(element)),
+            )
+        })
 }
 
 pub(crate) fn resolve_with(
@@ -582,7 +591,10 @@ pub(crate) fn resolve_with(
     ) {
         return None;
     }
-    let names = args.into_iter().map(|i| m.ty(i)).collect::<Vec<_>>();
+    let names = args
+        .into_iter()
+        .map(|i| m.source_type(i))
+        .collect::<Vec<_>>();
     Some((id as usize, signature, format!("<{}>", names.join(", "))))
 }
 
@@ -641,7 +653,7 @@ pub(crate) fn indirect(
     (m.param_mask(&sig) == (1u128 << (sig.parameters.len() + 1)) - 1).then_some((
         mid as usize,
         sig,
-        format!("<{}>", m.ty(ty)),
+        format!("<{}>", m.source_type(ty)),
         slot?,
         bytes,
     ))
@@ -703,7 +715,7 @@ mod tests {
 
     #[test]
     fn method_spec_uses_verified_enum_or_closed_array_without_erasing_identity() {
-        for (address, idx, suffix) in [(0x680, 0, "<Mode>"), (0x6b0, 3, "<int[]>")] {
+        for (address, idx, suffix) in [(0x680, 0, "<global::Ns.Mode>"), (0x6b0, 3, "<int[]>")] {
             let input = method_spec_input(address, 0x80000);
             let mut m = generic_model(&input);
             let (mid, f, text) = resolve(&m, 0).unwrap();
@@ -927,7 +939,7 @@ mod tests {
         let mut m = generic_model(&input);
         m.md.types[0].bitfield = 1;
         let (_, method, text) = resolve(&m, 0).unwrap();
-        assert_eq!(text, "<Mode>");
+        assert_eq!(text, "<global::Ns.Mode>");
         assert_eq!(method.return_type, 0);
         assert_eq!(method.parameters[0].type_index, 0);
         assert_eq!(m.result_mask(&method), bit(0));

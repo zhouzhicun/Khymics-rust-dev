@@ -132,6 +132,7 @@ impl Scan {
         {
             return None;
         }
+        let mut copies = Vec::new();
         let mut types = BTreeMap::new();
         for &(site, start) in &self.arguments {
             let s = &g.steps[site.i];
@@ -228,7 +229,19 @@ impl Scan {
                     } else if zero && dead_zero {
                         Action::Drop
                     } else if !int && !site.load(g) && returned(g, site, m, ty) {
-                        Action::Save(local)
+                        // A private full-width store immediately following its
+                        // only producer can use the typed destination directly.
+                        // Commit only once the entire frame has been checked.
+                        let producer = &g.steps[site.i - 1];
+                        if g.uses[step.read(0)? as usize] == 1
+                            && !a.specialized.contains_key(&producer.ins.pc)
+                            && !p.returned_copies.contains_key(&producer.ins.pc)
+                        {
+                            copies.push((producer.ins.pc, local));
+                            Action::Drop
+                        } else {
+                            Action::Save(local)
+                        }
                     } else {
                         return None;
                     }
@@ -240,6 +253,7 @@ impl Scan {
             return None;
         }
         p.locals += names.len();
+        p.returned_copies.extend(copies);
         p.typed.extend(names);
         p.actions.extend(actions);
         p.silent.extend(silent);

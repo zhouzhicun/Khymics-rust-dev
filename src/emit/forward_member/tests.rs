@@ -96,26 +96,30 @@ fn accessor_needs_an_exact_leaf_row_and_public_nonvirtual_signature() {
             is_static: false,
         };
         assert_eq!(
-            getter(&m, &d, field).as_deref(),
+            getter(&m, &d, field, false).as_deref(),
             expected.then_some("Count")
         );
         if !expected {
             continue;
         }
-        for flags in [0x846, 0x816, 0x801, 6] {
+        m.md.methods[0].flags = 0x804;
+        assert_eq!(getter(&m, &d, field, true).as_deref(), Some("Count"));
+        assert_eq!(getter(&m, &d, field, false), None);
+        for flags in [0x846, 0x844, 0x816, 0x814, 0x801, 6] {
             m.md.methods[0].flags = flags;
-            assert_eq!(getter(&m, &d, field), None);
+            assert_eq!(getter(&m, &d, field, true), None);
+            assert_eq!(getter(&m, &d, field, false), None);
         }
         m.md.methods[0].flags = 0x806;
         m.md.methods[0].impl_flags = 0x20;
-        assert_eq!(getter(&m, &d, field), None);
+        assert_eq!(getter(&m, &d, field, false), None);
         m.md.methods[0].impl_flags = 0;
         m.md.properties[0].get = 1;
-        assert_eq!(getter(&m, &d, field), None);
+        assert_eq!(getter(&m, &d, field, false), None);
         m.md.properties[0].get = 0;
         m.address_map
             .insert(0x4100, AddressMethods::Shared(vec![0, 1]));
-        assert_eq!(getter(&m, &d, field), None);
+        assert_eq!(getter(&m, &d, field, false), None);
     }
 }
 
@@ -179,10 +183,10 @@ fn method_getter_requires_a_unique_public_leaf_with_the_same_load() {
             is_static: false,
         };
         assert_eq!(
-            getter(&m, &d, field).as_deref(),
+            getter(&m, &d, field, false).as_deref(),
             expected.then_some("ReadValue()")
         );
         m.md.methods[0].impl_flags = 0x20;
-        assert_eq!(getter(&m, &d, field), None);
+        assert_eq!(getter(&m, &d, field, false), None);
     }
 }

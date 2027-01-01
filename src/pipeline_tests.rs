@@ -441,7 +441,10 @@ fn string_operator_syntax_requires_a_concrete_metadata_contract() {
     right.name = "other".into();
     method.parameters.push(right);
     let src = recover(&m, 0, 128, false).unwrap().source;
-    assert!(src.contains("(string)(arg) == (string)(other)"), "{src}");
+    assert!(
+        src.contains("(global::System.String)(arg) == (global::System.String)(other)"),
+        "{src}"
+    );
     m.md.methods[0].flags &= !0x800;
     assert!(
         recover(&m, 0, 128, false)

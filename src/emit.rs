@@ -14,6 +14,7 @@ mod constructors;
 mod cursors;
 mod discrete;
 mod elements;
+mod events;
 mod exact;
 mod exits;
 mod field_return;
@@ -21,6 +22,7 @@ mod field_store;
 mod finally;
 mod flow_types;
 mod forward_member;
+mod indirect_record;
 mod inline_static;
 mod lane;
 mod list_add;
@@ -36,6 +38,7 @@ mod runtime;
 mod scalar;
 mod snapshot;
 mod tables;
+mod typed_result;
 mod value_arrays;
 mod values;
 use crate::{
@@ -367,6 +370,7 @@ fn vector_uses(
 }
 
 struct Writer<'a> {
+    records: indirect_record::Plan,
     model: &'a Model<'a>,
     g: &'a Graph,
     id: usize,
@@ -591,7 +595,8 @@ impl<'a> Writer<'a> {
         };
         let mut outgoing = std::collections::HashSet::new();
         let repeated = vector_uses(g, &stack, &mut outgoing, &mut consumed);
-        Self {
+        let mut w = Self {
+            records: Default::default(),
             model,
             g,
             id,
@@ -646,7 +651,9 @@ impl<'a> Writer<'a> {
             constants: std::mem::take(&mut facts.literals),
             facts,
             analysis,
-        }
+        };
+        w.plan_records();
+        w
     }
     fn render(
         mut self,
@@ -1257,6 +1264,7 @@ impl<'a> Writer<'a> {
                 Some(Handler::Catch)
             } else if self.terminal_catch(bytes, eh, &mut codes).is_some()
                 || self.local_catch(bytes, eh, &mut codes).is_some()
+                || self.fallback_catch(bytes, eh, &mut codes).is_some()
             {
                 Some(Handler::Catch)
             } else {
@@ -1592,6 +1600,25 @@ impl<'a> Writer<'a> {
         {
             return format!("unchecked(({})({value}))", self.model.ty(ty));
         }
+        // An enum passed directly to an integral formal needs a C# cast
+        // even when the ABI passes the same 32 bits unchanged.
+        if first < 8
+            && let Some(id) = s.read(first)
+            && let Some(source) = self
+                .argument_types
+                .get(self.analysis.root(id) as usize)
+                .copied()
+                .flatten()
+            && let Some(argument) = self.model.info(source as u32)
+            && !argument.by_ref
+            && argument.kind == 0x11
+            && let Some(storage) = crate::infer::enum_storage(self.model, source)
+            && let Some(backing) = self.model.info(storage as u32)
+            && let Some(formal) = self.model.info(ty as u32).filter(|t| !t.by_ref)
+            && let Some(cast) = typed_result::enum_word(backing.kind, formal.kind, &value)
+        {
+            return cast;
+        }
         // A register containing a raw byte slice may be wider than the
         // managed return value or call parameter. Apply the ABI narrowing
         // at this use, without changing the value for other consumers.
@@ -1751,6 +1778,8 @@ impl<'a> Writer<'a> {
                     self.model.ty(ty),
                     slot.offset
                 )
+            } else if let Some(v) = self.record_operand(s.ins.pc, r) {
+                v
             } else if let Some(k) = self.stack.copied_args.get(&(s.ins.pc, r)) {
                 format!("__stack{k}")
             } else if r < 64 {
@@ -1957,6 +1986,9 @@ impl<'a> Writer<'a> {
                 self.model.ty(formal.type_index)
             );
         }
+        if let Some(expr) = self.event_call(s, id, &args) {
+            return expr;
+        }
         if let Some(expr) = self.accessor(s, id, &receiver, &args) {
             return expr;
         }
@@ -2062,7 +2094,8 @@ impl<'a> Writer<'a> {
         }
         self.constructed.insert(allocated);
         let last = c.body.len() - 1;
-        c.body[last] = format!("{dst} = new {}({});", self.model.ty(ty), args.join(", "));
+        let class = self.model.construction_type(ty);
+        c.body[last] = format!("{dst} = new {class}({});", args.join(", "));
         true
     }
     fn math_operand(&self, s: &Step, fp: crate::helpers::libm::Math, r: Reg) -> Option<String> {
@@ -2138,11 +2171,15 @@ impl<'a> Writer<'a> {
                 .info(t as u32)
                 .is_some_and(|i| crate::infer::reference(self.model, i))
         {
-            return Some((format!("({} as {})", args[0], self.model.ty(t)), true, t));
+            return Some((
+                format!("({} as {})", args[0], self.model.source_type(t)),
+                true,
+                t,
+            ));
         }
         let klass = s.read(0).and_then(|v| self.analysis.class(v));
         if let Some(t) = klass {
-            let ty = self.model.ty(t);
+            let ty = self.model.source_type(t);
             if matches!(
                 helper.name,
                 "il2cpp_runtime_class_init" | "il2cpp_codegen_runtime_class_init_guarded"
@@ -2466,7 +2503,28 @@ impl<'a> Writer<'a> {
                     self.values[out as usize] = inv;
                     return;
                 }
-                self.assign(s, 0, inv, true, c);
+                let delegate = if ty >= 0
+                    && addr
+                        .and_then(|pc| self.model.helpers.get(&pc))
+                        .is_some_and(|h| h.name == "il2cpp_object_new")
+                {
+                    crate::infer::delegate_declaration(self.model, ty)
+                        .and_then(|_| self.model.closed_type(ty))
+                } else {
+                    None
+                };
+                let reference = delegate.or_else(|| {
+                    (ty >= 0)
+                        .then(|| self.reference_snapshot(s, 0, ty))
+                        .flatten()
+                });
+                self.assign_value(
+                    s,
+                    0,
+                    inv,
+                    Some(reference.as_deref().unwrap_or("dynamic")),
+                    c,
+                );
                 if ty >= 0
                     && addr
                         .and_then(|a| self.model.helpers.get(&a))
@@ -2540,6 +2598,10 @@ impl<'a> Writer<'a> {
                 self.assign(s, 0, expr, true, c);
                 return;
             }
+            if let Some(write) = self.record_result(s.ins.pc, &text) {
+                c.body.push(write);
+                return;
+            }
             if let Some(k) = self.stack.returned_copies.get(&s.ins.pc) {
                 c.body.push(format!("__stack{k} = {text};"));
                 return;
@@ -2573,6 +2635,7 @@ impl<'a> Writer<'a> {
                     s.written(V0 + n)
                         .is_some_and(|v| self.g.uses[v as usize] != 0)
                 }) {
+                    let fields = self.model.hfa_members(m.return_type);
                     // A proven static getter has a concrete owner and a
                     // closed HFA result. Evaluate it once even with split uses.
                     let (local_type, result) = if let Some(group) = s.written(V0)
@@ -2583,14 +2646,21 @@ impl<'a> Writer<'a> {
                             format!("__prop{group}"),
                         )
                     } else {
-                        (
-                            std::borrow::Cow::Borrowed(
-                                s.written(V0)
-                                    .and_then(|id| self.array_types.get(&id))
-                                    .map_or("dynamic", String::as_str),
-                            ),
-                            format!("__result_{:X}", s.ins.pc),
-                        )
+                        let ty = s
+                            .written(V0)
+                            .and_then(|id| self.array_types.get(&id))
+                            .map(|name| std::borrow::Cow::Borrowed(name.as_str()))
+                            .or_else(|| {
+                                typed_result::hfa_name(
+                                    self.model,
+                                    m.return_type,
+                                    mask,
+                                    fields.as_deref(),
+                                )
+                                .map(std::borrow::Cow::Owned)
+                            })
+                            .unwrap_or(std::borrow::Cow::Borrowed("dynamic"));
+                        (ty, format!("__result_{:X}", s.ins.pc))
                     };
                     let _ = writeln!(self.decls, "    {local_type} {result};");
                     c.body.push(format!("{result} = {text};"));
@@ -2603,7 +2673,6 @@ impl<'a> Writer<'a> {
                             }
                         }
                     }
-                    let fields = self.model.hfa_members(m.return_type);
                     let by_property = fields.is_none();
                     let members = fields
                         .or_else(|| property::property_lanes(self.model, m.return_type, false));
@@ -2867,6 +2936,7 @@ impl<'a> Writer<'a> {
             && self.constants.stored_bits(s, n) == Some(0)
         {
             match (source.as_bytes()[0], bytes) {
+                (b'q', 16) if self.model.split_q_words => return "(0UL, 0UL)".into(),
                 (b'q', 16) => return "default(global::System.UInt128)".into(),
                 (b'd', 8) => return "0UL".into(),
                 (b's', 4) => return "0U".into(),
@@ -3042,7 +3112,26 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 if let Some(value) = self.facts.derefs.get(&id) {
-                    self.assign(s, r, value.clone(), false, c);
+                    // The adjacent allocation consumes its class descriptor
+                    // as a type. Do not materialize a second, dead TypeInfo
+                    // call just because a closed generic name is long.
+                    if r == 0
+                        && self.g.uses[id as usize] == 1
+                        && self.facts.class_slots.contains_key(&id)
+                        && self.facts.classes.contains_key(&id)
+                        && let Some(next) = self.g.steps.get(self.at + 1)
+                        && next.read(0) == Some(id)
+                        && let Flow::Call(target) = next.ins.flow
+                        && self
+                            .model
+                            .helpers
+                            .get(&target)
+                            .is_some_and(|h| h.name == "il2cpp_object_new")
+                    {
+                        self.values[id as usize] = value.clone();
+                    } else {
+                        self.assign(s, r, value.clone(), false, c);
+                    }
                     continue;
                 }
                 if let Some(value) = self.facts.slots.get(&id) {
@@ -3197,7 +3286,7 @@ impl<'a> Writer<'a> {
                             self.raw_d_words.insert(id);
                         }
                         // Keep the real Q read even when only low S or D
-                        // is observed. The raw stack word is little-endian.
+                        // is observed. Project only after the 16-byte read.
                         if bytes == 16
                             && ins.operands[n].starts_with('q')
                             && let Some(id) = s.written(r)
@@ -3207,14 +3296,10 @@ impl<'a> Writer<'a> {
                                 .get_or_init(|| scalar::scalar_views(self.g, self.model, self.id))
                                 .get(&id)
                         {
-                            let (conv, ty) = if bits == 32 {
-                                ("Int32BitsToSingle", "int")
-                            } else {
-                                ("Int64BitsToDouble", "long")
-                            };
-                            let low = format!(
-                                "global::System.BitConverter.{conv}(unchecked(({ty})(global::System.UInt128){expr}))"
-                            );
+                            let kind = if bits == 32 { "s" } else { "d" };
+                            let low =
+                                lane::projection(&expr, 128, kind, 0, self.model.split_q_words)
+                                    .expect("low S/D projection is in bounds");
                             self.vector_defs.remove(&id);
                             self.assign(s, r, low, true, c)
                         } else {
@@ -3293,6 +3378,13 @@ impl<'a> Writer<'a> {
                             self.local_type(s, r, t.kind, Some((&ins.operands[n], bytes)))
                         });
                         let reference = self.reference_snapshot(s, r, ty);
+                        if reference.is_some()
+                            && let Some(id) = s.written(r)
+                            && !self.array_types.contains_key(&id)
+                            && !self.stack.boxed_types.contains_key(&id)
+                        {
+                            self.reference_types.insert(id, ty);
+                        }
                         self.assign_value(
                             s,
                             r,
@@ -3610,6 +3702,9 @@ impl<'a> Writer<'a> {
         }
     }
     fn step(&mut self, s: &Step, c: &mut Code) {
+        if self.record_step(s.ins.pc, c) {
+            return;
+        }
         // The byref plan accounts for every use of this address. Emitting
         // a temporary for the MOV would read an unassigned out parameter.
         if self.byref.active() && self.byref.copied_address(s, &self.analysis) {
@@ -4221,7 +4316,7 @@ impl<'a> Writer<'a> {
                             if op == "madd" { "+" } else { "-" }
                         )),
                         "neg" | "fneg" => Some(format!("(-{})", self.shifted(s, 1))),
-                        "fabs" => Some(format!("Math.Abs({a})")),
+                        "fabs" => Some(format!("global::System.Math.Abs({a})")),
                         "sxtb" | "uxtb" | "sxth" | "uxth" | "sxtw" | "uxtw" => Some(format!(
                             "({})({a})",
                             match op {

@@ -236,17 +236,22 @@ pub(super) fn argument_literal(model: &Model<'_>, ty: i32, value: &str) -> Optio
         return Some((number == 1).to_string());
     }
     if number == 0 && crate::infer::reference(model, t) {
-        let name = model.ty(ty);
+        let name = model.source_type(ty);
         if name != "nint" && !name.is_empty() {
             return Some(format!("({name})null"));
         }
     }
     if number == 0 && crate::layout::single_gpr_fields(model, t).is_some() {
-        return Some(format!("default({})", model.ty(ty)));
+        return Some(format!("default({})", model.source_type(ty)));
     }
     let backing = crate::infer::enum_storage(model, ty)?;
     let kind = model.info(backing as u32)?.kind;
-    Some(integer_argument(&model.ty(ty), value, number, kind))
+    Some(integer_argument(
+        &model.source_type(ty),
+        value,
+        number,
+        kind,
+    ))
 }
 
 // C# hex literals with the high bit set are unsigned. Test the numeric
@@ -1007,7 +1012,7 @@ mod tests {
         assert_eq!(lit(0, "0").as_deref(), Some("false"));
         assert_eq!(lit(0, "1").as_deref(), Some("true"));
         assert_eq!(lit(1, "0").as_deref(), Some("(object)null"));
-        assert_eq!(lit(4, "0").as_deref(), Some("default(Wrapper)"));
+        assert_eq!(lit(4, "0").as_deref(), Some("default(global::Ns.Wrapper)"));
         assert!(lit(4, "1").is_none());
         for (t, v) in [(0, "2"), (1, "1"), (2, "0"), (3, "0"), (0, "arg")] {
             assert_eq!(lit(t, v), None);

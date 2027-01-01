@@ -24,7 +24,12 @@ pub(super) fn cb(w: u32, pc: u64, reg: u32, nonzero: bool) -> Option<u64> {
 // Only the BL displacement is relocatable. Every local jump must be
 // contained in the copy. Identical ADR(P) or literal loads at different
 // addresses need not reference the same memory.
-fn same_instruction(step: &Step, at: u64, copy: u32, span: &std::ops::Range<u64>) -> bool {
+pub(super) fn same_instruction(
+    step: &Step,
+    at: u64,
+    copy: u32,
+    span: &std::ops::Range<u64>,
+) -> bool {
     match step.ins.flow {
         Flow::Call(t) => return destination(at, copy, true) == Some(t),
         Flow::Jump(t) | Flow::Conditional(t) if span.contains(&t) => (),
@@ -117,7 +122,7 @@ impl Release<'_> {
     }
 }
 
-fn termination(w: &Wrapper<'_>, pc: u64) -> Option<u64> {
+pub(super) fn termination(w: &Wrapper<'_>, pc: u64) -> Option<u64> {
     let site = w.site(pc)?;
     let [
         ExceptionAction::Catch {

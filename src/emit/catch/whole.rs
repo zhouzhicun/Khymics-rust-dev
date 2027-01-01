@@ -74,7 +74,7 @@ fn protected(
     })
 }
 
-fn constant(w: u32, kind: u8, is_ref: bool) -> Option<String> {
+pub(super) fn constant(w: u32, kind: u8, is_ref: bool) -> Option<String> {
     if is_ref {
         return matches!(w, 0xaa1f03e0 | 0x2a1f03e0 | 0xd2800000 | 0x52800000)
             .then(|| "null".to_owned());

@@ -1,0 +1,76 @@
+//! The declaration of a recovered result follows the bound signature,
+//! not a guess from its register number or its textual expression.
+use super::*;
+use crate::native::TypeInfo;
+
+// HFA components are projections from a single value. Preserve the call
+// at its original site and require an exact public, flat field layout.
+pub(super) fn hfa_name(
+    model: &Model<'_>,
+    ty: i32,
+    mask: u128,
+    members: Option<&[String]>,
+) -> Option<String> {
+    let t = model.info(ty as u32)?;
+    let n = u8::try_from(members?.len()).ok()?;
+    if t.by_ref || t.kind != 0x11 || !(1..=4).contains(&n) || mask != (bit(n) - 1) << V0 {
+        return None;
+    }
+    exact::public_type(model.md.types.get(t.definition? as usize)?)
+}
+
+impl Writer<'_> {
+    pub(super) fn result_name(&self, t: TypeInfo) -> Option<String> {
+        self.model.public_name(t).or_else(|| self.local_name(t))
+    }
+
+    // A directly nested type is visible inside its declaring class, even
+    // when private. Do not leak that name into a caller in another class.
+    fn local_name(&self, t: TypeInfo) -> Option<String> {
+        if t.kind != 0x12 || t.by_ref {
+            return None;
+        }
+        let m = self.model;
+        let d = m.md.types.get(t.definition? as usize)?;
+        if d.generic_container != -1 || ident(&d.name) != d.name || d.name.is_empty() {
+            return None;
+        }
+        let index = m.md.methods[self.id].declaring_type;
+        if d.declaring_type < 0 || m.info(d.declaring_type as u32)?.definition != Some(index) {
+            return None;
+        }
+        let parent = exact::public_type(m.md.types.get(index as usize)?)?;
+        Some(format!("{parent}.{}", d.name))
+    }
+}
+
+pub(super) fn enum_word(storage: u8, formal: u8, value: &str) -> Option<String> {
+    match (storage, formal) {
+        (8 | 9, 8) => Some(format!("unchecked((int)({value}))")),
+        (8 | 9, 9) => Some(format!("unchecked((uint)({value}))")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_reinterpretation_requires_the_same_word_width() {
+        assert_eq!(
+            enum_word(8, 9, "state").as_deref(),
+            Some("unchecked((uint)(state))")
+        );
+        assert_eq!(
+            enum_word(9, 8, "flags").as_deref(),
+            Some("unchecked((int)(flags))")
+        );
+        for pair in [(4, 8), (10, 9), (9, 0x11), (8, 2), (8, 10)] {
+            assert!(enum_word(pair.0, pair.1, "bits").is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod propagation_tests;

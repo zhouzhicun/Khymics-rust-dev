@@ -86,7 +86,9 @@ impl Writer<'_> {
         }
         let g = self.g;
         let Some(e) = self.analysis.enumeration.as_ref() else {
-            return self.resource_body(bytes, eh, &d, codes, edge_values);
+            return self
+                .resource_body(bytes, eh, &d, codes, edge_values)
+                .or_else(|| self.conditional_release(bytes, eh, &d, codes, edge_values));
         };
         let region = Cleanup::find(g, e.create_block, e.dispose_block)?;
         if !covered(g, &region, eh) {

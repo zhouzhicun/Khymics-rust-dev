@@ -207,7 +207,9 @@ impl Writer<'_> {
         {
             return None;
         }
-        let expr = binary_hfa(self.model, f, args)
+        let expr = self
+            .record_operator(s, id, args)
+            .or_else(|| binary_hfa(self.model, f, args))
             .or_else(|| reference_operator(self.model, f, args))
             .or_else(|| self.word_conversion(s, f, args))?;
         if matches!(s.ins.flow, Flow::Jump(_)) && self.model.return_mask(self.id) == 0 {

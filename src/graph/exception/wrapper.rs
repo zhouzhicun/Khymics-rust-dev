@@ -156,7 +156,7 @@ impl Wrapper<'_> {
             return None;
         }
         self.call(p + 4, "__cxa_begin_catch")?;
-        let object = w(2)? != 0xaa0003e0 | saved;
+        let mut object = w(2)? != 0xaa0003e0 | saved;
         let (test_call, init) = if object {
             let (slot, offset) = object_load(p, saved, w)?;
             if !n.fixed_pointer(slot)
@@ -179,7 +179,16 @@ impl Wrapper<'_> {
                 self.call(p + 16, "il2cpp_codegen_initialize_runtime_metadata_inline")?;
                 p + 16
             } else {
-                self.system_exception(self.initialized_type(p + 12)?)?;
+                // Some IL2CPP versions test the intrinsic OBJECT type
+                // through a relocated TypeInfo slot, just like typed catches.
+                // Keep that distinct from System.Exception even on this path.
+                let idx = self.initialized_type(p + 12)?;
+                let target = self.model.info(idx)?;
+                if !target.by_ref && target.kind == 0x1c {
+                    object = true;
+                } else {
+                    self.system_exception(idx)?;
+                }
                 p + 20
             };
             let load = self.code.word(init + 4)?;

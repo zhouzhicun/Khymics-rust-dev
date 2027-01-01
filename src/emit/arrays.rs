@@ -26,7 +26,7 @@ fn array_rank_follows_sized_dimension() {
     assert_eq!(allocation_parts("T<int[]>"), ("T<int[]>", ""));
 }
 
-fn runtime(m: &Model<'_>, id: usize) -> Option<()> {
+pub(super) fn runtime(m: &Model<'_>, id: usize) -> Option<()> {
     let f = m.md.methods.get(id)?;
     let owner = m.md.types.get(f.declaring_type as usize)?;
     let [array, field] = f.parameters.as_slice() else {

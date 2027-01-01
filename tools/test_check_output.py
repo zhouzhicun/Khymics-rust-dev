@@ -49,6 +49,14 @@ H('(', '(', '(', '\'');""", [])
         self.check("F((int)__x8_1);", ["temp declarations"])
         self.check("F(\"bool __x8_1;\");\nF(__x8_1);", ["temp declarations"])
 
+    def test_closed_snapshots_and_array_elements(self):
+        decl = "global::A.Map<int, global::B.List<string[]>>[] __x1_3;"
+        self.check("byte[] __x2_4;\n" + decl + "\nF(__x2_4, __x1_3);", [])
+        self.check(decl + "\ndynamic __x1_3;", ["temp declarations"])
+        for label in ("return", "global::A<int", "global::A<>", "global::A<int>>",
+                      "global::A<bad>", "return global::A", "(global::A<int>)"):
+            self.check(label + " __x1_3;", ["temp declarations"])
+
     def test_character_literals_cannot_mask_real_errors(self):
         self.check("F('(', ']'); G(1;", ["unbalanced delimiter counts"])
         self.check("F('\"', , '\"');", ["empty argument or expression"])

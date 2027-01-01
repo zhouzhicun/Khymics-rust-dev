@@ -307,6 +307,19 @@ pub(crate) fn indirect_frames(g: &Graph) -> HashMap<u64, (i64, [Option<i64>; 9])
     result
 }
 
+/// Read exact pre-call offsets after convergence. X8 is independent
+/// of the ordinary integer argument bank.
+pub(crate) fn call_frames(g: &Graph, mut observe: impl FnMut(u64, i64, &[Option<i64>; 32])) {
+    walk(g, |_, i, state, _| {
+        let s = &g.steps[i];
+        if matches!(s.ins.flow, crate::arm64::Flow::Call(_))
+            && let Some(sp) = state.offsets[SP as usize]
+        {
+            observe(s.ins.pc, sp, &state.offsets);
+        }
+    });
+}
+
 /// Incoming frame and both argument addresses, only at fully shared
 /// candidates. The fixed-point walk rejects differing predecessor offsets.
 pub(crate) fn result_frames(g: &Graph) -> HashMap<u64, [i64; 3]> {

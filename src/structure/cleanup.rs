@@ -165,7 +165,7 @@ impl Cleanup {
     }
 }
 
-fn part(
+pub(crate) fn part(
     g: &Graph,
     mut blocks: Vec<Block>,
     codes: &[Code],

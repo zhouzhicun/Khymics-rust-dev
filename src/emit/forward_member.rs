@@ -38,7 +38,7 @@ fn implementation<'a>(
     d: &TypeDef,
     index: u32,
     max: usize,
-    special: bool,
+    flags: u16,
 ) -> Option<(&'a crate::metadata::MethodDef<'a>, &'a [u8])> {
     if index >= d.method_count {
         return None;
@@ -47,7 +47,7 @@ fn implementation<'a>(
     let f = m.md.methods.get(id)?;
     // No virtual dispatch, static receiver, implicit synchronization,
     // generics or user-supplied argument values.
-    if f.flags & 0xc57 != if special { 0x806 } else { 6 }
+    if f.flags & 0xc57 != flags
         || f.impl_flags & 0x20 != 0
         || !f.parameters.is_empty()
         || f.generic_container != -1
@@ -60,7 +60,7 @@ fn implementation<'a>(
     (m.unique(address) == Some(id)).then_some((f, bytes))
 }
 
-fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
+fn getter(m: &Model<'_>, d: &TypeDef, field: Field, base: bool) -> Option<String> {
     if d.property_count > 512 {
         return None;
     }
@@ -96,7 +96,9 @@ fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
     };
     let mut result = None;
     for p in props {
-        let Some((f, bytes)) = implementation(m, d, p.get as u32, 2, true) else {
+        let Some((f, bytes)) =
+            implementation(m, d, p.get as u32, 2, if base { 0x804 } else { 0x806 })
+        else {
             continue;
         };
         if f.name.strip_prefix("get_") != Some(p.name.as_str())
@@ -117,7 +119,7 @@ fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
         }
         result = Some(ident(&p.name));
     }
-    if result.is_none() && d.method_count <= 128 {
+    if !base && result.is_none() && d.method_count <= 128 {
         for i in 0..d.method_count {
             let method = m.md.methods.get(d.method_start.checked_add(i)? as usize)?;
             if !method.parameters.is_empty()
@@ -127,7 +129,7 @@ fn getter(m: &Model<'_>, d: &TypeDef, field: Field) -> Option<String> {
             {
                 continue;
             }
-            let Some((f, bytes)) = implementation(m, d, i, 2, false) else {
+            let Some((f, bytes)) = implementation(m, d, i, 2, 6) else {
                 continue;
             };
             if bytes.len() != 8
@@ -197,8 +199,24 @@ impl Writer<'_> {
     }
     pub(super) fn private_getter(&self, root: Id, field: Field) -> Option<String> {
         let (d, value) = self.private_receiver(root, field, true)?;
-        let name = getter(self.model, d, field)?;
-        Some(format!("{value}.{name}"))
+        if let Some(name) = getter(self.model, d, field, false) {
+            return Some(format!("{value}.{name}"));
+        }
+        // A protected getter cannot be invoked through a cast to its
+        // declaring type. Require this and the exact immediate base, so
+        // lookup cannot bind to a hidden or overridden derived member.
+        let m = self.model;
+        let caller = &m.md.methods[self.id];
+        let owner = m.typedef(caller.declaring_type);
+        if caller.flags & 16 != 0
+            || self.analysis.root(root) != 0
+            || owner.generic_container != -1
+            || owner.parent_type != d.byval_type
+        {
+            return None;
+        }
+        let name = getter(m, d, field, true)?;
+        Some(format!("base.{name}"))
     }
 }
 
@@ -314,7 +332,7 @@ fn writer(m: &Model<'_>, d: &TypeDef, expected: &Transfer) -> Option<String> {
     }
     let mut name = None;
     for index in 0..d.method_count {
-        let Some((f, body)) = implementation(m, d, index, LIMIT + 1, false) else {
+        let Some((f, body)) = implementation(m, d, index, LIMIT + 1, 6) else {
             continue;
         };
         let ret = m.info(f.return_type as u32)?;
@@ -472,7 +490,7 @@ impl Writer<'_> {
         }
         let mut matched = None;
         for i in 0..d.method_count {
-            let Some((f, body)) = implementation(m, d, i, 7, false) else {
+            let Some((f, body)) = implementation(m, d, i, 7, 6) else {
                 continue;
             };
             if m.info(f.return_type as u32)?.kind != 1

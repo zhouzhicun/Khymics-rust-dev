@@ -98,6 +98,9 @@ impl Writer<'_> {
         };
         let f = m.md.methods.get(id)?;
         let owner = m.typedef(f.declaring_type);
+        if r == 0 && t.kind == 0x1d && arrays::runtime(m, id).is_some() {
+            return Some(());
+        }
         if f.generic_container != -1
             || owner.generic_container != -1
             || !self.visible_consumer(use_site, f)
@@ -127,9 +130,42 @@ impl Writer<'_> {
             {
                 return None;
             }
-            return (t.definition == Some(f.declaring_type)
-                && (f.flags & 0x40 == 0 || use_site.ins.flow == Flow::CallIndirect))
-                .then_some(());
+            if t.definition == Some(f.declaring_type)
+                && (f.flags & 0x40 == 0 || use_site.ins.flow == Flow::CallIndirect)
+            {
+                return Some(());
+            }
+            // A simple inherited, nonvirtual method is usable through the
+            // derived declaration only when no nearer member hides it.
+            if f.flags & 0x40 != 0 || f.name.starts_with('.') {
+                return None;
+            }
+            let mut source = t;
+            for _ in 0..12 {
+                if source.kind != 0x12 || source.by_ref {
+                    return None;
+                }
+                let index = source.definition?;
+                if index == f.declaring_type {
+                    return Some(());
+                }
+                let d = m.md.types.get(index as usize)?;
+                if d.generic_container != -1
+                    || d.method_count > 512
+                    || m.md
+                        .methods
+                        .get(
+                            d.method_start as usize
+                                ..d.method_start.checked_add(d.method_count)? as usize,
+                        )?
+                        .iter()
+                        .any(|method| method.name == f.name)
+                {
+                    return None;
+                }
+                source = m.info(d.parent_type as u32)?;
+            }
+            return None;
         }
         let formal = m.info(ty as u32)?;
         if !accepts(m, t, formal) {
@@ -165,6 +201,24 @@ impl Writer<'_> {
         let s = self.g.steps.get(index)?;
         let mem = s.ins.memory.as_ref()?;
         let (bytes, count) = crate::stack::layout(&s.ins)?;
+        if t.kind == 0x15
+            && s.ins.op == Op::Load
+            && bytes == 4
+            && count == 1
+            && reg(&mem.base)? == r
+            && !mem.writeback
+            && !mem.post_index
+            && mem.index.is_none()
+        {
+            let crate::infer::Access::Member(root, field) = self.analysis.access(m, s, 0, bytes)?
+            else {
+                return None;
+            };
+            if self.analysis.root(s.read(r)?) != root || field.offset != mem.offset {
+                return None;
+            }
+            return self.list_count_field(root, field);
+        }
         if t.kind != 0x12
             || count != 1
             || mem.writeback
@@ -190,22 +244,51 @@ impl Writer<'_> {
     pub(super) fn reference_snapshot(&self, s: &Step, r: Reg, ty: i32) -> Option<String> {
         let m = self.model;
         let t = m.info(ty as u32)?;
-        if t.by_ref || !matches!(t.kind, 0x12 | 14) || r >= crate::graph::SP {
+        if t.by_ref
+            || !matches!(t.kind, 0x12 | 14 | 0x1d | 0x15)
+            || !crate::infer::reference(m, t)
+            || r >= crate::graph::SP
+        {
             return None;
         }
         match s.ins.flow {
+            Flow::Call(pc)
+                if m.helpers.get(&pc).is_some_and(|h| {
+                    h.returns
+                        && matches!(
+                            (t.kind, h.name),
+                            (
+                                0x1d,
+                                "il2cpp_array_new_specific"
+                                    | "il2cpp_codegen_array_new_specific_u32"
+                            ) | (0x12 | 0x15, "il2cpp_object_new")
+                        )
+                }) =>
+            {
+                if r != 0 || self.analysis.class(s.read(0)?) != Some(ty) {
+                    return None;
+                }
+            }
             Flow::Call(pc) => {
-                let f = m.md.methods.get(m.unique(pc)?)?;
+                let raw = m.md.methods.get(
+                    m.unique(pc)
+                        .or_else(|| self.analysis.calls.get(&s.ins.pc).copied())?,
+                )?;
+                let f = self
+                    .analysis
+                    .specialized
+                    .get(&s.ins.pc)
+                    .map_or(raw, |x| &x.0);
                 if r != 0
                     || f.return_type != ty
                     || f.generic_container != -1
                     || m.typedef(f.declaring_type).generic_container != -1
-                    || self.analysis.specialized.contains_key(&s.ins.pc)
                     || m.helpers.contains_key(&pc)
                     || !(f.flags & 16 != 0
                         || s.read(0).is_some_and(|v| {
                             self.analysis.root(v) == 0
                                 && self.model.md.methods[self.id].flags & 16 == 0
+                                || self.reference_types.contains_key(&self.analysis.root(v))
                         })
                         || matches!(
                             self.stack.action(s.ins.pc, 0),
@@ -216,16 +299,40 @@ impl Writer<'_> {
                 }
             }
             Flow::Next if s.ins.op == Op::Load => {
-                let crate::infer::Access::Member(root, field) = self.analysis.access(m, s, 0, 8)?
-                else {
-                    return None;
+                use crate::infer::Access;
+                // LDP defines two independent registers. Bind each from
+                // its own offset, even when the two fields have different types.
+                let count = match s.ins.mnemonic.as_str() {
+                    "ldr" | "ldur" => 1,
+                    "ldp" if !s.ins.memory.as_ref()?.writeback => 2,
+                    _ => return None,
                 };
-                if !matches!(s.ins.mnemonic.as_str(), "ldr" | "ldur")
-                    || !s.ins.operands.first()?.starts_with('x')
-                    || field.ty != ty
-                    || !(self.analysis.root(root) == 0 && m.md.methods[self.id].flags & 16 == 0
-                        || self.reference_types.contains_key(&self.analysis.root(root)))
-                {
+                let mut candidates = s
+                    .ins
+                    .operands
+                    .get(..count)?
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| name.starts_with('x') && reg(name) == Some(r));
+                let (n, _) = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                let field = match self.analysis.access(m, s, n, 8)? {
+                    Access::Member(root, f)
+                        if !f.is_static
+                            && (self.analysis.root(root) == 0
+                                && m.md.methods[self.id].flags & 16 == 0
+                                || self
+                                    .reference_types
+                                    .contains_key(&self.analysis.root(root))) =>
+                    {
+                        f
+                    }
+                    Access::Static(_, f) if f.is_static => f,
+                    _ => return None,
+                };
+                if field.ty != ty {
                     return None;
                 }
             }
@@ -275,8 +382,7 @@ impl Writer<'_> {
                     // A straight-line return anchors the exact reference
                     // type. A null edge returning false merely permits the
                     // use, and cannot supply a type to other readers.
-                    if result.kind == t.kind
-                        && result.data == t.data
+                    if accepts(m, t, result)
                         && self.g.steps[self.at + 1..i]
                             .iter()
                             .all(|s| s.ins.flow == Flow::Next)
@@ -316,10 +422,7 @@ impl Writer<'_> {
         if !anchored {
             return None;
         }
-        if t.kind == 14 {
-            return Some("string".into());
-        }
-        exact::public_type(m.typedef(t.definition?))
+        self.result_name(t)
     }
 }
 

@@ -1,6 +1,7 @@
 //! A reference-valued resource released via a bound System.IDisposable
 //! call. Prove identity of all three exits before replacing the native
 //! pending-exception test. No handler is inferred from the method name.
+mod conditional;
 mod pad;
 #[cfg(test)]
 mod tests;

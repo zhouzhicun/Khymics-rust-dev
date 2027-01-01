@@ -1,6 +1,7 @@
 //! Local protected calls (local) and complete-method catches with a shared, side-effect-free return tail.
 //! Exception values and the normal result of a call never share SSA ids.
 mod completion;
+mod fallback;
 mod local;
 mod message;
 mod terminal;

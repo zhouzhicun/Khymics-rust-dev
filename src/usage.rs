@@ -36,7 +36,7 @@ fn usage(model: &Model<'_>, va: u64) -> Option<(u32, u32, String)> {
     let id = index as usize;
     let text = match kind {
         1 | 2 if index < model.native.type_count() => {
-            let t = model.ty(index as i32);
+            let t = model.source_type(index as i32);
             Some(if kind == 1 {
                 format!("Native.TypeInfo(typeof({t}))")
             } else {

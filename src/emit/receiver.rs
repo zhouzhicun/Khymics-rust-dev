@@ -74,7 +74,7 @@ fn unused_on_entry(start: u64, bytes: &[u8], terminal: impl Fn(u64) -> bool) -> 
 }
 
 impl Writer<'_> {
-    // A proven Boolean left in X0 is not an object receiver. Only use
+    // A Boolean or a clobber from a void call cannot be a managed receiver. Only use
     // this for a private, nonvirtual member of the current class when the
     // entry value is dead on every path (including zero-argument throws).
     pub(super) fn unused_this(&self, s: &Step, id: usize) -> bool {
@@ -88,9 +88,9 @@ impl Writer<'_> {
             || method.declaring_type != current.declaring_type
             || method.generic_container != -1
             || !method.parameters.is_empty()
-            || !s
-                .read(0)
-                .is_some_and(|v| self.managed_bools.contains(&self.analysis.root(v)))
+            || !s.read(0).is_some_and(|v| {
+                self.managed_bools.contains(&self.analysis.root(v)) || self.after_void_call(s, v)
+            })
             || self.model.return_mask(id) != 0
             || self.model.unique(pc) != Some(id)
             || self.model.addresses[id] != Some(pc)
@@ -101,7 +101,9 @@ impl Writer<'_> {
         if d.generic_container != -1 || d.flags & 0x20 != 0 || d.bitfield & 1 != 0 {
             return false;
         }
-        self.model.body(id, 128).is_ok_and(|(start, bytes)| {
+        // The proof walks at most 64 entry instructions, independently
+        // of the size of the rest of the (borrowed) method body.
+        self.model.body(id, usize::MAX).is_ok_and(|(start, bytes)| {
             unused_on_entry(start, bytes, |target| {
                 self.model
                     .helpers
@@ -109,6 +111,31 @@ impl Writer<'_> {
                     .is_some_and(|h| h.args == 0 && h.noreturn())
             })
         })
+    }
+
+    fn after_void_call(&self, site: &Step, x0: Id) -> bool {
+        let Some(previous) = self.at.checked_sub(1).and_then(|i| self.g.steps.get(i)) else {
+            return false;
+        };
+        let Flow::Call(target) = previous.ins.flow else {
+            return false;
+        };
+        if previous.ins.pc.checked_add(4) != Some(site.ins.pc)
+            || previous.written(0) != Some(x0)
+            || self.g.index.contains_key(&site.ins.pc)
+            || self.model.helpers.contains_key(&target)
+        {
+            return false;
+        }
+        let Some(method) = self.model.unique(target) else {
+            return false;
+        };
+        let f = &self.model.md.methods[method];
+        f.generic_container == -1
+            && self
+                .model
+                .info(f.return_type as u32)
+                .is_some_and(|t| t.kind == 1 && !t.by_ref)
     }
 
     pub(super) fn elided_receiver(&self, s: &Step, id: usize) -> Option<String> {
